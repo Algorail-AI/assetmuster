@@ -1,6 +1,6 @@
 name: security
 
-# CodeQL static analysis, secret scanning (gitleaks), and dependency audit.
+# CodeQL static analysis, secret scanning (gitleaks CLI), and dependency audit.
 # CodeQL needs GitHub code scanning enabled for the repository (free for public
 # repos). The GHAS_ENABLED repository variable gates it so a fork without code
 # scanning skips cleanly instead of failing red.
@@ -36,15 +36,27 @@ jobs:
       - uses: github/codeql-action/analyze@db488ddef3bf6cb639b32c2e9a7c0a7ea8271d28 # v4.37.8
 
   secrets:
+    # gitleaks CLI, pinned by version and checksum. The gitleaks GitHub Action
+    # requires a paid license for organization accounts; the binary does not.
     runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
+      - name: Install gitleaks
+        run: |
+          set -euo pipefail
+          curl -sSL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          install -m 0755 gitleaks /usr/local/bin/gitleaks
+          rm -f gitleaks gitleaks.tar.gz
+      - name: Scan full git history for secrets
+        run: gitleaks git --no-banner --redact --verbose .
   audit:
     runs-on: ubuntu-latest
     steps:
