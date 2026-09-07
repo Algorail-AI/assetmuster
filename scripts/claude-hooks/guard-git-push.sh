@@ -38,8 +38,9 @@ while IFS= read -r seg; do
   cur="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
   [[ "$cur" == "main" || "$cur" == "master" ]] && on_main_branch=true
 
-  # Walk positionals: the FIRST non-flag positional is the remote; any positional
-  # after it is an explicit destination refspec (so it's not a "bare push").
+  # Walk positionals: the FIRST non-flag positional is the remote (a name OR a
+  # URL, which may itself contain ':'), consumed BEFORE any refspec inspection.
+  # Every later positional is an explicit destination.
   saw_refspec=false
   remote_seen=false
   for a in "${GCP_ARGS[@]}"; do
@@ -48,15 +49,15 @@ while IFS= read -r seg; do
       --mirror|--all) block "--mirror/--all can push protected branches; not allowed." ;;
       -*)             continue ;;
     esac
+    if [[ "$remote_seen" == false ]]; then
+      remote_seen=true            # first positional = the remote (origin, a URL, ...)
+      continue
+    fi
+    saw_refspec=true
     if [[ "$a" == *:* ]]; then
-      # <src>:<dst> refspec — the destination is what matters.
-      saw_refspec=true
+      # <src>:<dst> refspec: the destination is what matters.
       is_protected_ref "${a##*:}" && block "push to main/master is not allowed."
-    elif [[ "$remote_seen" == false ]]; then
-      remote_seen=true            # first positional = the remote (origin, a URL, …)
     else
-      # an explicit branch/refspec destination, e.g. `git push origin <branch>`
-      saw_refspec=true
       is_protected_ref "$a" && block "push to main/master is not allowed."
     fi
   done

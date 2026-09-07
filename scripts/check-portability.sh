@@ -10,10 +10,18 @@ existing=()
 for p in "${paths[@]}"; do [[ -d "$p" ]] && existing+=("$p"); done
 [[ ${#existing[@]} -gt 0 ]] || { echo "portability: nothing to check"; exit 0; }
 
-# Files to scan: source and config, not dependencies or build output.
-files="$(grep -rlE '.' "${existing[@]}" \
-  --include='*.ts' --include='*.tsx' --include='*.js' --include='*.mjs' --include='*.json' --include='*.yaml' --include='*.yml' \
-  --exclude-dir=node_modules --exclude-dir=cdk.out --exclude-dir=dist --exclude-dir=coverage 2>/dev/null || true)"
+# Files to scan: tracked and untracked-but-not-ignored source and config. Ignored
+# files (real deployment configuration such as infrastructure/config/dev.json,
+# node_modules, build output) are never read, so a developer's private account
+# and region cannot fail the check or leak into logs. Outside a git checkout,
+# fall back to a filesystem walk that skips the usual generated directories.
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  candidates="$(git ls-files -co --exclude-standard -- "${existing[@]}" 2>/dev/null || true)"
+else
+  candidates="$(find "${existing[@]}" -type f \
+    -not -path '*/node_modules/*' -not -path '*/cdk.out/*' -not -path '*/dist/*' -not -path '*/coverage/*' 2>/dev/null || true)"
+fi
+files="$(printf '%s\n' "$candidates" | grep -E '\.(ts|tsx|js|mjs|json|ya?ml)$' | while IFS= read -r f; do [[ -f "$f" ]] && printf '%s\n' "$f"; done || true)"
 # Tests may use literal regions and ids as fixtures; they do not ship.
 files="$(printf '%s\n' "$files" | grep -vE '(\.test\.[tj]sx?$|/test/|/tests/|/__tests__/)' || true)"
 [[ -n "$files" ]] || { echo "portability: no files to check"; exit 0; }

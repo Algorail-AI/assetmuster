@@ -5,7 +5,8 @@ import { monotonicFactory } from 'ulid';
  * Crockford base32, sortable by creation time. See docs/design/data-model.md 4.1.
  */
 
-const ULID_PATTERN = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+// First character is limited to 0-7: anything higher overflows ULID's 128 bits.
+const ULID_PATTERN = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 
 // Monotonic within a process: ids created in the same millisecond still sort in creation order.
 const ulid = monotonicFactory();

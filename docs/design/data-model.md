@@ -1,6 +1,6 @@
 # Muster data model
 
-**Status:** Approved direction, revised after review (2026-09-07)
+**Status:** Approved direction, revised after two reviews (2026-09-07)
 **Scope:** How Muster stores observations, resolves identity, merges values into a current asset
 record, and answers queries. This document is the reference the code is written against; the
 decision records under `docs/decisions/` capture *why* the choices below were made.
@@ -38,8 +38,10 @@ collectors / imports / UI edits
   current record + field index  (value + provenance per field) <- derived
 ```
 
-**Evidence versus projection.** Observations and the observation-to-asset assignment history are
-evidence. Source views, current records, field index items, and type listings are **projections**:
+**Evidence versus projection.** Evidence is everything a human or collector asserted: observations,
+the observation-to-asset assignment history (including steward decisions), manual override
+events (set, change, release, expiry), and audit events. All evidence is written to S3 at the time
+it is created, before any projection derived from it. Evidence is never edited. Source views, current records, field index items, and type listings are **projections**:
 derived state that is convenient to read and always rebuildable from evidence. A `rebuild`
 administrative command regenerates every projection from retained observations. Disaster recovery
 and debugging both lean on this: if a projection looks wrong, rebuild it; if evidence is wrong, the
@@ -86,9 +88,21 @@ brief's `entityId` is the same concept.
 }
 ```
 
-`observationId` is unique per source; the same ID resubmitted is an idempotent no-op. Everything
-else about the envelope is documented in the OpenAPI specification; this section covers only the
-semantics that affect the data model.
+**Identity.** The canonical identity of an observation is the pair `(sourceId, observationId)`.
+`observationId` is unique per source; resubmitting the same pair is an idempotent no-op even if
+other fields (including `observedAt`) differ, and the receipt reports it as a duplicate. Two
+sources may reuse the same `observationId` string without colliding. Every reference to an
+observation elsewhere in the system (assignments, provenance, findings) carries the pair.
+
+**Frozen interpretation.** At ingestion Muster records, inside the stored observation, everything
+needed to interpret it the same way later: the effective `observationMode`, the effective `scope`
+(expanded from the source's allowed fields when omitted), the schema version it was validated
+against, and the source registry version in force. A rebuild replays each observation under its
+own frozen interpretation, never under today's source registration, so changing a source's
+allowed fields cannot silently change what an old snapshot retracts.
+
+Everything else about the envelope is documented in the OpenAPI specification; this section
+covers only the semantics that affect the data model.
 
 ### 3.2 Snapshot versus patch: what an absent field means
 
@@ -101,8 +115,16 @@ or "this poll did not collect IP." Those are different facts, so the envelope sa
 | `patch` | Unchanged in the source view | Unchanged in the source view | Same as snapshot |
 
 If `scope` is omitted in snapshot mode, scope is every field the source is registered as allowed to
-report. Every registered source declares its default mode; registration fails without one. An
+report **at ingestion time**, and that expanded list is frozen into the stored observation (see
+3.1). Every registered source declares its default mode; registration fails without one. An
 observation may override the source default.
+
+**Ordering and late arrivals.** Observations from one source for one asset are totally ordered by
+`(observedAt, receivedAt, observationId)`. A source view only advances when the incoming
+observation sorts after the observation the view was built from; an observation that arrives late
+(sorting earlier than the current view) is stored as evidence, linked to the asset, and does not
+regress the view. Live processing and rebuilds apply the same rule, so worker arrival order cannot
+change the result.
 
 A source view retraction feeds two things: the merge (that source no longer competes for the field)
 and a **finding** ("source S used to report field F for this asset and stopped"), which is distinct
@@ -130,13 +152,14 @@ decision, not a cost optimization.
 | Copy | Default | Purpose |
 |---|---|---|
 | Normalized observation in DynamoDB | 400 days, then expired | Hot copy for API reads, history views, rebuilds |
-| Archived observation in S3 (cold storage tier) | Retained indefinitely | Permanent evidence; input to rebuilds beyond the hot window |
+| Archived observation in S3 | Retained indefinitely | Permanent evidence; input to rebuilds beyond the hot window. Objects of 128 KB or more move to the cold tier; smaller ones stay in Standard, because S3 does not transition them by default and the cold tiers bill a 128 KB minimum per object |
 | Raw request payload in S3 | Retained indefinitely, cold tier after 90 days | Exact bytes received, for disputes and forensics |
 | Change log in the inventory table | Indefinite | Answers "why did we believe X in January" without reading observations |
-| Assignment history | Indefinite | Answers "which asset did this observation belong to, and who changed it" |
+| Assignment history (DynamoDB and S3 archive) | Indefinite | Answers "which asset did this observation belong to, and who changed it" |
+| Manual override events (DynamoDB item plus S3 archive of every change) | Indefinite | Steward decisions are evidence, not projection |
 
-Every observation is written to S3 at ingestion time, before it is ever eligible to expire from
-DynamoDB. The hot window, the archive tier, and whether archival is enabled at all are deployment
+Every observation, assignment, and manual override event is written to S3 when it is created,
+before it is ever eligible to expire from DynamoDB. The hot window, the archive tier, and whether archival is enabled at all are deployment
 configuration. DynamoDB's expiry mechanism is approximate (items typically disappear within a
 couple of days of their expiry time); a deployment that must enforce exact retention runs the
 scheduled deletion job instead of relying on expiry alone.
@@ -152,7 +175,13 @@ logical asset; the old cloud ID becomes a historical identifier with an end date
 
 ### 4.2 Identifiers are evidence with a strength
 
-Each identifier type is declared in the schema config with a normalization rule and a strength:
+Each identifier type is declared in the schema config with a normalization rule, a strength, and
+a **namespace rule** that says what makes the value unique. A source-native ID is unique only
+within its source, a serial only within its vendor, a cloud resource ID within its cloud
+partition, a hostname within its domain (or globally, if the organization says so). The namespace
+is part of the identifier's identity: the stored identifier, the lookup key, and the claim key all
+carry `type + namespace + normalized value`, so two sources both reporting native ID `123`
+never resolve to the same asset.
 
 | Strength | Meaning | Examples |
 |---|---|---|
@@ -162,20 +191,26 @@ Each identifier type is declared in the schema config with a normalization rule 
 Each identifier attached to an asset is stored as its own item:
 
 ```
-type, value, normalized, strength
+type, namespace, value, normalized, strength
 sourceId, observationId
 validFrom, validTo      (validTo set when the identifier moved elsewhere or was retired)
 ```
 
 ### 4.3 Strong identifiers are claimed, not just indexed
 
-The reverse lookup item `ID#<type>#<normalized>` -> `assetId` doubles as a **claim** for strong
-types. When the resolver decides an observation describes a new asset, it creates the asset and
-claims every strong identifier in the observation with a conditional write that fails if the claim
-already exists. If any claim fails, another collector created the asset a moment earlier; the
-resolver discards its provisional asset and re-runs resolution against the asset that now owns the
-identifier. This prevents concurrent duplicate creation without ever auto-merging two existing
-assets. Weak identifiers are indexed the same way but never claimed exclusively.
+For strong types the lookup item is a **claim**: exactly one item per identifier value, keyed
+`ID#<type>#<namespace>#<normalized>` / `CLAIM`, holding the owning `assetId` as an attribute.
+Because the asset ID is an attribute and not part of the key, a conditional write of "create only
+if this key does not exist" is a true uniqueness guarantee: two resolvers racing to claim the same
+value write the same item, and exactly one wins. When the resolver decides an observation
+describes a new asset, it writes the asset's current record and all of its strong claims in one
+transaction with that condition on every claim. If the transaction fails, another collector
+created the asset a moment earlier; the resolver re-runs resolution against the asset that now
+owns the identifier. This prevents concurrent duplicate creation without ever auto-merging two
+existing assets.
+
+Weak identifiers are indexed with one item per asset (`ID#<type>#<namespace>#<normalized>` /
+`ASSET#<assetId>`) and never claimed exclusively; several live assets may share one.
 
 ### 4.4 Resolution has three outcomes, and only three
 
@@ -198,7 +233,8 @@ assignment history still exist.
 Merge is a pure function:
 
 ```
-inputs:  schema version (field definitions incl. per-field merge strategy and source precedence)
+inputs:  evaluation time (passed in, never read from the clock inside the function)
+         schema version (field definitions incl. per-field merge strategy and source precedence)
          source registry version (default priorities, authoritative-field grants)
          source views for the asset (latest effective report per source)
          manual override items for the asset
@@ -209,9 +245,9 @@ Per field, the strategy comes from the schema config. Supported strategies in v1
 
 | Strategy | Behaviour |
 |---|---|
-| `manual_then_precedence` (default) | Live manual override wins; otherwise walk the field's source precedence list; otherwise fall back to global source priority; ties broken by most recent `observedAt` |
+| `manual_then_precedence` (default) | Live manual override wins; otherwise walk the field's source precedence list; otherwise fall back to global source priority; remaining ties broken by the observation ordering in 3.2 (`observedAt`, then `receivedAt`, then `observationId`), so the result is deterministic |
 | `precedence` | Same, but manual values are ignored for this field (field is not manually maintainable) |
-| `freshest` | Most recent `observedAt` wins regardless of source |
+| `freshest` | Latest observation by the ordering in 3.2 wins regardless of source |
 | `authoritative_only` | Only sources explicitly granted authority over this field are considered; others are recorded as conflicts |
 
 A **conflict** is recorded when two sources with different values are both eligible and the rule
@@ -250,8 +286,10 @@ override never deletes the underlying observations.
 ### 5.3 When merge runs
 
 On every accepted observation (cheap: it reads source views, not history), on every manual change,
-and for every asset when the schema or source registry changes (a batch job that records the new
-versions in each field's provenance).
+when a manual override reaches its expiry (the scheduled freshness job re-merges every asset whose
+override expired since the last run, so a quiet asset cannot keep an expired override), and for
+every asset when the schema or source registry changes (a batch job that records the new versions
+in each field's provenance).
 
 ## 6. Storage layout
 
@@ -273,7 +311,9 @@ conditions.
 | Prefix | Content | Lifecycle |
 |---|---|---|
 | `raw/<sourceId>/<yyyy>/<mm>/<dd>/<requestId>.json` | Exact request bytes | Cold tier after 90 days, retained |
-| `observations/<sourceId>/<yyyy>/<mm>/<dd>/<observationId>.json` | Normalized observation, written at ingestion | Cold tier immediately, retained |
+| `observations/<sourceId>/<yyyy>/<mm>/<dd>/<observationId>.json` | Normalized observation with frozen interpretation, written at ingestion | Retained; cold tier for objects of 128 KB or more |
+| `assignments/<sourceId>/<observationId>/<assignedAt>.json` | Assignment record, written when created or superseded | Retained |
+| `manual/<assetId>/<field>/<ts>.json` | Manual override event | Retained |
 | `artifacts/<assetId>/<sha256>` | Large evidence referenced from DynamoDB | Retained; deduplicated by hash |
 | `exports/<jobId>/...` | Generated export files | Expire per export config |
 | `audit/<yyyy>/<mm>/<dd>/...` | Audit event stream copy | Per deployment config |
@@ -289,23 +329,25 @@ All three tables use generic `pk` / `sk` string keys.
 
 | Item | pk | sk | Notes |
 |---|---|---|---|
-| Observation | `SRC#<sourceId>` | `OBS#<observedAt>#<observationId>` | Immutable. No `assetId`. Conditional put on `(pk, sk)` gives idempotency per source. `ttl` from retention config. |
-| Assignment | `OBSID#<observationId>` | `ASSIGN#<assignedAt>` | Current one has no `supersededAt`. GSI `byAsset` (`assetId`, `observedAt`) lists an asset's observations in time order. |
+| Observation | `SRC#<sourceId>` | `OBS#<observationId>` | Immutable. No `assetId`. The key is the canonical `(sourceId, observationId)` identity, so a conditional put is exact idempotency regardless of timestamps. `ttl` from retention config. |
+| Assignment | `OBS#<sourceId>#<observationId>` | `ASSIGN#<assignedAt>` | Current one has no `supersededAt`. GSI `byAsset` (`assetId`, `observedAt`) lists an asset's observations in time order. |
 | Batch receipt | `BATCH#<sourceId>` | `<receivedAt>#<requestId>` | Per-request outcome for partial-success reporting and replay protection. |
 
-GSI `byObservationId` for direct fetch by ID; GSI `byAsset` on assignment items for history views.
+GSI `bySourceTime` (`sourceId`, `observedAt`) gives a source's observations in time order (A6);
+GSI `byAsset` on assignment items gives an asset's history (A5, A8).
 
 **inventory**
 
 | Item | pk | sk | Notes |
 |---|---|---|---|
 | Current record | `ASSET#<assetId>` | `CURRENT` | Envelope + `attributes` map with provenance + `identifiers` summary + `quality` + `freshness` + `artifacts` references |
-| Identifier claim | `ASSET#<assetId>` | `IDENT#<type>#<normalized>` | One per identifier, with strength and validity window |
+| Identifier | `ASSET#<assetId>` | `IDENT#<type>#<namespace>#<normalized>` | One per identifier, with strength and validity window |
 | Source view | `ASSET#<assetId>` | `SRC#<sourceId>` | Latest effective report from that source, after snapshot/patch semantics; merge input |
 | Manual override | `ASSET#<assetId>` | `MANUAL#<field>` | Actor, timestamps, lifetime semantics |
 | Change log | `ASSET#<assetId>` | `CHANGE#<ts>#<seq>` | Field-level diffs produced by each merge, with the selecting observation and rule; the history the UI shows |
 | Relationship (reserved) | `ASSET#<assetId>` | `REL#<kind>#<otherAssetId>` | Not used in v1 |
-| Identifier lookup / claim | `ID#<type>#<normalized>` | `ASSET#<assetId>` | Reverse index; conditional write on strong types; >1 live item on a weak type = ambiguous |
+| Strong identifier claim | `ID#<type>#<namespace>#<normalized>` | `CLAIM` | Exactly one item per value; `assetId` is an attribute; created with a not-exists condition (4.3) |
+| Weak identifier lookup | `ID#<type>#<namespace>#<normalized>` | `ASSET#<assetId>` | One item per asset holding the value; >1 live item = ambiguous |
 | Field index | `IDX#<field>` or `IDX#<field>#<shard>` | `<normalizedValue>#ASSET#<assetId>` | Only for fields marked searchable or sortable |
 | Index statistics | `IDXSTAT` | `<field>` | Approximate item count and distinct-value count per field index, maintained by the merge and refreshed by the freshness job; used by the query planner |
 | Type listing | `TYPE#<assetType>` | `ASSET#<assetId>` | Cheap "all assets of type X" |
@@ -338,8 +380,20 @@ version fields, an asset with 200 fields is 60 KB, well under the 400 KB item li
 record is not a dumping ground: normalized, queryable facts live in DynamoDB; anything large or
 raw (scanner results, policy documents, configuration dumps, SBOMs, vendor output) is an
 **artifact** in S3, referenced from the record by location, SHA-256, media type, size, source, and
-timestamp. An observation whose normalized attributes exceed 300 KB is rejected with a clear error
-telling the collector to submit the bulk as an artifact.
+timestamp. Because a current record merges values from many sources, limiting each observation is not
+enough; the record itself has a budget, enforced in three places:
+
+- The schema validator caps a schema at **250 fields per asset type** and every scalar field
+  value at **1 KB** unless the field is declared `type: artifact` (a reference, not the content).
+  Lists are capped at 100 entries of 256 bytes. At roughly 300 bytes of provenance per field the
+  worst case is about 330 KB, under the 400 KB item limit.
+- Ingestion rejects an observation containing any value over the field's cap, with an error that
+  names the field and points the collector at artifacts.
+- Merge computes the serialized size of the record it is about to write. If a schema change or
+  an edge case pushes it over 380 KB, merge writes nothing, records a `record-too-large` finding
+  naming the largest fields, and leaves the previous current record in place. This is expected to
+  be unreachable under the caps above; it exists so the failure is visible rather than a silent
+  write error.
 
 ### 6.5 The field index, honestly
 
@@ -361,6 +415,11 @@ search. Two limits and how they are handled:
    and does not change the tables above.
 
 Index items are written in the same transaction as the current record, so they never drift.
+DynamoDB allows 100 actions per transaction, and a changed indexed value costs two (delete the
+old item, put the new one). The schema validator therefore refuses a schema with more than **40
+searchable-or-sortable fields per asset type**, which bounds a full change at 81 actions. Raising
+the bound means changing the consistency mechanism (for example, a two-phase write with an index
+repair sweep) and gets its own decision record.
 
 ## 7. Access patterns the design must satisfy
 
@@ -371,9 +430,9 @@ Index items are written in the same transaction as the current record, so they n
 | A3 | Search/sort by a configured field, single or multi-field | inventory `IDX#field` via planner |
 | A4 | Which asset has identifier X | inventory `ID#type#norm` |
 | A5 | History of an asset | inventory `ASSET#id` / `CHANGE#`; observations GSI `byAsset` |
-| A6 | All observations from a source in a time range | observations `SRC#id` / `OBS#from..to` |
-| A7 | Did we already receive observation X from source S | observations conditional put |
-| A8 | Which asset does observation X belong to, and did that change | observations `OBSID#x` / `ASSIGN#` |
+| A6 | All observations from a source in a time range | observations GSI `bySourceTime` |
+| A7 | Did we already receive observation X from source S | observations `SRC#s` / `OBS#x` conditional put |
+| A8 | Which asset does observation X from source S belong to, and did that change | observations `OBS#s#x` / `ASSIGN#` |
 | A9 | Stale / expiring assets | inventory GSI `byFreshness` |
 | A10 | Open review items | control GSI on `status` |
 | A11 | Rebuild every projection after a rules change | batch job over observations (hot copy, then S3 archive if the window is exceeded) |
@@ -392,11 +451,17 @@ their history.
 
 ## 9. Backup
 
-Point-in-time recovery is enabled on all three tables. AWS Backup takes a daily snapshot of the
-inventory and control tables and of the S3 evidence bucket, with retention set by deployment
-configuration. Because every projection is rebuildable, the minimum recovery set is the S3 evidence
-bucket plus the control table; the restore runbook covers both the fast path (restore all three
-tables) and the evidence-only path (restore control, rebuild inventory from observations).
+Point-in-time recovery is enabled on all three tables. AWS Backup takes a daily snapshot of all
+three tables and of the S3 evidence bucket, with retention set by deployment configuration.
+
+The **minimum recovery set** is the S3 evidence bucket (observations, assignments, manual
+override events, audit copies) plus the control table (sources, schema versions, source registry
+versions, review decisions). From those, the rebuild command regenerates every projection: source
+views, current records, identifier claims and lookups, field indexes, and type listings, and
+restores each asset's current assignment and live manual overrides from their event history. The
+restore runbook covers the fast path (restore all three tables from backup) and the evidence-only
+path (restore control, replay evidence). The rebuild is tested against a synthetic deployment as
+part of the Phase 2 acceptance criteria, so the claim above is verified, not assumed.
 
 ## 10. What this design deliberately does not do
 

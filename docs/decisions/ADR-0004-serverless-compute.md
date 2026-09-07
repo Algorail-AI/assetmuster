@@ -1,7 +1,7 @@
 # ADR-0004: Serverless compute: API Gateway, Lambda, SQS, EventBridge
 
 **Status:** Accepted
-**Date:** 2026-09-07
+**Date:** 2026-09-07 (amended the same day after review: HTTP API has no request validation)
 
 ## Context
 
@@ -11,8 +11,12 @@ that need patching in a customer's account.
 
 ## Decision
 
-- **API:** Amazon API Gateway (HTTP API) in front of Lambda functions, with request validation
-  and throttling at the gateway.
+- **API:** Amazon API Gateway (HTTP API) in front of Lambda functions. The gateway handles
+  authentication (JWT authorizer), throttling, and request-size limits. HTTP APIs do not offer
+  request body validation, so every handler validates its input against the same JSON Schema
+  that the published OpenAPI document carries, before any other work. REST API was considered
+  for its gateway-side validators and rejected: it costs more, and validation in the handler is
+  needed anyway for the rules a schema cannot express.
 - **Processing:** ingestion writes observations and enqueues work on SQS; Lambda consumers
   perform identity resolution and merge. SQS gives retries, backpressure, and a dead-letter
   queue for poison messages.

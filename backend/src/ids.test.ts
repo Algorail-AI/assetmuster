@@ -16,6 +16,10 @@ describe('ids', () => {
     expect([...ids].sort()).toEqual(ids);
   });
 
+  it('accepts the maximum valid ULID', () => {
+    expect(isUlid('7ZZZZZZZZZZZZZZZZZZZZZZZZZ')).toBe(true);
+  });
+
   it('rejects things that are not ULIDs', () => {
     for (const bad of [
       '',

@@ -8,6 +8,7 @@ import {
   Validations,
 } from 'aws-cdk-lib';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import * as iam from 'aws-cdk-lib/aws-iam';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import type { Construct } from 'constructs';
@@ -79,7 +80,7 @@ export class StorageStack extends Stack {
       timeToLiveAttribute: 'ttl',
       stream: dynamodb.StreamViewType.NEW_IMAGE,
     });
-    gsi(this.observationsTable, 'byObservationId', 'observationId');
+    gsi(this.observationsTable, 'bySourceTime', 'sourceId', 'observedAt');
     gsi(this.observationsTable, 'byAsset', 'assetId', 'observedAt');
 
     // Projections plus manual values: current records, identifiers, source views, indexes.
@@ -130,6 +131,9 @@ export class StorageStack extends Stack {
           ],
         },
         {
+          // Objects under 128 KB are not transitioned by S3's default size filter,
+          // and the cold tiers bill a 128 KB minimum per object, so small
+          // observations deliberately stay in Standard. See data-model.md 3.4.
           id: 'observations-cold',
           prefix: 'observations/',
           transitions: [
@@ -150,6 +154,36 @@ export class StorageStack extends Stack {
         },
       ],
     });
+
+    // With a customer-managed key, refuse uploads that name a different
+    // encryption method or key. Uploads that send no encryption header get the
+    // bucket default (our key), so only explicit overrides are denied.
+    if (this.key) {
+      this.evidenceBucket.addToResourcePolicy(
+        new iam.PolicyStatement({
+          sid: 'DenyOtherEncryptionMethods',
+          effect: iam.Effect.DENY,
+          principals: [new iam.AnyPrincipal()],
+          actions: ['s3:PutObject'],
+          resources: [this.evidenceBucket.arnForObjects('*')],
+          conditions: { StringNotEqualsIfExists: { 's3:x-amz-server-side-encryption': 'aws:kms' } },
+        }),
+      );
+      this.evidenceBucket.addToResourcePolicy(
+        new iam.PolicyStatement({
+          sid: 'DenyOtherKmsKeys',
+          effect: iam.Effect.DENY,
+          principals: [new iam.AnyPrincipal()],
+          actions: ['s3:PutObject'],
+          resources: [this.evidenceBucket.arnForObjects('*')],
+          conditions: {
+            StringNotEqualsIfExists: {
+              's3:x-amz-server-side-encryption-aws-kms-key-id': this.key.keyArn,
+            },
+          },
+        }),
+      );
+    }
 
     // ----- Outputs ---------------------------------------------------------------------
     new CfnOutput(this, 'ObservationsTableName', { value: this.observationsTable.tableName });

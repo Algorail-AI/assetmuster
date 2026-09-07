@@ -8,7 +8,8 @@
 # friction; a new legit host is a one-time approve (then add it to the list).
 #
 # Covers: the WebFetch tool, and Bash network tools (curl/wget/nc/ncat/scp/
-# rsync/telnet + `git push|fetch|clone|remote` to an explicit URL).
+# rsync/telnet/ssh, by URL, user@host address, or bare host argument, plus
+# `git push|fetch|clone|remote` to an explicit URL).
 #
 # Checks LITERAL hosts only. A shell-variable host (`curl "https://$HOST"`) is
 # passed through — same cooperative-threat-model residual gap the other guards
@@ -38,11 +39,48 @@ url_host() {
 }
 
 # Print literal hosts found in a command (variable/expansion hosts won't match
-# the char class, so they're naturally skipped).
+# the char class, so they're naturally skipped). Three shapes:
+#   1. URLs:                 https://host/...   (any tool)
+#   2. SCP/SSH addresses:    user@host:path     (scp, rsync, git)
+#   3. Bare host arguments:  curl host/path, wget host, nc host port,
+#                            telnet host, ssh [user@]host, ncat host
+looks_like_host() {
+  local h="$1"
+  [[ "$h" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
+    || [[ "$h" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
+    || [[ "$h" == localhost ]]
+}
 extract_hosts() {
   local cmd="$1"
   grep -oE 'https?://[A-Za-z0-9._:@/-]+' <<<"$cmd" | while read -r u; do url_host "$u"; done
   grep -oE '[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:' <<<"$cmd" | sed -E 's/^[^@]*@//; s/:$//'
+  # Bare host arguments: for each network tool, take its first non-flag,
+  # non-URL argument and keep it only if it has the shape of a hostname or IP.
+  local seg tok tool
+  while IFS= read -r seg; do
+    # shellcheck disable=SC2206
+    local toks=($seg)
+    tool=""; skip=false
+    for tok in "${toks[@]}"; do
+      tok="${tok//\"/}"; tok="${tok//\'/}"
+      if [[ -z "$tool" ]]; then
+        case "$tok" in curl|wget|nc|ncat|telnet|ssh) tool="$tok" ;; esac
+        continue
+      fi
+      [[ "$tok" == *://* ]] && break              # URL target: handled by the URL scan above
+      if [[ "$skip" == true ]]; then skip=false; continue; fi
+      case "$tok" in
+        -o|-O|--output|-d|--data|--data-binary|-H|--header|-X|--request|-u|--user|-T|--upload-file|-F|--form|-e|-i|-l|-p|-w|-b|-c|-A|-K|-P|-Q|-J|-L)
+          skip=true; continue ;;                  # flag that takes a value: skip the value
+        -*) continue ;;
+      esac
+      tok="${tok#*@}"          # ssh user@host
+      tok="${tok%%/*}"         # curl host/path
+      tok="${tok%%:*}"         # host:port
+      looks_like_host "$tok" && printf '%s\n' "$tok"
+      break
+    done
+  done < <(printf '%s\n' "$cmd" | tr ';&|' '\n\n\n')
 }
 
 is_allowed() {
@@ -70,7 +108,7 @@ case "$TOOL" in
   Bash)
     CMD="$(jqr '.tool_input.command | strings')"
     [[ -n "$CMD" ]] || exit 0
-    grep -qE '\b(curl|wget|nc|ncat|scp|rsync|telnet)\b|\bgit\b[^|;&]*\b(push|fetch|clone|remote)\b' <<<"$CMD" || exit 0
+    grep -qE '\b(curl|wget|nc|ncat|scp|rsync|telnet|ssh)\b|\bgit\b[^|;&]*\b(push|fetch|clone|remote)\b' <<<"$CMD" || exit 0
     while read -r h; do [[ -n "$h" ]] && hosts+=("$h"); done < <(extract_hosts "$CMD")
     ;;
   *) exit 0 ;;

@@ -35,6 +35,14 @@ bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && ok "region in exampl
 mk; printf 'const r = "us-gov-west-1";\n' > "$TMP/repo/backend/src/a.test.ts"
 bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && ok "region literal in a test file passes" || bad "region literal in test file flagged"
 
+# Ignored deployment configuration in a git checkout is never scanned.
+mk; ( cd "$TMP/repo" && git init -q && printf 'infrastructure/config/*.json\n!infrastructure/config/*.example.json\n' > .gitignore ); mkdir -p "$TMP/repo/infrastructure/config"
+printf '{"account":"375543173999","region":"us-east-1"}\n' > "$TMP/repo/infrastructure/config/dev.json"
+printf 'export const ok = 1;\n' > "$TMP/repo/backend/src/a.ts"
+bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && ok "ignored dev.json is not scanned" || bad "ignored dev.json was scanned"
+( cd "$TMP/repo" && git add -A >/dev/null 2>&1 ); printf 'const acct = "375543173999";\n' > "$TMP/repo/backend/src/b.ts"
+bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "untracked source file skipped" || ok "untracked source file still scanned"
+
 mk; printf 'const u = "https://dynamodb.us-east-1.amazonaws.com";\n' > "$TMP/repo/backend/src/a.ts"
 bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "endpoint literal passed" || ok "endpoint literal flagged"
 

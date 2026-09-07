@@ -89,7 +89,7 @@ describe('storage stack (AWS-managed keys)', () => {
       'byAsset',
       'byCuration',
       'byFreshness',
-      'byObservationId',
+      'bySourceTime',
       'byStatus',
     ]);
   });
@@ -153,6 +153,22 @@ describe('storage stack (customer-managed key, retain)', () => {
           }),
         ]),
       },
+    });
+    // Uploads may not override the configured key or encryption method.
+    template.hasResourceProperties('AWS::S3::BucketPolicy', {
+      PolicyDocument: Match.objectLike({
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Sid: 'DenyOtherEncryptionMethods',
+            Effect: 'Deny',
+            Action: 's3:PutObject',
+            Condition: {
+              StringNotEqualsIfExists: { 's3:x-amz-server-side-encryption': 'aws:kms' },
+            },
+          }),
+          Match.objectLike({ Sid: 'DenyOtherKmsKeys', Effect: 'Deny', Action: 's3:PutObject' }),
+        ]),
+      }),
     });
     expect(nagFindings(nag, storage)).toEqual([]);
   });

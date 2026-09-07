@@ -27,6 +27,11 @@ run 2 'git push origin $(echo main)'
 run 0 "git push origin feature-branch"
 run 0 "git push -u origin my-feature"
 run 0 "git push --force-with-lease origin my-feature"
+run 2 "git push https://github.com/example/repo.git main"
+run 2 "git push git@github.com:example/repo.git HEAD:main"
+run 2 "git push https://github.com/example/repo.git HEAD:refs/heads/master"
+run 0 "git push https://github.com/example/repo.git feature-branch"
+run 0 "git push git@github.com:example/repo.git feature:feature"
 run 0 "echo not a push command"
 
 [[ $fails -eq 0 ]] && { echo "PASS guard-git-push ($?)"; exit 0; } || { echo "FAILED guard-git-push: $fails"; exit 1; }
