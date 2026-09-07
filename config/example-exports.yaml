@@ -1,0 +1,14 @@
+# Illustrative export profile from PRODUCT_REQUIREMENTS.md section 11.1. Draft.
+exports:
+  - name: default-inventory
+    format: csv
+    fields:
+      - assetId
+      - assetType
+      - subsystem
+      - deviceName
+      - physicalLocation
+      - authorizationIdentifier
+      - pointOfContactEmail
+      - lastObservedAt
+      - freshnessStatus

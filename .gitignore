@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+cdk.out/
+coverage/
+
+# Environment and deployment configuration with real values
+.env
+.env.*
+!.env.example
+infrastructure/config/*.json
+!infrastructure/config/*.example.json
+
+# Secrets (backstop for the guard hook)
+*.pem
+*.key
+credentials.json
+id_rsa
+.npmrc
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Logs
+*.log
+
+# Agent worktrees
+.claude/worktrees/

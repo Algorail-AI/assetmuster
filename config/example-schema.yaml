@@ -1,0 +1,53 @@
+# Illustrative example from PRODUCT_REQUIREMENTS.md section 5.3. Draft: the final
+# field-definition format (types, validation, merge strategy, identifier strength,
+# indexing flags) is defined in Phase 1 and this file will be updated to match.
+schemaVersion: '1.0'
+
+assetTypes:
+  - physical-system
+  - virtual-system
+  - cloud-resource
+  - container
+  - network-device
+  - specialized-equipment
+
+fields:
+  - name: subsystem
+    label: Subsystem
+    type: string
+    required: true
+    searchable: true
+    sortable: true
+    includeInDefaultExport: true
+
+  - name: deviceName
+    label: Device Name
+    type: string
+    required: true
+    searchable: true
+    sortable: true
+    includeInDefaultExport: true
+
+  - name: physicalLocation
+    label: Physical Location
+    type: string
+    required: false
+    searchable: true
+    sortable: true
+    includeInDefaultExport: true
+
+  - name: authorizationIdentifier
+    label: Authorization Identifier
+    type: string
+    required: false
+    searchable: true
+    sortable: true
+    includeInDefaultExport: true
+
+  - name: pointOfContactEmail
+    label: Point of Contact Email
+    type: email
+    required: false
+    searchable: true
+    sortable: true
+    includeInDefaultExport: true

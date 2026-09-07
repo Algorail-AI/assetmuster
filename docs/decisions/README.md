@@ -1,0 +1,21 @@
+# Architecture decision records
+
+One file per decision that future contributors and agents must not casually reverse. Numbered,
+never renumbered. A superseded record stays in place with its status changed and a pointer to the
+replacement.
+
+Use [ADR-TEMPLATE.md](ADR-TEMPLATE.md). Keep records short: the context, the decision, the
+alternatives considered and why they lost, and the consequences. Link the design document or
+issue that carries the detail.
+
+| ADR | Title | Status |
+|---|---|---|
+| [0001](ADR-0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
+| [0002](ADR-0002-apache-2-license.md) | Apache License 2.0 | Accepted |
+| [0003](ADR-0003-cdk-typescript-single-toolchain.md) | AWS CDK in TypeScript; one TypeScript toolchain | Accepted |
+| [0004](ADR-0004-serverless-compute.md) | Serverless compute: API Gateway, Lambda, SQS, EventBridge | Accepted |
+| [0005](ADR-0005-dynamodb-three-tables-and-s3-evidence.md) | DynamoDB in three tables plus S3 for evidence | Accepted |
+| [0006](ADR-0006-no-search-engine-in-v1.md) | No search engine in version 1; field index projection | Accepted |
+| [0007](ADR-0007-cognito-with-standard-federation.md) | Cognito by default, federation through configuration | Accepted |
+| [0008](ADR-0008-agent-attribution-and-dco.md) | Agent attribution trailers and DCO sign-off | Accepted |
+| [0009](ADR-0009-phase-scope-and-optional-ai.md) | Version 1 scope; AI is optional and never the source of truth | Accepted |

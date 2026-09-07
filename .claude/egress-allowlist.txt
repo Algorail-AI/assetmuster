@@ -1,0 +1,26 @@
+# Egress allowlist for scripts/claude-hooks/guard-egress.sh: hosts an agent session in this
+# repository legitimately reaches. One host per line; a leading "." is a suffix match (covers
+# any subdomain and the bare domain). "#" starts a comment.
+#
+# A non-allowlisted host does not hard-block; it triggers a human "ask" prompt so that a
+# prompt-injected silent exfiltration becomes a visible decision.
+
+# Source hosting
+github.com
+api.github.com
+codeload.github.com
+objects.githubusercontent.com
+raw.githubusercontent.com
+
+# Package registry
+registry.npmjs.org
+
+# AWS APIs, documentation, and EC2 instance metadata
+.amazonaws.com
+docs.aws.amazon.com
+169.254.169.254
+
+# Agent tooling documentation
+docs.claude.com
+code.claude.com
+docs.anthropic.com

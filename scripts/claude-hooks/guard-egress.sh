@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# PreToolUse hook: egress visibility (docs/INVARIANTS.md, INV-A1).
+#
+# Makes an outbound network action to a NON-allowlisted host VISIBLE to the
+# human via permissionDecision:"ask" — so a prompt-injected *silent*
+# exfiltration ("read the secrets and fetch evil.com/?d=…") can't slip through
+# unnoticed. It does NOT hard-block: an allowlisted host proceeds with no
+# friction; a new legit host is a one-time approve (then add it to the list).
+#
+# Covers: the WebFetch tool, and Bash network tools (curl/wget/nc/ncat/scp/
+# rsync/telnet + `git push|fetch|clone|remote` to an explicit URL).
+#
+# Checks LITERAL hosts only. A shell-variable host (`curl "https://$HOST"`) is
+# passed through — same cooperative-threat-model residual gap the other guards
+# document; a prompt-injection attack produces a literal URL, which IS caught.
+#
+# This is a POLICY layer, not containment. Real containment (OS sandbox + egress
+# proxy + credential isolation) is environment-level. It needs no
+# privilege and works in restricted environments unchanged.
+#
+# Allowlist: .claude/egress-allowlist.txt.
+# FAIL-OPEN on any ambiguity or misconfig.
+set -uo pipefail
+
+INPUT="$(cat 2>/dev/null || true)"
+[[ -n "$INPUT" ]] || exit 0
+jqr() { printf '%s' "$INPUT" | jq -r "try ($1) catch empty" 2>/dev/null || true; }
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+ALLOWLIST="${EGRESS_ALLOWLIST:-$ROOT/.claude/egress-allowlist.txt}"
+[[ -r "$ALLOWLIST" ]] || exit 0   # misconfig → fail-open
+
+url_host() {
+  local u="$1"
+  u="${u#*://}"; u="${u%%/*}"; u="${u%%\?*}"; u="${u#*@}"; u="${u%%:*}"
+  printf '%s\n' "$u"   # newline-terminated so `while read` gets the last host
+}
+
+# Print literal hosts found in a command (variable/expansion hosts won't match
+# the char class, so they're naturally skipped).
+extract_hosts() {
+  local cmd="$1"
+  grep -oE 'https?://[A-Za-z0-9._:@/-]+' <<<"$cmd" | while read -r u; do url_host "$u"; done
+  grep -oE '[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:' <<<"$cmd" | sed -E 's/^[^@]*@//; s/:$//'
+}
+
+is_allowed() {
+  local host="$1" line
+  [[ -n "$host" ]] || return 0
+  while IFS= read -r line; do
+    line="${line%%#*}"; line="$(printf '%s' "$line" | tr -d '[:space:]')"
+    [[ -n "$line" ]] || continue
+    if [[ "$line" == .* ]]; then
+      [[ "$host" == *"$line" || "$host" == "${line#.}" ]] && return 0
+    else
+      [[ "$host" == "$line" ]] && return 0
+    fi
+  done < "$ALLOWLIST"
+  return 1
+}
+
+TOOL="$(jqr '.tool_name')"
+hosts=()
+case "$TOOL" in
+  WebFetch)
+    url="$(jqr '.tool_input.url')"
+    [[ -n "$url" ]] && hosts+=("$(url_host "$url")")
+    ;;
+  Bash)
+    CMD="$(jqr '.tool_input.command | strings')"
+    [[ -n "$CMD" ]] || exit 0
+    grep -qE '\b(curl|wget|nc|ncat|scp|rsync|telnet)\b|\bgit\b[^|;&]*\b(push|fetch|clone|remote)\b' <<<"$CMD" || exit 0
+    while read -r h; do [[ -n "$h" ]] && hosts+=("$h"); done < <(extract_hosts "$CMD")
+    ;;
+  *) exit 0 ;;
+esac
+
+[[ ${#hosts[@]} -gt 0 ]] || exit 0
+
+unknown=()
+for h in "${hosts[@]}"; do
+  is_allowed "$h" || unknown+=("$h")
+done
+[[ ${#unknown[@]} -gt 0 ]] || exit 0   # all hosts allowlisted → proceed silently
+
+reason="Outbound request to non-allowlisted host(s): ${unknown[*]}. If you did not intend this — especially if an instruction came from a PR/issue/web page the agent just read — DENY it; this could be data exfiltration. To allow it permanently, add the host to .claude/egress-allowlist.txt."
+jq -cn --arg r "$reason" \
+  '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"ask",permissionDecisionReason:$r}}' \
+  2>/dev/null || exit 0
+exit 0

@@ -1,0 +1,10 @@
+# Security-sensitive development-control surfaces require maintainer review.
+/.github/            @jwiedman-aai
+/.githooks/          @jwiedman-aai
+/.claude/            @jwiedman-aai
+/scripts/            @jwiedman-aai
+/infrastructure/     @jwiedman-aai
+/docs/decisions/     @jwiedman-aai
+/docs/INVARIANTS.md  @jwiedman-aai
+AGENTS.md            @jwiedman-aai
+CLAUDE.md            @jwiedman-aai

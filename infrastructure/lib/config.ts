@@ -1,0 +1,134 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+/**
+ * Deployment configuration for one Muster environment.
+ *
+ * Loaded from a JSON file named by the MUSTER_CONFIG environment variable or the
+ * `config` CDK context value. Real files live outside version control
+ * (infrastructure/config/*.json is gitignored); dev.example.json documents the shape.
+ */
+export interface DeploymentConfig {
+  /** Environment name used in resource names and tags: dev, test, staging, prod, or any label. */
+  environment: string;
+  /** Prefix for every named resource so several deployments can share an account. */
+  namePrefix: string;
+  /** Target account. Optional: falls back to the CDK CLI's current credentials. */
+  account?: string;
+  /** Target region. Optional: falls back to the CDK CLI's configured region. */
+  region?: string;
+  /** What happens to stateful resources when the stack is deleted. Production should retain. */
+  removalPolicy: 'retain' | 'destroy';
+  encryption: {
+    /** Create a customer-managed KMS key with rotation and use it for every store. */
+    customerManagedKey: boolean;
+  };
+  retention: {
+    /** Days an observation stays in DynamoDB before expiry. The S3 archive is permanent. */
+    observationHotDays: number;
+    /** Days before raw request payloads move to the cold storage tier. */
+    rawArchiveAfterDays: number;
+    /** Days an audit event stays in DynamoDB. */
+    auditHotDays: number;
+    /** Days a generated export file stays available. */
+    exportExpiryDays: number;
+  };
+  backups: {
+    pointInTimeRecovery: boolean;
+  };
+  logging: {
+    retentionDays: number;
+  };
+}
+
+const NAME_PREFIX = /^[a-z][a-z0-9-]{1,19}$/;
+const ENVIRONMENT = /^[a-z][a-z0-9-]{1,15}$/;
+
+function fail(message: string): never {
+  throw new Error(`Muster deployment config: ${message}`);
+}
+
+function requireNumber(value: unknown, name: string, min: number): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min) {
+    fail(`${name} must be an integer >= ${min}`);
+  }
+  return value;
+}
+
+function requireBoolean(value: unknown, name: string): boolean {
+  if (typeof value !== 'boolean') fail(`${name} must be true or false`);
+  return value;
+}
+
+/** Validate an untyped object into a DeploymentConfig, failing loudly on anything off. */
+export function parseConfig(raw: unknown): DeploymentConfig {
+  if (typeof raw !== 'object' || raw === null) fail('must be a JSON object');
+  const r = raw as Record<string, unknown>;
+
+  if (typeof r.environment !== 'string' || !ENVIRONMENT.test(r.environment)) {
+    fail('environment must match ' + ENVIRONMENT.source);
+  }
+  if (typeof r.namePrefix !== 'string' || !NAME_PREFIX.test(r.namePrefix)) {
+    fail('namePrefix must match ' + NAME_PREFIX.source);
+  }
+  if (r.removalPolicy !== 'retain' && r.removalPolicy !== 'destroy') {
+    fail("removalPolicy must be 'retain' or 'destroy'");
+  }
+  if (r.account !== undefined && !/^[0-9]{12}$/.test(String(r.account))) {
+    fail('account must be a 12-digit string when present');
+  }
+  if (
+    r.region !== undefined &&
+    !/^[a-z]{2}(-gov)?(-iso[a-z]?)?-[a-z]+-[0-9]$/.test(String(r.region))
+  ) {
+    fail('region does not look like an AWS region name');
+  }
+
+  const enc = (r.encryption ?? {}) as Record<string, unknown>;
+  const ret = (r.retention ?? {}) as Record<string, unknown>;
+  const bak = (r.backups ?? {}) as Record<string, unknown>;
+  const log = (r.logging ?? {}) as Record<string, unknown>;
+
+  const config: DeploymentConfig = {
+    environment: r.environment,
+    namePrefix: r.namePrefix,
+    removalPolicy: r.removalPolicy,
+    encryption: {
+      customerManagedKey: requireBoolean(enc.customerManagedKey, 'encryption.customerManagedKey'),
+    },
+    retention: {
+      observationHotDays: requireNumber(ret.observationHotDays, 'retention.observationHotDays', 1),
+      rawArchiveAfterDays: requireNumber(
+        ret.rawArchiveAfterDays,
+        'retention.rawArchiveAfterDays',
+        0,
+      ),
+      auditHotDays: requireNumber(ret.auditHotDays, 'retention.auditHotDays', 1),
+      exportExpiryDays: requireNumber(ret.exportExpiryDays, 'retention.exportExpiryDays', 1),
+    },
+    backups: {
+      pointInTimeRecovery: requireBoolean(bak.pointInTimeRecovery, 'backups.pointInTimeRecovery'),
+    },
+    logging: { retentionDays: requireNumber(log.retentionDays, 'logging.retentionDays', 1) },
+  };
+  if (r.account !== undefined) config.account = String(r.account);
+  if (r.region !== undefined) config.region = String(r.region);
+  return config;
+}
+
+/** Load and validate the config file at `path` (relative paths resolve from the CDK app directory). */
+export function loadConfig(path: string): DeploymentConfig {
+  let text: string;
+  try {
+    text = readFileSync(resolve(path), 'utf8');
+  } catch (err) {
+    fail(`cannot read ${path}: ${(err as Error).message}`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    fail(`${path} is not valid JSON: ${(err as Error).message}`);
+  }
+  return parseConfig(raw);
+}

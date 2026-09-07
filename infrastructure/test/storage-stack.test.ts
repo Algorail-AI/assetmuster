@@ -1,0 +1,159 @@
+import { Match, Template } from 'aws-cdk-lib/assertions';
+import type { AwsSolutionsChecks } from 'cdk-nag';
+import type { Stack } from 'aws-cdk-lib';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { buildApp } from '../lib/app.js';
+import { parseConfig } from '../lib/config.js';
+
+/** Every cdk-nag finding for a stack, as readable strings (empty when clean). */
+function nagFindings(nag: AwsSolutionsChecks, stack: Stack): string[] {
+  const report = nag.validateScope(stack);
+  return report.violations.map(
+    (v) =>
+      `${v.ruleName}: ${v.violatingResources.map((r) => r.resourceLogicalId ?? r.locations.join('/')).join(', ')}`,
+  );
+}
+
+const base = {
+  environment: 'test',
+  namePrefix: 'muster',
+  removalPolicy: 'destroy',
+  encryption: { customerManagedKey: false },
+  retention: {
+    observationHotDays: 400,
+    rawArchiveAfterDays: 90,
+    auditHotDays: 400,
+    exportExpiryDays: 7,
+  },
+  backups: { pointInTimeRecovery: true },
+  logging: { retentionDays: 90 },
+};
+
+describe('storage stack (AWS-managed keys)', () => {
+  let template: Template;
+  let stackJson: string;
+  let findings: string[];
+
+  beforeAll(() => {
+    const { storage, nag } = buildApp(parseConfig(base));
+    template = Template.fromStack(storage);
+    stackJson = JSON.stringify(template.toJSON());
+    findings = nagFindings(nag, storage);
+  });
+
+  it('passes every cdk-nag AwsSolutions rule', () => {
+    expect(findings).toEqual([]);
+  });
+
+  it('creates exactly three tables with generic pk/sk keys', () => {
+    template.resourceCountIs('AWS::DynamoDB::Table', 3);
+    for (const suffix of ['observations', 'inventory', 'control']) {
+      template.hasResourceProperties('AWS::DynamoDB::Table', {
+        TableName: `muster-test-${suffix}`,
+        KeySchema: [
+          { AttributeName: 'pk', KeyType: 'HASH' },
+          { AttributeName: 'sk', KeyType: 'RANGE' },
+        ],
+        BillingMode: 'PAY_PER_REQUEST',
+      });
+    }
+  });
+
+  it('enables point-in-time recovery on every table', () => {
+    const tables = template.findResources('AWS::DynamoDB::Table');
+    expect(Object.keys(tables)).toHaveLength(3);
+    for (const t of Object.values(tables)) {
+      expect(t.Properties.PointInTimeRecoverySpecification).toEqual({
+        PointInTimeRecoveryEnabled: true,
+      });
+    }
+  });
+
+  it('streams observations and expires them by ttl', () => {
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'muster-test-observations',
+      StreamSpecification: { StreamViewType: 'NEW_IMAGE' },
+      TimeToLiveSpecification: { AttributeName: 'ttl', Enabled: true },
+    });
+  });
+
+  it('has the indexes the data model names', () => {
+    const tables = template.findResources('AWS::DynamoDB::Table');
+    const indexNames = Object.values(tables).flatMap((t) =>
+      (
+        (t.Properties as { GlobalSecondaryIndexes?: { IndexName: string }[] })
+          .GlobalSecondaryIndexes ?? []
+      ).map((g) => g.IndexName),
+    );
+    expect(indexNames.sort()).toEqual([
+      'byAsset',
+      'byCuration',
+      'byFreshness',
+      'byObservationId',
+      'byStatus',
+    ]);
+  });
+
+  it('locks down the evidence bucket', () => {
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      VersioningConfiguration: { Status: 'Enabled' },
+      PublicAccessBlockConfiguration: {
+        BlockPublicAcls: true,
+        BlockPublicPolicy: true,
+        IgnorePublicAcls: true,
+        RestrictPublicBuckets: true,
+      },
+      LoggingConfiguration: Match.objectLike({ LogFilePrefix: 'evidence/' }),
+    });
+    // enforceSSL: a deny statement for non-TLS access on every bucket policy.
+    template.hasResourceProperties('AWS::S3::BucketPolicy', {
+      PolicyDocument: Match.objectLike({
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Effect: 'Deny',
+            Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+          }),
+        ]),
+      }),
+    });
+  });
+
+  it('contains no partition, region, or account literals', () => {
+    expect(stackJson).not.toMatch(/arn:aws[-a-z]*:/);
+    expect(stackJson).not.toMatch(/us-east-1|us-gov-west-1/);
+    expect(stackJson).not.toMatch(/(^|[^0-9])[0-9]{12}([^0-9]|$)/);
+  });
+});
+
+describe('storage stack (customer-managed key, retain)', () => {
+  it('creates a rotating KMS key, uses it everywhere, and retains data', () => {
+    const { storage, nag } = buildApp(
+      parseConfig({
+        ...base,
+        environment: 'prod',
+        removalPolicy: 'retain',
+        encryption: { customerManagedKey: true },
+      }),
+    );
+    const template = Template.fromStack(storage);
+    template.hasResourceProperties('AWS::KMS::Key', { EnableKeyRotation: true });
+    template.hasResource('AWS::KMS::Key', { DeletionPolicy: 'Retain' });
+    template.resourceCountIs('AWS::DynamoDB::Table', 3);
+    for (const t of Object.values(template.findResources('AWS::DynamoDB::Table'))) {
+      expect(t.DeletionPolicy).toBe('Retain');
+      expect(t.Properties.SSESpecification).toEqual(
+        expect.objectContaining({ SSEEnabled: true, SSEType: 'KMS' }),
+      );
+    }
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      BucketEncryption: {
+        ServerSideEncryptionConfiguration: Match.arrayWith([
+          Match.objectLike({
+            ServerSideEncryptionByDefault: Match.objectLike({ SSEAlgorithm: 'aws:kms' }),
+          }),
+        ]),
+      },
+    });
+    expect(nagFindings(nag, storage)).toEqual([]);
+  });
+});
