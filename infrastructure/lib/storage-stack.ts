@@ -187,6 +187,22 @@ export class StorageStack extends Stack {
           },
         }),
       );
+      // "aws:kms" with no key id selects the AWS-managed aws/s3 key, which also
+      // bypasses the customer key. Deny that exact combination; a request with
+      // no encryption headers at all still falls through to the bucket default.
+      this.evidenceBucket.addToResourcePolicy(
+        new iam.PolicyStatement({
+          sid: 'DenyKmsWithoutKeyId',
+          effect: iam.Effect.DENY,
+          principals: [new iam.AnyPrincipal()],
+          actions: ['s3:PutObject'],
+          resources: [this.evidenceBucket.arnForObjects('*')],
+          conditions: {
+            StringEquals: { 's3:x-amz-server-side-encryption': 'aws:kms' },
+            Null: { 's3:x-amz-server-side-encryption-aws-kms-key-id': 'true' },
+          },
+        }),
+      );
     }
 
     // ----- Outputs ---------------------------------------------------------------------
