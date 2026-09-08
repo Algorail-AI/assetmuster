@@ -120,11 +120,15 @@ report **at ingestion time**, and that expanded list is frozen into the stored o
 observation may override the source default.
 
 **Ordering and late arrivals.** Observations from one source for one asset are totally ordered by
-`(observedAt, receivedAt, observationId)`. A source view only advances when the incoming
-observation sorts after the observation the view was built from; an observation that arrives late
-(sorting earlier than the current view) is stored as evidence, linked to the asset, and does not
-regress the view. Live processing and rebuilds apply the same rule, so worker arrival order cannot
-change the result.
+`(observedAt, receivedAt, observationId)`. A source view is defined as the **fold** of that
+source's observations for the asset, applied in that order under each observation's frozen mode
+and scope. In the common case the incoming observation sorts after the one the view was built
+from, and the fold advances incrementally. When an observation arrives **late** (sorting earlier
+than the observation the view was built from), the processor does not merely skip it and does
+not apply it on top: it re-folds that source's history for the asset from the late observation
+forward, reading the assignments in order through the `byAsset` index. The result is identical
+to what an in-order arrival would have produced, so worker arrival order cannot change the
+inventory, and a rebuild (which is the same fold over the full history) reproduces it exactly.
 
 A source view retraction feeds two things: the merge (that source no longer competes for the field)
 and a **finding** ("source S used to report field F for this asset and stopped"), which is distinct
@@ -177,8 +181,12 @@ logical asset; the old cloud ID becomes a historical identifier with an end date
 
 Each identifier type is declared in the schema config with a normalization rule, a strength, and
 a **namespace rule** that says what makes the value unique. A source-native ID is unique only
-within its source, a serial only within its vendor, a cloud resource ID within its cloud
-partition, a hostname within its domain (or globally, if the organization says so). The namespace
+within its source, a serial only within its vendor, a hostname within its domain (or globally,
+if the organization says so). Cloud resource identifiers are only strong in their **fully
+qualified** form: an ARN, or the provider's equivalent that carries partition, account, region,
+service, and resource type. A bare resource name such as an RDS instance identifier, which is
+unique only within one account and region, is not accepted as a strong identifier on its own;
+the collector must submit the qualified form or Muster stores the bare name as weak evidence. The namespace
 is part of the identifier's identity: the stored identifier, the lookup key, and the claim key all
 carry `type + namespace + normalized value`, so two sources both reporting native ID `123`
 never resolve to the same asset.
@@ -245,9 +253,9 @@ Per field, the strategy comes from the schema config. Supported strategies in v1
 
 | Strategy | Behaviour |
 |---|---|
-| `manual_then_precedence` (default) | Live manual override wins; otherwise walk the field's source precedence list; otherwise fall back to global source priority; remaining ties broken by the observation ordering in 3.2 (`observedAt`, then `receivedAt`, then `observationId`), so the result is deterministic |
+| `manual_then_precedence` (default) | Live manual override wins; otherwise walk the field's source precedence list; otherwise fall back to global source priority; remaining ties broken by the observation ordering in 3.2 (`observedAt`, then `receivedAt`, then `observationId`) and finally by `sourceId` in byte order, so the comparison is total across sources and the result is deterministic |
 | `precedence` | Same, but manual values are ignored for this field (field is not manually maintainable) |
-| `freshest` | Latest observation by the ordering in 3.2 wins regardless of source |
+| `freshest` | Latest observation by the ordering in 3.2 wins regardless of source; equal tuples fall through to `sourceId` byte order |
 | `authoritative_only` | Only sources explicitly granted authority over this field are considered; others are recorded as conflicts |
 
 A **conflict** is recorded when two sources with different values are both eligible and the rule
@@ -383,10 +391,16 @@ raw (scanner results, policy documents, configuration dumps, SBOMs, vendor outpu
 timestamp. Because a current record merges values from many sources, limiting each observation is not
 enough; the record itself has a budget, enforced in three places:
 
-- The schema validator caps a schema at **250 fields per asset type** and every scalar field
-  value at **1 KB** unless the field is declared `type: artifact` (a reference, not the content).
-  Lists are capped at 100 entries of 256 bytes. At roughly 300 bytes of provenance per field the
-  worst case is about 330 KB, under the 400 KB item limit.
+- The schema validator caps a schema at **250 fields per asset type**, and ingestion caps every
+  field's **serialized value at 1 KB regardless of type**: a string, a number, a list, or an
+  object all count by their serialized size, so a list is bounded by its total bytes rather than
+  by entry count. Anything larger is an artifact (`type: artifact`, a reference in the record and
+  the content in S3). With roughly 300 bytes of provenance per field the worst case is about
+  330 KB, under the 400 KB item limit.
+- Fields marked searchable or sortable have a tighter cap of **256 bytes on the normalized
+  value**, because that value is the prefix of a DynamoDB sort key that also carries
+  `#ASSET#<26-character id>` and must stay under the 1,024-byte key limit. The schema validator
+  refuses to mark a field indexable without that cap; ingestion rejects values that exceed it.
 - Ingestion rejects an observation containing any value over the field's cap, with an error that
   names the field and points the collector at artifacts.
 - Merge computes the serialized size of the record it is about to write. If a schema change or

@@ -154,22 +154,34 @@ describe('storage stack (customer-managed key, retain)', () => {
         ]),
       },
     });
-    // Uploads may not override the configured key or encryption method.
-    template.hasResourceProperties('AWS::S3::BucketPolicy', {
-      PolicyDocument: Match.objectLike({
-        Statement: Match.arrayWith([
-          Match.objectLike({
-            Sid: 'DenyOtherEncryptionMethods',
-            Effect: 'Deny',
-            Action: 's3:PutObject',
-            Condition: {
-              StringNotEqualsIfExists: { 's3:x-amz-server-side-encryption': 'aws:kms' },
-            },
-          }),
-          Match.objectLike({ Sid: 'DenyOtherKmsKeys', Effect: 'Deny', Action: 's3:PutObject' }),
-        ]),
-      }),
+    // Uploads may not override the configured key or encryption method, but a
+    // request with no encryption header (bucket default) must not be denied:
+    // every Deny pairs a Null "header present" check with the mismatch test.
+    const policies = Object.values(template.findResources('AWS::S3::BucketPolicy'));
+    const statements = policies.flatMap(
+      (p) =>
+        (p.Properties as { PolicyDocument: { Statement: Record<string, unknown>[] } })
+          .PolicyDocument.Statement,
+    );
+    const denyMethod = statements.find((st) => st.Sid === 'DenyOtherEncryptionMethods');
+    const denyKey = statements.find((st) => st.Sid === 'DenyOtherKmsKeys');
+    expect(denyMethod).toMatchObject({
+      Effect: 'Deny',
+      Action: 's3:PutObject',
+      Condition: {
+        Null: { 's3:x-amz-server-side-encryption': 'false' },
+        StringNotEquals: { 's3:x-amz-server-side-encryption': 'aws:kms' },
+      },
     });
+    expect(denyKey).toMatchObject({
+      Effect: 'Deny',
+      Action: 's3:PutObject',
+      Condition: { Null: { 's3:x-amz-server-side-encryption-aws-kms-key-id': 'false' } },
+    });
+    for (const st of [denyMethod, denyKey]) {
+      const keys = Object.keys((st as { Condition: Record<string, unknown> }).Condition);
+      expect(keys.some((k) => k.endsWith('IfExists'))).toBe(false);
+    }
     expect(nagFindings(nag, storage)).toEqual([]);
   });
 });

@@ -156,8 +156,10 @@ export class StorageStack extends Stack {
     });
 
     // With a customer-managed key, refuse uploads that name a different
-    // encryption method or key. Uploads that send no encryption header get the
-    // bucket default (our key), so only explicit overrides are denied.
+    // encryption method or key. A Deny must only fire when the header is
+    // PRESENT and wrong: the "...IfExists" operators treat an absent key as a
+    // match, which would deny uploads that rely on the bucket default. So each
+    // statement pairs a Null check (header present) with the mismatch test.
     if (this.key) {
       this.evidenceBucket.addToResourcePolicy(
         new iam.PolicyStatement({
@@ -166,7 +168,10 @@ export class StorageStack extends Stack {
           principals: [new iam.AnyPrincipal()],
           actions: ['s3:PutObject'],
           resources: [this.evidenceBucket.arnForObjects('*')],
-          conditions: { StringNotEqualsIfExists: { 's3:x-amz-server-side-encryption': 'aws:kms' } },
+          conditions: {
+            Null: { 's3:x-amz-server-side-encryption': 'false' },
+            StringNotEquals: { 's3:x-amz-server-side-encryption': 'aws:kms' },
+          },
         }),
       );
       this.evidenceBucket.addToResourcePolicy(
@@ -177,9 +182,8 @@ export class StorageStack extends Stack {
           actions: ['s3:PutObject'],
           resources: [this.evidenceBucket.arnForObjects('*')],
           conditions: {
-            StringNotEqualsIfExists: {
-              's3:x-amz-server-side-encryption-aws-kms-key-id': this.key.keyArn,
-            },
+            Null: { 's3:x-amz-server-side-encryption-aws-kms-key-id': 'false' },
+            StringNotEquals: { 's3:x-amz-server-side-encryption-aws-kms-key-id': this.key.keyArn },
           },
         }),
       );

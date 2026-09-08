@@ -40,6 +40,14 @@ bash_() { jq -cn --arg c "$1" '{tool_name:"Bash", tool_input:{command:$c}}' | ba
 [[ "$(decision "$(bash_ 'ssh box.example.com')")" == allow ]] && ok "ssh allowlisted suffix → allow" || bad "ssh allowlisted"
 [[ "$(decision "$(bash_ 'curl -o out.txt https://api.github.com/x')")" == allow ]] && ok "curl -o file URL → allow" || bad "curl -o"
 
+[[ "$(decision "$(bash_ 'curl -L example.net')")" == ask ]] && ok "curl -L (no value) bare host → ask" || bad "curl -L"
+[[ "$(decision "$(bash_ 'nc -u example.net 443')")" == ask ]] && ok "nc -u (no value) host → ask" || bad "nc -u"
+[[ "$(decision "$(bash_ 'ssh -v -p 2222 deploy@evil.example.net')")" == ask ]] && ok "ssh -v -p 2222 user@host → ask" || bad "ssh -p"
+[[ "$(decision "$(bash_ 'curl --output=out.txt example.net/x')")" == ask ]] && ok "curl --output=file bare host → ask" || bad "curl --output="
+[[ "$(decision "$(bash_ 'git clone ssh://example.net/repo.git')")" == ask ]] && ok "git clone ssh:// URL → ask" || bad "ssh URL"
+[[ "$(decision "$(bash_ 'git clone git://example.net/repo.git')")" == ask ]] && ok "git clone git:// URL → ask" || bad "git URL"
+[[ "$(decision "$(bash_ 'git clone https://github.com/example/repo.git')")" == allow ]] && ok "git clone allowlisted https → allow" || bad "git https allowlisted"
+
 # Non-egress / other tools
 [[ "$(decision "$(bash_ 'ls -la && make ci')")" == allow ]] && ok "non-network command → allow" || bad "non-network"
 [[ "$(decision "$(bash_ 'git commit -m "see https://evil.com"')")" == allow ]] && ok "URL in commit msg → allow" || bad "commit-msg URL"

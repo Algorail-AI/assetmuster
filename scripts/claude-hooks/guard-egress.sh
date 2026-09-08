@@ -40,7 +40,7 @@ url_host() {
 
 # Print literal hosts found in a command (variable/expansion hosts won't match
 # the char class, so they're naturally skipped). Three shapes:
-#   1. URLs:                 https://host/...   (any tool)
+#   1. URLs:                 scheme://host/...  (any scheme: https, ssh, git, ftp)
 #   2. SCP/SSH addresses:    user@host:path     (scp, rsync, git)
 #   3. Bare host arguments:  curl host/path, wget host, nc host port,
 #                            telnet host, ssh [user@]host, ncat host
@@ -52,7 +52,7 @@ looks_like_host() {
 }
 extract_hosts() {
   local cmd="$1"
-  grep -oE 'https?://[A-Za-z0-9._:@/-]+' <<<"$cmd" | while read -r u; do url_host "$u"; done
+  grep -oE '[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9._:@/-]+' <<<"$cmd" | while read -r u; do url_host "$u"; done
   grep -oE '[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:' <<<"$cmd" | sed -E 's/^[^@]*@//; s/:$//'
   # Bare host arguments: for each network tool, take its first non-flag,
   # non-URL argument and keep it only if it has the shape of a hostname or IP.
@@ -69,11 +69,23 @@ extract_hosts() {
       fi
       [[ "$tok" == *://* ]] && break              # URL target: handled by the URL scan above
       if [[ "$skip" == true ]]; then skip=false; continue; fi
-      case "$tok" in
-        -o|-O|--output|-d|--data|--data-binary|-H|--header|-X|--request|-u|--user|-T|--upload-file|-F|--form|-e|-i|-l|-p|-w|-b|-c|-A|-K|-P|-Q|-J|-L)
-          skip=true; continue ;;                  # flag that takes a value: skip the value
-        -*) continue ;;
+      # Flags that take a value, per tool. Everything else starting with '-' is
+      # a bare switch (curl -L, nc -u, ssh -v) and must NOT swallow the host.
+      case "$tool" in
+        curl)   valflags='-o|--output|-d|--data|--data-binary|--data-raw|--data-urlencode|-H|--header|-X|--request|-u|--user|-T|--upload-file|-F|--form|-A|--user-agent|-b|--cookie|-c|--cookie-jar|-e|--referer|-w|--write-out|-K|--config|-x|--proxy|-U|--proxy-user|-E|--cert|--key|--cacert|--capath|--connect-timeout|-m|--max-time|--retry|-r|--range|-y|-Y|-z|--time-cond|--resolve|--interface|--dns-servers|--unix-socket|--abstract-unix-socket|--stderr|--trace|--trace-ascii|--dump-header|-D|--limit-rate|--max-filesize|--proto|--ciphers|--pinnedpubkey|--oauth2-bearer|--aws-sigv4|--json' ;;
+        wget)   valflags='-o|--output-file|-a|--append-output|-O|--output-document|-P|--directory-prefix|-U|--user-agent|-T|--timeout|-t|--tries|-w|--wait|-i|--input-file|-B|--base|--header|--post-data|--post-file|--user|--password|--http-user|--http-password|--limit-rate|--bind-address|-e|--execute|--load-cookies|--save-cookies|--ca-certificate|--certificate|--private-key|-Q|--quota|-l|--level|-A|--accept|-R|--reject|-D|--domains' ;;
+        nc|ncat) valflags='-p|--source-port|-s|--source|-w|-q|-i|-e|--exec|-c|--sh-exec|-T|-I|-O|-m|--max-conns|--proxy|--proxy-type|--proxy-auth|--ssl-cert|--ssl-key|--ssl-trustfile|-o|--output|-x|--hex-dump' ;;
+        telnet) valflags='-l|-e|-b|-n' ;;
+        ssh)    valflags='-p|-l|-i|-o|-F|-J|-L|-R|-D|-W|-b|-c|-e|-m|-O|-Q|-S|-E|-B|-I' ;;
+        *)      valflags='' ;;
       esac
+      if [[ "$tok" == -* ]]; then
+        # --flag=value never needs a skip; a listed flag without '=' consumes the next token.
+        if [[ "$tok" != *=* && -n "$valflags" ]]; then
+          case "|$valflags|" in *"|$tok|"*) skip=true ;; esac
+        fi
+        continue
+      fi
       tok="${tok#*@}"          # ssh user@host
       tok="${tok%%/*}"         # curl host/path
       tok="${tok%%:*}"         # host:port
