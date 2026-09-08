@@ -1,0 +1,23 @@
+# Muster documentation
+
+| Document | What it is |
+|---|---|
+| [requirements/PRODUCT_REQUIREMENTS.md](requirements/PRODUCT_REQUIREMENTS.md) | The product requirements. Authoritative for *what* the system must do. |
+| [design/data-model.md](design/data-model.md) | Observations, identity, merge, storage layout, access patterns. Authoritative for *how* data is held. |
+| [decisions/](decisions/) | Architecture decision records. Why the big choices were made and what they rule out. |
+| [INVARIANTS.md](INVARIANTS.md) | Rules that must always hold, each with the mechanism that enforces it. |
+| [agent-workflow.md](agent-workflow.md) | How work is planned, approved, built, and merged, for humans and AI agents. |
+| security/ | Threat model, security architecture, data flows (to be written before the first deployable release). |
+| operations/ | Deployment guide, runbooks, backup and restore (to be written as the features land). |
+
+## Roadmap
+
+Phases follow section 19 of the requirements.
+
+| Phase | Scope | Status |
+|---|---|---|
+| 0. Scaffold | Repository structure, governance, CI, design documents, base storage stack | in progress |
+| 1. Foundation | Schema format, deployment, authentication and roles, source registration, ingestion, storage, basic UI, CSV export | next |
+| 2. Correlation and quality | Correlation rules, duplicate detection, precedence and provenance, freshness, findings, source health | planned |
+| 3. Operational maturity | Steward workflows, dashboards, async exports, backup automation, accessibility and performance testing, hardening | planned |
+| 4. Extensibility | More export formats, query API, notifications, additional collectors including AWS discovery, optional AI query layer | later |

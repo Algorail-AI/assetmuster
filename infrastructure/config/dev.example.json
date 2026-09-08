@@ -1,0 +1,23 @@
+{
+  "$comment": "Copy to dev.json (gitignored) and fill in your account. Every value here is deployment configuration; nothing in the CDK code assumes an account, region, partition, or organization.",
+  "environment": "dev",
+  "namePrefix": "muster",
+  "account": "123456789012",
+  "region": "us-east-1",
+  "removalPolicy": "destroy",
+  "encryption": {
+    "customerManagedKey": false
+  },
+  "retention": {
+    "observationHotDays": 400,
+    "rawArchiveAfterDays": 90,
+    "auditHotDays": 400,
+    "exportExpiryDays": 7
+  },
+  "backups": {
+    "pointInTimeRecovery": true
+  },
+  "logging": {
+    "retentionDays": 90
+  }
+}

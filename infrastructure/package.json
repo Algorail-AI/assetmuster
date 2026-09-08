@@ -1,0 +1,24 @@
+{
+  "name": "@muster/infrastructure",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Muster AWS CDK application",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "synth": "cdk synth --quiet",
+    "diff": "cdk diff",
+    "deploy": "cdk deploy"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.268.0",
+    "cdk-nag": "^3.0.2",
+    "constructs": "^10.8.1"
+  },
+  "devDependencies": {
+    "aws-cdk": "^2.1140.0",
+    "tsx": "^4.22.4"
+  }
+}

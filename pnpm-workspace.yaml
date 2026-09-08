@@ -1,0 +1,11 @@
+packages:
+  - infrastructure
+  - backend
+
+# Supply-chain hygiene: refuse package versions published less than 3 days ago,
+# so a compromised release is usually pulled before we can install it.
+minimumReleaseAge: 4320
+
+# Only these packages may run install scripts.
+allowBuilds:
+  esbuild: true

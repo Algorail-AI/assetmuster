@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Muster commit stamping (ADR-0008): DCO sign-off and agent-attribution trailers.
+#
+# Installed by scripts/setup-dev.sh via a RELATIVE core.hooksPath=.githooks so a
+# linked worktree resolves its own checked-out copy.
+#
+# WHY prepare-commit-msg: `git commit --no-verify` bypasses commit-msg and
+# pre-commit but NOT this hook, so provenance is not one flag away from vanishing.
+#
+# THIS SCRIPT MUST ALWAYS `exit 0`. A non-zero prepare-commit-msg aborts the
+# commit. Stamping is provenance, never a gate. Every step is best-effort.
+#
+# Honest scope: this is not a security control (no merge decision rests on the
+# trailers), but it IS a code-execution surface: core.hooksPath arms every hook
+# name in .githooks/, and hooks fire on checkout, merge, and rebase. Treat changes
+# to .githooks/** as security-sensitive and keep them under CODEOWNERS review.
+#
+# What it stamps:
+#   Signed-off-by: <git author>            always, when missing (DCO)
+#   Agent: claude-code (worktree:<label>)  only inside a Claude Code session
+#   Agent-Session: <session id>            only inside a Claude Code session
+#   Model: <model id>                      best effort; omitted when unknown
+
+set -u
+
+MSGFILE="${1:-}"
+[[ -n "$MSGFILE" && -w "$MSGFILE" ]] || exit 0
+
+# Skip merge/squash message sources: git passes a second arg of "merge"/"squash".
+# Sign-off and attribution belong on the commits being merged, not the merge.
+case "${2:-}" in merge|squash) exit 0 ;; esac
+
+TRAILERS=()
+
+# --- DCO sign-off ---------------------------------------------------------------
+if ! grep -qE '^Signed-off-by:[[:space:]]*[^[:space:]]' "$MSGFILE" 2>/dev/null; then
+  IDENT="$(git var GIT_AUTHOR_IDENT 2>/dev/null || true)"
+  # "Name <email> 1700000000 +0000" -> "Name <email>"
+  IDENT="${IDENT%> *}>"
+  if [[ "$IDENT" =~ ^[^\<]+\ \<[^\>]+\>$ ]]; then
+    TRAILERS+=(--trailer "Signed-off-by: ${IDENT}")
+  fi
+fi
+
+# --- Agent attribution (only when BOTH signals are present) --------------------
+# CLAUDECODE alone is set in Claude's IDE-integrated terminal, where a human may
+# be typing the commit; gating on it alone would label human work as agent work.
+if [[ "${CLAUDECODE:-}" == "1" && -n "${CLAUDE_CODE_SESSION_ID:-}" ]] \
+   && ! grep -qE '^Agent:[[:space:]]*[^[:space:]]' "$MSGFILE" 2>/dev/null; then
+  # Validate the RAW value: a newline inside it would forge an extra trailer.
+  # bash's [[ =~ ]] anchors to the whole string, so a multi-line value fails.
+  SESSION="${CLAUDE_CODE_SESSION_ID}"
+  if [[ "$SESSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    TOP="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+    if [[ "$TOP" == *"/.claude/worktrees/"* ]]; then
+      WT="${TOP#*/.claude/worktrees/}"; WT="${WT%%/*}"
+    else
+      WT="$(basename "$TOP")"
+    fi
+    WT="$(printf '%s' "$WT" | tr -cd '[:alnum:]._-')"; WT="${WT:-main}"
+
+    # Model: looked up by session id in the transcript; omitted if anything is off.
+    MODEL=""
+    CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    if [[ -d "$CFG/projects" ]]; then
+      TRANSCRIPT="$(find "$CFG/projects" -maxdepth 2 -name "${SESSION}.jsonl" -print -quit 2>/dev/null)"
+      if [[ -n "$TRANSCRIPT" && -r "$TRANSCRIPT" ]]; then
+        MODEL="$(grep -oE '"model"[[:space:]]*:[[:space:]]*"[^"]+"' "$TRANSCRIPT" 2>/dev/null \
+                 | tail -1 | sed -E 's/.*"([^"]+)"$/\1/')"
+      fi
+    fi
+    MODEL="${MODEL%%$'\n'*}"
+    [[ "$MODEL" =~ ^[A-Za-z][A-Za-z0-9._:@/-]*(\[[A-Za-z0-9._-]+\])?$ ]] || MODEL=""
+
+    TRAILERS+=(--trailer "Agent: claude-code (worktree:${WT})"
+               --trailer "Agent-Session: ${SESSION}")
+    [[ -n "$MODEL" ]] && TRAILERS+=(--trailer "Model: ${MODEL}")
+  fi
+fi
+
+[[ ${#TRAILERS[@]} -gt 0 ]] || exit 0
+
+if ! git interpret-trailers --in-place "${TRAILERS[@]}" "$MSGFILE" 2>/dev/null; then
+  {
+    printf '\n'
+    i=0
+    while (( i < ${#TRAILERS[@]} )); do
+      [[ "${TRAILERS[$i]}" == "--trailer" ]] && { printf '%s\n' "${TRAILERS[$((i+1))]}"; i=$((i+2)); continue; }
+      i=$((i+1))
+    done
+  } >> "$MSGFILE" 2>/dev/null
+fi
+
+exit 0
