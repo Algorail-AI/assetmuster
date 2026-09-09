@@ -1,5 +1,6 @@
 /** In-memory stand-ins for the store interfaces, so services are tested without AWS. */
 import { compileSchema, type NormalizedObservation } from '@muster/shared';
+import { CollectorExistsError } from '../src/store/types.js';
 import type { Logger } from '../src/logging.js';
 import type {
   ActiveSchema,
@@ -10,9 +11,7 @@ import type {
   ControlStore,
   EvidenceStore,
   ObservationStore,
-  ProcessingMessage,
   PutObservationResult,
-  QueuePublisher,
   SourceRecord,
 } from '../src/store/types.js';
 
@@ -36,9 +35,21 @@ export class FakeControlStore implements ControlStore {
     return this.collectors.get(id);
   }
   async getCollectorByClientId(clientId: string) {
-    return [...this.collectors.values()].find((c) => c.clientId === clientId);
+    const c = [...this.collectors.values()].find((x) => x.clientId === clientId);
+    return c?.clientId === clientId ? c : undefined;
+  }
+  snapshots: string[] = [];
+  async createCollector(r: CollectorRecord) {
+    if (
+      this.collectors.has(r.collectorId) ||
+      [...this.collectors.values()].some((c) => c.clientId === r.clientId)
+    ) {
+      throw new CollectorExistsError();
+    }
+    this.collectors.set(r.collectorId, r);
   }
   async putCollector(r: CollectorRecord) {
+    if (!this.collectors.has(r.collectorId)) throw new Error('collector does not exist');
     this.collectors.set(r.collectorId, r);
   }
   async deleteCollector(r: CollectorRecord) {
@@ -59,7 +70,8 @@ export class FakeControlStore implements ControlStore {
   async getRegistryVersion() {
     return this.registryVersion;
   }
-  async bumpRegistryVersion(at: string) {
+  async snapshotRegistry(at: string) {
+    this.snapshots.push(at);
     this.registryVersion = at;
     return at;
   }
@@ -85,6 +97,9 @@ export class FakeObservationStore implements ObservationStore {
     this.items.set(key, { observation, ttl });
     return 'created';
   }
+  async getObservation(sourceId: string, observationId: string) {
+    return this.items.get(`${sourceId} ${observationId}`)?.observation;
+  }
   async putBatchReceipt(receipt: BatchReceipt) {
     this.receipts.push(receipt);
   }
@@ -93,18 +108,23 @@ export class FakeObservationStore implements ObservationStore {
 export class FakeEvidenceStore implements EvidenceStore {
   raw: { sourceId: string; requestId: string; bytes: number }[] = [];
   observations: NormalizedObservation[] = [];
+  failArchiveNext = false;
   async putRaw(sourceId: string, _receivedAt: string, requestId: string, body: Buffer) {
     this.raw.push({ sourceId, requestId, bytes: body.byteLength });
   }
   async putObservation(o: NormalizedObservation) {
-    this.observations.push(o);
-  }
-}
-
-export class FakeQueue implements QueuePublisher {
-  messages: ProcessingMessage[] = [];
-  async publish(m: ProcessingMessage[]) {
-    this.messages.push(...m);
+    if (this.failArchiveNext) {
+      this.failArchiveNext = false;
+      throw new Error('simulated S3 failure');
+    }
+    // Write-once: keep the first copy, like IfNoneMatch on S3.
+    if (
+      !this.observations.some(
+        (x) => x.sourceId === o.sourceId && x.observationId === o.observationId,
+      )
+    ) {
+      this.observations.push(o);
+    }
   }
 }
 

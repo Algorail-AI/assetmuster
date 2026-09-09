@@ -3,13 +3,7 @@ import { parseConfigText } from '@muster/shared';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ingest, type IngestDeps } from '../src/ingest/service.js';
 import type { CollectorRecord, SourceRecord } from '../src/store/types.js';
-import {
-  FakeControlStore,
-  FakeEvidenceStore,
-  FakeObservationStore,
-  FakeQueue,
-  silentLog,
-} from './fakes.js';
+import { FakeControlStore, FakeEvidenceStore, FakeObservationStore, silentLog } from './fakes.js';
 
 const SCHEMA = parseConfigText(
   readFileSync(new URL('../../config/example-schema.yaml', import.meta.url), 'utf8'),
@@ -28,7 +22,7 @@ const source: SourceRecord = {
   allowedFields: [],
   authoritativeFields: [],
   defaultPriority: 100,
-  registryVersion: 'r1',
+  registryVersion: '2026-05-01T00:00:00.000Z',
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
@@ -45,22 +39,18 @@ const collector: CollectorRecord = {
 let control: FakeControlStore;
 let observations: FakeObservationStore;
 let evidence: FakeEvidenceStore;
-let queue: FakeQueue;
 let deps: IngestDeps;
 
 beforeEach(async () => {
   control = new FakeControlStore();
   observations = new FakeObservationStore();
   evidence = new FakeEvidenceStore();
-  queue = new FakeQueue();
   await control.putSource(source);
   await control.putSchema(SCHEMA, '2026-01-01T00:00:00.000Z');
-  control.registryVersion = '2026-05-01T00:00:00.000Z';
   deps = {
     control,
     observations,
     evidence,
-    queue,
     log: silentLog,
     maxBatchSize: 3,
     observationHotDays: 400,
@@ -94,14 +84,8 @@ describe('ingest', () => {
     expect(stored.observation.receivedAt).toBe('2026-09-09T12:00:00.000000000Z');
     expect(stored.ttl).toBe(Math.floor(Date.parse('2026-09-09T12:00:00Z') / 1000) + 400 * 86400);
     expect(evidence.observations).toHaveLength(1);
-    expect(queue.messages).toEqual([
-      {
-        kind: 'observation',
-        sourceId: 'example-cmdb',
-        observationId: 'cmdb-vm-000123-20260907T153120Z',
-        receivedAt: '2026-09-09T12:00:00.000Z',
-      },
-    ]);
+    expect(stored.observation.schemaRevision).toBe('1');
+    expect(stored.observation.collectorId).toBe('example-collector-01');
     expect(observations.receipts[0]).toMatchObject({
       sourceId: 'example-cmdb',
       requestId: 'req-1',
@@ -127,7 +111,6 @@ describe('ingest', () => {
     expect([...observations.items.values()][0]!.observation.observedAt).toBe(
       '2026-09-07T15:31:20.000000000Z',
     );
-    expect(queue.messages).toHaveLength(1);
     expect(evidence.raw).toHaveLength(2);
   });
 
@@ -138,7 +121,6 @@ describe('ingest', () => {
     expect(r.body.results[0]?.problems?.map((p) => p.path)).toContain('attributes.cpuCount');
     expect(observations.items.size).toBe(0);
     expect(evidence.raw).toHaveLength(1);
-    expect(queue.messages).toHaveLength(0);
     expect(control.touches[0]?.ok).toBe(false);
   });
 
@@ -198,11 +180,56 @@ describe('ingest', () => {
     expect(r.body.results[0]?.problems?.[0]?.message).toMatch(/not registered to report field/);
   });
 
-  it('surfaces storage failures rather than reporting success', async () => {
+  it('surfaces storage failures rather than reporting success; a retry commits and archives', async () => {
     observations.failNext = true;
     await expect(ingest(deps, req(OBS('valid/virtual-system-snapshot.json')))).rejects.toThrow(
       /simulated/,
     );
-    expect(queue.messages).toHaveLength(0);
+    expect(evidence.observations).toHaveLength(0); // nothing archived without a committed item
+    const retry = await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
+    expect(retry.body.accepted).toBe(1);
+    expect(evidence.observations).toHaveLength(1);
+  });
+
+  it('repairs a missing archive on duplicate, from the committed item, never from the resubmission', async () => {
+    evidence.failArchiveNext = true;
+    await expect(ingest(deps, req(OBS('valid/virtual-system-snapshot.json')))).rejects.toThrow(
+      /S3/,
+    );
+    expect(observations.items.size).toBe(1);
+    expect(evidence.observations).toHaveLength(0);
+    const changed = {
+      ...OBS('valid/virtual-system-snapshot.json'),
+      observedAt: '2026-09-08T00:00:00Z',
+    };
+    const r = await ingest(deps, req(changed));
+    expect(r.body.duplicate).toBe(1);
+    expect(evidence.observations).toHaveLength(1);
+    expect(evidence.observations[0]!.observedAt).toBe('2026-09-07T15:31:20.000000000Z');
+    expect(evidence.observations[0]!).toEqual([...observations.items.values()][0]!.observation);
+  });
+
+  it('stamps the authenticated collector and rejects a forged one', async () => {
+    const forged = { ...OBS('valid/virtual-system-snapshot.json'), collectorId: 'someone-else' };
+    const r = await ingest(deps, req(forged));
+    expect(r.statusCode).toBe(400);
+    expect(r.body.results[0]?.problems?.[0]?.path).toBe('collectorId');
+    const omitted = { ...OBS('valid/virtual-system-snapshot.json') };
+    delete omitted.collectorId;
+    const ok = await ingest(deps, req(omitted));
+    expect(ok.body.accepted).toBe(1);
+    expect([...observations.items.values()][0]!.observation.collectorId).toBe(
+      'example-collector-01',
+    );
+  });
+
+  it('freezes the registry version stamped on the source record it was validated under', async () => {
+    await control.putSource({ ...source, registryVersion: '2026-06-01T00:00:00.000Z' });
+    control.registryVersion = '2026-07-01T00:00:00.000Z'; // a newer registry version must not leak in
+    const r = await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
+    expect(r.body.accepted).toBe(1);
+    expect([...observations.items.values()][0]!.observation.sourceRegistryVersion).toBe(
+      '2026-06-01T00:00:00.000Z',
+    );
   });
 });

@@ -1,6 +1,7 @@
 /** DynamoDB-backed ControlStore and ObservationStore. */
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import {
+  TransactWriteCommand,
   DeleteCommand,
   DynamoDBDocumentClient,
   GetCommand,
@@ -10,14 +11,15 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import { compileSchema, type NormalizedObservation } from '@muster/shared';
 import { controlKeys, observationKeys } from '../keys.js';
-import type {
-  ActiveSchema,
-  BatchReceipt,
-  CollectorRecord,
-  ControlStore,
-  ObservationStore,
-  PutObservationResult,
-  SourceRecord,
+import {
+  CollectorExistsError,
+  type ActiveSchema,
+  type BatchReceipt,
+  type CollectorRecord,
+  type ControlStore,
+  type ObservationStore,
+  type PutObservationResult,
+  type SourceRecord,
 } from './types.js';
 
 export function documentClient(client = new DynamoDBClient({})): DynamoDBDocumentClient {
@@ -66,7 +68,45 @@ export class DynamoControlStore implements ControlStore {
 
   async getCollectorByClientId(clientId: string): Promise<CollectorRecord | undefined> {
     const link = await this.get<{ collectorId: string }>(controlKeys.client(clientId));
-    return link ? this.getCollector(link.collectorId) : undefined;
+    if (!link) return undefined;
+    const record = await this.getCollector(link.collectorId);
+    // The record must point back at this client; a stale or foreign link grants nothing.
+    return record?.clientId === clientId ? record : undefined;
+  }
+
+  async createCollector(record: CollectorRecord): Promise<void> {
+    try {
+      await this.doc.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Put: {
+                TableName: this.table,
+                Item: {
+                  ...controlKeys.collector(record.collectorId),
+                  kind: 'collector',
+                  status: record.enabled ? 'enabled' : 'disabled',
+                  updatedAt: record.updatedAt,
+                  record,
+                },
+                ConditionExpression: 'attribute_not_exists(pk)',
+              },
+            },
+            {
+              Put: {
+                TableName: this.table,
+                Item: { ...controlKeys.client(record.clientId), collectorId: record.collectorId },
+                ConditionExpression: 'attribute_not_exists(pk)',
+              },
+            },
+          ],
+        }),
+      );
+    } catch (err) {
+      if ((err as { name?: string }).name === 'TransactionCanceledException')
+        throw new CollectorExistsError();
+      throw err;
+    }
   }
 
   async putCollector(record: CollectorRecord): Promise<void> {
@@ -80,12 +120,7 @@ export class DynamoControlStore implements ControlStore {
           updatedAt: record.updatedAt,
           record,
         },
-      }),
-    );
-    await this.doc.send(
-      new PutCommand({
-        TableName: this.table,
-        Item: { ...controlKeys.client(record.clientId), collectorId: record.collectorId },
+        ConditionExpression: 'attribute_exists(pk)',
       }),
     );
   }
@@ -143,22 +178,43 @@ export class DynamoControlStore implements ControlStore {
   }
 
   async putSchema(document: unknown, activatedAt: string): Promise<number> {
-    const active = await this.get<{ version: number }>(controlKeys.schemaActive());
-    const version = (active?.version ?? 0) + 1;
-    await this.doc.send(
-      new PutCommand({
-        TableName: this.table,
-        Item: { ...controlKeys.schemaVersion(version), version, activatedAt, document },
-        ConditionExpression: 'attribute_not_exists(pk)',
-      }),
-    );
-    await this.doc.send(
-      new PutCommand({
-        TableName: this.table,
-        Item: { ...controlKeys.schemaActive(), version, activatedAt },
-      }),
-    );
-    return version;
+    // Version item and ACTIVE pointer in one transaction, guarded on the pointer's current
+    // value, so a concurrent or interrupted activation can neither skip nor wedge a version.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const active = await this.get<{ version: number }>(controlKeys.schemaActive());
+      const version = (active?.version ?? 0) + 1;
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                Put: {
+                  TableName: this.table,
+                  Item: { ...controlKeys.schemaVersion(version), version, activatedAt, document },
+                  ConditionExpression: 'attribute_not_exists(pk)',
+                },
+              },
+              {
+                Put: {
+                  TableName: this.table,
+                  Item: { ...controlKeys.schemaActive(), version, activatedAt },
+                  ...(active
+                    ? {
+                        ConditionExpression: 'version = :v',
+                        ExpressionAttributeValues: { ':v': active.version },
+                      }
+                    : { ConditionExpression: 'attribute_not_exists(pk)' }),
+                },
+              },
+            ],
+          }),
+        );
+        return version;
+      } catch (err) {
+        if ((err as { name?: string }).name !== 'TransactionCanceledException') throw err;
+      }
+    }
+    throw new Error('schema activation conflicted repeatedly; retry');
   }
 
   async getRegistryVersion(): Promise<string> {
@@ -166,7 +222,15 @@ export class DynamoControlStore implements ControlStore {
     return r?.version ?? '1970-01-01T00:00:00.000Z';
   }
 
-  async bumpRegistryVersion(at: string): Promise<string> {
+  async snapshotRegistry(at: string): Promise<string> {
+    const [sources, collectors] = await Promise.all([this.listSources(), this.listCollectors()]);
+    await this.doc.send(
+      new PutCommand({
+        TableName: this.table,
+        Item: { ...controlKeys.registryVersion(at), version: at, sources, collectors },
+        ConditionExpression: 'attribute_not_exists(pk)',
+      }),
+    );
     await this.doc.send(
       new PutCommand({ TableName: this.table, Item: { ...controlKeys.registry(), version: at } }),
     );
@@ -219,6 +283,19 @@ export class DynamoObservationStore implements ObservationStore {
       if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return 'duplicate';
       throw err;
     }
+  }
+
+  async getObservation(
+    sourceId: string,
+    observationId: string,
+  ): Promise<NormalizedObservation | undefined> {
+    const r = await this.doc.send(
+      new GetCommand({
+        TableName: this.table,
+        Key: observationKeys.observation(sourceId, observationId),
+      }),
+    );
+    return (r.Item as { observation?: NormalizedObservation } | undefined)?.observation;
   }
 
   async putBatchReceipt(receipt: BatchReceipt): Promise<void> {

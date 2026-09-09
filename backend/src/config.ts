@@ -3,7 +3,6 @@ export interface BackendConfig {
   observationsTable: string;
   controlTable: string;
   evidenceBucket: string;
-  processingQueueUrl: string;
   userPoolId: string;
   /** Maximum observations in one batch request. */
   maxBatchSize: number;
@@ -31,7 +30,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     observationsTable: required('MUSTER_OBSERVATIONS_TABLE'),
     controlTable: required('MUSTER_CONTROL_TABLE'),
     evidenceBucket: required('MUSTER_EVIDENCE_BUCKET'),
-    processingQueueUrl: required('MUSTER_PROCESSING_QUEUE_URL'),
     userPoolId: required('MUSTER_USER_POOL_ID'),
     maxBatchSize: num('MUSTER_MAX_BATCH_SIZE', 500),
     observationHotDays: num('MUSTER_OBSERVATION_HOT_DAYS', 400),

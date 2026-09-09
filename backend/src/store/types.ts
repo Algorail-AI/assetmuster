@@ -45,6 +45,12 @@ export interface ControlStore {
   listSources(): Promise<SourceRecord[]>;
   getCollector(collectorId: string): Promise<CollectorRecord | undefined>;
   getCollectorByClientId(clientId: string): Promise<CollectorRecord | undefined>;
+  /**
+   * Creates a collector and its client link atomically; throws CollectorExistsError if either
+   * the collector id or the client id is already taken (no partial registration).
+   */
+  createCollector(record: CollectorRecord): Promise<void>;
+  /** Replaces an existing collector record (the client link is immutable after creation). */
   putCollector(record: CollectorRecord): Promise<void>;
   /** Removes the collector record and its client link. */
   deleteCollector(record: CollectorRecord): Promise<void>;
@@ -54,7 +60,11 @@ export interface ControlStore {
   putSchema(document: unknown, activatedAt: string): Promise<number>;
   /** Monotonic registry version (an ISO timestamp), bumped on any source or collector change. */
   getRegistryVersion(): Promise<string>;
-  bumpRegistryVersion(at: string): Promise<string>;
+  /**
+   * Writes an immutable snapshot of every source and collector as registry version `at` and
+   * makes it current. Called after any source or collector change (data-model.md 6.3).
+   */
+  snapshotRegistry(at: string): Promise<string>;
   /** Record that a source submitted successfully or failed, for health. */
   touchSource(sourceId: string, at: string, ok: boolean): Promise<void>;
 }
@@ -71,29 +81,30 @@ export interface BatchReceipt {
   rejected: number;
 }
 
+export class CollectorExistsError extends Error {
+  constructor(message = 'collector or client already registered') {
+    super(message);
+    this.name = 'CollectorExistsError';
+  }
+}
+
 export interface ObservationStore {
   /** Conditional put on (sourceId, observationId). */
   putObservation(
     observation: NormalizedObservation,
     ttlEpochSeconds: number,
   ): Promise<PutObservationResult>;
+  /** The committed observation, if any (used to repair a missing archive after a duplicate). */
+  getObservation(
+    sourceId: string,
+    observationId: string,
+  ): Promise<NormalizedObservation | undefined>;
   putBatchReceipt(receipt: BatchReceipt): Promise<void>;
 }
 
 export interface EvidenceStore {
   putRaw(sourceId: string, receivedAt: string, requestId: string, body: Buffer): Promise<void>;
   putObservation(observation: NormalizedObservation): Promise<void>;
-}
-
-export interface ProcessingMessage {
-  kind: 'observation';
-  sourceId: string;
-  observationId: string;
-  receivedAt: string;
-}
-
-export interface QueuePublisher {
-  publish(messages: ProcessingMessage[]): Promise<void>;
 }
 
 export interface CollectorCredentials {

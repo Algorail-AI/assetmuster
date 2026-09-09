@@ -25,7 +25,7 @@ const cmdb: SourceRegistration = {
   allowedFields: [],
   registryVersion: 'test-registry-1',
 };
-const CTX = { receivedAt: '2026-09-07T16:00:00Z' };
+const CTX = { receivedAt: '2026-09-07T16:00:00Z', schemaRevision: 'rev-1' };
 const v = (
   sch: CompiledSchema,
   src: SourceRegistration,
@@ -59,6 +59,7 @@ describe('validateObservation', () => {
     expect(byType['vm-id']?.strength).toBe('strong');
     expect(o.observationMode).toBe('snapshot');
     expect(o.schemaVersion).toBe('1.0');
+    expect(o.schemaRevision).toBe('rev-1');
     expect(o.scope).toContain('cpuCount');
     expect(o.scope).not.toContain('physicalLocation');
   });
@@ -389,10 +390,13 @@ describe('validateObservation (review round)', () => {
   it('records receivedAt and the registry version', () => {
     const r = v(schema, { ...cmdb, registryVersion: 'v7' }, base(), {
       receivedAt: '2026-09-07T15:40:00+01:00',
+      schemaRevision: 'rev-9',
     });
     expect(r.observation?.receivedAt).toBe('2026-09-07T14:40:00.000000000Z');
     expect(r.observation?.sourceRegistryVersion).toBe('v7');
-    expect(v(schema, cmdb, base(), { receivedAt: 'nope' }).problems[0]?.path).toBe('(context)');
+    expect(
+      v(schema, cmdb, base(), { receivedAt: 'nope', schemaRevision: 'x' }).problems[0]?.path,
+    ).toBe('(context)');
   });
 
   it('accepts a full-width observation under the whole-observation cap', () => {

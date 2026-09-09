@@ -43,6 +43,8 @@ export interface SourceRegistration {
 export interface IngestionContext {
   /** When the platform received the request; part of the observation ordering (data-model.md 3.2). */
   receivedAt: string;
+  /** The stored, immutable revision of the schema the observation was validated against (control table SCHEMA/V#n). */
+  schemaRevision: string;
 }
 
 export interface NormalizedIdentifier {
@@ -70,6 +72,8 @@ export interface NormalizedObservation {
   attributes: Record<string, unknown>;
   artifacts: ObservationEnvelope['artifacts'];
   schemaVersion: string;
+  /** The stored revision that actually validated this observation; what a rebuild replays under. */
+  schemaRevision: string;
   sourceRegistryVersion: string;
 }
 
@@ -210,6 +214,7 @@ export function validateObservation(
     bad('observedAt', `'${env.observedAt}' is not an RFC 3339 timestamp with a real calendar date`);
   if (!isValidDateTime(context.receivedAt))
     bad('(context)', `receivedAt '${context.receivedAt}' is not an RFC 3339 timestamp`);
+  if (!context.schemaRevision) bad('(context)', 'ingestion context has no schema revision');
   const assetTypeKnown = schema.assetTypes.has(env.assetType);
   if (!assetTypeKnown) bad('assetType', `unknown asset type '${env.assetType}'`);
   else if (source.allowedAssetTypes.length && !source.allowedAssetTypes.includes(env.assetType)) {
@@ -372,6 +377,7 @@ export function validateObservation(
     attributes,
     artifacts: env.artifacts,
     schemaVersion: schema.document.schemaVersion,
+    schemaRevision: context.schemaRevision,
     sourceRegistryVersion: source.registryVersion,
   };
   if (env.collectorId) observation.collectorId = env.collectorId;

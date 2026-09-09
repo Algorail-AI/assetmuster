@@ -163,7 +163,12 @@ decision, not a cost optimization.
 | Manual override events (DynamoDB item plus S3 archive of every change) | Indefinite | Steward decisions are evidence, not projection |
 
 Every observation, assignment, and manual override event is written to S3 when it is created,
-before it is ever eligible to expire from DynamoDB. The hot window, the archive tier, and whether archival is enabled at all are deployment
+before it is ever eligible to expire from DynamoDB. The archive copy of an observation is written
+from the committed DynamoDB item, so both copies always hold the same content; if the archive
+write is interrupted, the next submission of the same observation (a duplicate) repairs it from
+the item. Identity uniqueness of `(sourceId, observationId)` is guaranteed within the hot window;
+a resubmission after the hot copy has expired is accepted as a new observation whose archive
+lands under its own received date, and both archives remain as evidence. The hot window, the archive tier, and whether archival is enabled at all are deployment
 configuration. DynamoDB's expiry mechanism is approximate (items typically disappear within a
 couple of days of their expiry time); a deployment that must enforce exact retention runs the
 scheduled deletion job instead of relying on expiry alone.
@@ -305,7 +310,7 @@ in each field's provenance).
 
 | Table | Holds | Why separate |
 |---|---|---|
-| **observations** | Every observation (append-only), assignments, batch receipts | Evidence. Different retention, different growth rate, streams feed processing, the ingestion role gets write here and nowhere else |
+| **observations** | Every observation (append-only), assignments, batch receipts | Evidence. Different retention, different growth rate; the table's change stream is the hand-off to processing (an item can never exist without triggering it); the ingestion role can create and read items here and nowhere else |
 | **inventory** | Current records, identifier claims and lookups, source views, manual overrides, change log, field index, type listings | Projections plus manual values. Point-in-time recovery always on; read-mostly |
 | **control** | Sources, collectors, schema versions, export profiles and jobs, review queue, findings, audit events | Configuration and workflow state; tighter write permissions; audited |
 
@@ -373,7 +378,7 @@ GSIs: `byFreshness` (`freshnessStatus`, `lastObservedAt`) for the stale/expiring
 | Source health | `SOURCE#<sourceId>` | `HEALTH` |
 | Collector | `COLLECTOR#<collectorId>` | `META` |
 | Schema version | `SCHEMA` | `V#<version>` (plus `ACTIVE` pointer item) |
-| Source registry version | `SOURCEREGISTRY` | `V#<timestamp>` (snapshot of priorities and grants, referenced by provenance) |
+| Source registry version | `SOURCEREGISTRY` | `V#<timestamp>` (immutable snapshot of every source and collector after a change; `CURRENT` points at the latest). Each source record also carries the version it was written under, and ingestion freezes that value, so an observation's frozen version always matches the configuration that validated it |
 | Export profile | `EXPORT#<name>` | `PROFILE` |
 | Export job | `EXPORTJOB#<jobId>` | `META` |
 | Review item | `REVIEW#<yyyy-mm>` | `<ts>#<reviewId>` with GSI on `status` |

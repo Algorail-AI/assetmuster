@@ -34,6 +34,7 @@ the fields that matter most:
 | Field | What to put |
 |---|---|
 | `sourceId` | The registered source id. Every observation in one request must use the same one. |
+| `collectorId` | Optional. If present it must be your own registered collector id; Muster records the authenticated collector regardless. |
 | `observationId` | Your own unique id for this report within your source. Resubmitting the same id is harmless (a duplicate, never an overwrite), so make it stable: a record id plus a poll timestamp works well. |
 | `observedAt` | When you actually saw the data, RFC 3339 with a time zone. |
 | `assetType` | One of the schema's asset types. |

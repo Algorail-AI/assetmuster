@@ -53,6 +53,7 @@ describe('admin', () => {
     const created = await putSource(deps, 'example-cmdb', sourceBody, 'arn:example:admin');
     expect(created.statusCode).toBe(201);
     expect(control.registryVersion).toBe('2026-09-09T12:00:00.000Z');
+    expect(control.snapshots).toEqual(['2026-09-09T12:00:00.000Z']);
     const updated = await putSource(deps, 'example-cmdb', { ...sourceBody, enabled: false });
     expect(updated.statusCode).toBe(200);
     expect((await getSource(deps, 'example-cmdb')).body).toMatchObject({
@@ -112,10 +113,30 @@ describe('admin', () => {
     expect(JSON.stringify(listed.body)).not.toContain('secret-');
   });
 
+  it('refuses a concurrent duplicate registration and revokes the extra credential', async () => {
+    await putSchema(deps, SCHEMA);
+    await putSource(deps, 'example-cmdb', sourceBody);
+    // Simulate the race: the existence check passes, but the atomic create finds the id taken.
+    const realCreate = control.createCollector.bind(control);
+    control.createCollector = async (r) => {
+      await realCreate({ ...r, clientId: 'client-winner' });
+      return realCreate(r);
+    };
+    const r = await createCollector(deps, {
+      collectorId: 'c7',
+      displayName: 'c',
+      sourceIds: ['example-cmdb'],
+    });
+    expect(r.statusCode).toBe(409);
+    expect(identity.deleted).toEqual(['client-c7']);
+    expect(await control.getCollectorByClientId('client-c7')).toBeUndefined();
+    expect((await control.getCollectorByClientId('client-winner'))?.collectorId).toBe('c7');
+  });
+
   it('rolls back the identity client when the record cannot be stored', async () => {
     await putSchema(deps, SCHEMA);
     await putSource(deps, 'example-cmdb', sourceBody);
-    control.putCollector = async () => {
+    control.createCollector = async () => {
       throw new Error('boom');
     };
     await expect(

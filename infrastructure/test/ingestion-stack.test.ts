@@ -108,7 +108,8 @@ describe('ingestion stack', () => {
       JSON.stringify(st.Resource).includes('Observations'),
     );
     expect(onObservations.length).toBeGreaterThan(0);
-    for (const st of onObservations) expect(acts(st)).toEqual(['dynamodb:PutItem']);
+    for (const st of onObservations)
+      expect([...acts(st)].sort()).toEqual(['dynamodb:GetItem', 'dynamodb:PutItem']);
     // Control table: reads limited to registration keys, writes limited to HEALTH#.
     const onControl = statements.filter((st) => JSON.stringify(st.Resource).includes('Control'));
     const update = onControl.find((st) => acts(st).includes('dynamodb:UpdateItem'))!;
@@ -178,19 +179,28 @@ describe('ingestion stack', () => {
     expect(JSON.stringify(adminPolicy.PolicyDocument)).toMatch(/Control/);
   });
 
-  it('has an encrypted processing queue with a dead-letter queue', () => {
-    template.resourceCountIs('AWS::SQS::Queue', 2);
-    template.hasResourceProperties('AWS::SQS::Queue', {
-      QueueName: 'muster-test-processing',
-      RedrivePolicy: Match.objectLike({ maxReceiveCount: 5 }),
-      SqsManagedSseEnabled: true,
+  it('has no queue: processing is driven by the observations table stream', () => {
+    template.resourceCountIs('AWS::SQS::Queue', 0);
+    expect(json).not.toContain('MUSTER_PROCESSING_QUEUE_URL');
+  });
+
+  it('reserves concurrency for administration and bounds ingestion', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'muster-test-admin',
+      ReservedConcurrentExecutions: 5,
+    });
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'muster-test-ingest',
+      ReservedConcurrentExecutions: 20,
     });
   });
 
   it('contains no partition, region, or account literals', () => {
-    expect(json).not.toMatch(/arn:aws[-a-z]*:/);
-    expect(json).not.toMatch(/us-east-1|us-gov-west-1/);
-    expect(json).not.toMatch(/(^|[^0-9])[0-9]{12}([^0-9]|$)/);
+    // Bundled-code asset hashes are 64 hex characters and can contain runs of digits by chance.
+    const withoutAssetHashes = json.replace(/[0-9a-f]{64}/g, 'ASSET');
+    expect(withoutAssetHashes).not.toMatch(/arn:aws[-a-z]*:/);
+    expect(withoutAssetHashes).not.toMatch(/us-east-1|us-gov-west-1/);
+    expect(withoutAssetHashes).not.toMatch(/(^|[^0-9])[0-9]{12}([^0-9]|$)/);
   });
 });
 
@@ -219,8 +229,14 @@ describe('ingestion stack (customer-managed key, FIPS)', () => {
     );
     expect(actions).toContain('kms:GenerateDataKey');
     expect(actions).toContain('kms:Encrypt');
-    expect(actions).not.toContain('kms:Decrypt');
+    expect(actions).toContain('kms:Decrypt'); // DynamoDB decrypts the table key as the caller
     expect(actions.some((a) => a.startsWith('kms:') && a.endsWith('*'))).toBe(false);
+    const adminPolicy = policies.find((p) => p.PolicyName.startsWith('AdminRoleDefaultPolicy'))!;
+    const adminActions = adminPolicy.PolicyDocument.Statement.flatMap((st) =>
+      Array.isArray(st.Action) ? st.Action : [st.Action],
+    );
+    expect(adminActions).toContain('kms:Decrypt');
+    expect(JSON.stringify(template.toJSON())).toContain('auth-fips');
     expect(JSON.stringify(template.toJSON())).toContain('"AWS_USE_FIPS_ENDPOINT":"true"');
     expect(nagFindings(nag, ingestion)).toEqual([]);
   }, 120_000);

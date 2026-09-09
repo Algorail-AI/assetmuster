@@ -35,6 +35,8 @@ export const controlKeys = {
   }),
   schemaActive: () => ({ pk: 'SCHEMA', sk: 'ACTIVE' }),
   registry: () => ({ pk: 'SOURCEREGISTRY', sk: 'CURRENT' }),
+  /** Immutable snapshot of every source and collector at a registry version (data-model.md 6.3). */
+  registryVersion: (version: string) => ({ pk: 'SOURCEREGISTRY', sk: `V#${version}` }),
   audit: (day: string, ts: string, eventId: string) => ({
     pk: `AUDIT#${day}`,
     sk: `${ts}#${enc(eventId)}`,

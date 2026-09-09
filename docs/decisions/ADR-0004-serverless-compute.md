@@ -1,7 +1,7 @@
 # ADR-0004: Serverless compute: API Gateway, Lambda, SQS, EventBridge
 
 **Status:** Accepted
-**Date:** 2026-09-07 (amended the same day after review: HTTP API has no request validation)
+**Date:** 2026-09-07 (amended 2026-09-07: HTTP API has no request validation; amended 2026-09-09: stream hand-off instead of a post-write queue publish)
 
 ## Context
 
@@ -17,9 +17,11 @@ that need patching in a customer's account.
   that the published OpenAPI document carries, before any other work. REST API was considered
   for its gateway-side validators and rejected: it costs more, and validation in the handler is
   needed anyway for the rules a schema cannot express.
-- **Processing:** ingestion writes observations and enqueues work on SQS; Lambda consumers
-  perform identity resolution and merge. SQS gives retries, backpressure, and a dead-letter
-  queue for poison messages.
+- **Processing:** ingestion writes observations; the observations table's DynamoDB stream
+  invokes the processing consumer (identity resolution and merge). A separate "publish to a
+  queue after writing" step was rejected in review because a failure between the two would
+  strand observations; with the stream, an item cannot exist without its event. SQS remains
+  the tool for retries and backpressure inside processing where a consumer needs them.
 - **Schedules:** EventBridge rules trigger the freshness evaluator, source health checks, and
   retention jobs.
 - **Streams:** DynamoDB Streams may drive derived work (audit copies, projections) where a queue

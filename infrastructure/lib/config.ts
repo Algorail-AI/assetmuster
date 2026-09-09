@@ -27,6 +27,8 @@ export interface DeploymentConfig {
   collectorAuthDomainPrefix?: string;
   /** Use FIPS-validated AWS SDK endpoints in the functions (required in some GovCloud deployments). */
   fipsEndpoints: boolean;
+  /** Reserved concurrent executions for the ingest function (bounds collector load and cost). */
+  ingestConcurrency: number;
   encryption: {
     /** Create a customer-managed KMS key with rotation and use it for every store. */
     customerManagedKey: boolean;
@@ -114,6 +116,10 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     },
     fipsEndpoints:
       r.fipsEndpoints === undefined ? false : requireBoolean(r.fipsEndpoints, 'fipsEndpoints'),
+    ingestConcurrency:
+      r.ingestConcurrency === undefined
+        ? 20
+        : requireNumber(r.ingestConcurrency, 'ingestConcurrency', 1),
     retention: {
       observationHotDays: requireNumber(ret.observationHotDays, 'retention.observationHotDays', 1),
       rawArchiveAfterDays: requireNumber(

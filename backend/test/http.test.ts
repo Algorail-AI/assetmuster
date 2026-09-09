@@ -10,7 +10,6 @@ import {
   FakeEvidenceStore,
   FakeIdentity,
   FakeObservationStore,
-  FakeQueue,
 } from './fakes.js';
 
 type EventOptions = Partial<APIGatewayProxyEventV2> & {
@@ -108,7 +107,6 @@ describe('ingest handler', () => {
       control,
       observations: new FakeObservationStore(),
       evidence: new FakeEvidenceStore(),
-      queue: new FakeQueue(),
       maxBatchSize: 10,
       observationHotDays: 1,
       now: () => new Date('2026-09-09T12:00:00Z'),
@@ -137,7 +135,7 @@ describe('ingest handler', () => {
 
   it('rejects malformed bodies before touching stores and echoes the request id', async () => {
     const { control, handler } = build();
-    await control.putCollector({
+    await control.createCollector({
       collectorId: 'c',
       displayName: 'c',
       sourceIds: ['s'],

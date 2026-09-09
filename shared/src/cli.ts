@@ -110,7 +110,7 @@ function cmdValidateObservations(args: string[]): number {
     // A local check has no registry; say so explicitly rather than pretending.
     registryVersion: 'local-cli',
   });
-  const context = { receivedAt: new Date().toISOString() };
+  const context = { receivedAt: new Date().toISOString(), schemaRevision: 'local-cli' };
   let failures = 0;
   for (const file of files) {
     let raw: unknown;

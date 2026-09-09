@@ -21,7 +21,6 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { NodejsFunction, OutputFormat } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
-import * as sqs from 'aws-cdk-lib/aws-sqs';
 import type { Construct } from 'constructs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -50,7 +49,6 @@ export const INGEST_SCOPE = `${INGEST_RESOURCE_SERVER}/${INGEST_SCOPE_NAME}`;
 export class IngestionStack extends Stack {
   readonly userPool: cognito.UserPool;
   readonly api: apigwv2.HttpApi;
-  readonly processingQueue: sqs.Queue;
   readonly ingestFunction: NodejsFunction;
   readonly adminFunction: NodejsFunction;
   readonly authorizerFunction: NodejsFunction;
@@ -99,29 +97,12 @@ export class IngestionStack extends Stack {
       cognitoDomain: { domainPrefix: config.collectorAuthDomainPrefix ?? name('auth') },
     });
 
-    // ----- Processing queue ------------------------------------------------------------
-    const deadLetter = new sqs.Queue(this, 'ProcessingDeadLetter', {
-      queueName: name('processing-dlq'),
-      encryption: sqs.QueueEncryption.SQS_MANAGED,
-      enforceSSL: true,
-      retentionPeriod: Duration.days(14),
-    });
-    this.processingQueue = new sqs.Queue(this, 'Processing', {
-      queueName: name('processing'),
-      encryption: sqs.QueueEncryption.SQS_MANAGED,
-      enforceSSL: true,
-      visibilityTimeout: Duration.minutes(5),
-      retentionPeriod: Duration.days(14),
-      deadLetterQueue: { queue: deadLetter, maxReceiveCount: 5 },
-    });
-
     // ----- Functions -------------------------------------------------------------------
     const commonEnv = {
       MUSTER_ENVIRONMENT: config.environment,
       MUSTER_OBSERVATIONS_TABLE: storage.observationsTable.tableName,
       MUSTER_CONTROL_TABLE: storage.controlTable.tableName,
       MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
-      MUSTER_PROCESSING_QUEUE_URL: this.processingQueue.queueUrl,
       MUSTER_USER_POOL_ID: this.userPool.userPoolId,
       MUSTER_INGEST_SCOPE: INGEST_SCOPE,
       MUSTER_OBSERVATION_HOT_DAYS: String(config.retention.observationHotDays),
@@ -173,8 +154,11 @@ export class IngestionStack extends Stack {
       });
     };
 
-    this.ingestFunction = fn('Ingest', 'ingest/handler.ts');
-    this.adminFunction = fn('Admin', 'admin/handler.ts');
+    this.ingestFunction = fn('Ingest', 'ingest/handler.ts', {
+      reservedConcurrentExecutions: config.ingestConcurrency,
+    });
+    // Reserved capacity: administrators can always revoke, whatever collectors are doing.
+    this.adminFunction = fn('Admin', 'admin/handler.ts', { reservedConcurrentExecutions: 5 });
     // The authorizer only verifies tokens; it gets no data-store access at all.
     this.authorizerFunction = fn('Authorizer', 'auth/authorizer.ts', {
       memorySize: 256,
@@ -188,9 +172,10 @@ export class IngestionStack extends Stack {
     });
 
     // Least privilege (INV-D1: the ingest role can create observations, never change or delete them).
+    // Create, and read back a committed observation to repair a missing archive. Never update or delete (INV-D1).
     this.ingestFunction.addToRolePolicy(
       new iam.PolicyStatement({
-        actions: ['dynamodb:PutItem'],
+        actions: ['dynamodb:PutItem', 'dynamodb:GetItem'],
         resources: [storage.observationsTable.tableArn],
       }),
     );
@@ -236,15 +221,15 @@ export class IngestionStack extends Stack {
         reason: `Object writes require an object-level wildcard; it is limited to the ${prefix} prefix of the evidence bucket and the only action is s3:PutObject.`,
       });
     }
-    this.processingQueue.grantSendMessages(this.ingestFunction);
-    // With a customer-managed key, S3 object writes need to generate a data key under it.
-    // Explicit actions rather than grantEncrypt(), which uses wildcards.
+    // Under a customer-managed key, DynamoDB reads and writes and S3 object writes all need the
+    // key: DynamoDB decrypts the table key as the calling principal. Explicit actions, no wildcards.
     if (storage.key) {
+      const kmsActions = ['kms:Encrypt', 'kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey'];
       this.ingestFunction.addToRolePolicy(
-        new iam.PolicyStatement({
-          actions: ['kms:Encrypt', 'kms:GenerateDataKey'],
-          resources: [storage.key.keyArn],
-        }),
+        new iam.PolicyStatement({ actions: kmsActions, resources: [storage.key.keyArn] }),
+      );
+      this.adminFunction.addToRolePolicy(
+        new iam.PolicyStatement({ actions: kmsActions, resources: [storage.key.keyArn] }),
       );
     }
 
@@ -368,10 +353,11 @@ export class IngestionStack extends Stack {
 
     // ----- Outputs ---------------------------------------------------------------------
     new CfnOutput(this, 'ApiUrl', { value: stage.url });
-    new CfnOutput(this, 'TokenUrl', { value: `${domain.baseUrl()}/oauth2/token` });
+    new CfnOutput(this, 'TokenUrl', {
+      value: `${domain.baseUrl({ fips: config.fipsEndpoints })}/oauth2/token`,
+    });
     new CfnOutput(this, 'UserPoolId', { value: this.userPool.userPoolId });
     new CfnOutput(this, 'IngestScope', { value: INGEST_SCOPE });
-    new CfnOutput(this, 'ProcessingQueueUrl', { value: this.processingQueue.queueUrl });
     void resourceServer;
   }
 }

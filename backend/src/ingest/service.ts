@@ -1,10 +1,14 @@
 /**
  * Ingestion: turn an authenticated request into durable observations.
  *
- * Order of operations per request (data-model.md 3.4): raw bytes to S3 first,
- * then for each valid observation the DynamoDB item (conditional, so a resubmit
- * is a duplicate, never an overwrite), the S3 archive copy, and finally the
- * processing message. Nothing is ever updated or deleted here (INV-D1).
+ * Order of operations per request (data-model.md 3.4): raw bytes to S3 first, then
+ * for each valid observation the DynamoDB item (conditional, so a resubmit is a
+ * duplicate, never an overwrite), then the S3 archive copy written FROM THE
+ * COMMITTED ITEM so both copies always hold the same content; on a duplicate the
+ * archive is re-attempted from the stored item, which repairs an interrupted earlier
+ * request. Processing is driven by the observations table's change stream, so there
+ * is no separate publish step that could fail after the item exists. Nothing is ever
+ * updated or deleted here (INV-D1).
  */
 import {
   validateObservation,
@@ -17,8 +21,6 @@ import type {
   ControlStore,
   EvidenceStore,
   ObservationStore,
-  ProcessingMessage,
-  QueuePublisher,
   SourceRecord,
 } from '../store/types.js';
 
@@ -26,7 +28,6 @@ export interface IngestDeps {
   control: ControlStore;
   observations: ObservationStore;
   evidence: EvidenceStore;
-  queue: QueuePublisher;
   log: Logger;
   maxBatchSize: number;
   observationHotDays: number;
@@ -162,9 +163,8 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
   // Raw evidence first: the exact bytes, before any interpretation.
   await deps.evidence.putRaw(sourceId, receivedAt, req.requestId, req.rawBody);
 
-  const registration = sourceRegistrationOf(source, await deps.control.getRegistryVersion());
+  const registration = sourceRegistrationOf(source);
   const results: ItemResult[] = [];
-  const toPublish: ProcessingMessage[] = [];
   const ttl = Math.floor(deps.now().getTime() / 1000) + deps.observationHotDays * 86400;
   let accepted = 0;
   let duplicate = 0;
@@ -173,7 +173,10 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
 
   for (let index = 0; index < items.length; index++) {
     const item = items[index];
-    const v = validateObservation(schema.compiled, registration, item, { receivedAt });
+    const v = validateObservation(schema.compiled, registration, item, {
+      receivedAt,
+      schemaRevision: String(schema.version),
+    });
     const observationId =
       typeof item === 'object' && item !== null
         ? (item as { observationId?: unknown }).observationId
@@ -190,6 +193,22 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
       continue;
     }
     const obs: NormalizedObservation = v.observation;
+    if (obs.collectorId && obs.collectorId !== req.collector.collectorId) {
+      rejected++;
+      results.push({
+        index,
+        observationId: obs.observationId,
+        status: 'rejected',
+        problems: [
+          {
+            path: 'collectorId',
+            message: `observation names collector '${obs.collectorId}' but was submitted by '${req.collector.collectorId}'`,
+          },
+        ],
+      });
+      continue;
+    }
+    obs.collectorId = req.collector.collectorId;
     if (seenInRequest.has(obs.observationId)) {
       duplicate++;
       results.push({
@@ -201,21 +220,20 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
       continue;
     }
     seenInRequest.add(obs.observationId);
-    // Archive first (write-once, idempotent), then the conditional item, so a retry after a
-    // failure between the two never leaves an accepted observation without its archive copy.
-    await deps.evidence.putObservation(obs);
     const put = await deps.observations.putObservation(obs, ttl);
     if (put === 'duplicate') {
+      // Repair path: archive whatever was committed earlier (write-once, so a no-op when present).
+      const committed = await deps.observations.getObservation(sourceId, obs.observationId);
+      if (committed) await deps.evidence.putObservation(committed);
       duplicate++;
       results.push({ index, observationId: obs.observationId, status: 'duplicate' });
       continue;
     }
-    toPublish.push({ kind: 'observation', sourceId, observationId: obs.observationId, receivedAt });
+    await deps.evidence.putObservation(obs);
     accepted++;
     results.push({ index, observationId: obs.observationId, status: 'accepted' });
   }
 
-  if (toPublish.length) await deps.queue.publish(toPublish);
   await deps.observations.putBatchReceipt({
     sourceId,
     requestId: req.requestId,
@@ -254,14 +272,18 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
   };
 }
 
-/** The slice of a source record the validator needs, plus the registry version to freeze. */
-export function sourceRegistrationOf(source: SourceRecord, registryVersion: string) {
+/**
+ * The slice of a source record the validator needs. The registry version is the one stamped
+ * on the record when it was last written, so the frozen version always matches the
+ * configuration that was actually applied (never a separately read, possibly newer, value).
+ */
+export function sourceRegistrationOf(source: SourceRecord) {
   return {
     sourceId: source.sourceId,
     enabled: source.enabled,
     defaultObservationMode: source.defaultObservationMode,
     allowedAssetTypes: source.allowedAssetTypes,
     allowedFields: source.allowedFields,
-    registryVersion,
+    registryVersion: source.registryVersion,
   };
 }

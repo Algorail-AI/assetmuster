@@ -6,11 +6,12 @@
 import { compileSchema, SchemaError, SOURCE_ID_PATTERN, type SchemaProblem } from '@muster/shared';
 import { z } from 'zod';
 import type { Logger } from '../logging.js';
-import type {
-  CollectorIdentity,
-  CollectorRecord,
-  ControlStore,
-  SourceRecord,
+import {
+  CollectorExistsError,
+  type CollectorIdentity,
+  type CollectorRecord,
+  type ControlStore,
+  type SourceRecord,
 } from '../store/types.js';
 
 export interface AdminDeps {
@@ -122,7 +123,7 @@ export async function putSource(
     ...(existing?.lastFailureAt ? { lastFailureAt: existing.lastFailureAt } : {}),
   };
   await deps.control.putSource(record);
-  const registryVersion = await deps.control.bumpRegistryVersion(now);
+  const registryVersion = await deps.control.snapshotRegistry(now);
   deps.log.info('audit', {
     action: existing ? 'source.update' : 'source.create',
     sourceId,
@@ -190,12 +191,21 @@ export async function createCollector(
     updatedAt: now,
   };
   try {
-    await deps.control.putCollector(record);
+    await deps.control.createCollector(record);
   } catch (err) {
+    // Never leave a credential that maps to nothing (or to someone else's registration).
     await deps.identity.deleteClient(credentials.clientId).catch(() => undefined);
+    if (err instanceof CollectorExistsError) {
+      return {
+        statusCode: 409,
+        body: {
+          error: `collector '${collectorId}' was registered concurrently; no credentials were issued by this request`,
+        },
+      };
+    }
     throw err;
   }
-  const registryVersion = await deps.control.bumpRegistryVersion(now);
+  const registryVersion = await deps.control.snapshotRegistry(now);
   deps.log.info('audit', {
     action: 'collector.create',
     collectorId,
@@ -285,7 +295,7 @@ export async function updateCollector(
   const now = deps.now().toISOString();
   const record: CollectorRecord = { ...existing, ...parsed.data, updatedAt: now };
   await deps.control.putCollector(record);
-  const registryVersion = await deps.control.bumpRegistryVersion(now);
+  const registryVersion = await deps.control.snapshotRegistry(now);
   deps.log.info('audit', {
     action: 'collector.update',
     collectorId,
@@ -308,7 +318,7 @@ export async function deleteCollector(
     return { statusCode: 404, body: { error: `collector '${collectorId}' not found` } };
   await deps.identity.deleteClient(existing.clientId);
   await deps.control.deleteCollector(existing);
-  const registryVersion = await deps.control.bumpRegistryVersion(deps.now().toISOString());
+  const registryVersion = await deps.control.snapshotRegistry(deps.now().toISOString());
   deps.log.info('audit', {
     action: 'collector.delete',
     collectorId,

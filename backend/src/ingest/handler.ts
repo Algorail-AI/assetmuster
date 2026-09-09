@@ -1,7 +1,6 @@
 /** Lambda entry point for POST /v1/observations and POST /v1/observations/batch. */
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { S3Client } from '@aws-sdk/client-s3';
-import { SQSClient } from '@aws-sdk/client-sqs';
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { loadConfig } from '../config.js';
 import {
@@ -15,7 +14,6 @@ import {
 import { createLogger } from '../logging.js';
 import { documentClient, DynamoControlStore, DynamoObservationStore } from '../store/dynamo.js';
 import { S3EvidenceStore } from '../store/evidence.js';
-import { SqsQueuePublisher } from '../store/queue.js';
 import type { ControlStore } from '../store/types.js';
 import { ingest, type IngestDeps } from './service.js';
 
@@ -116,7 +114,6 @@ function fromEnvironment() {
     control: new DynamoControlStore(doc, config.controlTable),
     observations: new DynamoObservationStore(doc, config.observationsTable),
     evidence: new S3EvidenceStore(new S3Client({}), config.evidenceBucket),
-    queue: new SqsQueuePublisher(new SQSClient({}), config.processingQueueUrl),
     maxBatchSize: config.maxBatchSize,
     observationHotDays: config.observationHotDays,
     now: () => new Date(),
