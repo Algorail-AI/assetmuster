@@ -1,0 +1,409 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+(\\.\\d+)?$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 2000
+    },
+    "assetTypes": {
+      "minItems": 1,
+      "maxItems": 200,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500
+          }
+        },
+        "required": ["name", "label"],
+        "additionalProperties": false
+      }
+    },
+    "identifierTypes": {
+      "minItems": 1,
+      "maxItems": 100,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "strength": {
+            "type": "string",
+            "enum": ["strong", "weak"]
+          },
+          "namespace": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "global"
+                  }
+                },
+                "required": ["kind"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "source"
+                  }
+                },
+                "required": ["kind"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "field"
+                  },
+                  "field": {
+                    "type": "string",
+                    "maxLength": 64
+                  }
+                },
+                "required": ["kind", "field"],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "normalization": {
+            "default": "exact",
+            "type": "string",
+            "enum": ["exact", "trim", "lowercase", "hostname", "ip", "mac", "uri"]
+          },
+          "pattern": {
+            "type": "string",
+            "maxLength": 500
+          }
+        },
+        "required": ["name", "label", "strength", "namespace"],
+        "additionalProperties": false
+      }
+    },
+    "fields": {
+      "maxItems": 5000,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z][A-Za-z0-9]*(\\.[a-z][A-Za-z0-9]*)*$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 1000
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "string",
+              "number",
+              "integer",
+              "boolean",
+              "date",
+              "datetime",
+              "email",
+              "uri",
+              "ipAddress",
+              "hostname",
+              "enum",
+              "list",
+              "object",
+              "artifact"
+            ]
+          },
+          "items": {
+            "type": "string",
+            "enum": [
+              "string",
+              "number",
+              "integer",
+              "boolean",
+              "date",
+              "datetime",
+              "email",
+              "uri",
+              "ipAddress",
+              "hostname",
+              "enum"
+            ]
+          },
+          "required": {
+            "default": false,
+            "type": "boolean"
+          },
+          "appliesTo": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+            }
+          },
+          "default": {},
+          "validation": {
+            "type": "object",
+            "properties": {
+              "pattern": {
+                "type": "string",
+                "maxLength": 500
+              },
+              "minLength": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "maxLength": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "minimum": {
+                "type": "number"
+              },
+              "maximum": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          },
+          "allowedValues": {
+            "minItems": 1,
+            "maxItems": 500,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "searchable": {
+            "default": false,
+            "type": "boolean"
+          },
+          "sortable": {
+            "default": false,
+            "type": "boolean"
+          },
+          "lowCardinality": {
+            "default": false,
+            "type": "boolean"
+          },
+          "display": {
+            "default": true,
+            "type": "boolean"
+          },
+          "exportable": {
+            "default": true,
+            "type": "boolean"
+          },
+          "includeInDefaultExport": {
+            "default": false,
+            "type": "boolean"
+          },
+          "sensitivity": {
+            "default": "internal",
+            "type": "string",
+            "enum": ["public", "internal", "confidential", "restricted"]
+          },
+          "manuallyMaintainable": {
+            "default": false,
+            "type": "boolean"
+          },
+          "freshnessHours": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 8784
+          },
+          "merge": {
+            "type": "object",
+            "properties": {
+              "strategy": {
+                "type": "string",
+                "enum": ["manual_then_precedence", "precedence", "freshest", "authoritative_only"]
+              },
+              "sourcePriority": {
+                "maxItems": 50,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+                }
+              },
+              "authoritativeSources": {
+                "maxItems": 50,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+                }
+              }
+            },
+            "additionalProperties": false
+          },
+          "normalization": {
+            "default": "exact",
+            "type": "string",
+            "enum": ["exact", "trim", "lowercase", "hostname", "ip", "mac", "uri"]
+          }
+        },
+        "required": ["name", "label", "type"],
+        "additionalProperties": false
+      }
+    },
+    "freshness": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "defaultHours": {
+          "default": 24,
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 8784
+        },
+        "expiringAfterFraction": {
+          "default": 0.75,
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 0.99
+        },
+        "byAssetType": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+          },
+          "additionalProperties": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 8784
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "correlation": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "threshold": {
+          "default": 0.9,
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "rules": {
+          "default": [],
+          "maxItems": 100,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 64,
+                "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+              },
+              "description": {
+                "type": "string",
+                "maxLength": 500
+              },
+              "assetTypes": {
+                "minItems": 1,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+                }
+              },
+              "identifiers": {
+                "minItems": 1,
+                "maxItems": 5,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+                }
+              },
+              "match": {
+                "default": "normalized",
+                "type": "string",
+                "enum": ["exact", "normalized"]
+              },
+              "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "required": ["name", "identifiers", "confidence"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "defaults": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "mergeStrategy": {
+          "default": "manual_then_precedence",
+          "type": "string",
+          "enum": ["manual_then_precedence", "precedence", "freshest", "authoritative_only"]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": ["schemaVersion", "assetTypes", "identifierTypes", "fields"],
+  "additionalProperties": false
+}

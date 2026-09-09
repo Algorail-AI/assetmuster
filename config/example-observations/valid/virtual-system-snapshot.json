@@ -1,0 +1,28 @@
+{
+  "sourceId": "example-cmdb",
+  "collectorId": "example-collector-01",
+  "observationId": "cmdb-vm-000123-20260907T153120Z",
+  "observedAt": "2026-09-07T15:31:20Z",
+  "assetType": "virtual-system",
+  "observationMode": "snapshot",
+  "identifiers": {
+    "source-native-id": "vm-000123",
+    "vm-id": "5029a1b2-3c4d-4e5f-8a9b-0c1d2e3f4a5b",
+    "fqdn": "Synthetic-Host-01.example.com.",
+    "ipv4": "010.012.008.041"
+  },
+  "attributes": {
+    "subsystem": "example-service",
+    "deviceName": "synthetic-host-01",
+    "environment": "staging",
+    "hypervisor": "example-hypervisor",
+    "os.family": "linux",
+    "os.release": "RHEL-8.9",
+    "cpuCount": 4,
+    "memoryGiB": 16,
+    "network.interfaces": ["eth0", "eth1"],
+    "lastPatched": "2026-08-30",
+    "firstSeenBySource": "2025-01-15T09:00:00Z",
+    "pointOfContactEmail": "owner@example.com"
+  }
+}

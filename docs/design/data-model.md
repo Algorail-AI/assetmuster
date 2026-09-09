@@ -331,7 +331,9 @@ bucket policies deny unencrypted writes.
 
 ### 6.3 Key patterns
 
-All three tables use generic `pk` / `sk` string keys.
+All three tables use generic `pk` / `sk` string keys. Wherever a key is composed from values
+with `#` as the separator, each value is percent-encoded first (`%` becomes `%25`, `#` becomes
+`%23`), so two different component lists can never produce the same key.
 
 **observations**
 

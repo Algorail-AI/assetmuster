@@ -1,0 +1,738 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { observationEnvelopeJsonSchema } from '../src/observation/envelope.js';
+import {
+  identifierKey,
+  MAX_KEY_BYTES,
+  MAX_OBSERVATION_BYTES,
+  validateObservation,
+  type IngestionContext,
+  type SourceRegistration,
+} from '../src/observation/validate.js';
+import { compileSchema, validateSchema, type CompiledSchema } from '../src/schema/compile.js';
+import { loadSchemaFile } from '../src/schema/load.js';
+
+const EXAMPLE = new URL('../../config/example-schema.yaml', import.meta.url).pathname;
+const OBS = (name: string) =>
+  new URL(`../../config/example-observations/${name}`, import.meta.url).pathname;
+const schema = loadSchemaFile(EXAMPLE);
+
+const cmdb: SourceRegistration = {
+  sourceId: 'example-cmdb',
+  enabled: true,
+  defaultObservationMode: 'snapshot',
+  allowedAssetTypes: [],
+  allowedFields: [],
+  registryVersion: 'test-registry-1',
+};
+const CTX = { receivedAt: '2026-09-07T16:00:00Z' };
+const v = (
+  sch: CompiledSchema,
+  src: SourceRegistration,
+  raw: unknown,
+  ctx: IngestionContext = CTX,
+) => validateObservation(sch, src, raw, ctx);
+const load = (name: string) => JSON.parse(readFileSync(OBS(name), 'utf8')) as unknown;
+
+function base(overrides: Record<string, unknown> = {}) {
+  return {
+    sourceId: 'example-cmdb',
+    observationId: 'obs-1',
+    observedAt: '2026-09-07T15:31:20Z',
+    assetType: 'virtual-system',
+    identifiers: { hostname: 'Host-A' },
+    attributes: { deviceName: 'host-a', subsystem: 'x' },
+    ...overrides,
+  };
+}
+
+describe('validateObservation', () => {
+  it('accepts the shipped valid example and normalizes identifiers', () => {
+    const r = v(schema, cmdb, load('valid/virtual-system-snapshot.json'));
+    expect(r.problems).toEqual([]);
+    const o = r.observation!;
+    const byType = Object.fromEntries(o.identifiers.map((i) => [i.type, i]));
+    expect(byType.fqdn?.normalized).toBe('synthetic-host-01.example.com');
+    expect(byType.ipv4?.normalized).toBe('10.12.8.41');
+    expect(byType['vm-id']?.namespace).toBe('attr:hypervisor#example-hypervisor');
+    expect(byType['source-native-id']?.namespace).toBe('src:example-cmdb');
+    expect(byType['vm-id']?.strength).toBe('strong');
+    expect(o.observationMode).toBe('snapshot');
+    expect(o.schemaVersion).toBe('1.0');
+    expect(o.scope).toContain('cpuCount');
+    expect(o.scope).not.toContain('physicalLocation');
+  });
+
+  it('accepts a patch and a scoped snapshot with an explicit null', () => {
+    const crawler = {
+      ...cmdb,
+      sourceId: 'example-cloud-crawler',
+      defaultObservationMode: 'patch' as const,
+    };
+    const r1 = v(schema, crawler, load('valid/cloud-resource-patch.json'));
+    expect(r1.problems).toEqual([]);
+    expect(r1.observation?.scope.sort()).toEqual([
+      'cloud.region',
+      'cloud.tags',
+      'deviceName',
+      'managementUrl',
+      'subsystem',
+    ]);
+
+    const snmp = { ...cmdb, sourceId: 'example-snmp-poller' };
+    const r2 = v(schema, snmp, load('valid/network-device-with-scope.json'));
+    expect(r2.problems).toEqual([]);
+    expect(r2.observation?.attributes.physicalLocation).toBeNull();
+    const mac = r2.observation?.identifiers.find((i) => i.type === 'mac');
+    expect(mac?.normalized).toBe('00:1a:2b:3c:4d:5e');
+    const serial = r2.observation?.identifiers.find((i) => i.type === 'serial-number');
+    expect(serial?.namespace).toBe('attr:vendor#example-networks');
+    expect(serial?.normalized).toBe('fdo2345x1yz');
+  });
+
+  it('reports every problem in a bad observation', () => {
+    const r = v(schema, cmdb, load('invalid/bad-values.json'));
+    expect(r.ok).toBe(false);
+    const paths = r.problems.map((p) => p.path);
+    expect(paths).toEqual(
+      expect.arrayContaining([
+        'observedAt',
+        'identifiers.cloud-resource-id',
+        'identifiers.unknown-type',
+        'attributes.subsystem',
+        'attributes.environment',
+        'attributes.pointOfContactEmail',
+        'attributes.cpuCount',
+        'attributes.lastPatched',
+        'attributes.physicalLocation',
+        'attributes.nonexistentField',
+        'attributes.cloud.region',
+        'attributes.network.interfaces',
+      ]),
+    );
+    expect(paths).not.toContain('attributes.deviceName');
+    expect(paths).not.toContain('attributes.os.family');
+  });
+
+  it('rejects a malformed envelope with paths', () => {
+    const r = v(schema, cmdb, load('invalid/wrong-shape.json'));
+    expect(r.ok).toBe(false);
+    expect(r.problems.map((p) => p.path)).toEqual(
+      expect.arrayContaining(['sourceId', 'observationId', 'observedAt', 'attributes']),
+    );
+  });
+
+  it('enforces source registration: identity, enabled, asset types, fields', () => {
+    expect(v(schema, { ...cmdb, sourceId: 'other' }, base()).problems[0]?.message).toMatch(
+      /submitted as 'other'/,
+    );
+    expect(v(schema, { ...cmdb, enabled: false }, base()).problems[0]?.message).toMatch(/disabled/);
+    expect(
+      v(schema, { ...cmdb, allowedAssetTypes: ['cloud-resource'] }, base()).problems[0]?.path,
+    ).toBe('assetType');
+    const r = v(schema, { ...cmdb, allowedFields: ['deviceName'] }, base());
+    expect(r.problems.map((p) => p.path)).toEqual(['attributes.subsystem']);
+  });
+
+  it('scope must be consistent with reported attributes', () => {
+    const r = v(schema, cmdb, base({ scope: ['deviceName'] }));
+    expect(r.problems[0]?.path).toBe('scope');
+    expect(r.problems[0]?.message).toMatch(/subsystem/);
+  });
+
+  it('freezes scope from the source allowed fields in snapshot mode', () => {
+    const r = v(
+      schema,
+      { ...cmdb, allowedFields: ['deviceName', 'subsystem', 'cloud.region'] },
+      base(),
+    );
+    expect(r.ok).toBe(true);
+    expect(r.observation?.scope.sort()).toEqual(['deviceName', 'subsystem']);
+  });
+
+  it('enforces value and identifier size limits', () => {
+    const big = 'x'.repeat(1100);
+    expect(v(schema, cmdb, base({ attributes: { deviceName: big } })).problems[0]?.message).toMatch(
+      /1024/,
+    );
+    const longIndexed = 'y'.repeat(300);
+    expect(
+      v(schema, cmdb, base({ attributes: { subsystem: longIndexed } })).problems[0]?.message,
+    ).toMatch(/256 bytes/);
+    expect(
+      v(schema, cmdb, base({ identifiers: { hostname: 'h'.repeat(300) } })).problems[0]?.message,
+    ).toMatch(/256 bytes/);
+  });
+
+  it('requires namespacing fields to be present for field-namespaced identifiers', () => {
+    const r = v(schema, cmdb, base({ identifiers: { 'vm-id': 'abc' } }));
+    expect(r.problems[0]?.message).toMatch(/namespaced by 'hypervisor'/);
+  });
+
+  it('checks artifact references and datetime normalization', () => {
+    const r = v(
+      schema,
+      cmdb,
+      base({
+        observedAt: '2026-09-07T15:31:20+02:00',
+        attributes: {
+          deviceName: 'a',
+          subsystem: 'b',
+          scannerReport: { sha256: 'a'.repeat(64), mediaType: 'application/json', bytes: 10 },
+        },
+      }),
+    );
+    expect(r.problems).toEqual([]);
+    expect(r.observation?.observedAt).toBe('2026-09-07T13:31:20.000000000Z');
+    const bad = v(
+      schema,
+      cmdb,
+      base({ attributes: { deviceName: 'a', subsystem: 'b', scannerReport: { sha256: 'nope' } } }),
+    );
+    expect(bad.problems[0]?.message).toMatch(/sha256/);
+  });
+
+  it('publishes an envelope JSON Schema that matches the committed copy', () => {
+    const js = observationEnvelopeJsonSchema();
+    expect([...(js.required as string[])].sort()).toEqual([
+      'assetType',
+      'observationId',
+      'observedAt',
+      'sourceId',
+    ]);
+    const committed = new URL('../../docs/schema/observation-envelope.schema.json', import.meta.url)
+      .pathname;
+    expect(JSON.parse(readFileSync(committed, 'utf8'))).toEqual(js);
+  });
+});
+
+describe('validateObservation (review round)', () => {
+  it('explicit scope entries must be permitted for the source', () => {
+    const r = v(
+      schema,
+      { ...cmdb, allowedFields: ['deviceName'] },
+      base({ scope: ['deviceName', 'subsystem'], attributes: { deviceName: 'a' } }),
+    );
+    expect(r.problems.map((p) => p.path)).toEqual(['scope[1]']);
+    expect(r.problems[0]?.message).toMatch(/not registered to report field 'subsystem'/);
+  });
+
+  it("identifier-backed namespaces carry the referenced identifier's full identity", () => {
+    const s = compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'virtual-system', label: 'VM' }],
+      identifierTypes: [
+        { name: 'native', label: 'n', strength: 'strong', namespace: { kind: 'source' } },
+        {
+          name: 'serial',
+          label: 's',
+          strength: 'strong',
+          namespace: { kind: 'field', field: 'native' },
+        },
+      ],
+      fields: [],
+    });
+    const obs = (sourceId: string) =>
+      v(
+        s,
+        { ...cmdb, sourceId },
+        {
+          sourceId,
+          observationId: 'o',
+          observedAt: '2026-09-07T00:00:00Z',
+          assetType: 'virtual-system',
+          identifiers: { native: '123', serial: '456' },
+        },
+      );
+    const a = obs('source-a').observation!.identifiers.find((i) => i.type === 'serial')!;
+    const b = obs('source-b').observation!.identifiers.find((i) => i.type === 'serial')!;
+    expect(a.namespace).toBe('id:native#src:source-a#123');
+    expect(b.namespace).toBe('id:native#src:source-b#123');
+    expect(a.namespace).not.toBe(b.namespace);
+  });
+
+  it('attribute-backed namespaces use the normalized attribute and refuse blanks', () => {
+    const s = compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'physical-system', label: 'P' }],
+      identifierTypes: [
+        {
+          name: 'serial',
+          label: 's',
+          strength: 'strong',
+          namespace: { kind: 'field', field: 'vendor' },
+        },
+      ],
+      fields: [{ name: 'vendor', label: 'v', type: 'string', normalization: 'lowercase' }],
+    });
+    const run = (vendor: string) =>
+      v(s, cmdb, {
+        sourceId: 'example-cmdb',
+        observationId: 'o',
+        observedAt: '2026-09-07T00:00:00Z',
+        assetType: 'physical-system',
+        identifiers: { serial: 'X1' },
+        attributes: { vendor },
+      });
+    expect(run(' ACME ').observation?.identifiers[0]?.namespace).toBe('attr:vendor#acme');
+    expect(run('acme').observation?.identifiers[0]?.namespace).toBe('attr:vendor#acme');
+    expect(run('   ').problems[0]?.message).toMatch(/does not supply/);
+  });
+
+  it('rejects identifiers that are malformed after normalization', () => {
+    for (const [type, value, message] of [
+      ['ipv4', '999.1.1.1', /not an IPv4/],
+      ['mac', 'garbage', /not a MAC/],
+      ['hostname', 'bad name', /not a valid hostname/],
+    ] as const) {
+      const r = v(schema, cmdb, base({ identifiers: { [type]: value } }));
+      expect(r.problems[0]?.path, type).toBe(`identifiers.${type}`);
+      expect(r.problems[0]?.message, type).toMatch(message);
+    }
+  });
+
+  it('rejects impossible calendar dates and preserves timestamp precision', () => {
+    expect(v(schema, cmdb, base({ observedAt: '2026-02-30T12:00:00Z' })).problems[0]?.path).toBe(
+      'observedAt',
+    );
+    const r = v(schema, cmdb, base({ observedAt: '2026-09-07T15:31:20.0001+02:00' }));
+    expect(r.observation?.observedAt).toBe('2026-09-07T13:31:20.000100000Z');
+    const r2 = v(schema, cmdb, base({ observedAt: '2026-09-07T15:31:20.0002Z' }));
+    expect(r2.observation?.observedAt).toBe('2026-09-07T15:31:20.000200000Z');
+    expect(r.observation!.observedAt < r2.observation!.observedAt).toBe(true);
+  });
+
+  it('stores normalized attribute values', () => {
+    const r = v(
+      schema,
+      cmdb,
+      base({
+        attributes: {
+          deviceName: '  host-a ',
+          subsystem: 'x',
+          'os.release': ' RHEL-8.9 ',
+          firstSeenBySource: '2026-01-01T10:00:00+05:00',
+          'network.interfaces': ['eth0', ' eth1 '],
+        },
+      }),
+    );
+    expect(r.problems).toEqual([]);
+    expect(r.observation?.attributes['os.release']).toBe('rhel-8.9');
+    expect(r.observation?.attributes.deviceName).toBe('host-a');
+    expect(r.observation?.attributes.firstSeenBySource).toBe('2026-01-01T05:00:00.000000000Z');
+    expect(r.observation?.attributes['network.interfaces']).toEqual(['eth0', 'eth1']);
+  });
+
+  it('measures sizes as stored: serialized strings, indexed objects, normalized identifiers', () => {
+    const quotes = '"'.repeat(700);
+    expect(
+      v(schema, cmdb, base({ attributes: { deviceName: quotes } })).problems[0]?.message,
+    ).toMatch(/serialized/);
+    const bigTags = Object.fromEntries(
+      Array.from({ length: 30 }, (_, i) => [`k${i}`, 'v'.repeat(15)]),
+    );
+    const s = compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'cloud-resource', label: 'c' }],
+      identifierTypes: [{ name: 'h', label: 'h', strength: 'weak', namespace: { kind: 'global' } }],
+      fields: [{ name: 'tags', label: 't', type: 'object', searchable: true }],
+    });
+    const r = v(s, cmdb, {
+      sourceId: 'example-cmdb',
+      observationId: 'o',
+      observedAt: '2026-09-07T00:00:00Z',
+      assetType: 'cloud-resource',
+      attributes: { tags: bigTags },
+    });
+    expect(r.problems[0]?.message).toMatch(/256 bytes/);
+    const dotted = 'İ'.repeat(120);
+    const r2 = v(schema, cmdb, base({ identifiers: { hostname: dotted } }));
+    expect(r2.problems[0]?.message).toMatch(/after normalization|not a valid hostname/);
+  });
+
+  it('refuses deep nesting and cycles without throwing', () => {
+    let deep: unknown = 'leaf';
+    for (let i = 0; i < 50; i++) deep = { a: deep };
+    const r = v(schema, cmdb, base({ attributes: { 'cloud.tags': deep } }));
+    expect(r.ok).toBe(false);
+    const cyc: Record<string, unknown> = {};
+    cyc.self = cyc;
+    expect(() => v(schema, cmdb, base({ attributes: { 'cloud.tags': cyc } }))).not.toThrow();
+  });
+
+  it('uses one strict artifact contract in both places', () => {
+    const bad = v(
+      schema,
+      cmdb,
+      base({
+        attributes: {
+          deviceName: 'a',
+          subsystem: 'b',
+          scannerReport: {
+            sha256: 'a'.repeat(64),
+            mediaType: 'application/json',
+            bytes: 1,
+            uri: 42,
+          },
+        },
+      }),
+    );
+    expect(bad.problems[0]?.message).toMatch(/artifact\.uri/);
+    const badTop = v(
+      schema,
+      cmdb,
+      base({ artifacts: [{ sha256: 'a'.repeat(64), mediaType: '', bytes: 1 }] }),
+    );
+    expect(badTop.problems[0]?.path).toBe('artifacts[0].mediaType');
+  });
+
+  it('records receivedAt and the registry version', () => {
+    const r = v(schema, { ...cmdb, registryVersion: 'v7' }, base(), {
+      receivedAt: '2026-09-07T15:40:00+01:00',
+    });
+    expect(r.observation?.receivedAt).toBe('2026-09-07T14:40:00.000000000Z');
+    expect(r.observation?.sourceRegistryVersion).toBe('v7');
+    expect(v(schema, cmdb, base(), { receivedAt: 'nope' }).problems[0]?.path).toBe('(context)');
+  });
+
+  it('accepts a full-width observation under the whole-observation cap', () => {
+    const s = compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'x', label: 'x' }],
+      identifierTypes: [{ name: 'h', label: 'h', strength: 'weak', namespace: { kind: 'global' } }],
+      fields: Array.from({ length: 250 }, (_, i) => ({
+        name: `f${i}`,
+        label: `f${i}`,
+        type: 'string',
+      })),
+    });
+    const attributes = Object.fromEntries(
+      Array.from({ length: 250 }, (_, i) => [`f${i}`, 'v'.repeat(1000)]),
+    );
+    const r = v(s, cmdb, {
+      sourceId: 'example-cmdb',
+      observationId: 'o',
+      observedAt: '2026-09-07T00:00:00Z',
+      assetType: 'x',
+      attributes,
+    });
+    expect(r.ok).toBe(true);
+    expect(JSON.stringify(r.observation).length).toBeLessThan(MAX_OBSERVATION_BYTES);
+  });
+});
+
+describe('validateObservation (review round two)', () => {
+  const mini = (identifierTypes: unknown[], fields: unknown[] = []) =>
+    compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'x', label: 'x' }],
+      identifierTypes,
+      fields,
+    });
+  const envelope = (extra: Record<string, unknown>) => ({
+    sourceId: 'example-cmdb',
+    observationId: 'o',
+    observedAt: '2026-09-07T00:00:00Z',
+    assetType: 'x',
+    ...extra,
+  });
+
+  it('resolves namespaces in dependency order, not collector order', () => {
+    const s = mini([
+      { name: 'native', label: 'n', strength: 'strong', namespace: { kind: 'source' } },
+      {
+        name: 'serial',
+        label: 's',
+        strength: 'strong',
+        namespace: { kind: 'field', field: 'native' },
+      },
+    ]);
+    const first = v(s, cmdb, envelope({ identifiers: { serial: 'abc', native: '123' } }));
+    const second = v(s, cmdb, envelope({ identifiers: { native: '123', serial: 'abc' } }));
+    const ns = (r: typeof first) =>
+      r.observation!.identifiers.find((i) => i.type === 'serial')!.namespace;
+    expect(ns(first)).toBe('id:native#src:example-cmdb#123');
+    expect(ns(second)).toBe(ns(first));
+  });
+
+  it('identifier-backed and attribute-backed namespaces cannot collide', () => {
+    const byIdent = mini([
+      { name: 'native', label: 'n', strength: 'strong', namespace: { kind: 'source' } },
+      {
+        name: 'serial',
+        label: 's',
+        strength: 'strong',
+        namespace: { kind: 'field', field: 'native' },
+      },
+    ]);
+    const byAttr = mini(
+      [
+        {
+          name: 'serial',
+          label: 's',
+          strength: 'strong',
+          namespace: { kind: 'field', field: 'native' },
+        },
+      ],
+      [{ name: 'native', label: 'n', type: 'string' }],
+    );
+    const a = v(
+      byIdent,
+      cmdb,
+      envelope({ identifiers: { native: '123', serial: 'z' } }),
+    ).observation!;
+    const b = v(
+      byAttr,
+      cmdb,
+      envelope({ identifiers: { serial: 'z' }, attributes: { native: 'src:example-cmdb#123' } }),
+    ).observation!;
+    expect(a.identifiers.find((i) => i.type === 'serial')!.namespace).not.toBe(
+      b.identifiers.find((i) => i.type === 'serial')!.namespace,
+    );
+  });
+
+  it('stores timestamps fixed-width so they sort as bytes', () => {
+    const at = (t: string) => v(schema, cmdb, base({ observedAt: t })).observation!.observedAt;
+    const list = [
+      at('2026-09-07T00:00:00.11Z'),
+      at('2026-09-07T00:00:00.1Z'),
+      at('2026-09-07T00:00:00Z'),
+      at('2026-09-07T00:00:01Z'),
+    ];
+    expect([...list].sort()).toEqual([list[2], list[1], list[0], list[3]]);
+    expect(list.every((t) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/.test(t))).toBe(true);
+  });
+
+  it('normalizes list entries by their item type', () => {
+    const s = mini(
+      [{ name: 'h', label: 'h', strength: 'weak', namespace: { kind: 'global' } }],
+      [
+        { name: 'when', label: 'w', type: 'list', items: 'datetime' },
+        { name: 'hosts', label: 'h', type: 'list', items: 'hostname' },
+      ],
+    );
+    const r = v(
+      s,
+      cmdb,
+      envelope({
+        attributes: { when: ['2026-01-01T10:00:00+02:00'], hosts: ['Host.Example.COM.'] },
+      }),
+    );
+    expect(r.problems).toEqual([]);
+    expect(r.observation?.attributes.when).toEqual(['2026-01-01T08:00:00.000000000Z']);
+    expect(r.observation?.attributes.hosts).toEqual(['host.example.com']);
+  });
+
+  it('re-measures values after normalization', () => {
+    const s = mini(
+      [{ name: 'h', label: 'h', strength: 'weak', namespace: { kind: 'global' } }],
+      [{ name: 'note', label: 'n', type: 'string', normalization: 'lowercase' }],
+    );
+    // 'İ' is 2 bytes; lowercased it becomes 'i̇' (3 bytes). 400 of them: 802 raw, 1202 stored.
+    const r = v(s, cmdb, envelope({ attributes: { note: 'İ'.repeat(400) } }));
+    expect(r.problems[0]?.message).toMatch(/after normalization/);
+  });
+
+  it('bounds attribute-derived namespaces', () => {
+    const s = mini(
+      [
+        {
+          name: 'serial',
+          label: 's',
+          strength: 'strong',
+          namespace: { kind: 'field', field: 'vendor' },
+        },
+      ],
+      [{ name: 'vendor', label: 'v', type: 'string' }],
+    );
+    const r = v(
+      s,
+      cmdb,
+      envelope({ identifiers: { serial: 'x' }, attributes: { vendor: 'v'.repeat(300) } }),
+    );
+    expect(r.problems[0]?.message).toMatch(/too long to serve as a namespace/);
+  });
+
+  it('requires a registry version on the registration', () => {
+    const r = v(schema, { ...cmdb, registryVersion: '' }, base());
+    expect(r.problems.map((p) => p.path)).toContain('(context)');
+  });
+
+  it('applies the documented nesting limit to values, with the envelope on top', () => {
+    let seven: unknown = 'leaf';
+    for (let i = 0; i < 7; i++) seven = { a: seven };
+    const ok = v(
+      schema,
+      cmdb,
+      base({ attributes: { deviceName: 'a', subsystem: 'b', 'cloud.tags': seven } }),
+    );
+    // cloud.tags does not apply to virtual-system; use a cloud-resource instead.
+    expect(ok.problems.map((p) => p.path)).toEqual(['attributes.cloud.tags']);
+    const cloud = v(
+      schema,
+      { ...cmdb, sourceId: 'example-cloud-crawler' },
+      {
+        sourceId: 'example-cloud-crawler',
+        observationId: 'o',
+        observedAt: '2026-09-07T00:00:00Z',
+        assetType: 'cloud-resource',
+        attributes: { 'cloud.tags': seven },
+      },
+    );
+    expect(cloud.problems).toEqual([]);
+    let nine: unknown = 'leaf';
+    for (let i = 0; i < 9; i++) nine = { a: nine };
+    const tooDeep = v(
+      schema,
+      { ...cmdb, sourceId: 'example-cloud-crawler' },
+      {
+        sourceId: 'example-cloud-crawler',
+        observationId: 'o',
+        observedAt: '2026-09-07T00:00:00Z',
+        assetType: 'cloud-resource',
+        attributes: { 'cloud.tags': nine },
+      },
+    );
+    expect(tooDeep.problems[0]?.message).toMatch(/nested deeper than 8/);
+  });
+});
+
+describe('validateObservation (round three)', () => {
+  it('rejects timestamps whose UTC year leaves four digits', () => {
+    expect(
+      v(schema, cmdb, base({ observedAt: '9999-12-31T23:59:59-01:00' })).problems[0]?.path,
+    ).toBe('observedAt');
+    expect(
+      v(schema, cmdb, base({ observedAt: '0001-01-01T00:00:00+01:00' })).problems[0]?.path,
+    ).toBe('observedAt');
+    expect(v(schema, cmdb, base({ observedAt: '9999-12-31T22:59:59-01:00' })).ok).toBe(true);
+  });
+  it('rejects impossible calendar dates in datetime attributes instead of correcting them', () => {
+    const r = v(
+      schema,
+      cmdb,
+      base({
+        attributes: { deviceName: 'a', subsystem: 'b', firstSeenBySource: '2026-02-30T12:00:00Z' },
+      }),
+    );
+    expect(r.problems[0]?.path).toBe('attributes.firstSeenBySource');
+    const r2 = v(
+      schema,
+      cmdb,
+      base({ attributes: { deviceName: 'a', subsystem: 'b', lastPatched: '2026-02-30' } }),
+    );
+    expect(r2.problems[0]?.path).toBe('attributes.lastPatched');
+  });
+  it('rejects impossible datetime defaults at schema compile', () => {
+    const problems = validateSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'x', label: 'x' }],
+      identifierTypes: [{ name: 'h', label: 'h', strength: 'weak', namespace: { kind: 'global' } }],
+      fields: [{ name: 'f', label: 'f', type: 'datetime', default: '2026-02-30T12:00:00Z' }],
+    });
+    expect(problems[0]?.path).toBe('fields[0].default');
+  });
+});
+
+describe('validateObservation (final review round)', () => {
+  it('refuses numbers JSON or DynamoDB cannot hold exactly, at any depth', () => {
+    const cloud = { ...cmdb, sourceId: 'example-cloud-crawler' };
+    const obs = (tags: unknown) =>
+      v(schema, cloud, {
+        sourceId: 'example-cloud-crawler',
+        observationId: 'o',
+        observedAt: '2026-09-07T00:00:00Z',
+        assetType: 'cloud-resource',
+        attributes: { 'cloud.tags': tags },
+      });
+    expect(obs(JSON.parse('{"n":1e400}')).problems[0]?.message).toMatch(/not finite/);
+    expect(obs({ n: 1e300 }).problems[0]?.message).toMatch(/too large/);
+    expect(obs({ nested: { n: 1e-300 } }).problems[0]?.message).toMatch(/too small/);
+    expect(
+      v(schema, cmdb, base({ attributes: { deviceName: 'a', subsystem: 'b', memoryGiB: 1e300 } }))
+        .problems[0]?.message,
+    ).toMatch(/too large/);
+    expect(obs({ ok: 1.5, list: [1, 2, 3] }).problems).toEqual([]);
+  });
+
+  it('refuses non-plain objects and prototype-shaped keys', () => {
+    const cloud = { ...cmdb, sourceId: 'example-cloud-crawler' };
+    const mk = (tags: unknown) => ({
+      sourceId: 'example-cloud-crawler',
+      observationId: 'o',
+      observedAt: '2026-09-07T00:00:00Z',
+      assetType: 'cloud-resource',
+      attributes: { 'cloud.tags': tags },
+    });
+    expect(v(schema, cloud, mk(new Set(['x']))).problems[0]?.message).toMatch(/plain/);
+    expect(
+      v(schema, cloud, mk(JSON.parse('{"__proto__":{"polluted":true}}'))).problems[0]?.message,
+    ).toMatch(/not allowed/);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('percent-encodes key components so namespaces cannot be ambiguous', () => {
+    const s = compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'physical-system', label: 'P' }],
+      identifierTypes: [
+        {
+          name: 'serial',
+          label: 's',
+          strength: 'strong',
+          namespace: { kind: 'field', field: 'vendor' },
+        },
+      ],
+      fields: [{ name: 'vendor', label: 'v', type: 'string' }],
+    });
+    const run = (vendor: string, serial: string) =>
+      v(s, cmdb, {
+        sourceId: 'example-cmdb',
+        observationId: 'o',
+        observedAt: '2026-09-07T00:00:00Z',
+        assetType: 'physical-system',
+        identifiers: { serial },
+        attributes: { vendor },
+      }).observation!.identifiers[0]!;
+    const a = run('a#b', 'c');
+    const b = run('a', 'b#c');
+    expect(a.namespace).toBe('attr:vendor#a%23b');
+    expect(b.namespace).toBe('attr:vendor#a');
+    expect(`${a.namespace}#${a.normalized}`).not.toBe(`${b.namespace}#${b.normalized}`);
+    expect(run('50%', 'x').namespace).toBe('attr:vendor#50%25');
+  });
+});
+
+describe('validateObservation (final review round two)', () => {
+  it('rejects identifiers whose fully encoded key would exceed the DynamoDB limit', () => {
+    const s = compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'physical-system', label: 'P' }],
+      identifierTypes: [
+        {
+          name: 'serial',
+          label: 's',
+          strength: 'strong',
+          namespace: { kind: 'field', field: 'vendor' },
+        },
+      ],
+      fields: [{ name: 'vendor', label: 'v', type: 'string' }],
+    });
+    const run = (vendor: string, serial: string) =>
+      v(s, cmdb, {
+        sourceId: 'example-cmdb',
+        observationId: 'o',
+        observedAt: '2026-09-07T00:00:00Z',
+        assetType: 'physical-system',
+        identifiers: { serial },
+        attributes: { vendor },
+      });
+    const bad = run('#'.repeat(150), '#'.repeat(256));
+    expect(bad.problems[0]?.message).toMatch(/identifier key would be \d+ bytes/);
+    const ok = run('acme', 'x'.repeat(256));
+    expect(ok.problems).toEqual([]);
+    const ident = ok.observation!.identifiers[0]!;
+    expect(Buffer.byteLength(identifierKey(ident), 'utf8')).toBeLessThanOrEqual(MAX_KEY_BYTES);
+    expect(identifierKey(ident)).toBe('IDENT#serial#attr:vendor%23acme#' + 'x'.repeat(256));
+  });
+});

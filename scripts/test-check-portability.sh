@@ -43,6 +43,15 @@ bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && ok "ignored dev.json
 ( cd "$TMP/repo" && git add -A >/dev/null 2>&1 ); printf 'const acct = "375543173999";\n' > "$TMP/repo/backend/src/b.ts"
 bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "untracked source file skipped" || ok "untracked source file still scanned"
 
+mk; mkdir -p "$TMP/repo/config/example-observations/valid"; printf '{"id":"arn:aws:s3:::x","region":"us-east-1"}\n' > "$TMP/repo/config/example-observations/valid/o.json"
+bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && ok "sample observation data passes" || bad "sample observation data flagged"
+
+mk; mkdir -p "$TMP/repo/shared/src/fixtures"; printf 'const r = "us-east-1";\n' > "$TMP/repo/shared/src/fixtures/a.ts"
+bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "source under a fixtures dir passed" || ok "source under a fixtures dir is still scanned"
+
+mk; mkdir -p "$TMP/repo/shared/src"; printf 'const r = "arn:aws:iam::123456789012:role/x";\n' > "$TMP/repo/shared/src/a.ts"
+bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "shared package not scanned" || ok "shared package is scanned"
+
 mk; printf 'const u = "https://dynamodb.us-east-1.amazonaws.com";\n' > "$TMP/repo/backend/src/a.ts"
 bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "endpoint literal passed" || ok "endpoint literal flagged"
 

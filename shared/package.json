@@ -1,0 +1,27 @@
+{
+  "name": "@muster/shared",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Muster shared definitions: inventory schema format, observation validation, normalization",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "bin": {
+    "muster-config": "./bin/muster-config.mjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "muster-config": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "yaml": "^2.8.0",
+    "zod": "^4.4.0"
+  },
+  "devDependencies": {
+    "tsx": "^4.22.4"
+  }
+}

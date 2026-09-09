@@ -1,0 +1,31 @@
+{
+  "sourceId": "example-snmp-poller",
+  "observationId": "snmp-sw17-1757260000",
+  "observedAt": "2026-09-07T15:06:40Z",
+  "assetType": "network-device",
+  "observationMode": "snapshot",
+  "scope": [
+    "vendor",
+    "deviceName",
+    "subsystem",
+    "managementIp",
+    "os.family",
+    "os.release",
+    "physicalLocation"
+  ],
+  "identifiers": {
+    "serial-number": "FDO2345X1YZ",
+    "hostname": "sw17",
+    "mac": "00-1A-2B-3C-4D-5E",
+    "ipv4": "10.12.8.1"
+  },
+  "attributes": {
+    "vendor": "example-networks",
+    "deviceName": "sw17",
+    "subsystem": "example-campus-core",
+    "managementIp": "10.12.8.1",
+    "os.family": "network-os",
+    "os.release": "17.9.4",
+    "physicalLocation": null
+  }
+}
