@@ -13,10 +13,32 @@ export function parseConfigText(text: string, filename = 'schema.yaml'): unknown
   if (issues.length) {
     throw new Error(`${filename}: ${issues.map((i) => i.message.split('\n')[0]).join('; ')}`);
   }
-  return doc.toJS({ maxAliasCount: 100 }) as unknown;
+  const value = doc.toJS({ maxAliasCount: 100 }) as unknown;
+  // An alias that refers to its own ancestor yields a cyclic object; refuse it here so that
+  // nothing downstream can loop or overflow on it.
+  const cycle = findCycle(value);
+  if (cycle) throw new Error(`${filename}: ${cycle}`);
+  return value;
 }
 
 export function loadSchemaFile(path: string): CompiledSchema {
   const text = readFileSync(path, 'utf8');
   return compileSchema(parseConfigText(text, path));
+}
+
+const MAX_DOCUMENT_DEPTH = 32;
+
+function findCycle(value: unknown, depth = 0, stack: Set<object> = new Set()): string | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  if (stack.has(value)) return 'document contains a recursive alias';
+  if (depth > MAX_DOCUMENT_DEPTH)
+    return `document is nested deeper than ${MAX_DOCUMENT_DEPTH} levels`;
+  stack.add(value);
+  const children = Array.isArray(value) ? value : Object.values(value as Record<string, unknown>);
+  for (const child of children) {
+    const p = findCycle(child, depth + 1, stack);
+    if (p) return p;
+  }
+  stack.delete(value);
+  return undefined;
 }

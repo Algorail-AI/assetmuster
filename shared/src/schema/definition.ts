@@ -18,6 +18,70 @@ export const NAME_PATTERN = /^[a-z][A-Za-z0-9]*(\.[a-z][A-Za-z0-9]*)*$/;
 export const KEBAB_PATTERN = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
 /** Source identifiers referenced from precedence lists. */
 export const SOURCE_ID_PATTERN = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
+/** Every name that becomes part of a storage key is bounded so keys stay small. */
+export const MAX_NAME_LENGTH = 64;
+
+/**
+ * Reject regular expressions that can backtrack catastrophically on untrusted
+ * input (nested quantifiers such as (a+)+, quantified alternations such as
+ * (a|aa)+, and backreferences). A schema is administrator-supplied, but the
+ * values it is applied to are not, so the pattern dialect is restricted.
+ * Returns a problem message or undefined.
+ */
+export function unsafePatternProblem(pattern: string): string | undefined {
+  try {
+    new RegExp(pattern);
+  } catch (err) {
+    return `not a valid regular expression: ${(err as Error).message}`;
+  }
+  if (pattern.length > 500) return 'pattern is longer than 500 characters';
+  if (/\\[1-9]/.test(pattern) || /\(\?<?[=!]/.test(pattern)) {
+    return 'backreferences and lookaround are not allowed in patterns';
+  }
+  // Star height: a quantifier applied to a group that itself contains a quantifier or alternation.
+  let depth = 0;
+  const groupHasQuantifier: boolean[] = [];
+  let escaped = false;
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (c === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (inClass) {
+      if (c === ']') inClass = false;
+      continue;
+    }
+    if (c === '[') {
+      inClass = true;
+      continue;
+    }
+    if (c === '(') {
+      depth++;
+      groupHasQuantifier[depth] = false;
+      continue;
+    }
+    if (c === ')') {
+      const inner = groupHasQuantifier[depth] ?? false;
+      depth = Math.max(depth - 1, 0);
+      const next = pattern[i + 1];
+      const quantified = next === '*' || next === '+' || next === '?' || next === '{';
+      if (quantified && inner)
+        return 'nested quantifiers (such as (a+)+) are not allowed in patterns';
+      if (quantified) groupHasQuantifier[depth] = true;
+      continue;
+    }
+    if (c === '*' || c === '+' || c === '{' || c === '|') {
+      if (depth > 0) groupHasQuantifier[depth] = true;
+    }
+  }
+  return undefined;
+}
 
 /** Limits from docs/design/data-model.md section 6.4 and 6.5. */
 export const LIMITS = {
@@ -76,7 +140,10 @@ export const sensitivitySchema = z.enum(['public', 'internal', 'confidential', '
 
 export const assetTypeSchema = z
   .object({
-    name: z.string().regex(KEBAB_PATTERN, 'asset type names are lowercase kebab-case'),
+    name: z
+      .string()
+      .max(MAX_NAME_LENGTH)
+      .regex(KEBAB_PATTERN, 'asset type names are lowercase kebab-case'),
     label: z.string().min(1).max(80),
     description: z.string().max(500).optional(),
   })
@@ -91,13 +158,28 @@ export type AssetTypeDefinition = z.infer<typeof assetTypeSchema>;
 export const namespaceRuleSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('global') }).strict(),
   z.object({ kind: z.literal('source') }).strict(),
-  z.object({ kind: z.literal('field'), field: z.string().regex(NAME_PATTERN) }).strict(),
+  z
+    .object({
+      kind: z.literal('field'),
+      /** An identifier type (kebab-case) or a field (dotted camelCase). */
+      field: z
+        .string()
+        .max(MAX_NAME_LENGTH)
+        .refine(
+          (v) => NAME_PATTERN.test(v) || KEBAB_PATTERN.test(v),
+          'must name an identifier type or a field',
+        ),
+    })
+    .strict(),
 ]);
 export type NamespaceRule = z.infer<typeof namespaceRuleSchema>;
 
 export const identifierTypeSchema = z
   .object({
-    name: z.string().regex(KEBAB_PATTERN, 'identifier type names are lowercase kebab-case'),
+    name: z
+      .string()
+      .max(MAX_NAME_LENGTH)
+      .regex(KEBAB_PATTERN, 'identifier type names are lowercase kebab-case'),
     label: z.string().min(1).max(80),
     description: z.string().max(500).optional(),
     /** `strong`: one live asset per value within its namespace. `weak`: shared, heuristic evidence. */
@@ -132,7 +214,10 @@ const mergeSchema = z
 
 export const fieldSchema = z
   .object({
-    name: z.string().regex(NAME_PATTERN, 'field names are camelCase segments joined by dots'),
+    name: z
+      .string()
+      .max(MAX_NAME_LENGTH)
+      .regex(NAME_PATTERN, 'field names are camelCase segments joined by dots'),
     label: z.string().min(1).max(80),
     description: z.string().max(1000).optional(),
     type: fieldTypeSchema,
@@ -144,7 +229,7 @@ export const fieldSchema = z
     appliesTo: z.array(z.string().regex(KEBAB_PATTERN)).min(1).optional(),
     default: z.unknown().optional(),
     validation: validationSchema.optional(),
-    /** Permitted values; required when type is `enum`. */
+    /** Permitted values; required when type is `enum` or items is `enum`. */
     allowedValues: z.array(z.string().min(1).max(256)).min(1).max(500).optional(),
     searchable: z.boolean().default(false),
     sortable: z.boolean().default(false),
@@ -192,7 +277,7 @@ export const freshnessSchema = z
 
 export const correlationRuleSchema = z
   .object({
-    name: z.string().regex(KEBAB_PATTERN),
+    name: z.string().max(MAX_NAME_LENGTH).regex(KEBAB_PATTERN),
     description: z.string().max(500).optional(),
     /** Restrict the rule to these asset types. Omitted means every asset type. */
     assetTypes: z.array(z.string().regex(KEBAB_PATTERN)).min(1).optional(),

@@ -15,9 +15,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "muster-config": "tsx src/cli.ts",
-    "validate-examples": "tsx src/cli.ts validate ../config/example-schema.yaml && tsx src/cli.ts validate-observations --schema ../config/example-schema.yaml ../config/example-observations/valid/*.json",
-    "json-schema": "tsx src/cli.ts json-schema"
+    "muster-config": "tsx src/cli.ts"
   },
   "dependencies": {
     "yaml": "^2.8.0",

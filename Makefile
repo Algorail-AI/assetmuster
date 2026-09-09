@@ -40,20 +40,21 @@ portability:
 
 # The shipped example schema and observations must validate.
 validate-config:
-	pnpm --filter @muster/shared validate-examples
+	pnpm -s muster-config validate config/example-schema.yaml
+	pnpm -s muster-config validate-observations --schema config/example-schema.yaml config/example-observations/valid/*.json
 
 # Regenerate the machine-readable schemas under docs/schema/ (commit the result).
 json-schema:
-	pnpm --filter @muster/shared -s muster-config json-schema > docs/schema/inventory-schema.schema.json
-	pnpm --filter @muster/shared -s muster-config json-schema --observation > docs/schema/observation-envelope.schema.json
+	pnpm --filter @muster/shared exec tsx src/cli.ts json-schema > docs/schema/inventory-schema.schema.json
+	pnpm --filter @muster/shared exec tsx src/cli.ts json-schema --observation > docs/schema/observation-envelope.schema.json
 	pnpm prettier --write docs/schema/*.json > /dev/null
 
 # CI: the committed JSON Schemas must match what the code generates (compared as
 # canonical JSON, so formatting differences do not matter).
 check-json-schema:
 	@tmp=$$(mktemp -d); \
-	pnpm --filter @muster/shared -s muster-config json-schema | jq -cS . > $$tmp/a.json; \
-	pnpm --filter @muster/shared -s muster-config json-schema --observation | jq -cS . > $$tmp/b.json; \
+	pnpm --filter @muster/shared exec tsx src/cli.ts json-schema | jq -cS . > $$tmp/a.json; \
+	pnpm --filter @muster/shared exec tsx src/cli.ts json-schema --observation | jq -cS . > $$tmp/b.json; \
 	jq -cS . docs/schema/inventory-schema.schema.json > $$tmp/a2.json; \
 	jq -cS . docs/schema/observation-envelope.schema.json > $$tmp/b2.json; \
 	if cmp -s $$tmp/a.json $$tmp/a2.json && cmp -s $$tmp/b.json $$tmp/b2.json; then \

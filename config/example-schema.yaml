@@ -173,6 +173,7 @@ fields:
     type: list
     items: string
     appliesTo: [physical-system, virtual-system, network-device]
+    normalization: trim
 
   - name: cpuCount
     label: CPU count

@@ -10,6 +10,12 @@
  * Exit codes: 0 valid, 1 invalid input, 2 usage or file error.
  */
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+// pnpm runs package scripts inside the package directory; INIT_CWD is where the user typed the
+// command, so repository-relative paths work from anywhere.
+const BASE = process.env.INIT_CWD ?? process.cwd();
+const at = (p: string) => resolve(BASE, p);
 import { inventorySchemaJsonSchema } from './schema/definition.js';
 import { parseSchemaDocument, checkSchemaRules, compileSchema } from './schema/compile.js';
 import { parseConfigText } from './schema/load.js';
@@ -31,7 +37,7 @@ function usage(): never {
 
 function readText(path: string): string {
   try {
-    return readFileSync(path, 'utf8');
+    return readFileSync(at(path), 'utf8');
   } catch (err) {
     process.stderr.write(`cannot read ${path}: ${(err as Error).message}\n`);
     process.exit(2);

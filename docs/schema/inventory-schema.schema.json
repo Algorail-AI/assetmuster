@@ -24,6 +24,7 @@
         "properties": {
           "name": {
             "type": "string",
+            "maxLength": 64,
             "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
           },
           "label": {
@@ -49,6 +50,7 @@
         "properties": {
           "name": {
             "type": "string",
+            "maxLength": 64,
             "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
           },
           "label": {
@@ -97,7 +99,7 @@
                   },
                   "field": {
                     "type": "string",
-                    "pattern": "^[a-z][A-Za-z0-9]*(\\.[a-z][A-Za-z0-9]*)*$"
+                    "maxLength": 64
                   }
                 },
                 "required": ["kind", "field"],
@@ -127,6 +129,7 @@
         "properties": {
           "name": {
             "type": "string",
+            "maxLength": 64,
             "pattern": "^[a-z][A-Za-z0-9]*(\\.[a-z][A-Za-z0-9]*)*$"
           },
           "label": {
@@ -346,6 +349,7 @@
             "properties": {
               "name": {
                 "type": "string",
+                "maxLength": 64,
                 "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
               },
               "description": {

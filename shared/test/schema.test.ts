@@ -173,3 +173,135 @@ describe('schema compile', () => {
     expect(JSON.parse(readFileSync(committed, 'utf8'))).toEqual(js);
   });
 });
+
+describe('schema compile (review round: patterns, defaults, namespaces)', () => {
+  it('refuses regular expressions that can backtrack catastrophically', () => {
+    for (const pattern of ['^(a+)+$', '^(a|aa)+$', '(x*)*y', '^(\\d+)\\1$', '(?=a)b']) {
+      const problems = validateSchema(
+        minimal({ fields: [{ name: 'f', label: 'f', type: 'string', validation: { pattern } }] }),
+      );
+      expect(
+        problems.map((p) => p.path),
+        pattern,
+      ).toContain('fields[0].validation.pattern');
+      const ident = validateSchema(
+        minimal({
+          identifierTypes: [
+            { name: 'h', label: 'h', strength: 'weak', namespace: { kind: 'global' }, pattern },
+          ],
+        }),
+      );
+      expect(
+        ident.map((p) => p.path),
+        pattern,
+      ).toContain('identifierTypes[0].pattern');
+    }
+    for (const pattern of [
+      '^[A-Z0-9-]{3,32}$',
+      '^arn:[a-z0-9-]+:.+$',
+      '^(dev|prod)-[0-9]+$',
+      'a+b*c?',
+    ]) {
+      expect(
+        validateSchema(
+          minimal({ fields: [{ name: 'f', label: 'f', type: 'string', validation: { pattern } }] }),
+        ),
+        pattern,
+      ).toEqual([]);
+    }
+  });
+
+  it('validates defaults like reported values', () => {
+    const cases: [Record<string, unknown>, RegExp][] = [
+      [{ type: 'integer', default: 'hello' }, /expected an integer/],
+      [{ type: 'integer', validation: { minimum: 5 }, default: 1 }, /below minimum/],
+      [{ type: 'enum', allowedValues: ['1'], default: 1 }, /allowed values/],
+      [{ type: 'string', default: 'x'.repeat(2000) }, /1024/],
+    ];
+    for (const [extra, message] of cases) {
+      const problems = validateSchema(minimal({ fields: [{ name: 'f', label: 'f', ...extra }] }));
+      expect(
+        problems.find((p) => p.path === 'fields[0].default')?.message,
+        JSON.stringify(extra),
+      ).toMatch(message);
+    }
+    expect(
+      validateSchema(
+        minimal({
+          fields: [{ name: 'f', label: 'f', type: 'enum', allowedValues: ['a'], default: 'a' }],
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  it('supports enum lists and rejects allowedValues elsewhere', () => {
+    expect(
+      validateSchema(
+        minimal({
+          fields: [
+            { name: 'f', label: 'f', type: 'list', items: 'enum', allowedValues: ['a', 'b'] },
+          ],
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      validateSchema(
+        minimal({ fields: [{ name: 'f', label: 'f', type: 'list', items: 'enum' }] }),
+      )[0]?.path,
+    ).toBe('fields[0].allowedValues');
+  });
+
+  it('accepts identifier-backed namespaces and rejects chains and self-reference', () => {
+    const ident = (name: string, namespace: Record<string, unknown>) => ({
+      name,
+      label: name,
+      strength: 'strong',
+      namespace,
+    });
+    expect(
+      validateSchema(
+        minimal({
+          identifierTypes: [
+            ident('source-native-id', { kind: 'source' }),
+            ident('serial', { kind: 'field', field: 'source-native-id' }),
+          ],
+        }),
+      ),
+    ).toEqual([]);
+    const chain = validateSchema(
+      minimal({
+        identifierTypes: [
+          ident('a', { kind: 'source' }),
+          ident('b', { kind: 'field', field: 'a' }),
+          ident('c', { kind: 'field', field: 'b' }),
+        ],
+      }),
+    );
+    expect(chain[0]?.path).toBe('identifierTypes[2].namespace.field');
+    expect(chain[0]?.message).toMatch(/chains/);
+    expect(
+      validateSchema(minimal({ identifierTypes: [ident('a', { kind: 'field', field: 'a' })] }))[0]
+        ?.message,
+    ).toMatch(/itself/);
+  });
+
+  it('bounds names', () => {
+    expect(
+      validateSchema(minimal({ fields: [{ name: 'a'.repeat(65), label: 'x', type: 'string' }] }))[0]
+        ?.path,
+    ).toBe('fields[0].name');
+  });
+
+  it('rejects a recursive YAML alias and deep nesting in defaults', () => {
+    expect(() => parseConfigText('a: &x\n  b: *x\n')).toThrow();
+    let deep: unknown = 'leaf';
+    for (let i = 0; i < 12; i++) deep = [deep];
+    expect(
+      validateSchema(
+        minimal({
+          fields: [{ name: 'f', label: 'f', type: 'list', items: 'string', default: deep }],
+        }),
+      )[0]?.message,
+    ).toMatch(/nested deeper/);
+  });
+});

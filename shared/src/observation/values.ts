@@ -6,13 +6,18 @@
 import { isIP } from 'node:net';
 import type { FieldDefinition, FieldType } from '../schema/definition.js';
 import { LIMITS } from '../schema/definition.js';
+import { artifactReferenceSchema } from './envelope.js';
 
 const DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const DATETIME =
-  /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+  /^(\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(\.\d{1,9})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 // Deliberately simple: one @, no spaces, a dot in the domain. Exhaustive RFC 5322 is not the goal.
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const HOSTNAME_LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i;
+const MAC = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/;
+
+/** Maximum nesting depth of an attribute value (lists and objects). */
+export const MAX_NESTING_DEPTH = 8;
 
 export function isValidDate(v: string): boolean {
   if (!DATE.test(v)) return false;
@@ -20,8 +25,25 @@ export function isValidDate(v: string): boolean {
   return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(v);
 }
 
+/** RFC 3339 with a real calendar date. */
 export function isValidDateTime(v: string): boolean {
-  return DATETIME.test(v) && !Number.isNaN(new Date(v).getTime());
+  const m = DATETIME.exec(v);
+  if (!m) return false;
+  return isValidDate(m[1]!);
+}
+
+/**
+ * Convert a valid RFC 3339 timestamp to UTC, keeping whatever fractional-second
+ * precision the source supplied so that ordering between observations is not lost.
+ */
+export function toUtcTimestamp(v: string): string {
+  const m = DATETIME.exec(v);
+  if (!m) return v;
+  const fraction = m[5] ?? '';
+  const whole = `${m[1]}T${m[2]}:${m[3]}:${m[4]}${m[6]}`;
+  const d = new Date(whole);
+  if (Number.isNaN(d.getTime())) return v;
+  return d.toISOString().replace('.000Z', '') + fraction + 'Z';
 }
 
 export function isValidHostname(v: string): boolean {
@@ -39,8 +61,35 @@ export function isValidUri(v: string): boolean {
   }
 }
 
+export function isValidMac(v: string): boolean {
+  return MAC.test(v);
+}
+
+/** Size of a value as it would be stored: JSON-serialized bytes (strings included, with their quotes). */
 export function serializedBytes(value: unknown): number {
-  return Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value), 'utf8');
+  return Buffer.byteLength(JSON.stringify(value) ?? '', 'utf8');
+}
+
+/**
+ * Refuse values nested deeper than MAX_NESTING_DEPTH or containing cycles, before
+ * anything serializes them. Returns a problem message or undefined.
+ */
+export function nestingProblem(
+  value: unknown,
+  depth = 0,
+  seen: Set<object> = new Set(),
+): string | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  if (seen.has(value)) return 'value contains a cycle';
+  if (depth >= MAX_NESTING_DEPTH) return `value is nested deeper than ${MAX_NESTING_DEPTH} levels`;
+  seen.add(value);
+  const children = Array.isArray(value) ? value : Object.values(value as Record<string, unknown>);
+  for (const child of children) {
+    const p = nestingProblem(child, depth + 1, seen);
+    if (p) return p;
+  }
+  seen.delete(value);
+  return undefined;
 }
 
 function scalarProblem(
@@ -96,17 +145,13 @@ function scalarProblem(
 }
 
 function artifactProblem(value: unknown): string | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value))
-    return 'expected an artifact reference object';
-  const a = value as Record<string, unknown>;
-  if (typeof a.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(a.sha256))
-    return 'artifact.sha256 must be 64 hex characters';
-  if (typeof a.mediaType !== 'string' || !a.mediaType.includes('/'))
-    return 'artifact.mediaType must be a media type like application/json';
-  if (typeof a.bytes !== 'number' || !Number.isInteger(a.bytes) || a.bytes < 0)
-    return 'artifact.bytes must be a non-negative integer';
-  if (a.kind !== undefined && typeof a.kind !== 'string') return 'artifact.kind must be a string';
-  return undefined;
+  const r = artifactReferenceSchema.safeParse(value);
+  if (r.success) return undefined;
+  const issue = r.error.issues[0];
+  const where = issue?.path.length
+    ? `artifact.${issue.path.map(String).join('.')}: `
+    : 'artifact: ';
+  return where + (issue?.message ?? 'invalid artifact reference');
 }
 
 function lengthAndPattern(value: string, field: FieldDefinition): string | undefined {
@@ -116,6 +161,8 @@ function lengthAndPattern(value: string, field: FieldDefinition): string | undef
     return `shorter than minLength ${v.minLength}`;
   if (v.maxLength !== undefined && value.length > v.maxLength)
     return `longer than maxLength ${v.maxLength}`;
+  // Patterns are restricted at schema compile time (no nested quantifiers, no backreferences),
+  // and values are capped at 1 KB, so this cannot backtrack catastrophically.
   if (v.pattern !== undefined && !new RegExp(v.pattern).test(value))
     return `does not match pattern ${v.pattern}`;
   return undefined;
@@ -136,11 +183,14 @@ function clip(s: string): string {
 /**
  * Check one attribute value against its field definition. `null` is handled by
  * the caller (it means "the source asserts this is empty"); this receives real values.
+ * Callers run nestingProblem() first on anything that may be deeply nested.
  */
 export function valueProblem(field: FieldDefinition, value: unknown): string | undefined {
+  const nesting = nestingProblem(value);
+  if (nesting) return nesting;
   const bytes = serializedBytes(value);
   if (bytes > LIMITS.maxValueBytes) {
-    return `value is ${bytes} bytes; the limit is ${LIMITS.maxValueBytes} (use an artifact for large content)`;
+    return `value is ${bytes} bytes serialized; the limit is ${LIMITS.maxValueBytes} (use an artifact for large content)`;
   }
   switch (field.type) {
     case 'list': {

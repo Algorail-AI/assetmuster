@@ -8,7 +8,7 @@ application code never changes when this file changes.
 - Example: [`config/example-schema.yaml`](../../config/example-schema.yaml)
 - Machine-readable format: [`docs/schema/inventory-schema.schema.json`](../schema/inventory-schema.schema.json)
   (a JSON Schema; point your editor at it for completion and inline errors)
-- Validate: `pnpm --filter @muster/shared muster-config validate path/to/schema.yaml`
+- Validate: `pnpm muster-config validate path/to/schema.yaml`
 
 Muster refuses to activate a schema that fails validation, and it reports every problem at
 once with a path into the file, so a fix is one pass rather than a loop.
@@ -53,7 +53,7 @@ identifierTypes:
     strength: strong                        # strong | weak
     namespace: { kind: field, field: vendor }
     normalization: lowercase                # exact | trim | lowercase | hostname | ip | mac | uri
-    pattern: "^[A-Z0-9]{6,}$"               # optional regular expression on the raw value
+    pattern: "^[A-Z0-9]{6,}$"               # optional regular expression on the raw value (restricted dialect, see below)
 ```
 
 **Strength.** A `strong` identifier denotes exactly one live asset within its namespace, so
@@ -72,6 +72,19 @@ field-namespaced identifier without the namespacing value, it is rejected.
 trailing dot. `ip` canonicalizes IPv4 (no leading zeros) and IPv6 (RFC 5952). `mac` produces
 twelve lowercase hex digits with colons. `uri` lowercases scheme and host. The raw value is
 kept alongside the normalized one.
+
+**Patterns are a restricted dialect.** Because patterns run against untrusted collector input,
+the validator refuses nested quantifiers such as `(a+)+`, quantified alternations, backreferences,
+and lookaround, which can take exponential time. Ordinary character classes, anchors, and
+single-level repetition are fine. The same rule applies to `validation.pattern` on fields.
+
+**Format after normalization.** An identifier with `normalization: ip`, `mac`, `hostname`, or
+`uri` must have that shape after normalization; `999.1.1.1` under `ip` is rejected, not stored.
+
+**Namespace chains are not supported.** An identifier may be namespaced by another identifier
+only if that one is namespaced by `global` or `source`. The referenced identifier's complete
+identity (type, namespace, value) becomes the namespace, so two sources' native ID `123` stay
+distinct.
 
 ## Fields
 
@@ -117,7 +130,7 @@ fields:
 | `ipAddress` | IPv4 or IPv6 | |
 | `hostname` | RFC 1123 labels | |
 | `enum` | one of `allowedValues` | |
-| `list` | array of one scalar type, given by `items` | at most 100 entries |
+| `list` | array of one scalar type, given by `items` | at most 100 entries; `items: enum` uses `allowedValues` |
 | `object` | a small key/value map | not sortable |
 | `artifact` | a reference `{ sha256, mediaType, bytes, kind?, uri? }` | the content lives in S3 |
 
@@ -130,10 +143,13 @@ not adjustable in the schema.
 |---|---|---|
 | Fields per asset type | 250 | keeps a merged record under the DynamoDB item size |
 | Searchable or sortable fields per asset type | 40 | keeps an update inside one DynamoDB transaction |
-| Any single value, serialized | 1 KB | same budget; larger content is an artifact |
+| Any single value, serialized as JSON (quotes included) | 1 KB | same budget; larger content is an artifact |
 | Normalized value of a searchable or sortable field | 256 bytes | fits the index sort key |
 | Identifier value | 256 bytes | fits the lookup key |
 | List entries | 100 | |
+| Nesting depth of a value | 8 | |
+| Name of an asset type, identifier type, or field | 64 characters | keys stay small |
+| One accepted observation, serialized | 300 KB | fits one DynamoDB item with headroom |
 
 A field name may not also be a prefix of another field (`os` and `os.release` cannot both
 exist), because attributes are a flat map.
@@ -189,10 +205,18 @@ merges two existing assets automatically.
 ## Validating observations against a schema
 
 ```bash
-pnpm --filter @muster/shared muster-config validate-observations \
-  --schema config/example-schema.yaml --source example-cmdb \
+pnpm muster-config validate-observations --schema config/example-schema.yaml \
   config/example-observations/valid/*.json
 ```
 
 The output names every problem with a path (`attributes.cpuCount: expected an integer`) and is
-the same text a collector gets back from the API.
+the same text a collector gets back from the API. Without `--source`, each envelope's own
+`sourceId` is trusted with no field or asset-type restrictions; pass `--source <id>` to check
+that a file's observations really come from one source. Run these from the repository root.
+
+### What "normalized" means for stored values
+
+Accepted attribute values are stored in normalized form: the field's `normalization` rule for
+strings (and each string entry of a list), hostname and IP canonical forms for those types, and
+UTC for `datetime` values, keeping whatever fractional-second precision the source supplied.
+The exact bytes the collector sent are kept separately as raw evidence.

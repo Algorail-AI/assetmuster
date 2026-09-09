@@ -4,9 +4,11 @@
  * validators and (later) the merge engine read.
  */
 import { z } from 'zod';
+import { nestingProblem, valueProblem } from '../observation/values.js';
 import {
   inventorySchemaDocument,
   LIMITS,
+  unsafePatternProblem,
   type AssetTypeDefinition,
   type CorrelationRule,
   type FieldDefinition,
@@ -68,10 +70,6 @@ export function parseSchemaDocument(raw: unknown): {
   };
 }
 
-function byteLength(value: unknown): number {
-  return Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value), 'utf8');
-}
-
 /**
  * Cross-reference and capacity rules. Returns every problem found rather than
  * stopping at the first, so an administrator fixes a schema in one pass.
@@ -92,14 +90,8 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
       bad(`identifierTypes[${i}].name`, `duplicate identifier type '${t.name}'`);
     seenIdent.add(t.name);
     if (t.pattern !== undefined) {
-      try {
-        new RegExp(t.pattern);
-      } catch (err) {
-        bad(
-          `identifierTypes[${i}].pattern`,
-          `not a valid regular expression: ${(err as Error).message}`,
-        );
-      }
+      const p = unsafePatternProblem(t.pattern);
+      if (p) bad(`identifierTypes[${i}].pattern`, p);
     }
   });
   const seenField = new Set<string>();
@@ -125,11 +117,15 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
       if (!seenAsset.has(t)) bad(`${at}.appliesTo[${j}]`, `unknown asset type '${t}'`);
     });
 
-    if (f.type === 'enum' && (!f.allowedValues || f.allowedValues.length === 0)) {
-      bad(`${at}.allowedValues`, `type 'enum' requires allowedValues`);
+    const enumLike = f.type === 'enum' || (f.type === 'list' && f.items === 'enum');
+    if (enumLike && (!f.allowedValues || f.allowedValues.length === 0)) {
+      bad(`${at}.allowedValues`, `type 'enum' (or a list of enum) requires allowedValues`);
     }
-    if (f.type !== 'enum' && f.allowedValues) {
-      bad(`${at}.allowedValues`, `allowedValues is only meaningful for type 'enum'`);
+    if (!enumLike && f.allowedValues) {
+      bad(
+        `${at}.allowedValues`,
+        `allowedValues is only meaningful for type 'enum' or a list of enum`,
+      );
     }
     if (f.type === 'list' && !f.items) bad(`${at}.items`, `type 'list' requires items`);
     if (f.type !== 'list' && f.items)
@@ -143,22 +139,15 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
     if ((f.type === 'object' || f.type === 'list') && f.sortable) {
       bad(`${at}.sortable`, `${f.type} fields cannot be sortable`);
     }
-    if (f.default !== undefined) {
-      if (byteLength(f.default) > LIMITS.maxValueBytes)
-        bad(`${at}.default`, `default exceeds ${LIMITS.maxValueBytes} bytes`);
-      if (f.type === 'enum' && f.allowedValues && !f.allowedValues.includes(String(f.default))) {
-        bad(`${at}.default`, `default is not one of allowedValues`);
-      }
-    }
     if (f.validation?.pattern !== undefined) {
-      try {
-        new RegExp(f.validation.pattern);
-      } catch (err) {
-        bad(
-          `${at}.validation.pattern`,
-          `not a valid regular expression: ${(err as Error).message}`,
-        );
-      }
+      const p = unsafePatternProblem(f.validation.pattern);
+      if (p) bad(`${at}.validation.pattern`, p);
+    }
+    if (f.default !== undefined) {
+      // A default must pass exactly the checks a reported value would.
+      const p =
+        nestingProblem(f.default) ?? (f.default === null ? undefined : valueProblem(f, f.default));
+      if (p) bad(`${at}.default`, `default is not a valid value for this field: ${p}`);
     }
     if (
       f.validation?.minLength !== undefined &&
@@ -203,16 +192,24 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
     }
   }
 
-  // Namespace rules that point at a field must point at a declared identifier type or field.
+  // Namespace rules that point at a field must point at a declared identifier type or field,
+  // and a namespace may not itself be namespaced by a field (chains lose identity; data-model.md 4.2).
+  const identByName = new Map(doc.identifierTypes.map((t) => [t.name, t]));
   doc.identifierTypes.forEach((t, i) => {
-    if (
-      t.namespace.kind === 'field' &&
-      !seenIdent.has(t.namespace.field) &&
-      !fieldNames.has(t.namespace.field)
-    ) {
+    if (t.namespace.kind !== 'field') return;
+    const ref = t.namespace.field;
+    const refIdent = identByName.get(ref);
+    if (!refIdent && !fieldNames.has(ref)) {
       bad(
         `identifierTypes[${i}].namespace.field`,
-        `'${t.namespace.field}' is neither an identifier type nor a field`,
+        `'${ref}' is neither an identifier type nor a field`,
+      );
+    } else if (ref === t.name) {
+      bad(`identifierTypes[${i}].namespace.field`, `an identifier cannot namespace itself`);
+    } else if (refIdent && refIdent.namespace.kind === 'field') {
+      bad(
+        `identifierTypes[${i}].namespace.field`,
+        `'${ref}' is itself namespaced by a field; namespace chains are not supported`,
       );
     }
   });

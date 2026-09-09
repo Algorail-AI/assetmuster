@@ -7,15 +7,22 @@ import { KEBAB_PATTERN, NAME_PATTERN, SOURCE_ID_PATTERN } from '../schema/defini
 
 export const OBSERVATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,199}$/;
 
+/** One artifact contract for both the envelope's `artifacts` list and `artifact`-typed attributes. */
 export const artifactReferenceSchema = z
   .object({
-    kind: z.string().max(80).optional(),
-    uri: z.string().max(1024).optional(),
-    sha256: z.string().regex(/^[0-9a-f]{64}$/),
-    mediaType: z.string().max(120),
+    kind: z.string().min(1).max(80).optional(),
+    uri: z.string().min(1).max(1024).optional(),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/, 'sha256 must be 64 lowercase hex characters'),
+    mediaType: z
+      .string()
+      .regex(
+        /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i,
+        'mediaType must look like application/json',
+      ),
     bytes: z.number().int().min(0),
   })
   .strict();
+export type ArtifactReference = z.infer<typeof artifactReferenceSchema>;
 
 export const observationEnvelopeSchema = z
   .object({

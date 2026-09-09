@@ -10,4 +10,4 @@ needs code changes to accept different fields.
   `muster-config` tool.
 - `example-exports.yaml`: illustrative export profile (format finalized with the export batch).
 
-Validate a schema: `pnpm --filter @muster/shared muster-config validate config/example-schema.yaml`
+Validate a schema: `pnpm muster-config validate config/example-schema.yaml`

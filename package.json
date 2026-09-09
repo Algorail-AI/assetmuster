@@ -14,7 +14,8 @@
     "format:check": "prettier --check .",
     "typecheck": "pnpm -r --if-present typecheck",
     "test": "pnpm -r --if-present test",
-    "synth": "pnpm --filter @muster/infrastructure synth"
+    "synth": "pnpm --filter @muster/infrastructure synth",
+    "muster-config": "pnpm --filter @muster/shared exec tsx src/cli.ts"
   },
   "devDependencies": {
     "@types/node": "^22.19.0",

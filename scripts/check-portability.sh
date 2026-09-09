@@ -5,7 +5,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-paths=(infrastructure backend collector-sdk frontend examples config)
+paths=(shared infrastructure backend collector-sdk frontend examples config)
 existing=()
 for p in "${paths[@]}"; do [[ -d "$p" ]] && existing+=("$p"); done
 [[ ${#existing[@]} -gt 0 ]] || { echo "portability: nothing to check"; exit 0; }
@@ -23,7 +23,7 @@ else
 fi
 files="$(printf '%s\n' "$candidates" | grep -E '\.(ts|tsx|js|mjs|json|ya?ml)$' | while IFS= read -r f; do [[ -f "$f" ]] && printf '%s\n' "$f"; done || true)"
 # Tests and sample data may use literal regions and ids as fixtures; they do not ship.
-files="$(printf '%s\n' "$files" | grep -vE '(\.test\.[tj]sx?$|/test/|/tests/|/__tests__/|(^|/)(example-observations|fixtures|samples)/)' || true)"
+files="$(printf '%s\n' "$files" | grep -vE '(\.test\.[tj]sx?$|/test/|/tests/|/__tests__/|^config/example-observations/|^examples/[^/]+/samples/)' || true)"
 [[ -n "$files" ]] || { echo "portability: no files to check"; exit 0; }
 
 violations=0
