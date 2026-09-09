@@ -1,4 +1,4 @@
-.PHONY: install setup lint format typecheck test synth test-hooks portability audit ci
+.PHONY: install setup lint format typecheck test synth test-hooks portability validate-config json-schema check-json-schema audit ci
 
 install:
 	pnpm install --frozen-lockfile
@@ -38,8 +38,32 @@ test-hooks:
 portability:
 	bash scripts/check-portability.sh
 
+# The shipped example schema and observations must validate.
+validate-config:
+	pnpm --filter @muster/shared validate-examples
+
+# Regenerate the machine-readable schemas under docs/schema/ (commit the result).
+json-schema:
+	pnpm --filter @muster/shared -s muster-config json-schema > docs/schema/inventory-schema.schema.json
+	pnpm --filter @muster/shared -s muster-config json-schema --observation > docs/schema/observation-envelope.schema.json
+	pnpm prettier --write docs/schema/*.json > /dev/null
+
+# CI: the committed JSON Schemas must match what the code generates (compared as
+# canonical JSON, so formatting differences do not matter).
+check-json-schema:
+	@tmp=$$(mktemp -d); \
+	pnpm --filter @muster/shared -s muster-config json-schema | jq -cS . > $$tmp/a.json; \
+	pnpm --filter @muster/shared -s muster-config json-schema --observation | jq -cS . > $$tmp/b.json; \
+	jq -cS . docs/schema/inventory-schema.schema.json > $$tmp/a2.json; \
+	jq -cS . docs/schema/observation-envelope.schema.json > $$tmp/b2.json; \
+	if cmp -s $$tmp/a.json $$tmp/a2.json && cmp -s $$tmp/b.json $$tmp/b2.json; then \
+	  echo "json-schema: up to date"; rm -rf $$tmp; \
+	else \
+	  echo "docs/schema is stale: run 'make json-schema' and commit" >&2; rm -rf $$tmp; exit 1; \
+	fi
+
 audit:
 	pnpm audit --audit-level=high
 
 # Authoritative pre-merge gate. Requires `make install` first.
-ci: lint typecheck test portability test-hooks audit
+ci: lint typecheck test portability validate-config check-json-schema test-hooks audit

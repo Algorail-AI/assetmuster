@@ -4,5 +4,10 @@ Example, organization-neutral configuration: an inventory schema and export prof
 organization copies these outside the public repository and edits them; the application never
 needs code changes to accept different fields.
 
-The schema format is being defined in Phase 1. `example-schema.yaml` is the illustrative example
-from the requirements document and will be updated to the final format.
+- `example-schema.yaml`: a complete example exercising every field type, identifier strength,
+  merge strategy, and correlation rule shape. Guide: `docs/configuration/schema.md`.
+- `example-observations/`: synthetic observations, valid and invalid, used by tests and the
+  `muster-config` tool.
+- `example-exports.yaml`: illustrative export profile (format finalized with the export batch).
+
+Validate a schema: `pnpm --filter @muster/shared muster-config validate config/example-schema.yaml`

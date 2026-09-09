@@ -1,53 +1,283 @@
-# Illustrative example from PRODUCT_REQUIREMENTS.md section 5.3. Draft: the final
-# field-definition format (types, validation, merge strategy, identifier strength,
-# indexing flags) is defined in Phase 1 and this file will be updated to match.
+# Example inventory schema for Muster. Organization-neutral and synthetic.
+#
+# A deploying organization copies this file outside the public repository, edits it,
+# and points the deployment at it. The application code never changes when fields
+# change. Validate with:  pnpm --filter @muster/shared muster-config validate config/example-schema.yaml
+#
+# Field-by-field reference: docs/configuration/schema.md
+# Machine-readable format:  docs/schema/inventory-schema.schema.json
+
 schemaVersion: '1.0'
+name: Example organization inventory
+description: >-
+  Illustrative schema exercising every field type, identifier strength, merge strategy,
+  and correlation rule shape that Muster supports. Replace it with your own.
 
 assetTypes:
-  - physical-system
-  - virtual-system
-  - cloud-resource
-  - container
-  - network-device
-  - specialized-equipment
+  - name: physical-system
+    label: Physical system
+    description: A server, workstation, or appliance you can touch.
+  - name: virtual-system
+    label: Virtual system
+    description: A virtual machine on any hypervisor.
+  - name: cloud-resource
+    label: Cloud resource
+    description: A resource in a cloud account (bucket, database, function, ...).
+  - name: container
+    label: Container
+  - name: network-device
+    label: Network device
+  - name: specialized-equipment
+    label: Specialized equipment
+    description: Lab, industrial, medical, or other equipment with a network interface.
+
+# What counts as evidence that two observations describe the same asset.
+identifierTypes:
+  - name: source-native-id
+    label: Source-native ID
+    description: The submitting source's own record ID. Unique only within that source.
+    strength: strong
+    namespace: { kind: source }
+  - name: cloud-resource-id
+    label: Cloud resource ID
+    description: A fully qualified cloud identifier (an ARN or equivalent). Bare names are not accepted.
+    strength: strong
+    namespace: { kind: global }
+    pattern: '^arn:[a-z0-9-]+:[a-z0-9-]+:[a-z0-9-]*:[0-9]{0,12}:.+$'
+  - name: vm-id
+    label: Hypervisor VM ID
+    strength: strong
+    namespace: { kind: field, field: hypervisor }
+  - name: serial-number
+    label: Serial number
+    description: Manufacturer serial; unique only within the vendor.
+    strength: strong
+    namespace: { kind: field, field: vendor }
+    normalization: lowercase
+  - name: fqdn
+    label: Fully qualified domain name
+    strength: weak
+    namespace: { kind: global }
+    normalization: hostname
+  - name: hostname
+    label: Short hostname
+    strength: weak
+    namespace: { kind: global }
+    normalization: hostname
+  - name: ipv4
+    label: IPv4 address
+    strength: weak
+    namespace: { kind: global }
+    normalization: ip
+  - name: mac
+    label: MAC address
+    strength: weak
+    namespace: { kind: global }
+    normalization: mac
 
 fields:
   - name: subsystem
     label: Subsystem
+    description: Logical subsystem or service grouping.
     type: string
     required: true
     searchable: true
     sortable: true
     includeInDefaultExport: true
+    normalization: trim
+    merge:
+      strategy: manual_then_precedence
+      sourcePriority: [example-cmdb, example-cloud-crawler]
 
   - name: deviceName
-    label: Device Name
+    label: Device name
+    description: Device name, hostname, or other locally recognized name.
     type: string
     required: true
     searchable: true
     sortable: true
     includeInDefaultExport: true
+    validation: { maxLength: 128 }
+    normalization: trim
 
   - name: physicalLocation
-    label: Physical Location
+    label: Physical location
     type: string
-    required: false
+    appliesTo: [physical-system, network-device, specialized-equipment]
     searchable: true
     sortable: true
     includeInDefaultExport: true
+    manuallyMaintainable: true
 
   - name: authorizationIdentifier
-    label: Authorization Identifier
+    label: Authorization identifier
+    description: Identifier for the applicable governance or security authorization boundary.
     type: string
-    required: false
     searchable: true
     sortable: true
     includeInDefaultExport: true
+    manuallyMaintainable: true
+    validation: { pattern: '^[A-Z0-9-]{3,32}$' }
 
   - name: pointOfContactEmail
-    label: Point of Contact Email
+    label: Point of contact email
     type: email
-    required: false
+    searchable: true
+    includeInDefaultExport: true
+    sensitivity: confidential
+    manuallyMaintainable: true
+
+  - name: environment
+    label: Environment
+    type: enum
+    allowedValues: [production, staging, development, test, lab]
+    searchable: true
+    lowCardinality: true
+    includeInDefaultExport: true
+
+  - name: vendor
+    label: Vendor
+    type: string
+    searchable: true
+    lowCardinality: true
+
+  - name: hypervisor
+    label: Hypervisor
+    description: Hypervisor or cloud platform hosting the virtual machine (namespaces vm-id).
+    type: string
+    appliesTo: [virtual-system]
+    searchable: true
+
+  - name: os.family
+    label: OS family
+    type: enum
+    allowedValues: [linux, windows, bsd, network-os, other]
+    appliesTo: [physical-system, virtual-system, container, network-device]
+    searchable: true
+    lowCardinality: true
+
+  - name: os.release
+    label: OS release
+    type: string
+    appliesTo: [physical-system, virtual-system, container, network-device]
     searchable: true
     sortable: true
-    includeInDefaultExport: true
+    normalization: lowercase
+    merge:
+      strategy: precedence
+      sourcePriority: [example-endpoint-agent, example-scanner, example-cmdb]
+
+  - name: network.interfaces
+    label: Network interfaces
+    description: Interface names present on the asset.
+    type: list
+    items: string
+    appliesTo: [physical-system, virtual-system, network-device]
+
+  - name: cpuCount
+    label: CPU count
+    type: integer
+    validation: { minimum: 1, maximum: 4096 }
+    appliesTo: [physical-system, virtual-system]
+    sortable: true
+
+  - name: memoryGiB
+    label: Memory (GiB)
+    type: number
+    validation: { minimum: 0 }
+    appliesTo: [physical-system, virtual-system]
+    sortable: true
+
+  - name: managed
+    label: Under management
+    description: Whether an endpoint-management agent is installed.
+    type: boolean
+    searchable: true
+    lowCardinality: true
+    merge:
+      strategy: authoritative_only
+      authoritativeSources: [example-endpoint-agent]
+
+  - name: lastPatched
+    label: Last patched
+    type: date
+    sortable: true
+    freshnessHours: 720
+    merge: { strategy: freshest }
+
+  - name: firstSeenBySource
+    label: First seen by source
+    type: datetime
+    sortable: true
+
+  - name: managementUrl
+    label: Management URL
+    type: uri
+    sensitivity: confidential
+    normalization: uri
+
+  - name: managementIp
+    label: Management IP
+    type: ipAddress
+    appliesTo: [network-device, specialized-equipment]
+    searchable: true
+    normalization: ip
+
+  - name: cloud.region
+    label: Cloud region
+    type: string
+    appliesTo: [cloud-resource, container]
+    searchable: true
+    lowCardinality: true
+
+  - name: cloud.tags
+    label: Cloud tags
+    description: Provider tags as reported. Small key/value maps only.
+    type: object
+    appliesTo: [cloud-resource, container]
+    display: true
+
+  - name: scannerReport
+    label: Latest scanner report
+    description: Reference to the full scanner output stored as an artifact.
+    type: artifact
+    exportable: false
+
+freshness:
+  defaultHours: 24
+  expiringAfterFraction: 0.75
+  byAssetType:
+    specialized-equipment: 168
+    network-device: 48
+
+correlation:
+  threshold: 0.9
+  rules:
+    - name: cloud-id
+      description: A fully qualified cloud identifier is conclusive.
+      identifiers: [cloud-resource-id]
+      confidence: 1.0
+    - name: hypervisor-vm
+      assetTypes: [virtual-system]
+      identifiers: [vm-id]
+      confidence: 1.0
+    - name: vendor-serial
+      assetTypes: [physical-system, network-device, specialized-equipment]
+      identifiers: [serial-number]
+      confidence: 0.98
+    - name: same-source-record
+      identifiers: [source-native-id]
+      confidence: 1.0
+    - name: fqdn-and-mac
+      identifiers: [fqdn, mac]
+      confidence: 0.95
+    - name: fqdn-only
+      identifiers: [fqdn]
+      confidence: 0.9
+    - name: hostname-and-ip
+      description: Weak pair; at the threshold, so a single competing candidate sends it to review.
+      identifiers: [hostname, ipv4]
+      confidence: 0.9
+
+defaults:
+  mergeStrategy: manual_then_precedence

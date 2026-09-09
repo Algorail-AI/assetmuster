@@ -1,0 +1,23 @@
+{
+  "sourceId": "example-cmdb",
+  "observationId": "cmdb-bad-0001",
+  "observedAt": "yesterday",
+  "assetType": "virtual-system",
+  "identifiers": {
+    "cloud-resource-id": "my-database",
+    "unknown-type": "x"
+  },
+  "attributes": {
+    "subsystem": 42,
+    "deviceName": "ok",
+    "environment": "prod",
+    "pointOfContactEmail": "not-an-email",
+    "cpuCount": 2.5,
+    "lastPatched": "2026-02-30",
+    "physicalLocation": "Building 7",
+    "nonexistentField": "x",
+    "cloud.region": "us-east-1",
+    "os.family": "linux",
+    "network.interfaces": ["eth0", 7]
+  }
+}

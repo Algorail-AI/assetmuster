@@ -1,0 +1,18 @@
+{
+  "sourceId": "example-cloud-crawler",
+  "observationId": "crawl-20260907-0001",
+  "observedAt": "2026-09-07T16:00:00.000Z",
+  "assetType": "cloud-resource",
+  "observationMode": "patch",
+  "identifiers": {
+    "cloud-resource-id": "arn:aws:s3:::example-bucket-synthetic",
+    "source-native-id": "example-bucket-synthetic"
+  },
+  "attributes": {
+    "subsystem": "example-data-lake",
+    "deviceName": "example-bucket-synthetic",
+    "cloud.region": "us-east-1",
+    "cloud.tags": { "Owner": "example-team", "CostCenter": "0000" },
+    "managementUrl": "HTTPS://Console.Example.com/s3/example-bucket-synthetic"
+  }
+}

@@ -1,0 +1,198 @@
+# Inventory schema configuration
+
+The inventory schema is the YAML file where your organization defines what Muster tracks:
+asset types, the identifiers that tell assets apart, the fields each asset carries, freshness
+expectations, and the rules that decide when two reports describe the same asset. The
+application code never changes when this file changes.
+
+- Example: [`config/example-schema.yaml`](../../config/example-schema.yaml)
+- Machine-readable format: [`docs/schema/inventory-schema.schema.json`](../schema/inventory-schema.schema.json)
+  (a JSON Schema; point your editor at it for completion and inline errors)
+- Validate: `pnpm --filter @muster/shared muster-config validate path/to/schema.yaml`
+
+Muster refuses to activate a schema that fails validation, and it reports every problem at
+once with a path into the file, so a fix is one pass rather than a loop.
+
+## The document
+
+```yaml
+schemaVersion: "1.0"        # your version label for this schema; recorded on every observation
+name: ...                   # optional
+description: ...            # optional
+assetTypes: [...]
+identifierTypes: [...]
+fields: [...]
+freshness: {...}            # optional, defaults shown below
+correlation: {...}          # optional
+defaults: {...}             # optional
+```
+
+Unknown keys anywhere are errors, so a typo cannot silently do nothing.
+
+## Asset types
+
+```yaml
+assetTypes:
+  - name: virtual-system     # lowercase kebab-case; used in observations and keys
+    label: Virtual system    # shown in the UI
+    description: ...         # optional
+```
+
+Fields and correlation rules can be restricted to some asset types. A field with no
+`appliesTo` applies to all of them.
+
+## Identifier types
+
+Identifiers are the evidence Muster uses to decide which asset an observation belongs to.
+They are never the asset's key; the asset ID is generated internally and never changes.
+
+```yaml
+identifierTypes:
+  - name: serial-number
+    label: Serial number
+    strength: strong                        # strong | weak
+    namespace: { kind: field, field: vendor }
+    normalization: lowercase                # exact | trim | lowercase | hostname | ip | mac | uri
+    pattern: "^[A-Z0-9]{6,}$"               # optional regular expression on the raw value
+```
+
+**Strength.** A `strong` identifier denotes exactly one live asset within its namespace, so
+Muster claims it exclusively when an asset is created and refuses to let a second asset claim
+the same value. Cloud resource IDs in fully qualified form (an ARN), hypervisor VM IDs, and
+vendor serials are strong. A `weak` identifier is useful but routinely shared or reused:
+hostnames, IP addresses, MAC addresses on virtual interfaces. Several assets may share one.
+
+**Namespace.** What makes the value unique. `global`: the value alone. `source`: unique only
+within the submitting source (right for a source's own record IDs). `field`: unique within the
+value of another identifier or attribute in the same observation, named by `field` (a serial
+within its `vendor`, a VM ID within its `hypervisor`). If an observation carries a
+field-namespaced identifier without the namespacing value, it is rejected.
+
+**Normalization.** Applied before comparison and storage. `hostname` lowercases and strips a
+trailing dot. `ip` canonicalizes IPv4 (no leading zeros) and IPv6 (RFC 5952). `mac` produces
+twelve lowercase hex digits with colons. `uri` lowercases scheme and host. The raw value is
+kept alongside the normalized one.
+
+## Fields
+
+```yaml
+fields:
+  - name: os.release            # camelCase segments joined by dots
+    label: OS release
+    description: ...
+    type: string                # see the type table
+    required: false             # completeness expectation, evaluated on the merged record
+    appliesTo: [virtual-system, physical-system]
+    default: ...                # optional
+    validation: { pattern: "...", minLength: 1, maxLength: 64, minimum: 0, maximum: 10 }
+    allowedValues: [...]        # required for type enum
+    searchable: true
+    sortable: true
+    lowCardinality: false       # true for fields with few distinct values (status, environment)
+    display: true
+    exportable: true
+    includeInDefaultExport: false
+    sensitivity: internal       # public | internal | confidential | restricted
+    manuallyMaintainable: false # may a data steward set this by hand
+    freshnessHours: 720         # field-level freshness override
+    merge:
+      strategy: precedence      # see merge strategies
+      sourcePriority: [example-endpoint-agent, example-scanner]
+      authoritativeSources: [...]  # for authoritative_only
+    normalization: exact
+```
+
+### Types
+
+| Type | Accepts | Notes |
+|---|---|---|
+| `string` | text | `validation.pattern`, `minLength`, `maxLength` apply |
+| `number` | finite number | `minimum`, `maximum` apply |
+| `integer` | whole number | same |
+| `boolean` | `true` or `false` | |
+| `date` | `YYYY-MM-DD` | must be a real calendar date |
+| `datetime` | RFC 3339 timestamp with zone | stored in UTC |
+| `email` | address with one `@` and a dotted domain | |
+| `uri` | absolute URI with a scheme | |
+| `ipAddress` | IPv4 or IPv6 | |
+| `hostname` | RFC 1123 labels | |
+| `enum` | one of `allowedValues` | |
+| `list` | array of one scalar type, given by `items` | at most 100 entries |
+| `object` | a small key/value map | not sortable |
+| `artifact` | a reference `{ sha256, mediaType, bytes, kind?, uri? }` | the content lives in S3 |
+
+### Limits that the validator enforces
+
+These come from the storage design (docs/design/data-model.md, sections 6.4 and 6.5) and are
+not adjustable in the schema.
+
+| Limit | Value | Why |
+|---|---|---|
+| Fields per asset type | 250 | keeps a merged record under the DynamoDB item size |
+| Searchable or sortable fields per asset type | 40 | keeps an update inside one DynamoDB transaction |
+| Any single value, serialized | 1 KB | same budget; larger content is an artifact |
+| Normalized value of a searchable or sortable field | 256 bytes | fits the index sort key |
+| Identifier value | 256 bytes | fits the lookup key |
+| List entries | 100 | |
+
+A field name may not also be a prefix of another field (`os` and `os.release` cannot both
+exist), because attributes are a flat map.
+
+### `required` does not reject observations
+
+Collectors rarely know every field. `required: true` means "the merged record should have
+this"; a record missing it gets a completeness finding. An observation that omits a required
+field is still accepted.
+
+## Merge strategies
+
+When several sources report the same field, the strategy picks the current value.
+
+| Strategy | Behaviour |
+|---|---|
+| `manual_then_precedence` (default) | a live manual value wins; otherwise `sourcePriority` order; otherwise the source's default priority; ties by most recent observation |
+| `precedence` | same, but manual values are ignored for this field |
+| `freshest` | most recent observation wins regardless of source |
+| `authoritative_only` | only `authoritativeSources` may supply the field; other sources' values are recorded as conflicts |
+
+## Freshness
+
+```yaml
+freshness:
+  defaultHours: 24              # every active asset must be observed at least this often
+  expiringAfterFraction: 0.75   # "expiring" once 75% of the threshold has elapsed
+  byAssetType:
+    specialized-equipment: 168
+```
+
+Source-level overrides live in source registration; environment-level ones in deployment
+configuration; per-asset exceptions are data.
+
+## Correlation rules
+
+```yaml
+correlation:
+  threshold: 0.9
+  rules:
+    - name: vendor-serial
+      assetTypes: [physical-system, network-device]
+      identifiers: [serial-number]     # all listed identifiers must match (composite when several)
+      match: normalized                # exact | normalized
+      confidence: 0.98
+```
+
+Rules run in order. A match at or above `threshold` attaches the observation; a match below it,
+or more than one candidate, goes to a steward. A rule whose confidence is below the threshold is
+reported as a problem because it could never do anything but create review items. Muster never
+merges two existing assets automatically.
+
+## Validating observations against a schema
+
+```bash
+pnpm --filter @muster/shared muster-config validate-observations \
+  --schema config/example-schema.yaml --source example-cmdb \
+  config/example-observations/valid/*.json
+```
+
+The output names every problem with a path (`attributes.cpuCount: expected an integer`) and is
+the same text a collector gets back from the API.
