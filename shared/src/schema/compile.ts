@@ -179,10 +179,11 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
     ) {
       bad(`${at}.validation`, `minimum exceeds maximum`);
     }
-    if (f.merge?.strategy === 'authoritative_only' && !f.merge.authoritativeSources?.length) {
+    const effectiveStrategy = f.merge?.strategy ?? doc.defaults.mergeStrategy;
+    if (effectiveStrategy === 'authoritative_only' && !f.merge?.authoritativeSources?.length) {
       bad(
         `${at}.merge.authoritativeSources`,
-        `strategy 'authoritative_only' requires authoritativeSources`,
+        `strategy 'authoritative_only' (${f.merge?.strategy ? 'set on the field' : 'inherited from defaults.mergeStrategy'}) requires authoritativeSources`,
       );
     }
     if (f.lowCardinality && !(f.searchable || f.sortable)) {
@@ -215,10 +216,17 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
     if (t.namespace.kind !== 'field') return;
     const ref = t.namespace.field;
     const refIdent = identByName.get(ref);
-    if (!refIdent && !fieldNames.has(ref)) {
+    const refField = doc.fields.find((f) => f.name === ref);
+    const STRINGY = new Set(['string', 'enum', 'hostname', 'email', 'uri', 'ipAddress']);
+    if (!refIdent && !refField) {
       bad(
         `identifierTypes[${i}].namespace.field`,
         `'${ref}' is neither an identifier type nor a field`,
+      );
+    } else if (refField && !STRINGY.has(refField.type)) {
+      bad(
+        `identifierTypes[${i}].namespace.field`,
+        `'${ref}' has type '${refField.type}'; a namespace field must hold text (string, enum, hostname, email, uri, or ipAddress)`,
       );
     } else if (ref === t.name) {
       bad(`identifierTypes[${i}].namespace.field`, `an identifier cannot namespace itself`);
@@ -280,7 +288,9 @@ export function compileSchema(raw: unknown): CompiledSchema {
     fieldsByAssetType,
     correlationRules: doc.correlation.rules,
     freshnessHoursFor: (assetType) =>
-      doc.freshness.byAssetType?.[assetType] ?? doc.freshness.defaultHours,
+      doc.freshness.byAssetType && Object.hasOwn(doc.freshness.byAssetType, assetType)
+        ? doc.freshness.byAssetType[assetType]!
+        : doc.freshness.defaultHours,
     fieldApplies,
   };
 }

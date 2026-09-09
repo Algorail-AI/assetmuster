@@ -53,7 +53,7 @@ identifierTypes:
     strength: strong                        # strong | weak
     namespace: { kind: field, field: vendor }
     normalization: lowercase                # exact | trim | lowercase | hostname | ip | mac | uri
-    pattern: "^[A-Z0-9]{6,}$"               # optional regular expression on the raw value (restricted dialect, see below)
+    pattern: "^[A-Z0-9]{6,}$"               # optional regular expression on the raw value (supported subset, see below)
 ```
 
 **Strength.** A `strong` identifier denotes exactly one live asset within its namespace, so
@@ -73,14 +73,17 @@ trailing dot. `ip` canonicalizes IPv4 (no leading zeros) and IPv6 (RFC 5952). `m
 twelve lowercase hex digits with colons. `uri` lowercases scheme and host. The raw value is
 kept alongside the normalized one.
 
-**Patterns are a restricted dialect that cannot blow up.** Because patterns run against
-untrusted collector input, the validator only accepts patterns that match in linear time by
-construction: no backreferences, lookaround, or named groups; a repetition (`*`, `+`, `?`,
-`{n,m}`) may apply only to one character, escape, character class, or a group with no
-repetition or alternation inside; and two repetitions that could consume the same characters
-may not sit next to each other, even across optional atoms. So `^[A-Z]+[0-9]+$`,
-`^(dev|prod)-[0-9]+$`, and `^\d+-\d+$` are fine, while `\d+\d+`, `(a+)+`, `.*x*`, and `a?a?`
-are refused with a message saying why. The same rule applies to `validation.pattern` on fields.
+**Patterns cannot blow up.** Because patterns run against untrusted collector input, Muster
+does not use JavaScript's regular-expression engine to match them. It compiles each pattern
+into a small state machine and simulates it, which costs at most (input length) x (pattern
+size) steps for any pattern at all, so `(a+)+`-style patterns that hang other engines are
+harmless here. The supported syntax is the everyday subset: literals, `\d \w \s` and their
+negations, `\xHH` and `\uHHHH`, `.`, character classes with ranges and negation, groups,
+alternation, `* + ? {n} {n,} {n,m}` (counts up to 100), and the anchors `^` and `$`.
+Patterns work on Unicode code points (an emoji is one character, as with JavaScript's `u`
+flag). Backreferences, lookaround, named groups, word boundaries, and unicode property escapes
+are refused at schema validation time with a message saying so. The same applies to
+`validation.pattern` on fields.
 
 **Format after normalization.** An identifier with `normalization: ip`, `mac`, `hostname`, or
 `uri` must have that shape after normalization; `999.1.1.1` under `ip` is rejected, not stored.
@@ -90,7 +93,8 @@ only if that one is namespaced by `global` or `source`. The referenced identifie
 identity (type, namespace, value) becomes the namespace, so two sources' native ID `123` stay
 distinct. Stored namespaces are encoded with their kind so they can never collide:
 `src:<sourceId>`, `id:<type>#<namespace>#<value>`, or `attr:<field>#<value>`; a global
-namespace is the empty string. Namespaces are resolved in dependency order, whatever order the
+namespace is the empty string, and every component has `#` and `%` percent-encoded so a value
+containing the separator cannot shift boundaries. Namespaces are resolved in dependency order, whatever order the
 collector wrote the identifiers in.
 
 ## Fields
@@ -127,7 +131,7 @@ fields:
 | Type | Accepts | Notes |
 |---|---|---|
 | `string` | text | `validation.pattern`, `minLength`, `maxLength` apply |
-| `number` | finite number | `minimum`, `maximum` apply |
+| `number` | finite number storable by DynamoDB (magnitude below 1e126; at least 1e-130 unless zero) | `minimum`, `maximum` apply; checked inside lists and objects too |
 | `integer` | whole number | same |
 | `boolean` | `true` or `false` | |
 | `date` | `YYYY-MM-DD` | must be a real calendar date |
@@ -138,7 +142,7 @@ fields:
 | `hostname` | RFC 1123 labels | |
 | `enum` | one of `allowedValues` | |
 | `list` | array of one scalar type, given by `items` | at most 100 entries; `items: enum` uses `allowedValues` |
-| `object` | a small key/value map | not sortable |
+| `object` | a small plain key/value map | not sortable; keys `__proto__`, `constructor`, `prototype` refused |
 | `artifact` | a reference `{ sha256, mediaType, bytes, kind?, uri? }` | the content lives in S3 |
 
 ### Limits that the validator enforces

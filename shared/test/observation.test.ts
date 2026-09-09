@@ -631,3 +631,72 @@ describe('validateObservation (round three)', () => {
     expect(problems[0]?.path).toBe('fields[0].default');
   });
 });
+
+describe('validateObservation (final review round)', () => {
+  it('refuses numbers JSON or DynamoDB cannot hold exactly, at any depth', () => {
+    const cloud = { ...cmdb, sourceId: 'example-cloud-crawler' };
+    const obs = (tags: unknown) =>
+      v(schema, cloud, {
+        sourceId: 'example-cloud-crawler',
+        observationId: 'o',
+        observedAt: '2026-09-07T00:00:00Z',
+        assetType: 'cloud-resource',
+        attributes: { 'cloud.tags': tags },
+      });
+    expect(obs(JSON.parse('{"n":1e400}')).problems[0]?.message).toMatch(/not finite/);
+    expect(obs({ n: 1e300 }).problems[0]?.message).toMatch(/too large/);
+    expect(obs({ nested: { n: 1e-300 } }).problems[0]?.message).toMatch(/too small/);
+    expect(
+      v(schema, cmdb, base({ attributes: { deviceName: 'a', subsystem: 'b', memoryGiB: 1e300 } }))
+        .problems[0]?.message,
+    ).toMatch(/too large/);
+    expect(obs({ ok: 1.5, list: [1, 2, 3] }).problems).toEqual([]);
+  });
+
+  it('refuses non-plain objects and prototype-shaped keys', () => {
+    const cloud = { ...cmdb, sourceId: 'example-cloud-crawler' };
+    const mk = (tags: unknown) => ({
+      sourceId: 'example-cloud-crawler',
+      observationId: 'o',
+      observedAt: '2026-09-07T00:00:00Z',
+      assetType: 'cloud-resource',
+      attributes: { 'cloud.tags': tags },
+    });
+    expect(v(schema, cloud, mk(new Set(['x']))).problems[0]?.message).toMatch(/plain/);
+    expect(
+      v(schema, cloud, mk(JSON.parse('{"__proto__":{"polluted":true}}'))).problems[0]?.message,
+    ).toMatch(/not allowed/);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('percent-encodes key components so namespaces cannot be ambiguous', () => {
+    const s = compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'physical-system', label: 'P' }],
+      identifierTypes: [
+        {
+          name: 'serial',
+          label: 's',
+          strength: 'strong',
+          namespace: { kind: 'field', field: 'vendor' },
+        },
+      ],
+      fields: [{ name: 'vendor', label: 'v', type: 'string' }],
+    });
+    const run = (vendor: string, serial: string) =>
+      v(s, cmdb, {
+        sourceId: 'example-cmdb',
+        observationId: 'o',
+        observedAt: '2026-09-07T00:00:00Z',
+        assetType: 'physical-system',
+        identifiers: { serial },
+        attributes: { vendor },
+      }).observation!.identifiers[0]!;
+    const a = run('a#b', 'c');
+    const b = run('a', 'b#c');
+    expect(a.namespace).toBe('attr:vendor#a%23b');
+    expect(b.namespace).toBe('attr:vendor#a');
+    expect(`${a.namespace}#${a.normalized}`).not.toBe(`${b.namespace}#${b.normalized}`);
+    expect(run('50%', 'x').namespace).toBe('attr:vendor#50%25');
+  });
+});

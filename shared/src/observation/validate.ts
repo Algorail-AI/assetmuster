@@ -5,6 +5,7 @@
  */
 import { isIP } from 'node:net';
 import { normalize } from '../normalize/index.js';
+import { matcherFor } from '../pattern/index.js';
 import type { CompiledSchema } from '../schema/compile.js';
 import { LIMITS, type IdentifierTypeDefinition, type Normalization } from '../schema/definition.js';
 import { observationEnvelopeSchema, type ObservationEnvelope } from './envelope.js';
@@ -114,6 +115,15 @@ function formatProblemAfterNormalization(
 }
 
 /**
+ * Key components are percent-encoded so that '#' (the key separator) and '%' inside a
+ * value can never make two different component lists produce the same key
+ * (data-model.md 6.3). Applied to every value that becomes part of a namespace or key.
+ */
+export function encodeKeyComponent(value: string): string {
+  return value.replace(/%/g, '%25').replace(/#/g, '%23');
+}
+
+/**
  * Encode an identifier's namespace unambiguously. The kind prefix means an identifier
  * type and an attribute with the same name can never produce the same namespace.
  */
@@ -128,7 +138,7 @@ function namespaceFor(
     case 'global':
       return { namespace: '' };
     case 'source':
-      return { namespace: `src:${env.sourceId}` };
+      return { namespace: `src:${encodeKeyComponent(env.sourceId)}` };
     case 'field': {
       const ref = type.namespace.field;
       if (schema.identifierTypes.has(ref)) {
@@ -137,7 +147,9 @@ function namespaceFor(
           return {
             problem: `identifier '${type.name}' is namespaced by identifier '${ref}', which this observation does not supply`,
           };
-        return { namespace: `id:${other.type}#${other.namespace}#${other.normalized}` };
+        return {
+          namespace: `id:${other.type}#${encodeKeyComponent(other.namespace)}#${encodeKeyComponent(other.normalized)}`,
+        };
       }
       const stored = attributes[ref];
       if (typeof stored === 'string' && stored.length > 0) {
@@ -146,7 +158,7 @@ function namespaceFor(
             problem: `attribute '${ref}' is too long to serve as a namespace (limit ${LIMITS.maxIndexableValueBytes} bytes)`,
           };
         }
-        return { namespace: `attr:${ref}#${stored}` };
+        return { namespace: `attr:${ref}#${encodeKeyComponent(stored)}` };
       }
       return {
         problem: `identifier '${type.name}' is namespaced by '${ref}', which this observation does not supply`,
@@ -244,7 +256,7 @@ export function validateObservation(
       bad(at, `identifier is longer than ${LIMITS.maxIdentifierBytes} bytes`);
       continue;
     }
-    if (type.pattern && !new RegExp(type.pattern).test(value)) {
+    if (type.pattern && !matcherFor(type.pattern).test(value)) {
       bad(at, `'${value}' does not match the pattern for '${typeName}'`);
       continue;
     }

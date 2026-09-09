@@ -5,6 +5,7 @@
  */
 import { isIP } from 'node:net';
 import { normalize } from '../normalize/index.js';
+import { matcherFor } from '../pattern/index.js';
 import type { FieldDefinition, FieldType, Normalization } from '../schema/definition.js';
 import { LIMITS } from '../schema/definition.js';
 import { artifactReferenceSchema } from './envelope.js';
@@ -79,9 +80,23 @@ export function serializedBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value) ?? '', 'utf8');
 }
 
+/** DynamoDB number range: magnitude below 1e126 and, unless zero, at least 1e-130. */
+export function numberProblem(n: number): string | undefined {
+  if (!Number.isFinite(n)) return 'number is not finite';
+  const mag = Math.abs(n);
+  if (mag >= 1e126) return 'number is too large to store (magnitude must be below 1e126)';
+  if (mag !== 0 && mag < 1e-130)
+    return 'number is too small to store (magnitude must be at least 1e-130)';
+  return undefined;
+}
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
- * Refuse values nested deeper than MAX_NESTING_DEPTH or containing cycles, before
- * anything serializes them. Returns a problem message or undefined.
+ * Walk a value as JSON data: refuse cycles, excessive nesting, non-plain objects
+ * (Sets, Dates, class instances), keys that could confuse a prototype, and numbers
+ * outside what JSON and DynamoDB can hold. Everything that passes serializes to
+ * exactly what was validated. Returns a problem message or undefined.
  */
 export function nestingProblem(
   value: unknown,
@@ -89,9 +104,20 @@ export function nestingProblem(
   seen: Set<object> = new Set(),
   limit: number = MAX_NESTING_DEPTH,
 ): string | undefined {
+  if (typeof value === 'number') return numberProblem(value);
+  if (typeof value === 'bigint' || typeof value === 'function' || typeof value === 'symbol') {
+    return `unsupported value type ${typeof value}`;
+  }
   if (typeof value !== 'object' || value === null) return undefined;
   if (seen.has(value)) return 'value contains a cycle';
   if (depth >= limit) return `value is nested deeper than ${limit} levels`;
+  if (!Array.isArray(value)) {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return 'objects must be plain key/value maps';
+    for (const key of Object.keys(value)) {
+      if (FORBIDDEN_KEYS.has(key)) return `object key '${key}' is not allowed`;
+    }
+  }
   seen.add(value);
   const children = Array.isArray(value) ? value : Object.values(value as Record<string, unknown>);
   for (const child of children) {
@@ -171,9 +197,8 @@ function lengthAndPattern(value: string, field: FieldDefinition): string | undef
     return `shorter than minLength ${v.minLength}`;
   if (v.maxLength !== undefined && value.length > v.maxLength)
     return `longer than maxLength ${v.maxLength}`;
-  // Patterns are restricted at schema compile time (no nested quantifiers, no backreferences),
-  // and values are capped at 1 KB, so this cannot backtrack catastrophically.
-  if (v.pattern !== undefined && !new RegExp(v.pattern).test(value))
+  // Matched by Muster's own linear-time engine, never by RegExp (see shared/src/pattern).
+  if (v.pattern !== undefined && !matcherFor(v.pattern).test(value))
     return `does not match pattern ${v.pattern}`;
   return undefined;
 }

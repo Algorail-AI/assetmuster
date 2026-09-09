@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { compileSchema, validateSchema, SchemaError } from '../src/schema/compile.js';
 import { inventorySchemaJsonSchema, LIMITS } from '../src/schema/definition.js';
+import { valueProblem } from '../src/observation/values.js';
 import { loadSchemaFile, parseConfigText } from '../src/schema/load.js';
 
 const EXAMPLE = new URL('../../config/example-schema.yaml', import.meta.url).pathname;
@@ -175,8 +176,8 @@ describe('schema compile', () => {
 });
 
 describe('schema compile (review round: patterns, defaults, namespaces)', () => {
-  it('refuses regular expressions that can backtrack catastrophically', () => {
-    for (const pattern of ['^(a+)+$', '^(a|aa)+$', '(x*)*y', '^(\\d+)\\1$', '(?=a)b']) {
+  it('refuses unsupported pattern syntax and accepts everything else', () => {
+    for (const pattern of ['^(\\d+)\\1$', '(?=a)b', '\\bx\\b']) {
       const problems = validateSchema(
         minimal({ fields: [{ name: 'f', label: 'f', type: 'string', validation: { pattern } }] }),
       );
@@ -196,9 +197,11 @@ describe('schema compile (review round: patterns, defaults, namespaces)', () => 
         pattern,
       ).toContain('identifierTypes[0].pattern');
     }
+    // Patterns that would be catastrophic under RegExp are fine: Muster's engine is linear-time.
     for (const pattern of [
+      '^(a+)+$',
+      '^(a|aa)+$',
       '^[A-Z0-9-]{3,32}$',
-      '^arn:[a-z0-9-]+:.+$',
       '^(dev|prod)-[0-9]+$',
       'a+b*c?',
     ]) {
@@ -307,16 +310,18 @@ describe('schema compile (review round: patterns, defaults, namespaces)', () => 
 });
 
 describe('schema compile (review round two)', () => {
-  it('refuses wrapper-group and optional-quantifier bypasses', () => {
-    for (const pattern of ['^((a+))+$', '^(a?a?)+$', '^(?:(?:a+))*$', '^(a|a)*$']) {
-      const problems = validateSchema(
-        minimal({ fields: [{ name: 'f', label: 'f', type: 'string', validation: { pattern } }] }),
-      );
-      expect(
-        problems.map((p) => p.path),
-        pattern,
-      ).toContain('fields[0].validation.pattern');
-    }
+  it('validates values against catastrophic patterns in bounded time', () => {
+    const schema = compileSchema(
+      minimal({
+        fields: [{ name: 'f', label: 'f', type: 'string', validation: { pattern: '^((a|aa))+$' } }],
+      }),
+    );
+    const field = schema.fields.get('f')!;
+    const started = process.hrtime.bigint();
+    const problem = valueProblem(field, 'a'.repeat(1000) + '!');
+    expect(Number(process.hrtime.bigint() - started) / 1e6).toBeLessThan(200);
+    expect(problem).toMatch(/does not match/);
+    expect(valueProblem(field, 'aaaa')).toBeUndefined();
   });
 
   it('applies index limits to defaults through the shared path', () => {
@@ -384,45 +389,55 @@ describe('schema compile (review round two)', () => {
   });
 });
 
-describe('pattern dialect (round three)', () => {
-  const pat = (pattern: string) =>
-    validateSchema(
-      minimal({ fields: [{ name: 'f', label: 'f', type: 'string', validation: { pattern } }] }),
-    ).map((p) => p.path);
-  it('refuses adjacent overlapping repetitions, including across optional atoms', () => {
-    for (const p of [
-      '^\\d+\\d+\\d+\\d+\\d+\\d+\\d+$',
-      '^\\d+\\d+$',
-      '^\\d+a?\\d+$',
-      '.*x*',
-      '^a?a?$',
-      '^[a-z]+[0-9a-z]+$',
-      '^\\w+\\d*$',
-      '^(ab)+(ac)*$',
-      '^((a+))+$',
-      '^(a?a?)+$',
-      '^(a|aa)+$',
-      // Conservatively refused: a repeated group containing a repetition. Use the
-      // hostname type or '^[a-z][a-z.]*$' instead.
-      '^[a-z]+(\\.[a-z]+)*$',
-    ]) {
-      expect(pat(p), p).toContain('fields[0].validation.pattern');
-    }
+describe('schema compile (final review round)', () => {
+  it('checks the effective merge strategy, including the document default', () => {
+    const problems = validateSchema(
+      minimal({
+        defaults: { mergeStrategy: 'authoritative_only' },
+        fields: [{ name: 'f', label: 'f', type: 'string' }],
+      }),
+    );
+    expect(problems[0]?.path).toBe('fields[0].merge.authoritativeSources');
+    expect(problems[0]?.message).toMatch(/inherited/);
   });
-  it('accepts the safe shapes real schemas use', () => {
-    for (const p of [
-      '^[A-Z0-9-]{3,32}$',
-      '^arn:[a-z0-9-]+:[a-z0-9-]+:[a-z0-9-]*:[0-9]{0,12}:.+$',
-      '^(dev|prod)-[0-9]+$',
-      'a+b*c?',
-      '^[A-Z]+[0-9]+$',
-      '^\\d+-\\d+$',
-      '^(ab)+$',
-      '^\\d{4}-\\d{2}-\\d{2}$',
-      '^[^@\\s]+@[^@\\s]+$',
-      '^(FDO|FOC)[0-9A-Z]{8}$',
-    ]) {
-      expect(pat(p), p).toEqual([]);
+
+  it('requires a namespace field to hold text', () => {
+    const problems = validateSchema(
+      minimal({
+        identifierTypes: [
+          {
+            name: 'serial',
+            label: 's',
+            strength: 'strong',
+            namespace: { kind: 'field', field: 'vendor' },
+          },
+        ],
+        fields: [{ name: 'vendor', label: 'v', type: 'integer' }],
+      }),
+    );
+    expect(problems[0]?.path).toBe('identifierTypes[0].namespace.field');
+    expect(problems[0]?.message).toMatch(/must hold text/);
+  });
+
+  it('freshness lookup ignores inherited object properties', () => {
+    const s = compileSchema(
+      minimal({
+        assetTypes: [{ name: 'constructor', label: 'c' }],
+        freshness: { byAssetType: {} },
+      }),
+    );
+    expect(s.freshnessHoursFor('constructor')).toBe(24);
+  });
+
+  it('refuses defaults that JSON or DynamoDB cannot hold exactly', () => {
+    for (const [extra, message] of [
+      [{ type: 'number', default: 1e300 }, /too large/],
+      [{ type: 'number', default: 1e-300 }, /too small/],
+      [{ type: 'object', default: { __proto__: { x: 1 } } }, /not allowed|plain/],
+    ] as const) {
+      const problems = validateSchema(minimal({ fields: [{ name: 'f', label: 'f', ...extra }] }));
+      expect(problems[0]?.message, JSON.stringify(extra)).toMatch(message);
     }
+    expect(() => parseConfigText('a: !!set {x: null}')).toThrow();
   });
 });

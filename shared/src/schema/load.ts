@@ -31,6 +31,12 @@ const MAX_DOCUMENT_DEPTH = 32;
 function findCycle(value: unknown, depth = 0, stack: Set<object> = new Set()): string | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   if (stack.has(value)) return 'document contains a recursive alias';
+  if (!Array.isArray(value)) {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      return 'document contains a value that is not plain JSON data (a set, map, date, or binary tag)';
+    }
+  }
   if (depth > MAX_DOCUMENT_DEPTH)
     return `document is nested deeper than ${MAX_DOCUMENT_DEPTH} levels`;
   stack.add(value);
