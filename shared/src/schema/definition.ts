@@ -21,16 +21,38 @@ export const SOURCE_ID_PATTERN = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
 /** Every name that becomes part of a storage key is bounded so keys stay small. */
 export const MAX_NAME_LENGTH = 64;
 
+/** Limits from docs/design/data-model.md section 6.4 and 6.5. */
+export const LIMITS = {
+  /** Fields per asset type (record size budget). */
+  maxFieldsPerAssetType: 250,
+  /** Searchable or sortable fields per asset type (DynamoDB transaction bound). */
+  maxIndexableFieldsPerAssetType: 40,
+  /** Serialized size of any single field value, bytes. */
+  maxValueBytes: 1024,
+  /** Normalized value of an indexable field, bytes (sort-key budget). */
+  maxIndexableValueBytes: 256,
+  /** Identifier values, bytes (sort-key budget with type and namespace prefix). */
+  maxIdentifierBytes: 256,
+  /** Entries in a list-valued field. */
+  maxListEntries: 100,
+} as const;
+
 /**
  * Reject regular expressions that can backtrack catastrophically on untrusted
- * input (nested quantifiers such as (a+)+, quantified alternations such as
- * (a|aa)+, and backreferences). A schema is administrator-supplied, but the
- * values it is applied to are not, so the pattern dialect is restricted.
+ * input. A schema is administrator-supplied, but the values it is applied to are
+ * not, so the pattern dialect is restricted:
+ *   - no backreferences or lookaround;
+ *   - no quantified group (`(...)+`, `(...)*`, `(...)?`, `(...){n,m}`) that contains
+ *     any quantifier or alternation at any depth (this is what makes `(a+)+`,
+ *     `((a+))+`, `(a?a?)+`, and `(a|aa)+` exponential);
+ *   - and, as a backstop for what the static check cannot see, a timed probe
+ *     against adversarial inputs built from the pattern's own literal characters.
  * Returns a problem message or undefined.
  */
 export function unsafePatternProblem(pattern: string): string | undefined {
+  let re: RegExp;
   try {
-    new RegExp(pattern);
+    re = new RegExp(pattern);
   } catch (err) {
     return `not a valid regular expression: ${(err as Error).message}`;
   }
@@ -38,9 +60,10 @@ export function unsafePatternProblem(pattern: string): string | undefined {
   if (/\\[1-9]/.test(pattern) || /\(\?<?[=!]/.test(pattern)) {
     return 'backreferences and lookaround are not allowed in patterns';
   }
-  // Star height: a quantifier applied to a group that itself contains a quantifier or alternation.
-  let depth = 0;
-  const groupHasQuantifier: boolean[] = [];
+
+  // Static check: walk the pattern tracking, per open group, whether anything
+  // inside it (at any depth) is quantified or alternated.
+  const hazard: boolean[] = [false]; // index = group depth; [0] is the top level
   let escaped = false;
   let inClass = false;
   for (let i = 0; i < pattern.length; i++) {
@@ -62,42 +85,49 @@ export function unsafePatternProblem(pattern: string): string | undefined {
       continue;
     }
     if (c === '(') {
-      depth++;
-      groupHasQuantifier[depth] = false;
+      hazard.push(false);
       continue;
     }
     if (c === ')') {
-      const inner = groupHasQuantifier[depth] ?? false;
-      depth = Math.max(depth - 1, 0);
+      const inner = hazard.pop() ?? false;
       const next = pattern[i + 1];
       const quantified = next === '*' || next === '+' || next === '?' || next === '{';
-      if (quantified && inner)
-        return 'nested quantifiers (such as (a+)+) are not allowed in patterns';
-      if (quantified) groupHasQuantifier[depth] = true;
+      if (quantified && inner) {
+        return 'a repeated group may not contain another repetition or alternation (patterns such as (a+)+ are not allowed)';
+      }
+      // Whatever was inside propagates outward; the group itself, if quantified, is a hazard too.
+      hazard[hazard.length - 1] = (hazard[hazard.length - 1] ?? false) || inner || quantified;
       continue;
     }
-    if (c === '*' || c === '+' || c === '{' || c === '|') {
-      if (depth > 0) groupHasQuantifier[depth] = true;
+    if (c === '*' || c === '+' || c === '?' || c === '{' || c === '|') {
+      hazard[hazard.length - 1] = true;
+    }
+  }
+
+  // Timed probe: literal characters from the pattern, repeated, with and without a
+  // non-matching tail. Anything that takes more than a few milliseconds on 40
+  // bytes will be unusable on 1 KB and is refused.
+  const literals = new Set(
+    pattern
+      .replace(/\\./g, '')
+      .replace(/[\[\]()^$.|?*+{}]/g, '')
+      .split(''),
+  );
+  if (literals.size === 0) literals.add('a');
+  const probes: string[] = [];
+  for (const ch of literals) {
+    probes.push(ch.repeat(40), ch.repeat(40) + '!', '!' + ch.repeat(40));
+  }
+  probes.push('a'.repeat(40) + '!', 'aA'.repeat(20) + '!');
+  const started = process.hrtime.bigint();
+  for (const probe of probes) {
+    re.test(probe);
+    if (Number(process.hrtime.bigint() - started) / 1e6 > 20) {
+      return 'pattern takes too long to evaluate on adversarial input and is not allowed';
     }
   }
   return undefined;
 }
-
-/** Limits from docs/design/data-model.md section 6.4 and 6.5. */
-export const LIMITS = {
-  /** Fields per asset type (record size budget). */
-  maxFieldsPerAssetType: 250,
-  /** Searchable or sortable fields per asset type (DynamoDB transaction bound). */
-  maxIndexableFieldsPerAssetType: 40,
-  /** Serialized size of any single field value, bytes. */
-  maxValueBytes: 1024,
-  /** Normalized value of an indexable field, bytes (sort-key budget). */
-  maxIndexableValueBytes: 256,
-  /** Identifier values, bytes (sort-key budget with type and namespace prefix). */
-  maxIdentifierBytes: 256,
-  /** Entries in a list-valued field. */
-  maxListEntries: 100,
-} as const;
 
 export const fieldTypeSchema = z.enum([
   'string',

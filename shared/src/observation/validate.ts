@@ -6,22 +6,18 @@
 import { isIP } from 'node:net';
 import { normalize } from '../normalize/index.js';
 import type { CompiledSchema } from '../schema/compile.js';
-import {
-  LIMITS,
-  type FieldDefinition,
-  type IdentifierTypeDefinition,
-  type Normalization,
-} from '../schema/definition.js';
+import { LIMITS, type IdentifierTypeDefinition, type Normalization } from '../schema/definition.js';
 import { observationEnvelopeSchema, type ObservationEnvelope } from './envelope.js';
 import {
   isValidDateTime,
   isValidHostname,
   isValidMac,
   isValidUri,
+  MAX_NESTING_DEPTH,
   nestingProblem,
   serializedBytes,
+  storedValue,
   toUtcTimestamp,
-  valueProblem,
 } from './values.js';
 
 export interface ObservationProblem {
@@ -38,8 +34,8 @@ export interface SourceRegistration {
   allowedAssetTypes: string[];
   /** Field names this source may report. Empty means any applicable field. */
   allowedFields: string[];
-  /** Version of the source registry this registration came from (recorded on the observation). */
-  registryVersion?: string;
+  /** Version of the source registry this registration came from; frozen into every accepted observation. */
+  registryVersion: string;
 }
 
 /** Trusted facts about the ingestion request itself, supplied by the API layer. */
@@ -50,6 +46,7 @@ export interface IngestionContext {
 
 export interface NormalizedIdentifier {
   type: string;
+  /** Encoded namespace: '' (global), `src:<sourceId>`, `id:<type>#<namespace>#<normalized>`, or `attr:<field>#<normalized>`. */
   namespace: string;
   value: string;
   normalized: string;
@@ -68,7 +65,7 @@ export interface NormalizedObservation {
   /** Effective scope: explicit, or expanded from the source's allowed fields at ingestion. */
   scope: string[];
   identifiers: NormalizedIdentifier[];
-  /** Field name -> normalized value. `null` means the source asserts the field is empty. */
+  /** Field name -> stored (normalized) value. `null` means the source asserts the field is empty. */
   attributes: Record<string, unknown>;
   artifacts: ObservationEnvelope['artifacts'];
   schemaVersion: string;
@@ -83,6 +80,10 @@ export interface ValidationResult {
 
 /** Serialized size cap for one accepted observation (below the DynamoDB item limit with headroom). */
 export const MAX_OBSERVATION_BYTES = 300 * 1024;
+/** Encoded namespace budget: the identifier key is IDENT#<type>#<namespace>#<normalized> under 1,024 bytes. */
+export const MAX_NAMESPACE_BYTES = 512;
+/** The envelope adds up to four levels around an attribute value (root, attributes, value...). */
+const MAX_ENVELOPE_DEPTH = MAX_NESTING_DEPTH + 4;
 
 function formatZodPath(path: PropertyKey[]): string {
   let out = '';
@@ -112,49 +113,40 @@ function formatProblemAfterNormalization(
   }
 }
 
-/** The stored form of an accepted attribute value: normalized per the field's rules. */
-function normalizeAttribute(field: FieldDefinition, value: unknown): unknown {
-  if (typeof value === 'string') {
-    if (field.type === 'datetime') return toUtcTimestamp(value);
-    if (field.type === 'hostname') return normalize('hostname', value);
-    if (field.type === 'ipAddress') return normalize('ip', value);
-    return normalize(field.normalization, value);
-  }
-  if (Array.isArray(value) && field.type === 'list') {
-    return value.map((entry) =>
-      typeof entry === 'string' ? normalize(field.normalization, entry) : entry,
-    );
-  }
-  return value;
-}
-
+/**
+ * Encode an identifier's namespace unambiguously. The kind prefix means an identifier
+ * type and an attribute with the same name can never produce the same namespace.
+ */
 function namespaceFor(
   type: IdentifierTypeDefinition,
   schema: CompiledSchema,
   env: ObservationEnvelope,
-  identifiers: Map<string, NormalizedIdentifier>,
+  resolved: Map<string, NormalizedIdentifier>,
   attributes: Record<string, unknown>,
 ): { namespace?: string; problem?: string } {
   switch (type.namespace.kind) {
     case 'global':
       return { namespace: '' };
     case 'source':
-      return { namespace: env.sourceId };
+      return { namespace: `src:${env.sourceId}` };
     case 'field': {
       const ref = type.namespace.field;
-      const byIdentifier = identifiers.get(ref);
-      if (byIdentifier) {
-        // The referenced identifier's complete identity, so two sources' native id "123" stay distinct.
-        return {
-          namespace: `${byIdentifier.type}#${byIdentifier.namespace}#${byIdentifier.normalized}`,
-        };
+      if (schema.identifierTypes.has(ref)) {
+        const other = resolved.get(ref);
+        if (!other)
+          return {
+            problem: `identifier '${type.name}' is namespaced by identifier '${ref}', which this observation does not supply`,
+          };
+        return { namespace: `id:${other.type}#${other.namespace}#${other.normalized}` };
       }
-      const field = schema.fields.get(ref);
-      const raw = attributes[ref];
-      if (field && typeof raw === 'string') {
-        const normalized = normalizeAttribute(field, raw);
-        if (typeof normalized === 'string' && normalized.length > 0)
-          return { namespace: `${ref}#${normalized}` };
+      const stored = attributes[ref];
+      if (typeof stored === 'string' && stored.length > 0) {
+        if (Buffer.byteLength(stored, 'utf8') > LIMITS.maxIndexableValueBytes) {
+          return {
+            problem: `attribute '${ref}' is too long to serve as a namespace (limit ${LIMITS.maxIndexableValueBytes} bytes)`,
+          };
+        }
+        return { namespace: `attr:${ref}#${stored}` };
       }
       return {
         problem: `identifier '${type.name}' is namespaced by '${ref}', which this observation does not supply`,
@@ -167,12 +159,14 @@ export function validateObservation(
   schema: CompiledSchema,
   source: SourceRegistration,
   raw: unknown,
-  context: IngestionContext = { receivedAt: new Date().toISOString() },
+  context: IngestionContext,
 ): ValidationResult {
   const problems: ObservationProblem[] = [];
   const bad = (path: string, message: string) => problems.push({ path, message });
 
-  const nesting = nestingProblem(raw);
+  // Guard the envelope as a whole before anything walks it; attribute values get the
+  // documented per-value depth limit separately inside storedValue().
+  const nesting = nestingProblem(raw, 0, new Set(), MAX_ENVELOPE_DEPTH);
   if (nesting) return { ok: false, problems: [{ path: '(envelope)', message: nesting }] };
   const parsed = observationEnvelopeSchema.safeParse(raw);
   if (!parsed.success) {
@@ -188,6 +182,7 @@ export function validateObservation(
       `observation names source '${env.sourceId}' but was submitted as '${source.sourceId}'`,
     );
   if (!source.enabled) bad('sourceId', `source '${source.sourceId}' is disabled`);
+  if (!source.registryVersion) bad('(context)', 'source registration has no registry version');
   if (!isValidDateTime(env.observedAt))
     bad('observedAt', `'${env.observedAt}' is not an RFC 3339 timestamp with a real calendar date`);
   if (!isValidDateTime(context.receivedAt))
@@ -204,7 +199,7 @@ export function validateObservation(
   const fieldAllowed = (name: string) =>
     source.allowedFields.length === 0 || source.allowedFields.includes(name);
 
-  // Attributes first: namespaces may depend on normalized attribute values.
+  // Attributes first: namespaces may depend on stored attribute values.
   const attributes: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(env.attributes)) {
     const field = schema.fields.get(name);
@@ -226,28 +221,18 @@ export function validateObservation(
       continue;
     }
     if (value === undefined) continue;
-    const problem = valueProblem(field, value);
+    const { stored, problem } = storedValue(field, value);
     if (problem) {
       bad(at, problem);
       continue;
     }
-    const stored = normalizeAttribute(field, value);
-    if (field.searchable || field.sortable) {
-      const indexBytes =
-        typeof stored === 'string' ? Buffer.byteLength(stored, 'utf8') : serializedBytes(stored);
-      if (indexBytes > LIMITS.maxIndexableValueBytes) {
-        bad(
-          at,
-          `indexed field values are limited to ${LIMITS.maxIndexableValueBytes} bytes after normalization`,
-        );
-        continue;
-      }
-    }
     attributes[name] = stored;
   }
 
-  // Identifiers: normalize, format-check, then resolve namespaces.
-  const identifiers = new Map<string, NormalizedIdentifier>();
+  // Identifiers: normalize and format-check each, then resolve namespaces in dependency
+  // order (global and source first, field-namespaced second), independent of the order
+  // the collector wrote them in.
+  const pending = new Map<string, NormalizedIdentifier>();
   for (const [typeName, value] of Object.entries(env.identifiers)) {
     const type = schema.identifierTypes.get(typeName);
     const at = `identifiers.${typeName}`;
@@ -277,7 +262,7 @@ export function validateObservation(
       bad(at, format);
       continue;
     }
-    identifiers.set(typeName, {
+    pending.set(typeName, {
       type: typeName,
       namespace: '',
       value,
@@ -285,11 +270,26 @@ export function validateObservation(
       strength: type.strength,
     });
   }
-  for (const ident of identifiers.values()) {
-    const type = schema.identifierTypes.get(ident.type)!;
-    const { namespace, problem } = namespaceFor(type, schema, env, identifiers, attributes);
-    if (problem) bad(`identifiers.${ident.type}`, problem);
-    else ident.namespace = namespace ?? '';
+  const resolved = new Map<string, NormalizedIdentifier>();
+  const passes: Array<(kind: string) => boolean> = [
+    (kind) => kind !== 'field',
+    (kind) => kind === 'field',
+  ];
+  for (const wanted of passes) {
+    for (const ident of pending.values()) {
+      const type = schema.identifierTypes.get(ident.type)!;
+      if (!wanted(type.namespace.kind) || resolved.has(ident.type)) continue;
+      const { namespace, problem } = namespaceFor(type, schema, env, resolved, attributes);
+      if (problem) {
+        bad(`identifiers.${ident.type}`, problem);
+        continue;
+      }
+      if (Buffer.byteLength(namespace ?? '', 'utf8') > MAX_NAMESPACE_BYTES) {
+        bad(`identifiers.${ident.type}`, `encoded namespace exceeds ${MAX_NAMESPACE_BYTES} bytes`);
+        continue;
+      }
+      resolved.set(ident.type, { ...ident, namespace: namespace ?? '' });
+    }
   }
 
   // Scope: every entry must exist, apply, and be permitted for this source, because in
@@ -336,11 +336,11 @@ export function validateObservation(
     assetType: env.assetType,
     observationMode: mode,
     scope,
-    identifiers: [...identifiers.values()],
+    identifiers: [...resolved.values()],
     attributes,
     artifacts: env.artifacts,
     schemaVersion: schema.document.schemaVersion,
-    sourceRegistryVersion: source.registryVersion ?? 'unversioned',
+    sourceRegistryVersion: source.registryVersion,
   };
   if (env.collectorId) observation.collectorId = env.collectorId;
 

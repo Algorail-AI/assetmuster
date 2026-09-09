@@ -4,7 +4,8 @@
  * these functions never throw on odd input and never interpret it.
  */
 import { isIP } from 'node:net';
-import type { FieldDefinition, FieldType } from '../schema/definition.js';
+import { normalize } from '../normalize/index.js';
+import type { FieldDefinition, FieldType, Normalization } from '../schema/definition.js';
 import { LIMITS } from '../schema/definition.js';
 import { artifactReferenceSchema } from './envelope.js';
 
@@ -33,17 +34,19 @@ export function isValidDateTime(v: string): boolean {
 }
 
 /**
- * Convert a valid RFC 3339 timestamp to UTC, keeping whatever fractional-second
- * precision the source supplied so that ordering between observations is not lost.
+ * Convert a valid RFC 3339 timestamp to the canonical stored form: UTC with a
+ * fixed nine-digit fraction (`2026-09-07T13:31:20.000100000Z`). Fixed width keeps
+ * the strings sortable as bytes, which the storage keys rely on, while preserving
+ * every digit of precision the source supplied.
  */
 export function toUtcTimestamp(v: string): string {
   const m = DATETIME.exec(v);
   if (!m) return v;
-  const fraction = m[5] ?? '';
+  const fraction = (m[5] ?? '.').slice(1).padEnd(9, '0');
   const whole = `${m[1]}T${m[2]}:${m[3]}:${m[4]}${m[6]}`;
   const d = new Date(whole);
   if (Number.isNaN(d.getTime())) return v;
-  return d.toISOString().replace('.000Z', '') + fraction + 'Z';
+  return d.toISOString().slice(0, 19) + '.' + fraction + 'Z';
 }
 
 export function isValidHostname(v: string): boolean {
@@ -78,14 +81,15 @@ export function nestingProblem(
   value: unknown,
   depth = 0,
   seen: Set<object> = new Set(),
+  limit: number = MAX_NESTING_DEPTH,
 ): string | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   if (seen.has(value)) return 'value contains a cycle';
-  if (depth >= MAX_NESTING_DEPTH) return `value is nested deeper than ${MAX_NESTING_DEPTH} levels`;
+  if (depth >= limit) return `value is nested deeper than ${limit} levels`;
   seen.add(value);
   const children = Array.isArray(value) ? value : Object.values(value as Record<string, unknown>);
   for (const child of children) {
-    const p = nestingProblem(child, depth + 1, seen);
+    const p = nestingProblem(child, depth + 1, seen, limit);
     if (p) return p;
   }
   seen.delete(value);
@@ -210,4 +214,72 @@ export function valueProblem(field: FieldDefinition, value: unknown): string | u
     default:
       return scalarProblem(field.type, value, field);
   }
+}
+
+/** Normalize one scalar as it will be stored, by its declared type and the field's rule. */
+export function normalizeScalar(type: FieldType, rule: Normalization, value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  switch (type) {
+    case 'datetime':
+      return toUtcTimestamp(value);
+    case 'hostname':
+      return normalize('hostname', value);
+    case 'ipAddress':
+      return normalize('ip', value);
+    case 'enum':
+    case 'string':
+    case 'email':
+    case 'uri':
+      return normalize(rule, value);
+    default:
+      return value;
+  }
+}
+
+/** The stored form of an accepted attribute value: normalized per the field's type and rule. */
+export function normalizeValue(field: FieldDefinition, value: unknown): unknown {
+  if (field.type === 'list' && Array.isArray(value)) {
+    return value.map((entry) =>
+      normalizeScalar(field.items ?? 'string', field.normalization, entry),
+    );
+  }
+  return normalizeScalar(field.type, field.normalization, value);
+}
+
+/**
+ * The one path for turning a reported (or default) value into what Muster stores.
+ * Checks nesting and size on the raw value, normalizes, then validates and re-measures
+ * the normalized result (normalization can grow a string), and applies the index cap
+ * when the field is searchable or sortable. Returns the stored value or a problem.
+ */
+export function storedValue(
+  field: FieldDefinition,
+  raw: unknown,
+): { stored?: unknown; problem?: string } {
+  const nesting = nestingProblem(raw);
+  if (nesting) return { problem: nesting };
+  const rawBytes = serializedBytes(raw);
+  if (rawBytes > LIMITS.maxValueBytes) {
+    return {
+      problem: `value is ${rawBytes} bytes serialized; the limit is ${LIMITS.maxValueBytes} (use an artifact for large content)`,
+    };
+  }
+  const stored = normalizeValue(field, raw);
+  const storedBytes = serializedBytes(stored);
+  if (storedBytes > LIMITS.maxValueBytes) {
+    return {
+      problem: `value is ${storedBytes} bytes serialized after normalization; the limit is ${LIMITS.maxValueBytes}`,
+    };
+  }
+  const problem = valueProblem(field, stored);
+  if (problem) return { problem };
+  if (field.searchable || field.sortable) {
+    const indexBytes = typeof stored === 'string' ? Buffer.byteLength(stored, 'utf8') : storedBytes;
+    if (indexBytes > LIMITS.maxIndexableValueBytes) {
+      return {
+        problem: `indexed field values are limited to ${LIMITS.maxIndexableValueBytes} bytes after normalization`,
+      };
+    }
+  }
+  return { stored };
 }

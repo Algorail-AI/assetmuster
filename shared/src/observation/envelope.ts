@@ -3,7 +3,12 @@
  * checks against a schema are in validate.ts.
  */
 import { z } from 'zod';
-import { KEBAB_PATTERN, NAME_PATTERN, SOURCE_ID_PATTERN } from '../schema/definition.js';
+import {
+  KEBAB_PATTERN,
+  MAX_NAME_LENGTH,
+  NAME_PATTERN,
+  SOURCE_ID_PATTERN,
+} from '../schema/definition.js';
 
 export const OBSERVATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,199}$/;
 
@@ -26,8 +31,8 @@ export type ArtifactReference = z.infer<typeof artifactReferenceSchema>;
 
 export const observationEnvelopeSchema = z
   .object({
-    sourceId: z.string().regex(SOURCE_ID_PATTERN),
-    collectorId: z.string().regex(SOURCE_ID_PATTERN).optional(),
+    sourceId: z.string().max(MAX_NAME_LENGTH).regex(SOURCE_ID_PATTERN),
+    collectorId: z.string().max(MAX_NAME_LENGTH).regex(SOURCE_ID_PATTERN).optional(),
     observationId: z.string().regex(OBSERVATION_ID_PATTERN),
     observedAt: z.string().max(40),
     assetType: z.string().regex(KEBAB_PATTERN),

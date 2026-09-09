@@ -305,3 +305,81 @@ describe('schema compile (review round: patterns, defaults, namespaces)', () => 
     ).toMatch(/nested deeper/);
   });
 });
+
+describe('schema compile (review round two)', () => {
+  it('refuses wrapper-group and optional-quantifier bypasses', () => {
+    for (const pattern of ['^((a+))+$', '^(a?a?)+$', '^(?:(?:a+))*$', '^(a|a)*$']) {
+      const problems = validateSchema(
+        minimal({ fields: [{ name: 'f', label: 'f', type: 'string', validation: { pattern } }] }),
+      );
+      expect(
+        problems.map((p) => p.path),
+        pattern,
+      ).toContain('fields[0].validation.pattern');
+    }
+  });
+
+  it('applies index limits to defaults through the shared path', () => {
+    const problems = validateSchema(
+      minimal({
+        fields: [
+          { name: 'f', label: 'f', type: 'string', searchable: true, default: 'x'.repeat(257) },
+        ],
+      }),
+    );
+    expect(problems[0]?.message).toMatch(/256 bytes/);
+  });
+
+  it('does not evaluate a rejected pattern against a default', () => {
+    expect(() =>
+      validateSchema(
+        minimal({
+          fields: [
+            { name: 'f', label: 'f', type: 'string', validation: { pattern: '(' }, default: 'a' },
+          ],
+        }),
+      ),
+    ).not.toThrow();
+    const problems = validateSchema(
+      minimal({
+        fields: [
+          { name: 'f', label: 'f', type: 'string', validation: { pattern: '(' }, default: 'a' },
+        ],
+      }),
+    );
+    expect(problems.map((p) => p.path)).toEqual(['fields[0].validation.pattern']);
+  });
+
+  it('requires allowed values to be fixed points of the field normalization', () => {
+    const problems = validateSchema(
+      minimal({
+        fields: [
+          {
+            name: 'f',
+            label: 'f',
+            type: 'enum',
+            allowedValues: ['A', 'b'],
+            normalization: 'lowercase',
+          },
+        ],
+      }),
+    );
+    expect(problems[0]?.path).toBe('fields[0].allowedValues');
+    expect(problems[0]?.message).toMatch(/A/);
+    expect(
+      validateSchema(
+        minimal({
+          fields: [
+            {
+              name: 'f',
+              label: 'f',
+              type: 'enum',
+              allowedValues: ['a', 'b'],
+              normalization: 'lowercase',
+            },
+          ],
+        }),
+      ),
+    ).toEqual([]);
+  });
+});

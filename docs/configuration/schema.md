@@ -84,7 +84,10 @@ single-level repetition are fine. The same rule applies to `validation.pattern` 
 **Namespace chains are not supported.** An identifier may be namespaced by another identifier
 only if that one is namespaced by `global` or `source`. The referenced identifier's complete
 identity (type, namespace, value) becomes the namespace, so two sources' native ID `123` stay
-distinct.
+distinct. Stored namespaces are encoded with their kind so they can never collide:
+`src:<sourceId>`, `id:<type>#<namespace>#<value>`, or `attr:<field>#<value>`; a global
+namespace is the empty string. Namespaces are resolved in dependency order, whatever order the
+collector wrote the identifiers in.
 
 ## Fields
 
@@ -217,6 +220,13 @@ that a file's observations really come from one source. Run these from the repos
 ### What "normalized" means for stored values
 
 Accepted attribute values are stored in normalized form: the field's `normalization` rule for
-strings (and each string entry of a list), hostname and IP canonical forms for those types, and
-UTC for `datetime` values, keeping whatever fractional-second precision the source supplied.
-The exact bytes the collector sent are kept separately as raw evidence.
+strings (and each entry of a list, by the list's item type), hostname and IP canonical forms for
+those types, and UTC for `datetime` values. Timestamps are stored fixed-width with nine
+fractional digits (`2026-09-07T13:31:20.000100000Z`) so they sort correctly as text while
+keeping every digit of precision the source supplied. Size limits are checked on the value as
+stored, after normalization. The exact bytes the collector sent are kept separately as raw
+evidence.
+
+An `enum` field's `allowedValues` must already be in the field's normalized form (for example
+lowercase when `normalization: lowercase`), so a reported value can never pass validation and
+then be stored as something the field would reject.

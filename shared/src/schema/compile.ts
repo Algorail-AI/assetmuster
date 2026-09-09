@@ -4,7 +4,7 @@
  * validators and (later) the merge engine read.
  */
 import { z } from 'zod';
-import { nestingProblem, valueProblem } from '../observation/values.js';
+import { normalizeScalar, storedValue } from '../observation/values.js';
 import {
   inventorySchemaDocument,
   LIMITS,
@@ -139,15 +139,31 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
     if ((f.type === 'object' || f.type === 'list') && f.sortable) {
       bad(`${at}.sortable`, `${f.type} fields cannot be sortable`);
     }
+    let patternRejected = false;
     if (f.validation?.pattern !== undefined) {
       const p = unsafePatternProblem(f.validation.pattern);
-      if (p) bad(`${at}.validation.pattern`, p);
+      if (p) {
+        bad(`${at}.validation.pattern`, p);
+        patternRejected = true;
+      }
     }
-    if (f.default !== undefined) {
-      // A default must pass exactly the checks a reported value would.
-      const p =
-        nestingProblem(f.default) ?? (f.default === null ? undefined : valueProblem(f, f.default));
-      if (p) bad(`${at}.default`, `default is not a valid value for this field: ${p}`);
+    // Allowed values must survive the field's own normalization, or a reported value
+    // could pass validation and then be stored as something the field rejects.
+    if (f.allowedValues && f.normalization !== 'exact') {
+      const changed = f.allowedValues.filter(
+        (v) => normalizeScalar('enum', f.normalization, v) !== v,
+      );
+      if (changed.length) {
+        bad(
+          `${at}.allowedValues`,
+          `values must already be in normalized form under normalization '${f.normalization}': ${changed.slice(0, 5).join(', ')}`,
+        );
+      }
+    }
+    if (f.default !== undefined && f.default !== null && !patternRejected) {
+      // A default must pass exactly the checks a reported value would (same code path).
+      const { problem } = storedValue(f, f.default);
+      if (problem) bad(`${at}.default`, `default is not a valid value for this field: ${problem}`);
     }
     if (
       f.validation?.minLength !== undefined &&

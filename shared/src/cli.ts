@@ -107,7 +107,10 @@ function cmdValidateObservations(args: string[]): number {
     defaultObservationMode: mode,
     allowedAssetTypes: [],
     allowedFields: [],
+    // A local check has no registry; say so explicitly rather than pretending.
+    registryVersion: 'local-cli',
   });
+  const context = { receivedAt: new Date().toISOString() };
   let failures = 0;
   for (const file of files) {
     let raw: unknown;
@@ -121,7 +124,7 @@ function cmdValidateObservations(args: string[]): number {
     const items = Array.isArray(raw) ? raw : [raw];
     items.forEach((item, idx) => {
       const label = items.length > 1 ? `${file}[${idx}]` : file;
-      const result = validateObservation(schema, sourceFor(item), item);
+      const result = validateObservation(schema, sourceFor(item), item, context);
       if (result.ok) {
         const o = result.observation!;
         process.stdout.write(
