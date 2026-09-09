@@ -149,8 +149,10 @@ class Parser {
       return { kind: 'eol' };
     }
     if (c === '\\') return { kind: 'char', set: this.escape(false) };
-    if (c === '*' || c === '+' || c === '?' || c === '{' || c === ')') {
-      throw new ParseError(`unexpected '${c}' at position ${this.i}`);
+    if (c === '*' || c === '+' || c === '?' || c === '{' || c === ')' || c === ']' || c === '}') {
+      throw new ParseError(
+        `unexpected '${c}' at position ${this.i}; escape it as \\${c} to match it literally`,
+      );
     }
     const cp = this.src.codePointAt(this.i)!;
     this.i += cp > 0xffff ? 2 : 1;

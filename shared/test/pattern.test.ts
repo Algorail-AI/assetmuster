@@ -62,6 +62,8 @@ describe('pattern engine', () => {
       ['^[a-]+$', ['a-a', 'b']],
       ['^[-a]+$', ['-a', 'b']],
       ['^[\\]]+$', [']]', 'a']],
+      ['^a\\]$', ['a]', 'a']],
+      ['^a\\}$', ['a}', 'a']],
       ['^\\t\\n$', ['\t\n', 'tn']],
       ['x|y|^$', ['x', 'y', '', 'z']],
     ];
@@ -90,6 +92,8 @@ describe('pattern engine', () => {
       ['a\\', /backslash/],
       ['x'.repeat(501), /longer than 500/],
       ['^*$', /anchor cannot be repeated|unexpected/],
+      ['^a]$', /unexpected '\]'/],
+      ['^a}$', /unexpected '\}'/],
     ] as const) {
       expect(patternProblem(source), source).toMatch(message);
     }
