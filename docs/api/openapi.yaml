@@ -1,0 +1,262 @@
+openapi: 3.1.0
+info:
+  title: Muster API
+  version: '1.0'
+  description: >-
+    Ingestion and administration API for Muster, a configurable asset inventory platform.
+    Observation routes are called by collectors with an OAuth client-credentials token.
+    Administration routes are authorized by AWS IAM (SigV4) in Phase 1.
+servers:
+  - url: https://{apiId}.execute-api.{region}.amazonaws.com
+    variables:
+      apiId: { default: example }
+      region: { default: us-east-1 }
+security: []
+components:
+  securitySchemes:
+    collectorToken:
+      type: oauth2
+      description: Cognito client-credentials grant; scope muster-ingest/observations:write.
+      flows:
+        clientCredentials:
+          tokenUrl: https://example.auth.us-east-1.amazoncognito.com/oauth2/token
+          scopes:
+            muster-ingest/observations:write: Submit observations for registered sources
+    awsSigV4:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: AWS Signature Version 4 with credentials allowed to invoke this API.
+  schemas:
+    Problem:
+      type: object
+      properties:
+        path: { type: string }
+        message: { type: string }
+      required: [path, message]
+    ErrorResponse:
+      type: object
+      properties:
+        requestId: { type: string }
+        error: { type: string }
+        problems: { type: array, items: { $ref: '#/components/schemas/Problem' } }
+      required: [requestId, error]
+    ObservationEnvelope:
+      $ref: '../schema/observation-envelope.schema.json'
+    ItemResult:
+      type: object
+      properties:
+        index: { type: integer }
+        observationId: { type: string }
+        status: { type: string, enum: [accepted, duplicate, rejected] }
+        problems: { type: array, items: { $ref: '#/components/schemas/Problem' } }
+      required: [index, status]
+    IngestResponse:
+      type: object
+      properties:
+        requestId:
+          {
+            type: string,
+            description: Platform-generated; keys the raw evidence object and the batch receipt.,
+          }
+        clientRequestId: { type: string, description: The caller's X-Request-Id, if one was sent. }
+        receivedAt: { type: string, format: date-time }
+        sourceId: { type: string }
+        accepted: { type: integer }
+        duplicate: { type: integer }
+        rejected: { type: integer }
+        results: { type: array, items: { $ref: '#/components/schemas/ItemResult' } }
+      required: [requestId, receivedAt, accepted, duplicate, rejected, results]
+    SourceInput:
+      type: object
+      additionalProperties: false
+      properties:
+        displayName: { type: string, maxLength: 120 }
+        description: { type: string, maxLength: 2000 }
+        owner: { type: string, maxLength: 200 }
+        expectedAssetCoverage: { type: string, maxLength: 2000 }
+        expectedUpdateFrequencyHours: { type: number, exclusiveMinimum: 0 }
+        enabled: { type: boolean, default: true }
+        defaultPriority: { type: integer, minimum: 0, maximum: 1000, default: 100 }
+        defaultObservationMode: { type: string, enum: [snapshot, patch] }
+        allowedAssetTypes: { type: array, items: { type: string } }
+        allowedFields: { type: array, items: { type: string } }
+        authoritativeFields: { type: array, items: { type: string } }
+      required: [displayName, defaultObservationMode]
+    CollectorInput:
+      type: object
+      additionalProperties: false
+      properties:
+        collectorId: { type: string, pattern: '^[a-z][a-z0-9]*(-[a-z0-9]+)*$' }
+        displayName: { type: string, maxLength: 120 }
+        sourceIds: { type: array, minItems: 1, items: { type: string } }
+        enabled: { type: boolean, default: true }
+      required: [collectorId, displayName, sourceIds]
+paths:
+  /v1/observations:
+    post:
+      summary: Submit one observation
+      security: [{ collectorToken: [muster-ingest/observations:write] }]
+      parameters:
+        - in: header
+          name: X-Request-Id
+          schema: { type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$' }
+          description: Optional caller-supplied id echoed in the response and logged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ObservationEnvelope' }
+      responses:
+        '202':
+          {
+            description: Accepted or duplicate,
+            content:
+              { application/json: { schema: { $ref: '#/components/schemas/IngestResponse' } } },
+          }
+        '400':
+          {
+            description: Rejected with per-field problems,
+            content:
+              { application/json: { schema: { $ref: '#/components/schemas/IngestResponse' } } },
+          }
+        '403':
+          {
+            description: Collector or source disabled,
+            or collector not allowed for the source,
+            content:
+              { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+          }
+        '404':
+          {
+            description: Source not registered,
+            content:
+              { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+          }
+        '413': { description: Body too large }
+        '503': { description: No active schema }
+  /v1/observations/batch:
+    post:
+      summary: Submit a batch of observations for one source
+      description: Partial success is normal; each item carries its own status. Limit 500 per request.
+      security: [{ collectorToken: [muster-ingest/observations:write] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              {
+                type: array,
+                maxItems: 500,
+                items: { $ref: '#/components/schemas/ObservationEnvelope' },
+              }
+      responses:
+        '200':
+          {
+            description: Per-item results (at least one accepted or duplicate),
+            content:
+              { application/json: { schema: { $ref: '#/components/schemas/IngestResponse' } } },
+          }
+        '400':
+          {
+            description: Nothing usable,
+            or mixed sources,
+            content:
+              { application/json: { schema: { $ref: '#/components/schemas/IngestResponse' } } },
+          }
+        '413': { description: Too many observations or body too large }
+  /v1/sources:
+    get:
+      summary: List sources
+      security: [{ awsSigV4: [] }]
+      responses:
+        '200': { description: Sources }
+  /v1/sources/{sourceId}:
+    parameters:
+      - { in: path, name: sourceId, required: true, schema: { type: string } }
+    get:
+      summary: Get a source
+      security: [{ awsSigV4: [] }]
+      responses:
+        '200': { description: Source }
+        '404': { description: Not found }
+    put:
+      summary: Create or update a source (bumps the source registry version)
+      security: [{ awsSigV4: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/SourceInput' } } }
+      responses:
+        '200': { description: Updated }
+        '201': { description: Created }
+        '400':
+          {
+            description: Invalid,
+            or references asset types or fields the active schema does not define,
+          }
+  /v1/collectors:
+    get:
+      summary: List collectors (never includes secrets)
+      security: [{ awsSigV4: [] }]
+      responses:
+        '200': { description: Collectors }
+    post:
+      summary: Register a collector and issue its credentials (secret returned once)
+      security: [{ awsSigV4: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/CollectorInput' } } }
+      responses:
+        '201':
+          { description: Created; body includes credentials.clientId and credentials.clientSecret }
+        '400': { description: Invalid or unknown sources }
+        '409': { description: Collector already exists }
+  /v1/collectors/{collectorId}:
+    parameters:
+      - { in: path, name: collectorId, required: true, schema: { type: string } }
+    put:
+      summary: Enable, disable, or re-scope a collector
+      description: Takes effect for new requests within the gateway's five-minute authorizer cache.
+      security: [{ awsSigV4: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                displayName: { type: string, maxLength: 120 }
+                sourceIds: { type: array, minItems: 1, items: { type: string } }
+                enabled: { type: boolean }
+      responses:
+        '200': { description: Updated }
+        '400': { description: Invalid or unknown sources }
+        '404': { description: Not found }
+    delete:
+      summary: Revoke a collector (deletes its credentials and records)
+      description: >-
+        No new tokens can be issued afterwards. Tokens already issued keep working until they expire
+        (15 minutes) plus the gateway's authorizer cache (5 minutes); to cut access sooner, disable
+        the collector first, which the ingest function enforces on every request.
+      security: [{ awsSigV4: [] }]
+      responses:
+        '204': { description: Revoked }
+        '404': { description: Not found }
+  /v1/schema:
+    get:
+      summary: Get the active inventory schema
+      security: [{ awsSigV4: [] }]
+      responses:
+        '200': { description: Active schema with version }
+        '404': { description: No active schema }
+    put:
+      summary: Validate and activate a new schema version
+      security: [{ awsSigV4: [] }]
+      requestBody:
+        required: true
+        content:
+          { application/json: { schema: { $ref: '../schema/inventory-schema.schema.json' } } }
+      responses:
+        '201': { description: Activated; body has the new version number }
+        '400': { description: Schema invalid, with problems }

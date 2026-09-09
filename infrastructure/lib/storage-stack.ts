@@ -29,6 +29,8 @@ export class StorageStack extends Stack {
   readonly controlTable: dynamodb.Table;
   readonly evidenceBucket: s3.Bucket;
   readonly key?: kms.Key;
+  /** Export name of the evidence bucket ARN, for dependent stacks. */
+  readonly evidenceBucketArnExportName: string;
 
   constructor(scope: Construct, id: string, props: StorageStackProps) {
     super(scope, id, props);
@@ -36,6 +38,7 @@ export class StorageStack extends Stack {
     const removalPolicy =
       config.removalPolicy === 'retain' ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
     const name = (suffix: string) => `${config.namePrefix}-${config.environment}-${suffix}`;
+    this.evidenceBucketArnExportName = name('evidence-bucket-arn');
 
     Tags.of(this).add('muster:environment', config.environment);
     Tags.of(this).add('muster:component', 'storage');
@@ -210,5 +213,11 @@ export class StorageStack extends Stack {
     new CfnOutput(this, 'InventoryTableName', { value: this.inventoryTable.tableName });
     new CfnOutput(this, 'ControlTableName', { value: this.controlTable.tableName });
     new CfnOutput(this, 'EvidenceBucketName', { value: this.evidenceBucket.bucketName });
+    // Fixed export names so dependent stacks (and their least-privilege policies) reference
+    // these by a stable, human-readable name rather than a generated one.
+    new CfnOutput(this, 'EvidenceBucketArnExport', {
+      value: this.evidenceBucket.bucketArn,
+      exportName: name('evidence-bucket-arn'),
+    });
   }
 }

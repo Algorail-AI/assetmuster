@@ -1,0 +1,91 @@
+# Writing a collector
+
+A collector is any program, anywhere, that gathers facts about assets and submits them to
+Muster over HTTPS. It never needs inbound access from Muster, only outbound HTTPS to the API and
+the token endpoint. This guide covers the contract; the shipped example collectors (planned)
+show it in a few languages.
+
+## 1. Get registered
+
+An administrator registers a **source** (what the data is attributed to) and a **collector**
+(the machine identity that submits it). Registration returns a client id and a client secret.
+The secret is shown once. Store it the way you would any service credential: a secrets manager,
+a root-only file, never in a script or a repository.
+
+## 2. Get a token
+
+Exchange the credentials for a short-lived access token (fifteen minutes) using the OAuth
+client credentials grant. The token URL and the scope are stack outputs the administrator gives you.
+
+```bash
+TOKEN=$(curl -sS -u "$CLIENT_ID:$CLIENT_SECRET" \
+  -d 'grant_type=client_credentials&scope=muster-ingest/observations:write' \
+  "$TOKEN_URL" | jq -r .access_token)
+```
+
+Cache the token and refresh it when it expires; do not request a new one per observation.
+
+## 3. Build observations
+
+An observation says: source S saw asset-ish thing X with these values at time T. The full
+format is in [`../schema/observation-envelope.schema.json`](../schema/observation-envelope.schema.json);
+the fields that matter most:
+
+| Field | What to put |
+|---|---|
+| `sourceId` | The registered source id. Every observation in one request must use the same one. |
+| `observationId` | Your own unique id for this report within your source. Resubmitting the same id is harmless (a duplicate, never an overwrite), so make it stable: a record id plus a poll timestamp works well. |
+| `observedAt` | When you actually saw the data, RFC 3339 with a time zone. |
+| `assetType` | One of the schema's asset types. |
+| `observationMode` | `snapshot` (fields you did not send are no longer reported by you) or `patch` (unsent fields are unchanged). Omit to use the source's default. See the schema guide. |
+| `identifiers` | What you know that helps tell this asset from others: hostname, serial, cloud id. Use the schema's identifier types. |
+| `attributes` | The inventory fields, by the schema's field names. Send `null` to say "this is empty." |
+
+Validate locally before you ship:
+
+```bash
+pnpm muster-config validate-observations --schema your-schema.yaml your-observations.json
+```
+
+The errors you see there are the same ones the API returns.
+
+## 4. Submit
+
+One observation:
+
+```bash
+curl -sS -X POST "$API_URL/v1/observations" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H "X-Request-Id: $(date +%s)-$$" \
+  --data @observation.json
+```
+
+A batch (a JSON array, up to 500, all for one source):
+
+```bash
+curl -sS -X POST "$API_URL/v1/observations/batch" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  --data @observations.json
+```
+
+## 5. Read the response
+
+Every response has `requestId` (Muster's own id for the request, which is what its logs and
+evidence are keyed by), `clientRequestId` if you sent an `X-Request-Id` header, `receivedAt`,
+counts, and one result per observation with a status of `accepted`, `duplicate`, or `rejected`
+and, for rejections, a list of problems with a path into your observation. A batch returns 200 when at least one observation was accepted or
+a duplicate, and 400 when nothing was usable. Treat `duplicate` as success.
+
+## 6. Retry and back off
+
+- 401 or 403: fix credentials or registration; do not retry blindly.
+- 400: fix the observation; retrying the same body gives the same answer.
+- 413: split the batch.
+- 429, 5xx, or a network error: retry with exponential backoff and jitter (start at one second,
+  double, cap at a minute, give up after a bounded number of tries and alert). Because
+  `observationId` makes submission idempotent, a retry after an uncertain outcome is safe.
+
+## 7. What Muster keeps
+
+The exact bytes of every request are kept as evidence, so a collector never needs to prove what
+it sent. Do not include secrets or anything you would not want retained.

@@ -1,0 +1,154 @@
+import { readFileSync } from 'node:fs';
+import { parseConfigText } from '@muster/shared';
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  createCollector,
+  deleteCollector,
+  getSchema,
+  getSource,
+  listCollectors,
+  listSources,
+  putSchema,
+  putSource,
+  updateCollector,
+  type AdminDeps,
+} from '../src/admin/service.js';
+import { FakeControlStore, FakeIdentity, silentLog } from './fakes.js';
+
+const SCHEMA = parseConfigText(
+  readFileSync(new URL('../../config/example-schema.yaml', import.meta.url), 'utf8'),
+);
+let control: FakeControlStore;
+let identity: FakeIdentity;
+let deps: AdminDeps;
+
+beforeEach(() => {
+  control = new FakeControlStore();
+  identity = new FakeIdentity();
+  deps = { control, identity, log: silentLog, now: () => new Date('2026-09-09T12:00:00Z') };
+});
+
+const sourceBody = {
+  displayName: 'Example CMDB',
+  defaultObservationMode: 'snapshot',
+  allowedAssetTypes: ['virtual-system'],
+  allowedFields: ['deviceName', 'subsystem'],
+};
+
+describe('admin', () => {
+  it('activates a valid schema and refuses an invalid one with problems', async () => {
+    expect((await getSchema(deps)).statusCode).toBe(404);
+    const ok = await putSchema(deps, SCHEMA, 'arn:example:admin');
+    expect(ok.statusCode).toBe(201);
+    expect(ok.body).toMatchObject({ version: 1 });
+    const bad = await putSchema(deps, { schemaVersion: 'nope' });
+    expect(bad.statusCode).toBe(400);
+    expect((bad.body as { problems: unknown[] }).problems.length).toBeGreaterThan(0);
+    expect((await getSchema(deps)).body).toMatchObject({ version: 1 });
+    expect((await putSchema(deps, SCHEMA)).body).toMatchObject({ version: 2 });
+  });
+
+  it('creates and updates a source, bumping the registry version, and validates against the schema', async () => {
+    await putSchema(deps, SCHEMA);
+    const created = await putSource(deps, 'example-cmdb', sourceBody, 'arn:example:admin');
+    expect(created.statusCode).toBe(201);
+    expect(control.registryVersion).toBe('2026-09-09T12:00:00.000Z');
+    const updated = await putSource(deps, 'example-cmdb', { ...sourceBody, enabled: false });
+    expect(updated.statusCode).toBe(200);
+    expect((await getSource(deps, 'example-cmdb')).body).toMatchObject({
+      source: { enabled: false, createdAt: '2026-09-09T12:00:00.000Z' },
+    });
+    expect((await listSources(deps)).body).toMatchObject({
+      sources: [{ sourceId: 'example-cmdb' }],
+    });
+
+    const bad = await putSource(deps, 'example-cmdb', {
+      ...sourceBody,
+      allowedAssetTypes: ['spaceship'],
+      allowedFields: ['nope'],
+    });
+    expect(bad.statusCode).toBe(400);
+    expect((bad.body as { problems: { path: string }[] }).problems.map((p) => p.path)).toEqual([
+      'allowedAssetTypes[0]',
+      'allowedFields[0]',
+    ]);
+    expect((await putSource(deps, 'Bad Id', sourceBody)).statusCode).toBe(400);
+    expect((await putSource(deps, 'x', { ...sourceBody, extra: 1 })).statusCode).toBe(400);
+  });
+
+  it('creates a collector with one-time credentials and refuses re-issue', async () => {
+    await putSchema(deps, SCHEMA);
+    await putSource(deps, 'example-cmdb', sourceBody);
+    const r = await createCollector(
+      deps,
+      { collectorId: 'example-collector-01', displayName: 'c', sourceIds: ['example-cmdb'] },
+      'arn:example:admin',
+    );
+    expect(r.statusCode).toBe(201);
+    expect(r.body).toMatchObject({
+      credentials: {
+        clientId: 'client-example-collector-01',
+        clientSecret: 'secret-example-collector-01',
+      },
+    });
+    expect(await control.getCollectorByClientId('client-example-collector-01')).toMatchObject({
+      collectorId: 'example-collector-01',
+    });
+    expect(
+      (
+        await createCollector(deps, {
+          collectorId: 'example-collector-01',
+          displayName: 'c',
+          sourceIds: ['example-cmdb'],
+        })
+      ).statusCode,
+    ).toBe(409);
+    expect(
+      (await createCollector(deps, { collectorId: 'c2', displayName: 'c', sourceIds: ['ghost'] }))
+        .statusCode,
+    ).toBe(400);
+    expect(identity.created).toEqual(['example-collector-01']);
+    const listed = await listCollectors(deps);
+    expect(JSON.stringify(listed.body)).not.toContain('secret-');
+  });
+
+  it('rolls back the identity client when the record cannot be stored', async () => {
+    await putSchema(deps, SCHEMA);
+    await putSource(deps, 'example-cmdb', sourceBody);
+    control.putCollector = async () => {
+      throw new Error('boom');
+    };
+    await expect(
+      createCollector(deps, { collectorId: 'c9', displayName: 'c', sourceIds: ['example-cmdb'] }),
+    ).rejects.toThrow('boom');
+    expect(identity.deleted).toEqual(['client-c9']);
+  });
+});
+
+describe('admin (collector lifecycle)', () => {
+  it('disables, re-scopes, and deletes a collector, bumping the registry each time', async () => {
+    await putSchema(deps, SCHEMA);
+    await putSource(deps, 'example-cmdb', sourceBody);
+    await putSource(deps, 'example-scanner', sourceBody);
+    await createCollector(deps, {
+      collectorId: 'c1',
+      displayName: 'c',
+      sourceIds: ['example-cmdb'],
+    });
+    const off = await updateCollector(deps, 'c1', { enabled: false }, 'arn:example:admin');
+    expect(off.statusCode).toBe(200);
+    expect((await control.getCollector('c1'))?.enabled).toBe(false);
+    const rescoped = await updateCollector(deps, 'c1', { sourceIds: ['example-scanner'] });
+    expect(
+      (rescoped.body as { collector: { sourceIds: string[]; enabled: boolean } }).collector,
+    ).toMatchObject({ sourceIds: ['example-scanner'], enabled: false });
+    expect((await updateCollector(deps, 'c1', { sourceIds: ['ghost'] })).statusCode).toBe(400);
+    expect((await updateCollector(deps, 'c1', { clientId: 'x' })).statusCode).toBe(400);
+    expect((await updateCollector(deps, 'nope', { enabled: true })).statusCode).toBe(404);
+    const gone = await deleteCollector(deps, 'c1', 'arn:example:admin');
+    expect(gone.statusCode).toBe(204);
+    expect(identity.deleted).toEqual(['client-c1']);
+    expect(await control.getCollector('c1')).toBeUndefined();
+    expect((await deleteCollector(deps, 'c1')).statusCode).toBe(404);
+  });
+});

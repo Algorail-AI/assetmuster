@@ -1,0 +1,108 @@
+/**
+ * Storage interfaces the services depend on. Real implementations wrap the AWS
+ * SDK; tests use in-memory fakes. Keeping the interfaces small is what makes the
+ * ingestion logic testable without AWS.
+ */
+import type { CompiledSchema, NormalizedObservation, SourceRegistration } from '@muster/shared';
+
+export interface SourceRecord extends SourceRegistration {
+  displayName: string;
+  description?: string;
+  owner?: string;
+  expectedAssetCoverage?: string;
+  expectedUpdateFrequencyHours?: number;
+  defaultPriority: number;
+  /** Fields this source is authoritative for (feeds merge rules later). */
+  authoritativeFields: string[];
+  createdAt: string;
+  updatedAt: string;
+  lastSuccessAt?: string;
+  lastFailureAt?: string;
+}
+
+export interface CollectorRecord {
+  collectorId: string;
+  displayName: string;
+  /** Sources this collector may submit observations for. */
+  sourceIds: string[];
+  /** Cognito app client id the collector authenticates with. */
+  clientId: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ActiveSchema {
+  version: number;
+  activatedAt: string;
+  document: unknown;
+  compiled: CompiledSchema;
+}
+
+export interface ControlStore {
+  getSource(sourceId: string): Promise<SourceRecord | undefined>;
+  putSource(record: SourceRecord): Promise<void>;
+  listSources(): Promise<SourceRecord[]>;
+  getCollector(collectorId: string): Promise<CollectorRecord | undefined>;
+  getCollectorByClientId(clientId: string): Promise<CollectorRecord | undefined>;
+  putCollector(record: CollectorRecord): Promise<void>;
+  /** Removes the collector record and its client link. */
+  deleteCollector(record: CollectorRecord): Promise<void>;
+  listCollectors(): Promise<CollectorRecord[]>;
+  getActiveSchema(): Promise<ActiveSchema | undefined>;
+  /** Stores a new version and makes it active; returns the version number. */
+  putSchema(document: unknown, activatedAt: string): Promise<number>;
+  /** Monotonic registry version (an ISO timestamp), bumped on any source or collector change. */
+  getRegistryVersion(): Promise<string>;
+  bumpRegistryVersion(at: string): Promise<string>;
+  /** Record that a source submitted successfully or failed, for health. */
+  touchSource(sourceId: string, at: string, ok: boolean): Promise<void>;
+}
+
+export type PutObservationResult = 'created' | 'duplicate';
+
+export interface BatchReceipt {
+  sourceId: string;
+  requestId: string;
+  receivedAt: string;
+  collectorId: string;
+  accepted: number;
+  duplicate: number;
+  rejected: number;
+}
+
+export interface ObservationStore {
+  /** Conditional put on (sourceId, observationId). */
+  putObservation(
+    observation: NormalizedObservation,
+    ttlEpochSeconds: number,
+  ): Promise<PutObservationResult>;
+  putBatchReceipt(receipt: BatchReceipt): Promise<void>;
+}
+
+export interface EvidenceStore {
+  putRaw(sourceId: string, receivedAt: string, requestId: string, body: Buffer): Promise<void>;
+  putObservation(observation: NormalizedObservation): Promise<void>;
+}
+
+export interface ProcessingMessage {
+  kind: 'observation';
+  sourceId: string;
+  observationId: string;
+  receivedAt: string;
+}
+
+export interface QueuePublisher {
+  publish(messages: ProcessingMessage[]): Promise<void>;
+}
+
+export interface CollectorCredentials {
+  clientId: string;
+  clientSecret: string;
+}
+
+/** Cognito operations the admin service needs. */
+export interface CollectorIdentity {
+  createClient(collectorId: string): Promise<CollectorCredentials>;
+  deleteClient(clientId: string): Promise<void>;
+}

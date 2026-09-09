@@ -1,0 +1,227 @@
+import { Match, Template } from 'aws-cdk-lib/assertions';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { buildApp } from '../lib/app.js';
+import { parseConfig } from '../lib/config.js';
+import type { AwsSolutionsChecks } from 'cdk-nag';
+import type { Stack } from 'aws-cdk-lib';
+
+function nagFindings(nag: AwsSolutionsChecks, stack: Stack): string[] {
+  return nag
+    .validateScope(stack)
+    .violations.map(
+      (v) =>
+        `${v.ruleName}: ${v.violatingResources.map((r) => r.resourceLogicalId ?? r.locations.join('/')).join(', ')}`,
+    );
+}
+
+const base = {
+  environment: 'test',
+  namePrefix: 'muster',
+  removalPolicy: 'destroy',
+  encryption: { customerManagedKey: false },
+  retention: {
+    observationHotDays: 400,
+    rawArchiveAfterDays: 90,
+    auditHotDays: 400,
+    exportExpiryDays: 7,
+  },
+  backups: { pointInTimeRecovery: true },
+  logging: { retentionDays: 90 },
+};
+
+describe('ingestion stack', () => {
+  let template: Template;
+  let findings: string[];
+  let json: string;
+
+  beforeAll(() => {
+    const { ingestion, nag } = buildApp(parseConfig(base));
+    template = Template.fromStack(ingestion);
+    findings = nagFindings(nag, ingestion);
+    json = JSON.stringify(template.toJSON());
+  }, 120_000);
+
+  it('passes every cdk-nag AwsSolutions rule', () => {
+    expect(findings).toEqual([]);
+  });
+
+  it('creates a collector user pool with no self-service sign-up and a client-credentials scope', () => {
+    template.hasResourceProperties('AWS::Cognito::UserPool', {
+      AdminCreateUserConfig: { AllowAdminCreateUserOnly: true },
+      MfaConfiguration: 'ON',
+    });
+    template.hasResourceProperties('AWS::Cognito::UserPoolResourceServer', {
+      Identifier: 'muster-ingest',
+      Scopes: [{ ScopeName: 'observations:write', ScopeDescription: Match.anyValue() }],
+    });
+    template.resourceCountIs('AWS::Cognito::UserPoolClient', 0); // clients are created per collector at registration
+  });
+
+  it('protects observation routes with the token authorizer and admin routes with IAM', () => {
+    const routes = Object.values(template.findResources('AWS::ApiGatewayV2::Route')).map(
+      (r) => r.Properties as { RouteKey: string; AuthorizationType: string },
+    );
+    const byKey = Object.fromEntries(routes.map((r) => [r.RouteKey, r.AuthorizationType]));
+    expect(byKey['POST /v1/observations']).toBe('CUSTOM');
+    expect(byKey['POST /v1/observations/batch']).toBe('CUSTOM');
+    template.hasResourceProperties('AWS::ApiGatewayV2::Authorizer', {
+      AuthorizerType: 'REQUEST',
+      AuthorizerPayloadFormatVersion: '2.0',
+      EnableSimpleResponses: true,
+      AuthorizerResultTtlInSeconds: 300,
+      IdentitySource: ['$request.header.Authorization'],
+    });
+    for (const key of [
+      'GET /v1/sources',
+      'GET /v1/sources/{sourceId}',
+      'PUT /v1/sources/{sourceId}',
+      'GET /v1/collectors',
+      'POST /v1/collectors',
+      'GET /v1/schema',
+      'PUT /v1/schema',
+    ]) {
+      expect(byKey[key], key).toBe('AWS_IAM');
+    }
+    expect(routes.every((r) => r.AuthorizationType !== 'NONE')).toBe(true);
+    template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
+      DefaultRouteSettings: { ThrottlingRateLimit: 100, ThrottlingBurstLimit: 200 },
+      AccessLogSettings: Match.objectLike({ DestinationArn: Match.anyValue() }),
+    });
+  });
+
+  it('gives the ingest function create-only access to observations (INV-D1) and key-scoped control access', () => {
+    const policies = Object.values(template.findResources('AWS::IAM::Policy')).map(
+      (p) =>
+        p.Properties as {
+          PolicyName: string;
+          PolicyDocument: {
+            Statement: { Action: string | string[]; Resource: unknown; Condition?: unknown }[];
+          };
+        },
+    );
+    const ingestPolicy = policies.find((p) => p.PolicyName.startsWith('IngestRoleDefaultPolicy'))!;
+    const statements = ingestPolicy.PolicyDocument.Statement;
+    const acts = (st: { Action: string | string[] }) =>
+      Array.isArray(st.Action) ? st.Action : [st.Action];
+    // INV-D1: every statement that touches the observations table grants exactly PutItem.
+    const onObservations = statements.filter((st) =>
+      JSON.stringify(st.Resource).includes('Observations'),
+    );
+    expect(onObservations.length).toBeGreaterThan(0);
+    for (const st of onObservations) expect(acts(st)).toEqual(['dynamodb:PutItem']);
+    // Control table: reads limited to registration keys, writes limited to HEALTH#.
+    const onControl = statements.filter((st) => JSON.stringify(st.Resource).includes('Control'));
+    const update = onControl.find((st) => acts(st).includes('dynamodb:UpdateItem'))!;
+    expect(acts(update)).toEqual(['dynamodb:UpdateItem']);
+    expect(update.Condition).toEqual({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['HEALTH#*'] },
+    });
+    const get = onControl.find((st) => acts(st).includes('dynamodb:GetItem'))!;
+    expect(acts(get)).toEqual(['dynamodb:GetItem']);
+    expect(JSON.stringify(get.Condition)).toContain('SOURCE#*');
+    // Evidence: PutObject only, only under raw/ and observations/.
+    const s3 = statements.find((st) => acts(st).includes('s3:PutObject'))!;
+    expect(acts(s3)).toEqual(['s3:PutObject']);
+    expect(JSON.stringify(s3.Resource)).toContain('/raw/*');
+    expect(JSON.stringify(s3.Resource)).toContain('/observations/*');
+    const all = statements.flatMap(acts);
+    expect(
+      all.some(
+        (a) =>
+          a === 'dynamodb:DeleteItem' ||
+          a === 'dynamodb:BatchWriteItem' ||
+          a === 'dynamodb:*' ||
+          a.startsWith('cognito-idp:'),
+      ),
+    ).toBe(false);
+  });
+
+  it('isolates administration routes in their own throttle bucket and exposes collector revocation routes', () => {
+    template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
+      RouteSettings: Match.objectLike({
+        'PUT /v1/schema': { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 },
+        'DELETE /v1/collectors/{collectorId}': Match.anyValue(),
+      }),
+    });
+    const keys = Object.values(template.findResources('AWS::ApiGatewayV2::Route')).map(
+      (r) => (r.Properties as { RouteKey: string }).RouteKey,
+    );
+    expect(keys).toEqual(
+      expect.arrayContaining([
+        'PUT /v1/collectors/{collectorId}',
+        'DELETE /v1/collectors/{collectorId}',
+      ]),
+    );
+  });
+
+  it('does not set FIPS endpoints unless configured', () => {
+    expect(json).not.toContain('AWS_USE_FIPS_ENDPOINT');
+  });
+
+  it('gives the authorizer function no data-store access', () => {
+    const policies = Object.values(template.findResources('AWS::IAM::Policy')).map(
+      (p) => p.Properties as { PolicyName: string },
+    );
+    expect(policies.some((p) => p.PolicyName.startsWith('AuthorizerRole'))).toBe(false);
+  });
+
+  it('gives the admin function no access to the observations table', () => {
+    const policies = Object.values(template.findResources('AWS::IAM::Policy')).map(
+      (p) =>
+        p.Properties as {
+          PolicyName: string;
+          PolicyDocument: { Statement: { Resource: unknown }[] };
+        },
+    );
+    const adminPolicy = policies.find((p) => p.PolicyName.startsWith('AdminRoleDefaultPolicy'))!;
+    expect(JSON.stringify(adminPolicy.PolicyDocument)).not.toMatch(/Observations/);
+    expect(JSON.stringify(adminPolicy.PolicyDocument)).toMatch(/Control/);
+  });
+
+  it('has an encrypted processing queue with a dead-letter queue', () => {
+    template.resourceCountIs('AWS::SQS::Queue', 2);
+    template.hasResourceProperties('AWS::SQS::Queue', {
+      QueueName: 'muster-test-processing',
+      RedrivePolicy: Match.objectLike({ maxReceiveCount: 5 }),
+      SqsManagedSseEnabled: true,
+    });
+  });
+
+  it('contains no partition, region, or account literals', () => {
+    expect(json).not.toMatch(/arn:aws[-a-z]*:/);
+    expect(json).not.toMatch(/us-east-1|us-gov-west-1/);
+    expect(json).not.toMatch(/(^|[^0-9])[0-9]{12}([^0-9]|$)/);
+  });
+});
+
+describe('ingestion stack (customer-managed key, FIPS)', () => {
+  it('lets the ingest function encrypt under the key and sets FIPS endpoints', () => {
+    const { ingestion, nag } = buildApp(
+      parseConfig({
+        ...base,
+        environment: 'prod',
+        removalPolicy: 'retain',
+        encryption: { customerManagedKey: true },
+        fipsEndpoints: true,
+      }),
+    );
+    const template = Template.fromStack(ingestion);
+    const policies = Object.values(template.findResources('AWS::IAM::Policy')).map(
+      (p) =>
+        p.Properties as {
+          PolicyName: string;
+          PolicyDocument: { Statement: { Action: string | string[] }[] };
+        },
+    );
+    const ingestPolicy = policies.find((p) => p.PolicyName.startsWith('IngestRoleDefaultPolicy'))!;
+    const actions = ingestPolicy.PolicyDocument.Statement.flatMap((st) =>
+      Array.isArray(st.Action) ? st.Action : [st.Action],
+    );
+    expect(actions).toContain('kms:GenerateDataKey');
+    expect(actions).toContain('kms:Encrypt');
+    expect(actions).not.toContain('kms:Decrypt');
+    expect(actions.some((a) => a.startsWith('kms:') && a.endsWith('*'))).toBe(false);
+    expect(JSON.stringify(template.toJSON())).toContain('"AWS_USE_FIPS_ENDPOINT":"true"');
+    expect(nagFindings(nag, ingestion)).toEqual([]);
+  }, 120_000);
+});

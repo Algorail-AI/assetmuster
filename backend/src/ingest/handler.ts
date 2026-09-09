@@ -1,0 +1,131 @@
+/** Lambda entry point for POST /v1/observations and POST /v1/observations/batch. */
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { S3Client } from '@aws-sdk/client-s3';
+import { SQSClient } from '@aws-sdk/client-sqs';
+import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
+import { loadConfig } from '../config.js';
+import {
+  clientRequestIdFrom,
+  json,
+  parseJsonBody,
+  problem,
+  requestIdFrom,
+  toResult,
+} from '../http.js';
+import { createLogger } from '../logging.js';
+import { documentClient, DynamoControlStore, DynamoObservationStore } from '../store/dynamo.js';
+import { S3EvidenceStore } from '../store/evidence.js';
+import { SqsQueuePublisher } from '../store/queue.js';
+import type { ControlStore } from '../store/types.js';
+import { ingest, type IngestDeps } from './service.js';
+
+/** 6 MB is API Gateway's payload ceiling; a batch of 500 observations at 300 KB each cannot fit anyway. */
+export const MAX_BODY_BYTES = 6 * 1024 * 1024;
+
+/**
+ * Identity established by the Lambda authorizer (context.clientId / context.scope).
+ * The JWT-authorizer shape is also understood so a deployment that uses a fixed
+ * audience list keeps working.
+ */
+export function clientIdFrom(event: APIGatewayProxyEventV2): string | undefined {
+  const auth = (
+    event.requestContext as {
+      authorizer?: { lambda?: Record<string, unknown>; jwt?: { claims?: Record<string, unknown> } };
+    }
+  ).authorizer;
+  const fromLambda = auth?.lambda?.clientId;
+  if (typeof fromLambda === 'string' && fromLambda.length > 0) return fromLambda;
+  const claims = auth?.jwt?.claims;
+  const id = claims?.client_id ?? claims?.sub;
+  return typeof id === 'string' && id.length > 0 ? id : undefined;
+}
+
+export function scopesFrom(event: APIGatewayProxyEventV2): string[] {
+  const auth = (
+    event.requestContext as {
+      authorizer?: {
+        lambda?: Record<string, unknown>;
+        jwt?: { scopes?: string[]; claims?: Record<string, unknown> };
+      };
+    }
+  ).authorizer;
+  const fromLambda = auth?.lambda?.scope;
+  if (typeof fromLambda === 'string') return fromLambda.split(' ').filter(Boolean);
+  const fromList = auth?.jwt?.scopes;
+  if (Array.isArray(fromList)) return fromList;
+  const claim = auth?.jwt?.claims?.scope;
+  return typeof claim === 'string' ? claim.split(' ') : [];
+}
+
+export interface HandlerDeps extends Omit<IngestDeps, 'log'> {
+  control: ControlStore;
+  requiredScope: string;
+}
+
+export function createHandler(deps: HandlerDeps) {
+  const baseLog = createLogger({ service: 'ingest' });
+  return async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
+    const requestId = requestIdFrom(event);
+    const log = baseLog.child({ requestId });
+    try {
+      const clientId = clientIdFrom(event);
+      if (!clientId) return toResult(problem(401, requestId, 'missing client identity'));
+      if (!scopesFrom(event).includes(deps.requiredScope))
+        return toResult(problem(403, requestId, `token lacks scope ${deps.requiredScope}`));
+      const collector = await deps.control.getCollectorByClientId(clientId);
+      if (!collector)
+        return toResult(problem(403, requestId, 'no collector is registered for this client'));
+
+      const batch = event.rawPath.endsWith('/batch');
+      const parsed = parseJsonBody(event, MAX_BODY_BYTES);
+      if (parsed.problem)
+        return toResult(
+          problem(parsed.problem.includes('limit') ? 413 : 400, requestId, parsed.problem),
+        );
+      const rawBody = event.isBase64Encoded
+        ? Buffer.from(event.body ?? '', 'base64')
+        : Buffer.from(event.body ?? '', 'utf8');
+
+      const clientRequestId = clientRequestIdFrom(event);
+      const result = await ingest(
+        { ...deps, log },
+        {
+          requestId,
+          ...(clientRequestId ? { clientRequestId } : {}),
+          collector,
+          body: parsed.value,
+          rawBody,
+          batch,
+        },
+      );
+      return toResult(json(result.statusCode, result.body, requestId));
+    } catch (err) {
+      log.error('ingest failed', { error: (err as Error).message, stack: (err as Error).stack });
+      return toResult(
+        problem(500, requestId, 'internal error; quote the request id when reporting it'),
+      );
+    }
+  };
+}
+
+/** Wire real AWS clients. Created once per container. */
+function fromEnvironment() {
+  const config = loadConfig();
+  const doc = documentClient(new DynamoDBClient({}));
+  return createHandler({
+    control: new DynamoControlStore(doc, config.controlTable),
+    observations: new DynamoObservationStore(doc, config.observationsTable),
+    evidence: new S3EvidenceStore(new S3Client({}), config.evidenceBucket),
+    queue: new SqsQueuePublisher(new SQSClient({}), config.processingQueueUrl),
+    maxBatchSize: config.maxBatchSize,
+    observationHotDays: config.observationHotDays,
+    now: () => new Date(),
+    requiredScope: process.env.MUSTER_INGEST_SCOPE ?? 'muster-ingest/observations:write',
+  });
+}
+
+let cached: ReturnType<typeof createHandler> | undefined;
+export const handler = async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
+  cached ??= fromEnvironment();
+  return cached(event);
+};

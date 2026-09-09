@@ -19,6 +19,14 @@ export interface DeploymentConfig {
   region?: string;
   /** What happens to stateful resources when the stack is deleted. Production should retain. */
   removalPolicy: 'retain' | 'destroy';
+  /**
+   * Prefix of the Cognito hosted domain that serves the collector token endpoint. Unique per
+   * region across all AWS accounts; override when `<namePrefix>-<environment>-auth` is taken.
+   * Lowercase letters, digits, and hyphens; may not contain "aws", "amazon", or "cognito".
+   */
+  collectorAuthDomainPrefix?: string;
+  /** Use FIPS-validated AWS SDK endpoints in the functions (required in some GovCloud deployments). */
+  fipsEndpoints: boolean;
   encryption: {
     /** Create a customer-managed KMS key with rotation and use it for every store. */
     customerManagedKey: boolean;
@@ -84,6 +92,14 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     fail('region does not look like an AWS region name');
   }
 
+  if (r.collectorAuthDomainPrefix !== undefined) {
+    const v = String(r.collectorAuthDomainPrefix);
+    if (!/^[a-z0-9](-?[a-z0-9]){0,62}$/.test(v) || /aws|amazon|cognito/.test(v)) {
+      fail(
+        'collectorAuthDomainPrefix must be 1-63 lowercase letters, digits, or hyphens and may not contain aws, amazon, or cognito',
+      );
+    }
+  }
   const enc = (r.encryption ?? {}) as Record<string, unknown>;
   const ret = (r.retention ?? {}) as Record<string, unknown>;
   const bak = (r.backups ?? {}) as Record<string, unknown>;
@@ -96,6 +112,8 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     encryption: {
       customerManagedKey: requireBoolean(enc.customerManagedKey, 'encryption.customerManagedKey'),
     },
+    fipsEndpoints:
+      r.fipsEndpoints === undefined ? false : requireBoolean(r.fipsEndpoints, 'fipsEndpoints'),
     retention: {
       observationHotDays: requireNumber(ret.observationHotDays, 'retention.observationHotDays', 1),
       rawArchiveAfterDays: requireNumber(
@@ -113,6 +131,8 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   };
   if (r.account !== undefined) config.account = String(r.account);
   if (r.region !== undefined) config.region = String(r.region);
+  if (r.collectorAuthDomainPrefix !== undefined)
+    config.collectorAuthDomainPrefix = String(r.collectorAuthDomainPrefix);
   return config;
 }
 

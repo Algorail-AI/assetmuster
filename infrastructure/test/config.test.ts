@@ -47,6 +47,19 @@ describe('deployment config', () => {
     expect(parseConfig({ ...valid, region: 'us-gov-west-1' }).region).toBe('us-gov-west-1');
   });
 
+  it('validates the collector auth domain prefix', () => {
+    expect(
+      parseConfig({ ...valid, collectorAuthDomainPrefix: 'my-org-muster-auth' })
+        .collectorAuthDomainPrefix,
+    ).toBe('my-org-muster-auth');
+    expect(() => parseConfig({ ...valid, collectorAuthDomainPrefix: 'Has_Caps' })).toThrow(
+      /collectorAuthDomainPrefix/,
+    );
+    expect(() => parseConfig({ ...valid, collectorAuthDomainPrefix: 'my-aws-auth' })).toThrow(
+      /collectorAuthDomainPrefix/,
+    );
+  });
+
   it('rejects a malformed account id', () => {
     expect(() => parseConfig({ ...valid, account: '12345' })).toThrow(/account/);
   });

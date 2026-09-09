@@ -1,0 +1,129 @@
+/** In-memory stand-ins for the store interfaces, so services are tested without AWS. */
+import { compileSchema, type NormalizedObservation } from '@muster/shared';
+import type { Logger } from '../src/logging.js';
+import type {
+  ActiveSchema,
+  BatchReceipt,
+  CollectorCredentials,
+  CollectorIdentity,
+  CollectorRecord,
+  ControlStore,
+  EvidenceStore,
+  ObservationStore,
+  ProcessingMessage,
+  PutObservationResult,
+  QueuePublisher,
+  SourceRecord,
+} from '../src/store/types.js';
+
+export class FakeControlStore implements ControlStore {
+  sources = new Map<string, SourceRecord>();
+  collectors = new Map<string, CollectorRecord>();
+  schemas: { version: number; activatedAt: string; document: unknown }[] = [];
+  registryVersion = '2026-01-01T00:00:00.000Z';
+  touches: { sourceId: string; at: string; ok: boolean }[] = [];
+
+  async getSource(id: string) {
+    return this.sources.get(id);
+  }
+  async putSource(r: SourceRecord) {
+    this.sources.set(r.sourceId, r);
+  }
+  async listSources() {
+    return [...this.sources.values()];
+  }
+  async getCollector(id: string) {
+    return this.collectors.get(id);
+  }
+  async getCollectorByClientId(clientId: string) {
+    return [...this.collectors.values()].find((c) => c.clientId === clientId);
+  }
+  async putCollector(r: CollectorRecord) {
+    this.collectors.set(r.collectorId, r);
+  }
+  async deleteCollector(r: CollectorRecord) {
+    this.collectors.delete(r.collectorId);
+  }
+  async listCollectors() {
+    return [...this.collectors.values()];
+  }
+  async getActiveSchema(): Promise<ActiveSchema | undefined> {
+    const last = this.schemas[this.schemas.length - 1];
+    return last ? { ...last, compiled: compileSchema(last.document) } : undefined;
+  }
+  async putSchema(document: unknown, activatedAt: string) {
+    const version = this.schemas.length + 1;
+    this.schemas.push({ version, activatedAt, document });
+    return version;
+  }
+  async getRegistryVersion() {
+    return this.registryVersion;
+  }
+  async bumpRegistryVersion(at: string) {
+    this.registryVersion = at;
+    return at;
+  }
+  async touchSource(sourceId: string, at: string, ok: boolean) {
+    this.touches.push({ sourceId, at, ok });
+  }
+}
+
+export class FakeObservationStore implements ObservationStore {
+  items = new Map<string, { observation: NormalizedObservation; ttl: number }>();
+  receipts: BatchReceipt[] = [];
+  failNext = false;
+  async putObservation(
+    observation: NormalizedObservation,
+    ttl: number,
+  ): Promise<PutObservationResult> {
+    if (this.failNext) {
+      this.failNext = false;
+      throw new Error('simulated DynamoDB failure');
+    }
+    const key = `${observation.sourceId} ${observation.observationId}`;
+    if (this.items.has(key)) return 'duplicate';
+    this.items.set(key, { observation, ttl });
+    return 'created';
+  }
+  async putBatchReceipt(receipt: BatchReceipt) {
+    this.receipts.push(receipt);
+  }
+}
+
+export class FakeEvidenceStore implements EvidenceStore {
+  raw: { sourceId: string; requestId: string; bytes: number }[] = [];
+  observations: NormalizedObservation[] = [];
+  async putRaw(sourceId: string, _receivedAt: string, requestId: string, body: Buffer) {
+    this.raw.push({ sourceId, requestId, bytes: body.byteLength });
+  }
+  async putObservation(o: NormalizedObservation) {
+    this.observations.push(o);
+  }
+}
+
+export class FakeQueue implements QueuePublisher {
+  messages: ProcessingMessage[] = [];
+  async publish(m: ProcessingMessage[]) {
+    this.messages.push(...m);
+  }
+}
+
+export class FakeIdentity implements CollectorIdentity {
+  created: string[] = [];
+  deleted: string[] = [];
+  async createClient(collectorId: string): Promise<CollectorCredentials> {
+    this.created.push(collectorId);
+    return { clientId: `client-${collectorId}`, clientSecret: `secret-${collectorId}` };
+  }
+  async deleteClient(clientId: string) {
+    this.deleted.push(clientId);
+  }
+}
+
+export const silentLog: Logger = {
+  child: () => silentLog,
+  debug: () => undefined,
+  info: () => undefined,
+  warn: () => undefined,
+  error: () => undefined,
+};
