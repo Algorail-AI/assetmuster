@@ -26,11 +26,15 @@ export function isValidDate(v: string): boolean {
   return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(v);
 }
 
-/** RFC 3339 with a real calendar date. */
+/** RFC 3339 with a real calendar date whose UTC equivalent still has a four-digit year. */
 export function isValidDateTime(v: string): boolean {
   const m = DATETIME.exec(v);
   if (!m) return false;
-  return isValidDate(m[1]!);
+  if (!isValidDate(m[1]!)) return false;
+  const d = new Date(`${m[1]}T${m[2]}:${m[3]}:${m[4]}${m[6]}`);
+  if (Number.isNaN(d.getTime())) return false;
+  const year = d.getUTCFullYear();
+  return year >= 1 && year <= 9999;
 }
 
 /**
@@ -46,7 +50,9 @@ export function toUtcTimestamp(v: string): string {
   const whole = `${m[1]}T${m[2]}:${m[3]}:${m[4]}${m[6]}`;
   const d = new Date(whole);
   if (Number.isNaN(d.getTime())) return v;
-  return d.toISOString().slice(0, 19) + '.' + fraction + 'Z';
+  const iso = d.toISOString();
+  if (!/^\d{4}-/.test(iso)) return v; // expanded-year form: caller has already rejected it
+  return iso.slice(0, 19) + '.' + fraction + 'Z';
 }
 
 export function isValidHostname(v: string): boolean {
@@ -263,6 +269,12 @@ export function storedValue(
     return {
       problem: `value is ${rawBytes} bytes serialized; the limit is ${LIMITS.maxValueBytes} (use an artifact for large content)`,
     };
+  }
+  // Dates must be valid AS REPORTED: normalizing first would turn Feb 30 into Mar 2.
+  const calendarType = field.type === 'list' ? field.items : field.type;
+  if (calendarType === 'date' || calendarType === 'datetime') {
+    const rawProblem = valueProblem(field, raw);
+    if (rawProblem) return { problem: rawProblem };
   }
   const stored = normalizeValue(field, raw);
   const storedBytes = serializedBytes(stored);

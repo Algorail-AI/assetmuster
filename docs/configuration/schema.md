@@ -73,10 +73,14 @@ trailing dot. `ip` canonicalizes IPv4 (no leading zeros) and IPv6 (RFC 5952). `m
 twelve lowercase hex digits with colons. `uri` lowercases scheme and host. The raw value is
 kept alongside the normalized one.
 
-**Patterns are a restricted dialect.** Because patterns run against untrusted collector input,
-the validator refuses nested quantifiers such as `(a+)+`, quantified alternations, backreferences,
-and lookaround, which can take exponential time. Ordinary character classes, anchors, and
-single-level repetition are fine. The same rule applies to `validation.pattern` on fields.
+**Patterns are a restricted dialect that cannot blow up.** Because patterns run against
+untrusted collector input, the validator only accepts patterns that match in linear time by
+construction: no backreferences, lookaround, or named groups; a repetition (`*`, `+`, `?`,
+`{n,m}`) may apply only to one character, escape, character class, or a group with no
+repetition or alternation inside; and two repetitions that could consume the same characters
+may not sit next to each other, even across optional atoms. So `^[A-Z]+[0-9]+$`,
+`^(dev|prod)-[0-9]+$`, and `^\d+-\d+$` are fine, while `\d+\d+`, `(a+)+`, `.*x*`, and `a?a?`
+are refused with a message saying why. The same rule applies to `validation.pattern` on fields.
 
 **Format after normalization.** An identifier with `normalization: ip`, `mac`, `hostname`, or
 `uri` must have that shape after normalization; `999.1.1.1` under `ip` is rejected, not stored.

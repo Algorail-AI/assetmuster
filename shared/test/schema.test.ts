@@ -383,3 +383,46 @@ describe('schema compile (review round two)', () => {
     ).toEqual([]);
   });
 });
+
+describe('pattern dialect (round three)', () => {
+  const pat = (pattern: string) =>
+    validateSchema(
+      minimal({ fields: [{ name: 'f', label: 'f', type: 'string', validation: { pattern } }] }),
+    ).map((p) => p.path);
+  it('refuses adjacent overlapping repetitions, including across optional atoms', () => {
+    for (const p of [
+      '^\\d+\\d+\\d+\\d+\\d+\\d+\\d+$',
+      '^\\d+\\d+$',
+      '^\\d+a?\\d+$',
+      '.*x*',
+      '^a?a?$',
+      '^[a-z]+[0-9a-z]+$',
+      '^\\w+\\d*$',
+      '^(ab)+(ac)*$',
+      '^((a+))+$',
+      '^(a?a?)+$',
+      '^(a|aa)+$',
+      // Conservatively refused: a repeated group containing a repetition. Use the
+      // hostname type or '^[a-z][a-z.]*$' instead.
+      '^[a-z]+(\\.[a-z]+)*$',
+    ]) {
+      expect(pat(p), p).toContain('fields[0].validation.pattern');
+    }
+  });
+  it('accepts the safe shapes real schemas use', () => {
+    for (const p of [
+      '^[A-Z0-9-]{3,32}$',
+      '^arn:[a-z0-9-]+:[a-z0-9-]+:[a-z0-9-]*:[0-9]{0,12}:.+$',
+      '^(dev|prod)-[0-9]+$',
+      'a+b*c?',
+      '^[A-Z]+[0-9]+$',
+      '^\\d+-\\d+$',
+      '^(ab)+$',
+      '^\\d{4}-\\d{2}-\\d{2}$',
+      '^[^@\\s]+@[^@\\s]+$',
+      '^(FDO|FOC)[0-9A-Z]{8}$',
+    ]) {
+      expect(pat(p), p).toEqual([]);
+    }
+  });
+});

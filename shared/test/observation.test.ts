@@ -7,7 +7,7 @@ import {
   type IngestionContext,
   type SourceRegistration,
 } from '../src/observation/validate.js';
-import { compileSchema, type CompiledSchema } from '../src/schema/compile.js';
+import { compileSchema, validateSchema, type CompiledSchema } from '../src/schema/compile.js';
 import { loadSchemaFile } from '../src/schema/load.js';
 
 const EXAMPLE = new URL('../../config/example-schema.yaml', import.meta.url).pathname;
@@ -592,5 +592,42 @@ describe('validateObservation (review round two)', () => {
       },
     );
     expect(tooDeep.problems[0]?.message).toMatch(/nested deeper than 8/);
+  });
+});
+
+describe('validateObservation (round three)', () => {
+  it('rejects timestamps whose UTC year leaves four digits', () => {
+    expect(
+      v(schema, cmdb, base({ observedAt: '9999-12-31T23:59:59-01:00' })).problems[0]?.path,
+    ).toBe('observedAt');
+    expect(
+      v(schema, cmdb, base({ observedAt: '0001-01-01T00:00:00+01:00' })).problems[0]?.path,
+    ).toBe('observedAt');
+    expect(v(schema, cmdb, base({ observedAt: '9999-12-31T22:59:59-01:00' })).ok).toBe(true);
+  });
+  it('rejects impossible calendar dates in datetime attributes instead of correcting them', () => {
+    const r = v(
+      schema,
+      cmdb,
+      base({
+        attributes: { deviceName: 'a', subsystem: 'b', firstSeenBySource: '2026-02-30T12:00:00Z' },
+      }),
+    );
+    expect(r.problems[0]?.path).toBe('attributes.firstSeenBySource');
+    const r2 = v(
+      schema,
+      cmdb,
+      base({ attributes: { deviceName: 'a', subsystem: 'b', lastPatched: '2026-02-30' } }),
+    );
+    expect(r2.problems[0]?.path).toBe('attributes.lastPatched');
+  });
+  it('rejects impossible datetime defaults at schema compile', () => {
+    const problems = validateSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'x', label: 'x' }],
+      identifierTypes: [{ name: 'h', label: 'h', strength: 'weak', namespace: { kind: 'global' } }],
+      fields: [{ name: 'f', label: 'f', type: 'datetime', default: '2026-02-30T12:00:00Z' }],
+    });
+    expect(problems[0]?.path).toBe('fields[0].default');
   });
 });
