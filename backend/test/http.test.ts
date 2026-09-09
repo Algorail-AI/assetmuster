@@ -140,6 +140,7 @@ describe('ingest handler', () => {
       displayName: 'c',
       sourceIds: ['s'],
       clientId: 'c1',
+      registryVersion: 'r',
       enabled: true,
       createdAt: 'x',
       updatedAt: 'x',

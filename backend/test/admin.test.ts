@@ -52,10 +52,16 @@ describe('admin', () => {
     await putSchema(deps, SCHEMA);
     const created = await putSource(deps, 'example-cmdb', sourceBody, 'arn:example:admin');
     expect(created.statusCode).toBe(201);
-    expect(control.registryVersion).toBe('2026-09-09T12:00:00.000Z');
-    expect(control.snapshots).toEqual(['2026-09-09T12:00:00.000Z']);
+    const v1 = control.registryVersion;
+    expect(v1).toMatch(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/); // a ULID: unique and time-ordered
+    expect(control.history.has(`source example-cmdb ${v1}`)).toBe(true);
+    expect((await getSource(deps, 'example-cmdb')).body).toMatchObject({
+      source: { registryVersion: v1 },
+    });
     const updated = await putSource(deps, 'example-cmdb', { ...sourceBody, enabled: false });
     expect(updated.statusCode).toBe(200);
+    expect(control.registryVersion > v1).toBe(true); // registry version advances on every write
+    expect(control.history.size).toBe(2);
     expect((await getSource(deps, 'example-cmdb')).body).toMatchObject({
       source: { enabled: false, createdAt: '2026-09-09T12:00:00.000Z' },
     });
@@ -168,6 +174,9 @@ describe('admin (collector lifecycle)', () => {
     expect((await updateCollector(deps, 'nope', { enabled: true })).statusCode).toBe(404);
     const gone = await deleteCollector(deps, 'c1', 'arn:example:admin');
     expect(gone.statusCode).toBe(204);
+    expect([...control.history.keys()].filter((k) => k.startsWith('collector c1 '))).toHaveLength(
+      4,
+    ); // create, disable, rescope, delete
     expect(identity.deleted).toEqual(['client-c1']);
     expect(await control.getCollector('c1')).toBeUndefined();
     expect((await deleteCollector(deps, 'c1')).statusCode).toBe(404);

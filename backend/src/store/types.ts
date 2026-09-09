@@ -22,6 +22,8 @@ export interface SourceRecord extends SourceRegistration {
 
 export interface CollectorRecord {
   collectorId: string;
+  /** Registry version this record was written under (ISO timestamp). */
+  registryVersion: string;
   displayName: string;
   /** Sources this collector may submit observations for. */
   sourceIds: string[];
@@ -41,6 +43,10 @@ export interface ActiveSchema {
 
 export interface ControlStore {
   getSource(sourceId: string): Promise<SourceRecord | undefined>;
+  /**
+   * Writes the current record, an immutable copy under `record.registryVersion`, and advances
+   * the registry version, all in one transaction (data-model.md 6.3).
+   */
   putSource(record: SourceRecord): Promise<void>;
   listSources(): Promise<SourceRecord[]>;
   getCollector(collectorId: string): Promise<CollectorRecord | undefined>;
@@ -50,21 +56,18 @@ export interface ControlStore {
    * the collector id or the client id is already taken (no partial registration).
    */
   createCollector(record: CollectorRecord): Promise<void>;
-  /** Replaces an existing collector record (the client link is immutable after creation). */
+  /** Replaces an existing collector record (the client link is immutable after creation); versioned like putSource. */
   putCollector(record: CollectorRecord): Promise<void>;
-  /** Removes the collector record and its client link. */
-  deleteCollector(record: CollectorRecord): Promise<void>;
+  /** Removes the collector record and its client link, leaving a tombstone in its history at `deletedAt`. */
+  deleteCollector(record: CollectorRecord, deletedAt: string): Promise<void>;
   listCollectors(): Promise<CollectorRecord[]>;
   getActiveSchema(): Promise<ActiveSchema | undefined>;
   /** Stores a new version and makes it active; returns the version number. */
   putSchema(document: unknown, activatedAt: string): Promise<number>;
   /** Monotonic registry version (an ISO timestamp), bumped on any source or collector change. */
   getRegistryVersion(): Promise<string>;
-  /**
-   * Writes an immutable snapshot of every source and collector as registry version `at` and
-   * makes it current. Called after any source or collector change (data-model.md 6.3).
-   */
-  snapshotRegistry(at: string): Promise<string>;
+  /** Current registry version (an ISO timestamp): the version of the most recent source or collector change. */
+  getRegistryVersion(): Promise<string>;
   /** Record that a source submitted successfully or failed, for health. */
   touchSource(sourceId: string, at: string, ok: boolean): Promise<void>;
 }

@@ -35,8 +35,15 @@ export const controlKeys = {
   }),
   schemaActive: () => ({ pk: 'SCHEMA', sk: 'ACTIVE' }),
   registry: () => ({ pk: 'SOURCEREGISTRY', sk: 'CURRENT' }),
-  /** Immutable snapshot of every source and collector at a registry version (data-model.md 6.3). */
-  registryVersion: (version: string) => ({ pk: 'SOURCEREGISTRY', sk: `V#${version}` }),
+  /** Immutable copy of a source as written at a registry version; the registry at any version is the latest copy of each record at or before it. */
+  sourceVersion: (sourceId: string, version: string) => ({
+    pk: `SOURCE#${enc(sourceId)}`,
+    sk: `V#${version}`,
+  }),
+  collectorVersion: (collectorId: string, version: string) => ({
+    pk: `COLLECTOR#${enc(collectorId)}`,
+    sk: `V#${version}`,
+  }),
   audit: (day: string, ts: string, eventId: string) => ({
     pk: `AUDIT#${day}`,
     sk: `${ts}#${enc(eventId)}`,

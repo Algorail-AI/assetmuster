@@ -5,6 +5,7 @@
  */
 import { compileSchema, SchemaError, SOURCE_ID_PATTERN, type SchemaProblem } from '@muster/shared';
 import { z } from 'zod';
+import { newRecordId } from '../ids.js';
 import type { Logger } from '../logging.js';
 import {
   CollectorExistsError,
@@ -112,18 +113,19 @@ export async function putSource(
     };
 
   const now = deps.now().toISOString();
+  const version = newRecordId(); // unique and time-ordered, so no two writes share a history key
   const existing = await deps.control.getSource(sourceId);
   const record: SourceRecord = {
     ...parsed.data,
     sourceId,
-    registryVersion: now,
+    registryVersion: version,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
     ...(existing?.lastSuccessAt ? { lastSuccessAt: existing.lastSuccessAt } : {}),
     ...(existing?.lastFailureAt ? { lastFailureAt: existing.lastFailureAt } : {}),
   };
   await deps.control.putSource(record);
-  const registryVersion = await deps.control.snapshotRegistry(now);
+  const registryVersion = record.registryVersion;
   deps.log.info('audit', {
     action: existing ? 'source.update' : 'source.create',
     sourceId,
@@ -184,9 +186,11 @@ export async function createCollector(
   }
   const credentials = await deps.identity.createClient(collectorId);
   const now = deps.now().toISOString();
+  const version = newRecordId();
   const record: CollectorRecord = {
     ...parsed.data,
     clientId: credentials.clientId,
+    registryVersion: version,
     createdAt: now,
     updatedAt: now,
   };
@@ -205,7 +209,7 @@ export async function createCollector(
     }
     throw err;
   }
-  const registryVersion = await deps.control.snapshotRegistry(now);
+  const registryVersion = version;
   deps.log.info('audit', {
     action: 'collector.create',
     collectorId,
@@ -293,9 +297,15 @@ export async function updateCollector(
     }
   }
   const now = deps.now().toISOString();
-  const record: CollectorRecord = { ...existing, ...parsed.data, updatedAt: now };
+  const version = newRecordId();
+  const record: CollectorRecord = {
+    ...existing,
+    ...parsed.data,
+    registryVersion: version,
+    updatedAt: now,
+  };
   await deps.control.putCollector(record);
-  const registryVersion = await deps.control.snapshotRegistry(now);
+  const registryVersion = version;
   deps.log.info('audit', {
     action: 'collector.update',
     collectorId,
@@ -316,9 +326,9 @@ export async function deleteCollector(
   const existing = await deps.control.getCollector(collectorId);
   if (!existing)
     return { statusCode: 404, body: { error: `collector '${collectorId}' not found` } };
+  const registryVersion = newRecordId();
   await deps.identity.deleteClient(existing.clientId);
-  await deps.control.deleteCollector(existing);
-  const registryVersion = await deps.control.snapshotRegistry(deps.now().toISOString());
+  await deps.control.deleteCollector(existing, registryVersion);
   deps.log.info('audit', {
     action: 'collector.delete',
     collectorId,

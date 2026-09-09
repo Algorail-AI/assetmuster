@@ -31,6 +31,7 @@ const collector: CollectorRecord = {
   displayName: 'c',
   sourceIds: ['example-cmdb'],
   clientId: 'client-1',
+  registryVersion: '2026-05-01T00:00:00.000Z',
   enabled: true,
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
@@ -159,9 +160,9 @@ describe('ingest', () => {
       (await ingest(deps, req(good, false, { ...collector, sourceIds: ['example-scanner'] })))
         .statusCode,
     ).toBe(403);
-    await control.putSource({ ...source, enabled: false });
+    await control.putSource({ ...source, enabled: false, registryVersion: 'v-disabled' });
     expect((await ingest(deps, req(good))).statusCode).toBe(403);
-    await control.putSource(source);
+    await control.putSource({ ...source, registryVersion: 'v-enabled' });
     expect(
       (await ingest(deps, req(good, false, { ...collector, enabled: false }))).statusCode,
     ).toBe(403);
@@ -174,7 +175,11 @@ describe('ingest', () => {
   });
 
   it('applies the source registration (allowed fields) to validation', async () => {
-    await control.putSource({ ...source, allowedFields: ['deviceName', 'subsystem'] });
+    await control.putSource({
+      ...source,
+      allowedFields: ['deviceName', 'subsystem'],
+      registryVersion: 'v-narrow',
+    });
     const r = await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
     expect(r.statusCode).toBe(400);
     expect(r.body.results[0]?.problems?.[0]?.message).toMatch(/not registered to report field/);
@@ -231,5 +236,32 @@ describe('ingest', () => {
     expect([...observations.items.values()][0]!.observation.sourceRegistryVersion).toBe(
       '2026-06-01T00:00:00.000Z',
     );
+  });
+
+  it('fails retryably when a duplicate cannot be read back, instead of reporting success', async () => {
+    await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
+    observations.getObservation = async () => undefined; // simulate a read that misses the committed item
+    await expect(ingest(deps, req(OBS('valid/virtual-system-snapshot.json')))).rejects.toThrow(
+      /could not be read back/,
+    );
+  });
+
+  it('repairs the archive of a committed observation even when current rules would now reject it', async () => {
+    evidence.failArchiveNext = true;
+    await expect(ingest(deps, req(OBS('valid/virtual-system-snapshot.json')))).rejects.toThrow(
+      /S3/,
+    );
+    expect(evidence.observations).toHaveLength(0);
+    // Narrow the source's allowed fields so the same body no longer validates.
+    await control.putSource({
+      ...source,
+      allowedFields: ['deviceName'],
+      registryVersion: '2026-06-01T00:00:00.000Z',
+    });
+    const r = await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
+    expect(r.statusCode).toBe(202);
+    expect(r.body.duplicate).toBe(1);
+    expect(evidence.observations).toHaveLength(1);
+    expect(evidence.observations[0]!).toEqual([...observations.items.values()][0]!.observation);
   });
 });

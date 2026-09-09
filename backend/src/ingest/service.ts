@@ -183,6 +183,14 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
         : undefined;
     const idLabel = typeof observationId === 'string' ? observationId : undefined;
     if (!v.ok || !v.observation) {
+      // A resubmission of an observation that was already committed under earlier rules must
+      // still be able to repair its archive, so check the identity before rejecting.
+      if (idLabel && (await deps.observations.getObservation(sourceId, idLabel))) {
+        await repairArchive(deps, sourceId, idLabel);
+        duplicate++;
+        results.push({ index, observationId: idLabel, status: 'duplicate' });
+        continue;
+      }
       rejected++;
       results.push({
         index,
@@ -223,8 +231,7 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
     const put = await deps.observations.putObservation(obs, ttl);
     if (put === 'duplicate') {
       // Repair path: archive whatever was committed earlier (write-once, so a no-op when present).
-      const committed = await deps.observations.getObservation(sourceId, obs.observationId);
-      if (committed) await deps.evidence.putObservation(committed);
+      await repairArchive(deps, sourceId, obs.observationId);
       duplicate++;
       results.push({ index, observationId: obs.observationId, status: 'duplicate' });
       continue;
@@ -270,6 +277,21 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
       results,
     },
   };
+}
+
+/** Archive the committed copy of an observation. Failing to find it after a duplicate is an error, never silent. */
+async function repairArchive(
+  deps: IngestDeps,
+  sourceId: string,
+  observationId: string,
+): Promise<void> {
+  const committed = await deps.observations.getObservation(sourceId, observationId);
+  if (!committed) {
+    throw new Error(
+      `observation ${sourceId}/${observationId} reported duplicate but could not be read back`,
+    );
+  }
+  await deps.evidence.putObservation(committed);
 }
 
 /**

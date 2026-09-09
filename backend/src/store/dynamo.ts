@@ -2,7 +2,6 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import {
   TransactWriteCommand,
-  DeleteCommand,
   DynamoDBDocumentClient,
   GetCommand,
   PutCommand,
@@ -43,16 +42,31 @@ export class DynamoControlStore implements ControlStore {
   }
 
   async putSource(record: SourceRecord): Promise<void> {
+    const v = record.registryVersion;
     await this.doc.send(
-      new PutCommand({
-        TableName: this.table,
-        Item: {
-          ...controlKeys.source(record.sourceId),
-          kind: 'source',
-          status: record.enabled ? 'enabled' : 'disabled',
-          updatedAt: record.updatedAt,
-          record,
-        },
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            Put: {
+              TableName: this.table,
+              Item: {
+                ...controlKeys.source(record.sourceId),
+                kind: 'source',
+                status: record.enabled ? 'enabled' : 'disabled',
+                updatedAt: record.updatedAt,
+                record,
+              },
+            },
+          },
+          {
+            Put: {
+              TableName: this.table,
+              Item: { ...controlKeys.sourceVersion(record.sourceId, v), version: v, record },
+              ConditionExpression: 'attribute_not_exists(pk)',
+            },
+          },
+          { Put: { TableName: this.table, Item: { ...controlKeys.registry(), version: v } } },
+        ],
       }),
     );
   }
@@ -75,6 +89,7 @@ export class DynamoControlStore implements ControlStore {
   }
 
   async createCollector(record: CollectorRecord): Promise<void> {
+    const v = record.registryVersion;
     try {
       await this.doc.send(
         new TransactWriteCommand({
@@ -82,13 +97,7 @@ export class DynamoControlStore implements ControlStore {
             {
               Put: {
                 TableName: this.table,
-                Item: {
-                  ...controlKeys.collector(record.collectorId),
-                  kind: 'collector',
-                  status: record.enabled ? 'enabled' : 'disabled',
-                  updatedAt: record.updatedAt,
-                  record,
-                },
+                Item: this.collectorItem(record),
                 ConditionExpression: 'attribute_not_exists(pk)',
               },
             },
@@ -99,6 +108,18 @@ export class DynamoControlStore implements ControlStore {
                 ConditionExpression: 'attribute_not_exists(pk)',
               },
             },
+            {
+              Put: {
+                TableName: this.table,
+                Item: {
+                  ...controlKeys.collectorVersion(record.collectorId, v),
+                  version: v,
+                  record,
+                },
+                ConditionExpression: 'attribute_not_exists(pk)',
+              },
+            },
+            { Put: { TableName: this.table, Item: { ...controlKeys.registry(), version: v } } },
           ],
         }),
       );
@@ -109,28 +130,64 @@ export class DynamoControlStore implements ControlStore {
     }
   }
 
+  private collectorItem(record: CollectorRecord) {
+    return {
+      ...controlKeys.collector(record.collectorId),
+      kind: 'collector',
+      status: record.enabled ? 'enabled' : 'disabled',
+      updatedAt: record.updatedAt,
+      record,
+    };
+  }
+
   async putCollector(record: CollectorRecord): Promise<void> {
+    const v = record.registryVersion;
     await this.doc.send(
-      new PutCommand({
-        TableName: this.table,
-        Item: {
-          ...controlKeys.collector(record.collectorId),
-          kind: 'collector',
-          status: record.enabled ? 'enabled' : 'disabled',
-          updatedAt: record.updatedAt,
-          record,
-        },
-        ConditionExpression: 'attribute_exists(pk)',
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            Put: {
+              TableName: this.table,
+              Item: this.collectorItem(record),
+              ConditionExpression: 'attribute_exists(pk)',
+            },
+          },
+          {
+            Put: {
+              TableName: this.table,
+              Item: { ...controlKeys.collectorVersion(record.collectorId, v), version: v, record },
+              ConditionExpression: 'attribute_not_exists(pk)',
+            },
+          },
+          { Put: { TableName: this.table, Item: { ...controlKeys.registry(), version: v } } },
+        ],
       }),
     );
   }
 
-  async deleteCollector(record: CollectorRecord): Promise<void> {
+  async deleteCollector(record: CollectorRecord, deletedAt: string): Promise<void> {
     await this.doc.send(
-      new DeleteCommand({ TableName: this.table, Key: controlKeys.client(record.clientId) }),
-    );
-    await this.doc.send(
-      new DeleteCommand({ TableName: this.table, Key: controlKeys.collector(record.collectorId) }),
+      new TransactWriteCommand({
+        TransactItems: [
+          { Delete: { TableName: this.table, Key: controlKeys.client(record.clientId) } },
+          { Delete: { TableName: this.table, Key: controlKeys.collector(record.collectorId) } },
+          {
+            Put: {
+              TableName: this.table,
+              Item: {
+                ...controlKeys.collectorVersion(record.collectorId, deletedAt),
+                version: deletedAt,
+                deleted: true,
+                record,
+              },
+              ConditionExpression: 'attribute_not_exists(pk)',
+            },
+          },
+          {
+            Put: { TableName: this.table, Item: { ...controlKeys.registry(), version: deletedAt } },
+          },
+        ],
+      }),
     );
   }
 
@@ -222,21 +279,6 @@ export class DynamoControlStore implements ControlStore {
     return r?.version ?? '1970-01-01T00:00:00.000Z';
   }
 
-  async snapshotRegistry(at: string): Promise<string> {
-    const [sources, collectors] = await Promise.all([this.listSources(), this.listCollectors()]);
-    await this.doc.send(
-      new PutCommand({
-        TableName: this.table,
-        Item: { ...controlKeys.registryVersion(at), version: at, sources, collectors },
-        ConditionExpression: 'attribute_not_exists(pk)',
-      }),
-    );
-    await this.doc.send(
-      new PutCommand({ TableName: this.table, Item: { ...controlKeys.registry(), version: at } }),
-    );
-    return at;
-  }
-
   async touchSource(sourceId: string, at: string, ok: boolean): Promise<void> {
     await this.doc.send(
       new UpdateCommand({
@@ -289,10 +331,12 @@ export class DynamoObservationStore implements ObservationStore {
     sourceId: string,
     observationId: string,
   ): Promise<NormalizedObservation | undefined> {
+    // Strongly consistent: this read follows a conditional-put collision and must see the committed item.
     const r = await this.doc.send(
       new GetCommand({
         TableName: this.table,
         Key: observationKeys.observation(sourceId, observationId),
+        ConsistentRead: true,
       }),
     );
     return (r.Item as { observation?: NormalizedObservation } | undefined)?.observation;

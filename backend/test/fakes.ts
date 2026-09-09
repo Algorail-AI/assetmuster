@@ -21,11 +21,20 @@ export class FakeControlStore implements ControlStore {
   schemas: { version: number; activatedAt: string; document: unknown }[] = [];
   registryVersion = '2026-01-01T00:00:00.000Z';
   touches: { sourceId: string; at: string; ok: boolean }[] = [];
+  /** Versioned copies written in the same "transaction" as the record, keyed `kind id version`. */
+  history = new Map<string, unknown>();
+  private version(kind: string, id: string, version: string, record: unknown) {
+    const key = `${kind} ${id} ${version}`;
+    if (this.history.has(key)) throw new Error(`history already has ${key}`);
+    this.history.set(key, record);
+    this.registryVersion = version;
+  }
 
   async getSource(id: string) {
     return this.sources.get(id);
   }
   async putSource(r: SourceRecord) {
+    this.version('source', r.sourceId, r.registryVersion, r);
     this.sources.set(r.sourceId, r);
   }
   async listSources() {
@@ -38,7 +47,6 @@ export class FakeControlStore implements ControlStore {
     const c = [...this.collectors.values()].find((x) => x.clientId === clientId);
     return c?.clientId === clientId ? c : undefined;
   }
-  snapshots: string[] = [];
   async createCollector(r: CollectorRecord) {
     if (
       this.collectors.has(r.collectorId) ||
@@ -46,13 +54,16 @@ export class FakeControlStore implements ControlStore {
     ) {
       throw new CollectorExistsError();
     }
+    this.version('collector', r.collectorId, r.registryVersion, r);
     this.collectors.set(r.collectorId, r);
   }
   async putCollector(r: CollectorRecord) {
     if (!this.collectors.has(r.collectorId)) throw new Error('collector does not exist');
+    this.version('collector', r.collectorId, r.registryVersion, r);
     this.collectors.set(r.collectorId, r);
   }
-  async deleteCollector(r: CollectorRecord) {
+  async deleteCollector(r: CollectorRecord, deletedAt: string) {
+    this.version('collector', r.collectorId, deletedAt, { deleted: true, record: r });
     this.collectors.delete(r.collectorId);
   }
   async listCollectors() {
@@ -69,11 +80,6 @@ export class FakeControlStore implements ControlStore {
   }
   async getRegistryVersion() {
     return this.registryVersion;
-  }
-  async snapshotRegistry(at: string) {
-    this.snapshots.push(at);
-    this.registryVersion = at;
-    return at;
   }
   async touchSource(sourceId: string, at: string, ok: boolean) {
     this.touches.push({ sourceId, at, ok });

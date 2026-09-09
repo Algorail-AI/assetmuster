@@ -374,11 +374,13 @@ GSIs: `byFreshness` (`freshnessStatus`, `lastObservedAt`) for the stale/expiring
 
 | Item | pk | sk |
 |---|---|---|
-| Source | `SOURCE#<sourceId>` | `META` (includes default observation mode, allowed fields, priority) |
+| Source | `SOURCE#<sourceId>` | `META` (includes default observation mode, allowed fields, priority, and the registry version it was written under) |
 | Source health | `SOURCE#<sourceId>` | `HEALTH` |
 | Collector | `COLLECTOR#<collectorId>` | `META` |
 | Schema version | `SCHEMA` | `V#<version>` (plus `ACTIVE` pointer item) |
-| Source registry version | `SOURCEREGISTRY` | `V#<timestamp>` (immutable snapshot of every source and collector after a change; `CURRENT` points at the latest). Each source record also carries the version it was written under, and ingestion freezes that value, so an observation's frozen version always matches the configuration that validated it |
+| Source history | `SOURCE#<sourceId>` | `V#<registryVersion>` (immutable copy of the record as written at that version, in the same transaction as `META`) |
+| Collector history | `COLLECTOR#<collectorId>` | `V#<registryVersion>` (as above; a deletion leaves a tombstone) |
+| Source registry version | `SOURCEREGISTRY` | `CURRENT` (the latest registry version, advanced in the same transaction as every source or collector write). The registry at any version T is the latest history copy of each record at or before T. Each source record carries the version it was written under, and ingestion freezes that value, so an observation's frozen version always matches the configuration that validated it |
 | Export profile | `EXPORT#<name>` | `PROFILE` |
 | Export job | `EXPORTJOB#<jobId>` | `META` |
 | Review item | `REVIEW#<yyyy-mm>` | `<ts>#<reviewId>` with GSI on `status` |
