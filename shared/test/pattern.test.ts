@@ -103,3 +103,42 @@ describe('pattern engine', () => {
     expect(matcherFor('^a$')).toBe(matcherFor('^a$'));
   });
 });
+
+describe('pattern engine (final review round two)', () => {
+  it('bounds compilation work, not just emitted states', () => {
+    const started = process.hrtime.bigint();
+    expect(patternProblem('(((((()){100}){100}){100}){100}){100}')).toMatch(/too complex/);
+    expect(Number(process.hrtime.bigint() - started) / 1e6).toBeLessThan(500);
+  });
+
+  it('treats non-BMP literals and surrogate escape pairs as one character', () => {
+    const emoji = String.fromCodePoint(0x1f600);
+    expect(compilePattern(`^${emoji}$`).test(emoji)).toBe(true);
+    expect(compilePattern('^\\uD83D\\uDE00$').test(emoji)).toBe(true);
+    expect(compilePattern(`^[${emoji}]$`).test(emoji)).toBe(true);
+    expect(compilePattern('^.$').test(emoji)).toBe(true);
+    expect(compilePattern(`^${emoji}{2}$`).test(emoji + emoji)).toBe(true);
+  });
+
+  it('does not treat NUL as whitespace', () => {
+    const nul = String.fromCharCode(0);
+    expect(compilePattern('^\\s$').test(nul)).toBe(false);
+    expect(compilePattern('^\\S$').test(nul)).toBe(true);
+    expect(compilePattern('^[\\s]$').test(nul)).toBe(false);
+    expect(compilePattern('^[^\\s]$').test(nul)).toBe(true);
+  });
+
+  it('rejects malformed classes and escapes that Unicode-mode RegExp rejects', () => {
+    expect(patternProblem('^[\\d-a]$')).toMatch(/single characters/);
+    expect(patternProblem('^\\01$')).toMatch(/followed by a digit/);
+    expect(patternProblem('^[a-\\d]$')).toMatch(/single characters/);
+  });
+
+  it('supports empty and universal classes with Unicode-mode semantics', () => {
+    expect(compilePattern('^[^]$').test('\n')).toBe(true);
+    expect(compilePattern('^[^]$').test('a')).toBe(true);
+    expect(compilePattern('^[]$').test('a')).toBe(false);
+    expect(compilePattern('^[]$').test('')).toBe(false);
+    expect(compilePattern('^[\\]]$').test(']')).toBe(true);
+  });
+});

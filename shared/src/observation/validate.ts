@@ -83,6 +83,17 @@ export interface ValidationResult {
 export const MAX_OBSERVATION_BYTES = 300 * 1024;
 /** Encoded namespace budget: the identifier key is IDENT#<type>#<namespace>#<normalized> under 1,024 bytes. */
 export const MAX_NAMESPACE_BYTES = 512;
+/** DynamoDB's limit on a sort key value. */
+export const MAX_KEY_BYTES = 1024;
+
+/**
+ * The canonical identifier key (data-model.md 6.3), built exactly as storage will
+ * build it, so the validator can guarantee it fits. Every component is
+ * percent-encoded, including the already-encoded namespace.
+ */
+export function identifierKey(ident: NormalizedIdentifier): string {
+  return `IDENT#${encodeKeyComponent(ident.type)}#${encodeKeyComponent(ident.namespace)}#${encodeKeyComponent(ident.normalized)}`;
+}
 /** The envelope adds up to four levels around an attribute value (root, attributes, value...). */
 const MAX_ENVELOPE_DEPTH = MAX_NESTING_DEPTH + 4;
 
@@ -300,7 +311,16 @@ export function validateObservation(
         bad(`identifiers.${ident.type}`, `encoded namespace exceeds ${MAX_NAMESPACE_BYTES} bytes`);
         continue;
       }
-      resolved.set(ident.type, { ...ident, namespace: namespace ?? '' });
+      const full: NormalizedIdentifier = { ...ident, namespace: namespace ?? '' };
+      const keyBytes = Buffer.byteLength(identifierKey(full), 'utf8');
+      if (keyBytes > MAX_KEY_BYTES) {
+        bad(
+          `identifiers.${ident.type}`,
+          `identifier key would be ${keyBytes} bytes once encoded; the limit is ${MAX_KEY_BYTES}`,
+        );
+        continue;
+      }
+      resolved.set(ident.type, full);
     }
   }
 

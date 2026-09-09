@@ -420,13 +420,10 @@ describe('schema compile (final review round)', () => {
   });
 
   it('freshness lookup ignores inherited object properties', () => {
-    const s = compileSchema(
-      minimal({
-        assetTypes: [{ name: 'constructor', label: 'c' }],
-        freshness: { byAssetType: {} },
-      }),
-    );
+    const s = compileSchema(minimal({ freshness: { byAssetType: {} } }));
+    // A lookup for a name that exists on Object.prototype must not return a function.
     expect(s.freshnessHoursFor('constructor')).toBe(24);
+    expect(s.freshnessHoursFor('toString')).toBe(24);
   });
 
   it('refuses defaults that JSON or DynamoDB cannot hold exactly', () => {
@@ -439,5 +436,34 @@ describe('schema compile (final review round)', () => {
       expect(problems[0]?.message, JSON.stringify(extra)).toMatch(message);
     }
     expect(() => parseConfigText('a: !!set {x: null}')).toThrow();
+  });
+});
+
+describe('schema compile (final review round two)', () => {
+  it('reserves prototype-shaped names', () => {
+    for (const name of ['constructor', 'prototype', 'toString']) {
+      expect(
+        validateSchema(minimal({ fields: [{ name, label: 'x', type: 'string' }] }))[0]?.path,
+        name,
+      ).toBe('fields[0].name');
+      expect(
+        validateSchema(minimal({ fields: [{ name: `os.${name}`, label: 'x', type: 'string' }] }))[0]
+          ?.path,
+        name,
+      ).toBe('fields[0].name');
+      expect(validateSchema(minimal({ assetTypes: [{ name, label: 'x' }] }))[0]?.path, name).toBe(
+        'assetTypes[0].name',
+      );
+      expect(
+        validateSchema(
+          minimal({
+            identifierTypes: [
+              { name, label: 'x', strength: 'weak', namespace: { kind: 'global' } },
+            ],
+          }),
+        )[0]?.path,
+        name,
+      ).toBe('identifierTypes[0].name');
+    }
   });
 });

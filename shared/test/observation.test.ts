@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { observationEnvelopeJsonSchema } from '../src/observation/envelope.js';
 import {
+  identifierKey,
+  MAX_KEY_BYTES,
   MAX_OBSERVATION_BYTES,
   validateObservation,
   type IngestionContext,
@@ -698,5 +700,39 @@ describe('validateObservation (final review round)', () => {
     expect(b.namespace).toBe('attr:vendor#a');
     expect(`${a.namespace}#${a.normalized}`).not.toBe(`${b.namespace}#${b.normalized}`);
     expect(run('50%', 'x').namespace).toBe('attr:vendor#50%25');
+  });
+});
+
+describe('validateObservation (final review round two)', () => {
+  it('rejects identifiers whose fully encoded key would exceed the DynamoDB limit', () => {
+    const s = compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'physical-system', label: 'P' }],
+      identifierTypes: [
+        {
+          name: 'serial',
+          label: 's',
+          strength: 'strong',
+          namespace: { kind: 'field', field: 'vendor' },
+        },
+      ],
+      fields: [{ name: 'vendor', label: 'v', type: 'string' }],
+    });
+    const run = (vendor: string, serial: string) =>
+      v(s, cmdb, {
+        sourceId: 'example-cmdb',
+        observationId: 'o',
+        observedAt: '2026-09-07T00:00:00Z',
+        assetType: 'physical-system',
+        identifiers: { serial },
+        attributes: { vendor },
+      });
+    const bad = run('#'.repeat(150), '#'.repeat(256));
+    expect(bad.problems[0]?.message).toMatch(/identifier key would be \d+ bytes/);
+    const ok = run('acme', 'x'.repeat(256));
+    expect(ok.problems).toEqual([]);
+    const ident = ok.observation!.identifiers[0]!;
+    expect(Buffer.byteLength(identifierKey(ident), 'utf8')).toBeLessThanOrEqual(MAX_KEY_BYTES);
+    expect(identifierKey(ident)).toBe('IDENT#serial#attr:vendor%23acme#' + 'x'.repeat(256));
   });
 });

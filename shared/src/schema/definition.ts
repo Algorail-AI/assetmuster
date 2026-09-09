@@ -21,6 +21,17 @@ export const KEBAB_PATTERN = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
 export const SOURCE_ID_PATTERN = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
 /** Every name that becomes part of a storage key is bounded so keys stay small. */
 export const MAX_NAME_LENGTH = 64;
+/** Names that would collide with object prototype members are never allowed. */
+export const RESERVED_NAMES = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'toString',
+  'valueOf',
+  'hasOwnProperty',
+]);
+const notReserved = (v: string) => !RESERVED_NAMES.has(v);
+const RESERVED_MESSAGE = 'this name is reserved';
 
 /** Limits from docs/design/data-model.md section 6.4 and 6.5. */
 export const LIMITS = {
@@ -91,7 +102,8 @@ export const assetTypeSchema = z
     name: z
       .string()
       .max(MAX_NAME_LENGTH)
-      .regex(KEBAB_PATTERN, 'asset type names are lowercase kebab-case'),
+      .regex(KEBAB_PATTERN, 'asset type names are lowercase kebab-case')
+      .refine(notReserved, RESERVED_MESSAGE),
     label: z.string().min(1).max(80),
     description: z.string().max(500).optional(),
   })
@@ -127,7 +139,8 @@ export const identifierTypeSchema = z
     name: z
       .string()
       .max(MAX_NAME_LENGTH)
-      .regex(KEBAB_PATTERN, 'identifier type names are lowercase kebab-case'),
+      .regex(KEBAB_PATTERN, 'identifier type names are lowercase kebab-case')
+      .refine(notReserved, RESERVED_MESSAGE),
     label: z.string().min(1).max(80),
     description: z.string().max(500).optional(),
     /** `strong`: one live asset per value within its namespace. `weak`: shared, heuristic evidence. */
@@ -165,7 +178,8 @@ export const fieldSchema = z
     name: z
       .string()
       .max(MAX_NAME_LENGTH)
-      .regex(NAME_PATTERN, 'field names are camelCase segments joined by dots'),
+      .regex(NAME_PATTERN, 'field names are camelCase segments joined by dots')
+      .refine((v) => v.split('.').every(notReserved), RESERVED_MESSAGE),
     label: z.string().min(1).max(80),
     description: z.string().max(1000).optional(),
     type: fieldTypeSchema,

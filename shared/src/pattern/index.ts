@@ -25,6 +25,8 @@
 export const MAX_PATTERN_LENGTH = 500;
 export const MAX_REPEAT = 100;
 export const MAX_STATES = 4000;
+/** Upper bound on build steps during compilation (nested exact repetitions of empty groups emit no states). */
+export const MAX_BUILD_STEPS = 50000;
 
 type CharSet = { ascii: bigint; nonAscii: boolean; negated: boolean; ranges: [number, number][] };
 
@@ -47,7 +49,7 @@ function rangeBits(from: number, to: number): bigint {
 }
 const DIGITS = rangeBits(48, 57);
 const WORD = DIGITS | rangeBits(65, 90) | rangeBits(97, 122) | bit(95);
-const SPACE = bit(32) | bit(9) | bit(10) | bit(11) | bit(12) | bit(13) | bit(0xa0 & 0); // ASCII whitespace; \s also matches Unicode spaces below
+const SPACE = bit(32) | bit(9) | bit(10) | bit(11) | bit(12) | bit(13); // ASCII whitespace; \s also matches Unicode spaces below
 
 class ParseError extends Error {}
 
@@ -150,8 +152,9 @@ class Parser {
     if (c === '*' || c === '+' || c === '?' || c === '{' || c === ')') {
       throw new ParseError(`unexpected '${c}' at position ${this.i}`);
     }
-    this.i++;
-    return { kind: 'char', set: single(c.codePointAt(0)!) };
+    const cp = this.src.codePointAt(this.i)!;
+    this.i += cp > 0xffff ? 2 : 1;
+    return { kind: 'char', set: single(cp) };
   }
 
   /** Parse an escape at `\`; returns the set it denotes. */
@@ -196,6 +199,8 @@ class Parser {
       case 'v':
         return single(11);
       case '0':
+        if (/\d/.test(this.src[this.i] ?? ''))
+          throw new ParseError('\\0 followed by a digit is not a valid escape');
         return single(0);
       case 'x': {
         const m = /^[0-9a-fA-F]{2}/.exec(this.src.slice(this.i));
@@ -207,7 +212,17 @@ class Parser {
         const m = /^[0-9a-fA-F]{4}/.exec(this.src.slice(this.i));
         if (!m) throw new ParseError('\\u must be followed by four hex digits');
         this.i += 4;
-        return single(Number.parseInt(m[0], 16));
+        const cp = Number.parseInt(m[0], 16);
+        // A surrogate pair written as two escapes denotes one code point.
+        if (cp >= 0xd800 && cp <= 0xdbff) {
+          const low = /^\\u([dD][c-fC-F][0-9a-fA-F]{2})/.exec(this.src.slice(this.i));
+          if (low) {
+            this.i += 6;
+            const lo = Number.parseInt(low[1]!, 16);
+            return single((cp - 0xd800) * 0x400 + (lo - 0xdc00) + 0x10000);
+          }
+        }
+        return single(cp);
       }
       case 'b':
         if (inClass) return single(8);
@@ -234,9 +249,11 @@ class Parser {
     let ascii = 0n;
     let nonAscii = false;
     const ranges: [number, number][] = [];
-    let first = true;
-    while (this.i < this.src.length && (this.peek() !== ']' || first)) {
-      first = false;
+    // Unicode-mode semantics: `]` right after `[` or `[^` closes an empty class
+    // (`[]` matches nothing, `[^]` matches anything, newlines included).
+    const isSingle = (set: CharSet) =>
+      set.ranges.length === 1 && set.ranges[0]![0] === set.ranges[0]![1];
+    while (this.i < this.src.length && this.peek() !== ']') {
       let lo: CharSet;
       if (this.peek() === '\\') lo = this.escape(true);
       else {
@@ -247,9 +264,10 @@ class Parser {
       if (
         this.peek() === '-' &&
         this.src[this.i + 1] !== undefined &&
-        this.src[this.i + 1] !== ']' &&
-        lo.ranges.length === 1
+        this.src[this.i + 1] !== ']'
       ) {
+        if (!isSingle(lo))
+          throw new ParseError('a class range must be between two single characters');
         this.i++;
         let hi: CharSet;
         if (this.peek() === '\\') hi = this.escape(true);
@@ -258,8 +276,8 @@ class Parser {
           this.i += cp > 0xffff ? 2 : 1;
           hi = single(cp);
         }
-        if (hi.ranges.length !== 1)
-          throw new ParseError('a class range must be between two characters');
+        if (!isSingle(hi))
+          throw new ParseError('a class range must be between two single characters');
         const a = lo.ranges[0]![0];
         const b = hi.ranges[0]![0];
         if (b < a) throw new ParseError('character class range out of order');
@@ -321,6 +339,11 @@ type State =
 
 class Builder {
   readonly states: State[] = [];
+  steps = 0;
+  step(): void {
+    if (++this.steps > MAX_BUILD_STEPS)
+      throw new ParseError('pattern is too complex to compile (too many nested repetitions)');
+  }
   add(s: State): number {
     if (this.states.length >= MAX_STATES)
       throw new ParseError(`pattern is too complex (more than ${MAX_STATES} states)`);
@@ -331,6 +354,7 @@ class Builder {
 
 /** Compile a node into states that lead to `next`; returns the entry state. */
 function build(b: Builder, node: Node, next: number): number {
+  b.step();
   switch (node.kind) {
     case 'char':
       return b.add({ kind: 'char', set: node.set, next });
