@@ -1,5 +1,6 @@
 /** In-memory stand-ins for the store interfaces, so services are tested without AWS. */
 import { compileSchema, type NormalizedObservation } from '@muster/shared';
+import { newRecordId } from '../src/ids.js';
 import { CollectorExistsError } from '../src/store/types.js';
 import type { Logger } from '../src/logging.js';
 import type {
@@ -19,23 +20,28 @@ export class FakeControlStore implements ControlStore {
   sources = new Map<string, SourceRecord>();
   collectors = new Map<string, CollectorRecord>();
   schemas: { version: number; activatedAt: string; document: unknown }[] = [];
-  registryVersion = '2026-01-01T00:00:00.000Z';
+  registryVersion = '0';
   touches: { sourceId: string; at: string; ok: boolean }[] = [];
   /** Versioned copies written in the same "transaction" as the record, keyed `kind id version`. */
   history = new Map<string, unknown>();
-  private version(kind: string, id: string, version: string, record: unknown) {
+  /** Allocate a version and commit history + pointer, forward-only like the real store. */
+  private commit(kind: string, id: string, record: unknown): string {
+    const version = newRecordId();
+    if (!(version > this.registryVersion)) throw new Error('registry pointer would move backwards');
     const key = `${kind} ${id} ${version}`;
     if (this.history.has(key)) throw new Error(`history already has ${key}`);
     this.history.set(key, record);
     this.registryVersion = version;
+    return version;
   }
 
   async getSource(id: string) {
     return this.sources.get(id);
   }
   async putSource(r: SourceRecord) {
-    this.version('source', r.sourceId, r.registryVersion, r);
+    r.registryVersion = this.commit('source', r.sourceId, r);
     this.sources.set(r.sourceId, r);
+    return r.registryVersion;
   }
   async listSources() {
     return [...this.sources.values()];
@@ -54,17 +60,20 @@ export class FakeControlStore implements ControlStore {
     ) {
       throw new CollectorExistsError();
     }
-    this.version('collector', r.collectorId, r.registryVersion, r);
+    r.registryVersion = this.commit('collector', r.collectorId, r);
     this.collectors.set(r.collectorId, r);
+    return r.registryVersion;
   }
   async putCollector(r: CollectorRecord) {
     if (!this.collectors.has(r.collectorId)) throw new Error('collector does not exist');
-    this.version('collector', r.collectorId, r.registryVersion, r);
+    r.registryVersion = this.commit('collector', r.collectorId, r);
     this.collectors.set(r.collectorId, r);
+    return r.registryVersion;
   }
-  async deleteCollector(r: CollectorRecord, deletedAt: string) {
-    this.version('collector', r.collectorId, deletedAt, { deleted: true, record: r });
+  async deleteCollector(r: CollectorRecord) {
+    const v = this.commit('collector', r.collectorId, { deleted: true, record: r });
     this.collectors.delete(r.collectorId);
+    return v;
   }
   async listCollectors() {
     return [...this.collectors.values()];

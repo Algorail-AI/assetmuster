@@ -9,6 +9,7 @@ import {
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { compileSchema, type NormalizedObservation } from '@muster/shared';
+import { newRecordId } from '../ids.js';
 import { controlKeys, observationKeys } from '../keys.js';
 import {
   CollectorExistsError,
@@ -20,6 +21,10 @@ import {
   type PutObservationResult,
   type SourceRecord,
 } from './types.js';
+
+type TransactItem = NonNullable<
+  ConstructorParameters<typeof TransactWriteCommand>[0]['TransactItems']
+>[number];
 
 export function documentClient(client = new DynamoDBClient({})): DynamoDBDocumentClient {
   return DynamoDBDocumentClient.from(client, { marshallOptions: { removeUndefinedValues: true } });
@@ -41,34 +46,81 @@ export class DynamoControlStore implements ControlStore {
     return item?.record;
   }
 
-  async putSource(record: SourceRecord): Promise<void> {
-    const v = record.registryVersion;
-    await this.doc.send(
-      new TransactWriteCommand({
-        TransactItems: [
-          {
-            Put: {
-              TableName: this.table,
-              Item: {
-                ...controlKeys.source(record.sourceId),
-                kind: 'source',
-                status: record.enabled ? 'enabled' : 'disabled',
-                updatedAt: record.updatedAt,
-                record,
+  async putSource(record: SourceRecord): Promise<string> {
+    return this.commitVersioned((v) => [
+      {
+        Put: {
+          TableName: this.table,
+          Item: {
+            ...controlKeys.source(record.sourceId),
+            kind: 'source',
+            status: record.enabled ? 'enabled' : 'disabled',
+            updatedAt: record.updatedAt,
+            record: { ...record, registryVersion: v },
+          },
+        },
+      },
+      {
+        Put: {
+          TableName: this.table,
+          Item: {
+            ...controlKeys.sourceVersion(record.sourceId, v),
+            version: v,
+            record: { ...record, registryVersion: v },
+          },
+          ConditionExpression: 'attribute_not_exists(pk)',
+        },
+      },
+    ]).then((v) => {
+      record.registryVersion = v;
+      return v;
+    });
+  }
+
+  /**
+   * Run a registry write as one transaction: the caller's items plus the CURRENT pointer,
+   * which only moves forward. A fresh version is allocated per attempt; if a newer version
+   * was committed meanwhile, the pointer condition fails and the write retries. Any other
+   * cancelled condition (a caller item) is reported to the caller as `conflict`.
+   */
+  private async commitVersioned(
+    items: (version: string) => TransactItem[],
+    onConflict: () => Error = () => new Error('registry write conflicted'),
+  ): Promise<string> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const v = newRecordId();
+      const callerItems = items(v);
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              ...callerItems,
+              {
+                Put: {
+                  TableName: this.table,
+                  Item: { ...controlKeys.registry(), version: v },
+                  ConditionExpression: 'attribute_not_exists(pk) OR version < :v',
+                  ExpressionAttributeValues: { ':v': v },
+                },
               },
-            },
-          },
-          {
-            Put: {
-              TableName: this.table,
-              Item: { ...controlKeys.sourceVersion(record.sourceId, v), version: v, record },
-              ConditionExpression: 'attribute_not_exists(pk)',
-            },
-          },
-          { Put: { TableName: this.table, Item: { ...controlKeys.registry(), version: v } } },
-        ],
-      }),
-    );
+            ],
+          }),
+        );
+        return v;
+      } catch (err) {
+        const e = err as { name?: string; CancellationReasons?: { Code?: string }[] };
+        if (e.name !== 'TransactionCanceledException') throw err;
+        const reasons = e.CancellationReasons ?? [];
+        const pointerLost = reasons[callerItems.length]?.Code === 'ConditionalCheckFailed';
+        const callerFailed = reasons
+          .slice(0, callerItems.length)
+          .some((r) => r.Code === 'ConditionalCheckFailed');
+        if (callerFailed) throw onConflict();
+        if (!pointerLost) throw err;
+        // A newer version committed first: allocate a newer one and try again.
+      }
+    }
+    throw new Error('registry write lost the version race repeatedly; retry');
   }
 
   async listSources(): Promise<SourceRecord[]> {
@@ -88,46 +140,39 @@ export class DynamoControlStore implements ControlStore {
     return record?.clientId === clientId ? record : undefined;
   }
 
-  async createCollector(record: CollectorRecord): Promise<void> {
-    const v = record.registryVersion;
-    try {
-      await this.doc.send(
-        new TransactWriteCommand({
-          TransactItems: [
-            {
-              Put: {
-                TableName: this.table,
-                Item: this.collectorItem(record),
-                ConditionExpression: 'attribute_not_exists(pk)',
-              },
+  async createCollector(record: CollectorRecord): Promise<string> {
+    const v = await this.commitVersioned(
+      (version) => [
+        {
+          Put: {
+            TableName: this.table,
+            Item: this.collectorItem({ ...record, registryVersion: version }),
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        },
+        {
+          Put: {
+            TableName: this.table,
+            Item: { ...controlKeys.client(record.clientId), collectorId: record.collectorId },
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        },
+        {
+          Put: {
+            TableName: this.table,
+            Item: {
+              ...controlKeys.collectorVersion(record.collectorId, version),
+              version,
+              record: { ...record, registryVersion: version },
             },
-            {
-              Put: {
-                TableName: this.table,
-                Item: { ...controlKeys.client(record.clientId), collectorId: record.collectorId },
-                ConditionExpression: 'attribute_not_exists(pk)',
-              },
-            },
-            {
-              Put: {
-                TableName: this.table,
-                Item: {
-                  ...controlKeys.collectorVersion(record.collectorId, v),
-                  version: v,
-                  record,
-                },
-                ConditionExpression: 'attribute_not_exists(pk)',
-              },
-            },
-            { Put: { TableName: this.table, Item: { ...controlKeys.registry(), version: v } } },
-          ],
-        }),
-      );
-    } catch (err) {
-      if ((err as { name?: string }).name === 'TransactionCanceledException')
-        throw new CollectorExistsError();
-      throw err;
-    }
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        },
+      ],
+      () => new CollectorExistsError(),
+    );
+    record.registryVersion = v;
+    return v;
   }
 
   private collectorItem(record: CollectorRecord) {
@@ -140,55 +185,51 @@ export class DynamoControlStore implements ControlStore {
     };
   }
 
-  async putCollector(record: CollectorRecord): Promise<void> {
-    const v = record.registryVersion;
-    await this.doc.send(
-      new TransactWriteCommand({
-        TransactItems: [
-          {
-            Put: {
-              TableName: this.table,
-              Item: this.collectorItem(record),
-              ConditionExpression: 'attribute_exists(pk)',
-            },
+  async putCollector(record: CollectorRecord): Promise<string> {
+    const v = await this.commitVersioned(
+      (version) => [
+        {
+          Put: {
+            TableName: this.table,
+            Item: this.collectorItem({ ...record, registryVersion: version }),
+            ConditionExpression: 'attribute_exists(pk)',
           },
-          {
-            Put: {
-              TableName: this.table,
-              Item: { ...controlKeys.collectorVersion(record.collectorId, v), version: v, record },
-              ConditionExpression: 'attribute_not_exists(pk)',
+        },
+        {
+          Put: {
+            TableName: this.table,
+            Item: {
+              ...controlKeys.collectorVersion(record.collectorId, version),
+              version,
+              record: { ...record, registryVersion: version },
             },
+            ConditionExpression: 'attribute_not_exists(pk)',
           },
-          { Put: { TableName: this.table, Item: { ...controlKeys.registry(), version: v } } },
-        ],
-      }),
+        },
+      ],
+      () => new Error('collector does not exist'),
     );
+    record.registryVersion = v;
+    return v;
   }
 
-  async deleteCollector(record: CollectorRecord, deletedAt: string): Promise<void> {
-    await this.doc.send(
-      new TransactWriteCommand({
-        TransactItems: [
-          { Delete: { TableName: this.table, Key: controlKeys.client(record.clientId) } },
-          { Delete: { TableName: this.table, Key: controlKeys.collector(record.collectorId) } },
-          {
-            Put: {
-              TableName: this.table,
-              Item: {
-                ...controlKeys.collectorVersion(record.collectorId, deletedAt),
-                version: deletedAt,
-                deleted: true,
-                record,
-              },
-              ConditionExpression: 'attribute_not_exists(pk)',
-            },
+  async deleteCollector(record: CollectorRecord): Promise<string> {
+    return this.commitVersioned((version) => [
+      { Delete: { TableName: this.table, Key: controlKeys.client(record.clientId) } },
+      { Delete: { TableName: this.table, Key: controlKeys.collector(record.collectorId) } },
+      {
+        Put: {
+          TableName: this.table,
+          Item: {
+            ...controlKeys.collectorVersion(record.collectorId, version),
+            version,
+            deleted: true,
+            record,
           },
-          {
-            Put: { TableName: this.table, Item: { ...controlKeys.registry(), version: deletedAt } },
-          },
-        ],
-      }),
-    );
+          ConditionExpression: 'attribute_not_exists(pk)',
+        },
+      },
+    ]);
   }
 
   async listCollectors(): Promise<CollectorRecord[]> {

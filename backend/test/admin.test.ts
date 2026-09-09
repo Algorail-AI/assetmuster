@@ -60,7 +60,7 @@ describe('admin', () => {
     });
     const updated = await putSource(deps, 'example-cmdb', { ...sourceBody, enabled: false });
     expect(updated.statusCode).toBe(200);
-    expect(control.registryVersion > v1).toBe(true); // registry version advances on every write
+    expect(control.registryVersion > v1).toBe(true); // the registry pointer only moves forward
     expect(control.history.size).toBe(2);
     expect((await getSource(deps, 'example-cmdb')).body).toMatchObject({
       source: { enabled: false, createdAt: '2026-09-09T12:00:00.000Z' },

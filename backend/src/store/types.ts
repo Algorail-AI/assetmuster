@@ -44,10 +44,13 @@ export interface ActiveSchema {
 export interface ControlStore {
   getSource(sourceId: string): Promise<SourceRecord | undefined>;
   /**
-   * Writes the current record, an immutable copy under `record.registryVersion`, and advances
-   * the registry version, all in one transaction (data-model.md 6.3).
+   * Writes the current record, an immutable copy under a freshly allocated registry version,
+   * and advances the registry pointer, all in one transaction (data-model.md 6.3). The pointer
+   * only ever moves forward: a write that loses a race to a newer version retries with a newer
+   * one, so history is append-only in version order. Returns the committed version, which is
+   * also set on `record.registryVersion`.
    */
-  putSource(record: SourceRecord): Promise<void>;
+  putSource(record: SourceRecord): Promise<string>;
   listSources(): Promise<SourceRecord[]>;
   getCollector(collectorId: string): Promise<CollectorRecord | undefined>;
   getCollectorByClientId(clientId: string): Promise<CollectorRecord | undefined>;
@@ -55,11 +58,11 @@ export interface ControlStore {
    * Creates a collector and its client link atomically; throws CollectorExistsError if either
    * the collector id or the client id is already taken (no partial registration).
    */
-  createCollector(record: CollectorRecord): Promise<void>;
+  createCollector(record: CollectorRecord): Promise<string>;
   /** Replaces an existing collector record (the client link is immutable after creation); versioned like putSource. */
-  putCollector(record: CollectorRecord): Promise<void>;
-  /** Removes the collector record and its client link, leaving a tombstone in its history at `deletedAt`. */
-  deleteCollector(record: CollectorRecord, deletedAt: string): Promise<void>;
+  putCollector(record: CollectorRecord): Promise<string>;
+  /** Removes the collector record and its client link, leaving a tombstone in its history; returns the committed version. */
+  deleteCollector(record: CollectorRecord): Promise<string>;
   listCollectors(): Promise<CollectorRecord[]>;
   getActiveSchema(): Promise<ActiveSchema | undefined>;
   /** Stores a new version and makes it active; returns the version number. */

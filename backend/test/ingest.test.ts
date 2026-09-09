@@ -22,7 +22,7 @@ const source: SourceRecord = {
   allowedFields: [],
   authoritativeFields: [],
   defaultPriority: 100,
-  registryVersion: '2026-05-01T00:00:00.000Z',
+  registryVersion: 'pending',
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
@@ -31,7 +31,7 @@ const collector: CollectorRecord = {
   displayName: 'c',
   sourceIds: ['example-cmdb'],
   clientId: 'client-1',
-  registryVersion: '2026-05-01T00:00:00.000Z',
+  registryVersion: 'pending',
   enabled: true,
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
@@ -81,7 +81,9 @@ describe('ingest', () => {
     expect(evidence.raw).toHaveLength(1);
     expect(observations.items.size).toBe(1);
     const stored = [...observations.items.values()][0]!;
-    expect(stored.observation.sourceRegistryVersion).toBe('2026-05-01T00:00:00.000Z');
+    expect(stored.observation.sourceRegistryVersion).toBe(
+      (await control.getSource('example-cmdb'))!.registryVersion,
+    );
     expect(stored.observation.receivedAt).toBe('2026-09-09T12:00:00.000000000Z');
     expect(stored.ttl).toBe(Math.floor(Date.parse('2026-09-09T12:00:00Z') / 1000) + 400 * 86400);
     expect(evidence.observations).toHaveLength(1);
@@ -160,9 +162,9 @@ describe('ingest', () => {
       (await ingest(deps, req(good, false, { ...collector, sourceIds: ['example-scanner'] })))
         .statusCode,
     ).toBe(403);
-    await control.putSource({ ...source, enabled: false, registryVersion: 'v-disabled' });
+    await control.putSource({ ...source, enabled: false });
     expect((await ingest(deps, req(good))).statusCode).toBe(403);
-    await control.putSource({ ...source, registryVersion: 'v-enabled' });
+    await control.putSource({ ...source });
     expect(
       (await ingest(deps, req(good, false, { ...collector, enabled: false }))).statusCode,
     ).toBe(403);
@@ -178,7 +180,6 @@ describe('ingest', () => {
     await control.putSource({
       ...source,
       allowedFields: ['deviceName', 'subsystem'],
-      registryVersion: 'v-narrow',
     });
     const r = await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
     expect(r.statusCode).toBe(400);
@@ -229,13 +230,11 @@ describe('ingest', () => {
   });
 
   it('freezes the registry version stamped on the source record it was validated under', async () => {
-    await control.putSource({ ...source, registryVersion: '2026-06-01T00:00:00.000Z' });
-    control.registryVersion = '2026-07-01T00:00:00.000Z'; // a newer registry version must not leak in
+    const committed = await control.putSource({ ...source });
+    control.registryVersion = 'ZZZZZZZZZZZZZZZZZZZZZZZZZZ'; // a newer registry version must not leak in
     const r = await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
     expect(r.body.accepted).toBe(1);
-    expect([...observations.items.values()][0]!.observation.sourceRegistryVersion).toBe(
-      '2026-06-01T00:00:00.000Z',
-    );
+    expect([...observations.items.values()][0]!.observation.sourceRegistryVersion).toBe(committed);
   });
 
   it('fails retryably when a duplicate cannot be read back, instead of reporting success', async () => {
@@ -256,7 +255,6 @@ describe('ingest', () => {
     await control.putSource({
       ...source,
       allowedFields: ['deviceName'],
-      registryVersion: '2026-06-01T00:00:00.000Z',
     });
     const r = await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
     expect(r.statusCode).toBe(202);
