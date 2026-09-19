@@ -175,8 +175,8 @@ describe('admin (collector lifecycle)', () => {
     const gone = await deleteCollector(deps, 'c1', 'arn:example:admin');
     expect(gone.statusCode).toBe(204);
     expect([...control.history.keys()].filter((k) => k.startsWith('collector c1 '))).toHaveLength(
-      4,
-    ); // create, disable, rescope, delete
+      5,
+    ); // create, disable, rescope, disable (the delete claims the record), delete
     expect(identity.deleted).toEqual(['client-c1']);
     expect(await control.getCollector('c1')).toBeUndefined();
     expect((await deleteCollector(deps, 'c1')).statusCode).toBe(404);
@@ -208,9 +208,46 @@ describe('admin (collector lifecycle)', () => {
       sourceIds: ['example-cmdb'],
     });
     control.getCollector = async () => structuredClone(before);
+    const revocationsBefore = identity.deleted.length;
     expect((await deleteCollector(deps, 'c1')).statusCode).toBe(409);
     delete (control as Partial<typeof control>).getCollector;
     expect((await control.getCollector('c1'))?.displayName).toBe('again');
+    expect((await control.getCollector('c1'))?.enabled).toBe(true);
+    expect(identity.deleted).toHaveLength(revocationsBefore); // no credential touched before the 409
+  });
+
+  it('claims a deletion before revoking credentials, and a retried delete finishes an interrupted one', async () => {
+    await putSchema(deps, SCHEMA);
+    await putSource(deps, 'example-cmdb', sourceBody);
+    await createCollector(deps, {
+      collectorId: 'c1',
+      displayName: 'c',
+      sourceIds: ['example-cmdb'],
+    });
+    // The identity provider fails after the record was claimed (disabled).
+    identity.deleteClient = async () => {
+      throw new Error('cognito down');
+    };
+    await expect(deleteCollector(deps, 'c1')).rejects.toThrow('cognito down');
+    const limbo = await control.getCollector('c1');
+    expect(limbo?.enabled).toBe(false); // no access while the deletion is unfinished
+    delete (identity as Partial<typeof identity>).deleteClient;
+    expect((await deleteCollector(deps, 'c1')).statusCode).toBe(204);
+    expect(identity.deleted).toEqual(['client-c1']);
+    expect(await control.getCollector('c1')).toBeUndefined();
+  });
+
+  it('measures a schema the way DynamoDB does, not by its JSON size', async () => {
+    // Nested empty lists cost 4 bytes each in DynamoDB but 3 in JSON, so a schema can be under
+    // 300 KB as JSON and over it as an item.
+    const big = structuredClone(SCHEMA) as { fields: Record<string, { default?: unknown }> };
+    const [name, field] = Object.entries(big.fields)[0]!;
+    big.fields[name] = { ...field, default: Array.from({ length: 95_000 }, () => []) };
+    const json = Buffer.byteLength(JSON.stringify(big));
+    expect(json).toBeLessThan(300 * 1024);
+    const r = await putSchema(deps, big);
+    expect(r.statusCode).toBe(413);
+    expect(control.schemas).toHaveLength(0);
   });
 
   it('keeps history immutable: later writes never alter an earlier version', async () => {

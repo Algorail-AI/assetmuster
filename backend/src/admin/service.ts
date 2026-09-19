@@ -5,7 +5,9 @@
  */
 import { compileSchema, SchemaError, SOURCE_ID_PATTERN, type SchemaProblem } from '@muster/shared';
 import { z } from 'zod';
+import { controlKeys } from '../keys.js';
 import type { Logger } from '../logging.js';
+import { estimateItemBytes } from '../store/item-size.js';
 import {
   CollectorExistsError,
   ConcurrentUpdateError,
@@ -227,18 +229,25 @@ export async function listCollectors(deps: AdminDeps): Promise<AdminResult> {
 }
 
 /**
- * A schema document is stored whole in one control-table item, so it must fit one item with
- * headroom (DynamoDB's limit is 400 KB per item). The observation limit is the same figure.
+ * A schema document is stored whole in one control-table item, so the item must fit with
+ * headroom under DynamoDB's 400 KB limit. Measured the way DynamoDB measures it, not as JSON.
  */
-export const MAX_SCHEMA_DOCUMENT_BYTES = 300 * 1024;
+export const MAX_SCHEMA_ITEM_BYTES = 300 * 1024;
 
 export async function putSchema(
   deps: AdminDeps,
   body: unknown,
   actor?: string,
 ): Promise<AdminResult> {
-  const bytes = Buffer.byteLength(JSON.stringify(body) ?? '', 'utf8');
-  if (bytes > MAX_SCHEMA_DOCUMENT_BYTES)
+  const now = deps.now().toISOString();
+  // The item as the store will write it, with the largest key and version it could ever carry.
+  const bytes = estimateItemBytes({
+    ...controlKeys.schemaVersion(999_999),
+    version: 999_999,
+    activatedAt: now,
+    document: body,
+  });
+  if (bytes > MAX_SCHEMA_ITEM_BYTES)
     return {
       statusCode: 413,
       body: {
@@ -246,7 +255,7 @@ export async function putSchema(
         problems: [
           {
             path: '',
-            message: `schema is ${bytes} bytes serialized; the limit is ${MAX_SCHEMA_DOCUMENT_BYTES} (shorten descriptions or split content out of the schema)`,
+            message: `schema would occupy about ${bytes} bytes as a DynamoDB item; the limit is ${MAX_SCHEMA_ITEM_BYTES} (shorten descriptions or move content out of the schema)`,
           },
         ],
       },
@@ -258,7 +267,6 @@ export async function putSchema(
       return { statusCode: 400, body: { error: 'schema is invalid', problems: err.problems } };
     throw err;
   }
-  const now = deps.now().toISOString();
   const version = await deps.control.putSchema(body, now);
   deps.log.info('audit', { action: 'schema.activate', version, actor: actorOf(actor) });
   return { statusCode: 201, body: { version, activatedAt: now } };
@@ -345,7 +353,14 @@ function conflict(collectorId: string): AdminResult {
   };
 }
 
-/** Revoke a collector: delete its app client (no new tokens) and its records. Existing tokens expire within minutes. */
+/**
+ * Revoke a collector. Three steps, each safe to repeat: (1) disable the record under the version
+ * we read, which claims the deletion and fails with 409 before any external side effect if the
+ * record changed under us; (2) delete the app client, so no new tokens can be issued (already
+ * gone counts as done); (3) remove the record and its client link, conditioned on the version
+ * from step 1. A failure after step 1 leaves a disabled collector that a retried DELETE finishes.
+ * Existing tokens expire within minutes; the disabled record rejects them immediately at ingest.
+ */
 export async function deleteCollector(
   deps: AdminDeps,
   collectorId: string,
@@ -354,10 +369,21 @@ export async function deleteCollector(
   const existing = await deps.control.getCollector(collectorId);
   if (!existing)
     return { statusCode: 404, body: { error: `collector '${collectorId}' not found` } };
+  const claimed: CollectorRecord = {
+    ...existing,
+    enabled: false,
+    updatedAt: deps.now().toISOString(),
+  };
+  try {
+    await deps.control.putCollector(claimed);
+  } catch (err) {
+    if (err instanceof ConcurrentUpdateError) return conflict(collectorId);
+    throw err;
+  }
   await deps.identity.deleteClient(existing.clientId);
   let registryVersion: string;
   try {
-    registryVersion = await deps.control.deleteCollector(existing);
+    registryVersion = await deps.control.deleteCollector(claimed);
   } catch (err) {
     if (err instanceof ConcurrentUpdateError) return conflict(collectorId);
     throw err;

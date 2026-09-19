@@ -38,9 +38,15 @@ export class CognitoCollectorIdentity implements CollectorIdentity {
     return { clientId: c.ClientId, clientSecret: c.ClientSecret };
   }
 
+  /** Idempotent: a client that is already gone counts as deleted, so a revocation can be retried. */
   async deleteClient(clientId: string): Promise<void> {
-    await this.cognito.send(
-      new DeleteUserPoolClientCommand({ UserPoolId: this.userPoolId, ClientId: clientId }),
-    );
+    try {
+      await this.cognito.send(
+        new DeleteUserPoolClientCommand({ UserPoolId: this.userPoolId, ClientId: clientId }),
+      );
+    } catch (err) {
+      if ((err as { name?: string }).name === 'ResourceNotFoundException') return;
+      throw err;
+    }
   }
 }

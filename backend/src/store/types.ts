@@ -138,5 +138,6 @@ export interface CollectorCredentials {
 /** Cognito operations the admin service needs. */
 export interface CollectorIdentity {
   createClient(collectorId: string): Promise<CollectorCredentials>;
+  /** Must be idempotent: a client that is already gone counts as deleted. */
   deleteClient(clientId: string): Promise<void>;
 }

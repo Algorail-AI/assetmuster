@@ -237,9 +237,11 @@ paths:
     delete:
       summary: Revoke a collector (deletes its credentials and records)
       description: >-
-        No new tokens can be issued afterwards. Tokens already issued keep working until they expire
-        (15 minutes) plus the gateway's authorizer cache (5 minutes); to cut access sooner, disable
-        the collector first, which the ingest function enforces on every request.
+        The collector is disabled first (so requests are refused at ingest immediately), then its
+        app client is deleted (no new tokens), then its records are removed. A failure part-way
+        leaves a disabled collector that a repeated DELETE finishes. Tokens already issued are
+        refused by the disabled record; they expire within 15 minutes plus the gateway's
+        five-minute authorizer cache.
       security: [{ awsSigV4: [] }]
       responses:
         '204': { description: Revoked }
@@ -262,4 +264,8 @@ paths:
       responses:
         '201': { description: Activated; body has the new version number }
         '400': { description: Schema invalid, with problems }
-        '413': { description: Schema document larger than 300 KB serialized }
+        '413':
+          {
+            description: Schema would exceed 300 KB as a DynamoDB item (measured by its rules,
+            not JSON size),
+          }
