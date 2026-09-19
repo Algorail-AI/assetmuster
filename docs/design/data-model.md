@@ -324,7 +324,7 @@ conditions.
 | Prefix | Content | Lifecycle |
 |---|---|---|
 | `raw/<sourceId>/<yyyy>/<mm>/<dd>/<requestId>.json` | Exact request bytes | Cold tier after 90 days, retained |
-| `observations/<sourceId>/<yyyy>/<mm>/<dd>/<observationId>.json` | Normalized observation with frozen interpretation, written at ingestion | Retained; cold tier for objects of 128 KB or more |
+| `observations/<sourceId>/<yyyy>/<mm>/<dd>/<observationId>.json` (the id percent-encoded as one path component, so `/` in an id cannot add segments) | Normalized observation with frozen interpretation, written at ingestion | Retained; cold tier for objects of 128 KB or more |
 | `assignments/<sourceId>/<observationId>/<assignedAt>.json` | Assignment record, written when created or superseded | Retained |
 | `manual/<assetId>/<field>/<ts>.json` | Manual override event | Retained |
 | `artifacts/<assetId>/<sha256>` | Large evidence referenced from DynamoDB | Retained; deduplicated by hash |
@@ -379,7 +379,7 @@ GSIs: `byFreshness` (`freshnessStatus`, `lastObservedAt`) for the stale/expiring
 | Collector | `COLLECTOR#<collectorId>` | `META` |
 | Schema version | `SCHEMA` | `V#<version>` (plus `ACTIVE` pointer item) |
 | Source history | `SOURCE#<sourceId>` | `V#<registryVersion>` (immutable copy of the record as written at that version, in the same transaction as `META`) |
-| Collector history | `COLLECTOR#<collectorId>` | `V#<registryVersion>` (as above; a deletion leaves a tombstone) |
+| Collector history | `COLLECTOR#<collectorId>` | `V#<registryVersion>` (as above; a deletion leaves a tombstone). Updates and deletes are conditioned on the version the caller read and on the client link, so a stale partial update can neither undo a change that landed in between (a revocation, say) nor touch a re-created collector of the same id; the caller gets a conflict and re-reads |
 | Source registry version | `SOURCEREGISTRY` | `CURRENT` (the latest registry version, advanced in the same transaction as every source or collector write and only ever forward: a write that finds a newer committed version retries with a newer one, so history is append-only in version order and the registry at any version T, the latest history copy of each record at or before T, can never change after T is committed). Versions are ULIDs, unique per write and time-ordered. Each source record carries the version it was written under, and ingestion freezes that value, so an observation's frozen version always matches the configuration that validated it |
 | Export profile | `EXPORT#<name>` | `PROFILE` |
 | Export job | `EXPORTJOB#<jobId>` | `META` |

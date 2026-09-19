@@ -1,4 +1,4 @@
-import { monotonicFactory } from 'ulid';
+import { decodeTime, monotonicFactory } from 'ulid';
 
 /**
  * Identifier generation. Every Muster-owned ID is a ULID: 26 characters,
@@ -19,6 +19,16 @@ export function newAssetId(): string {
 /** A new identifier for a Muster-generated record (assignment, review item, export job, ...). */
 export function newRecordId(): string {
   return ulid();
+}
+
+/**
+ * A new record identifier guaranteed to sort after `floor` (a ULID committed elsewhere, possibly
+ * by a process whose clock runs ahead of ours). The monotonic factory never goes backwards, so
+ * seeding it one millisecond past the floor's time yields a strictly greater id.
+ */
+export function newRecordIdAfter(floor: string): string {
+  if (!isUlid(floor)) return ulid(); // not one of ours: nothing to sort after
+  return ulid(Math.max(Date.now(), decodeTime(floor) + 1));
 }
 
 /** True when `value` has the shape of a ULID this system would have generated. */

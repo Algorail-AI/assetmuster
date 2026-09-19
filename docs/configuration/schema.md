@@ -161,6 +161,7 @@ not adjustable in the schema.
 | Nesting depth of a value | 8 | |
 | Name of an asset type, identifier type, or field | 64 characters | keys stay small |
 | One accepted observation, serialized | 300 KB | fits one DynamoDB item with headroom |
+| The whole schema document, serialized | 300 KB | stored whole in one control-table item; keep descriptions short |
 
 A field name may not also be a prefix of another field (`os` and `os.release` cannot both
 exist), because attributes are a flat map.

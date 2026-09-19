@@ -59,9 +59,18 @@ export interface ControlStore {
    * the collector id or the client id is already taken (no partial registration).
    */
   createCollector(record: CollectorRecord): Promise<string>;
-  /** Replaces an existing collector record (the client link is immutable after creation); versioned like putSource. */
+  /**
+   * Replaces an existing collector record; versioned like putSource. `record.registryVersion` and
+   * `record.clientId` must match the stored record (the version it was read at, and the client it
+   * was created with), otherwise ConcurrentUpdateError: a partial update can never silently undo
+   * a change that landed in between, and can never touch a re-created collector of the same id.
+   */
   putCollector(record: CollectorRecord): Promise<string>;
-  /** Removes the collector record and its client link, leaving a tombstone in its history; returns the committed version. */
+  /**
+   * Removes the collector record and its client link, leaving a tombstone in its history; returns
+   * the committed version. Conditioned like putCollector, so a stale delete cannot remove a
+   * re-created collector.
+   */
   deleteCollector(record: CollectorRecord): Promise<string>;
   listCollectors(): Promise<CollectorRecord[]>;
   getActiveSchema(): Promise<ActiveSchema | undefined>;
@@ -85,6 +94,14 @@ export interface BatchReceipt {
   accepted: number;
   duplicate: number;
   rejected: number;
+}
+
+/** A write was conditioned on the record version it was read at, and that version has moved on. */
+export class ConcurrentUpdateError extends Error {
+  constructor(message = 'record changed since it was read; re-read and retry') {
+    super(message);
+    this.name = 'ConcurrentUpdateError';
+  }
 }
 
 export class CollectorExistsError extends Error {

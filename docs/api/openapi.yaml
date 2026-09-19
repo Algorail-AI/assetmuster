@@ -233,6 +233,7 @@ paths:
         '200': { description: Updated }
         '400': { description: Invalid or unknown sources }
         '404': { description: Not found }
+        '409': { description: The collector changed concurrently; re-read and retry }
     delete:
       summary: Revoke a collector (deletes its credentials and records)
       description: >-
@@ -243,6 +244,7 @@ paths:
       responses:
         '204': { description: Revoked }
         '404': { description: Not found }
+        '409': { description: The collector changed concurrently; re-read and retry }
   /v1/schema:
     get:
       summary: Get the active inventory schema
@@ -260,3 +262,4 @@ paths:
       responses:
         '201': { description: Activated; body has the new version number }
         '400': { description: Schema invalid, with problems }
+        '413': { description: Schema document larger than 300 KB serialized }

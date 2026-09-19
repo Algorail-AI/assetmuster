@@ -50,14 +50,21 @@ export const controlKeys = {
   }),
 };
 
+/**
+ * One S3 path component from data: the key encoding plus `/`, so an id such as `a/../b` can
+ * neither add path segments nor be read as a relative component by S3 or by tools that walk
+ * the bucket like a file system.
+ */
+const component = (value: string) => enc(value).replaceAll('/', '%2F');
+
 /** S3 object keys in the evidence bucket (data-model.md 6.2). */
 export const evidenceKeys = {
   raw: (sourceId: string, receivedAt: string, requestId: string) => {
     const d = receivedAt.slice(0, 10).split('-');
-    return `raw/${enc(sourceId)}/${d[0]}/${d[1]}/${d[2]}/${enc(requestId)}.json`;
+    return `raw/${enc(sourceId)}/${d[0]}/${d[1]}/${d[2]}/${component(requestId)}.json`;
   },
   observation: (sourceId: string, receivedAt: string, observationId: string) => {
     const d = receivedAt.slice(0, 10).split('-');
-    return `observations/${enc(sourceId)}/${d[0]}/${d[1]}/${d[2]}/${enc(observationId)}.json`;
+    return `observations/${enc(sourceId)}/${d[0]}/${d[1]}/${d[2]}/${component(observationId)}.json`;
   },
 };

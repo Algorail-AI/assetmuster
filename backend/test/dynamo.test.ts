@@ -1,17 +1,27 @@
-import { TransactWriteCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
+import {
+  GetCommand,
+  TransactWriteCommand,
+  type DynamoDBDocumentClient,
+} from '@aws-sdk/lib-dynamodb';
+import { ulid } from 'ulid';
 import { describe, expect, it } from 'vitest';
 import { DynamoControlStore } from '../src/store/dynamo.js';
 import {
   CollectorExistsError,
+  ConcurrentUpdateError,
   type CollectorRecord,
   type SourceRecord,
 } from '../src/store/types.js';
 
 /** A stand-in for the DynamoDB client that scripts which transaction items "fail their condition". */
-function stubClient(script: (attempt: number, items: unknown[]) => string[] | undefined) {
+function stubClient(
+  script: (attempt: number, items: unknown[]) => string[] | undefined,
+  pointer = ulid(),
+) {
   const sent: TransactWriteCommand[] = [];
   const doc = {
-    async send(cmd: TransactWriteCommand) {
+    async send(cmd: TransactWriteCommand | GetCommand) {
+      if (cmd instanceof GetCommand) return { Item: { version: pointer } }; // the committed pointer
       const items = cmd.input.TransactItems ?? [];
       const codes = script(sent.length, items);
       sent.push(cmd);
@@ -71,12 +81,16 @@ describe('DynamoControlStore registry writes', () => {
     expect(items[1]!.Put!.ConditionExpression).toBe('attribute_not_exists(pk)');
   });
 
-  it('retries with a newer version when a concurrent write committed a newer pointer first', async () => {
-    // Attempt 0: the pointer condition fails (someone else committed a newer version). Attempt 1 succeeds.
-    const { doc, sent } = stubClient((attempt, items) =>
-      attempt === 0
-        ? items.map((_, i) => (i === items.length - 1 ? 'ConditionalCheckFailed' : 'None'))
-        : undefined,
+  it('retries above the committed pointer when a concurrent write got there first', async () => {
+    // Attempt 0: the pointer condition fails (someone else committed a newer version, from a clock
+    // an hour ahead of ours). Attempt 1 must allocate above that version, not just above our own.
+    const ahead = ulid(Date.now() + 3600_000);
+    const { doc, sent } = stubClient(
+      (attempt, items) =>
+        attempt === 0
+          ? items.map((_, i) => (i === items.length - 1 ? 'ConditionalCheckFailed' : 'None'))
+          : undefined,
+      ahead,
     );
     const store = new DynamoControlStore(doc, 'control');
     const record = { ...collector };
@@ -84,8 +98,33 @@ describe('DynamoControlStore registry writes', () => {
     expect(sent).toHaveLength(2);
     const first = pointerOf(sent[0]!).Item!.version as string;
     expect(v > first).toBe(true); // the retry allocated a strictly newer version
+    expect(v > ahead).toBe(true); // and one that beats the pointer that won
     expect(record.registryVersion).toBe(v);
     expect(sent[1]!.input.TransactItems![1]!.Put!.Item!.sk).toBe(`V#${v}`);
+  });
+
+  it('conditions collector updates and deletes on the version read and the client link', async () => {
+    const { doc, sent } = stubClient(() => undefined);
+    const store = new DynamoControlStore(doc, 'control');
+    await store.putCollector({ ...collector, registryVersion: 'V-READ' });
+    const put = sent[0]!.input.TransactItems![0]!.Put!;
+    expect(put.ConditionExpression).toBe(
+      'attribute_exists(pk) AND #r.#v = :readAt AND #r.#c = :client',
+    );
+    expect(put.ExpressionAttributeValues).toEqual({ ':readAt': 'V-READ', ':client': 'client-1' });
+    await store.deleteCollector({ ...collector, registryVersion: 'V-READ' });
+    const [client, record] = sent[1]!.input.TransactItems!;
+    expect(client!.Delete!.ConditionExpression).toBe('collectorId = :cid');
+    expect(record!.Delete!.ExpressionAttributeValues).toEqual({
+      ':readAt': 'V-READ',
+      ':client': 'client-1',
+    });
+    const stale = stubClient((_, items) =>
+      items.map((_, i) => (i === 0 ? 'ConditionalCheckFailed' : 'None')),
+    );
+    await expect(
+      new DynamoControlStore(stale.doc, 'control').putCollector({ ...collector }),
+    ).rejects.toBeInstanceOf(ConcurrentUpdateError);
   });
 
   it('reports a caller conflict (duplicate collector) without retrying', async () => {

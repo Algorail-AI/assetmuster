@@ -9,10 +9,11 @@ import {
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { compileSchema, type NormalizedObservation } from '@muster/shared';
-import { newRecordId } from '../ids.js';
+import { newRecordId, newRecordIdAfter } from '../ids.js';
 import { controlKeys, observationKeys } from '../keys.js';
 import {
   CollectorExistsError,
+  ConcurrentUpdateError,
   type ActiveSchema,
   type BatchReceipt,
   type CollectorRecord,
@@ -25,6 +26,15 @@ import {
 type TransactItem = NonNullable<
   ConstructorParameters<typeof TransactWriteCommand>[0]['TransactItems']
 >[number];
+
+/** Condition: the stored collector is still the version we read, created with the client we know. */
+function unchangedSince(registryVersion: string, clientId: string) {
+  return {
+    ConditionExpression: 'attribute_exists(pk) AND #r.#v = :readAt AND #r.#c = :client',
+    ExpressionAttributeNames: { '#r': 'record', '#v': 'registryVersion', '#c': 'clientId' },
+    ExpressionAttributeValues: { ':readAt': registryVersion, ':client': clientId },
+  };
+}
 
 export function documentClient(client = new DynamoDBClient({})): DynamoDBDocumentClient {
   return DynamoDBDocumentClient.from(client, { marshallOptions: { removeUndefinedValues: true } });
@@ -87,8 +97,9 @@ export class DynamoControlStore implements ControlStore {
     items: (version: string) => TransactItem[],
     onConflict: () => Error = () => new Error('registry write conflicted'),
   ): Promise<string> {
+    let floor: string | undefined;
     for (let attempt = 0; attempt < 5; attempt++) {
-      const v = newRecordId();
+      const v = floor ? newRecordIdAfter(floor) : newRecordId();
       const callerItems = items(v);
       try {
         await this.doc.send(
@@ -117,7 +128,16 @@ export class DynamoControlStore implements ControlStore {
           .some((r) => r.Code === 'ConditionalCheckFailed');
         if (callerFailed) throw onConflict();
         if (!pointerLost) throw err;
-        // A newer version committed first: allocate a newer one and try again.
+        // A newer version committed first (possibly from a process whose clock is ahead of ours):
+        // read it and allocate strictly above it, so the retry cannot lose the same race again.
+        const current = await this.doc.send(
+          new GetCommand({
+            TableName: this.table,
+            Key: controlKeys.registry(),
+            ConsistentRead: true,
+          }),
+        );
+        floor = (current.Item as { version?: string } | undefined)?.version;
       }
     }
     throw new Error('registry write lost the version race repeatedly; retry');
@@ -186,13 +206,14 @@ export class DynamoControlStore implements ControlStore {
   }
 
   async putCollector(record: CollectorRecord): Promise<string> {
+    const readAt = record.registryVersion;
     const v = await this.commitVersioned(
       (version) => [
         {
           Put: {
             TableName: this.table,
             Item: this.collectorItem({ ...record, registryVersion: version }),
-            ConditionExpression: 'attribute_exists(pk)',
+            ...unchangedSince(readAt, record.clientId),
           },
         },
         {
@@ -207,29 +228,45 @@ export class DynamoControlStore implements ControlStore {
           },
         },
       ],
-      () => new Error('collector does not exist'),
+      () => new ConcurrentUpdateError(),
     );
     record.registryVersion = v;
     return v;
   }
 
   async deleteCollector(record: CollectorRecord): Promise<string> {
-    return this.commitVersioned((version) => [
-      { Delete: { TableName: this.table, Key: controlKeys.client(record.clientId) } },
-      { Delete: { TableName: this.table, Key: controlKeys.collector(record.collectorId) } },
-      {
-        Put: {
-          TableName: this.table,
-          Item: {
-            ...controlKeys.collectorVersion(record.collectorId, version),
-            version,
-            deleted: true,
-            record,
+    return this.commitVersioned(
+      (version) => [
+        {
+          Delete: {
+            TableName: this.table,
+            Key: controlKeys.client(record.clientId),
+            ConditionExpression: 'collectorId = :cid',
+            ExpressionAttributeValues: { ':cid': record.collectorId },
           },
-          ConditionExpression: 'attribute_not_exists(pk)',
         },
-      },
-    ]);
+        {
+          Delete: {
+            TableName: this.table,
+            Key: controlKeys.collector(record.collectorId),
+            ...unchangedSince(record.registryVersion, record.clientId),
+          },
+        },
+        {
+          Put: {
+            TableName: this.table,
+            Item: {
+              ...controlKeys.collectorVersion(record.collectorId, version),
+              version,
+              deleted: true,
+              record,
+            },
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        },
+      ],
+      () => new ConcurrentUpdateError(),
+    );
   }
 
   async listCollectors(): Promise<CollectorRecord[]> {

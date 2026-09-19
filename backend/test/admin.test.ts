@@ -181,4 +181,55 @@ describe('admin (collector lifecycle)', () => {
     expect(await control.getCollector('c1')).toBeUndefined();
     expect((await deleteCollector(deps, 'c1')).statusCode).toBe(404);
   });
+
+  it('refuses a stale update or delete, so a concurrent change (like a revocation) cannot be undone', async () => {
+    await putSchema(deps, SCHEMA);
+    await putSource(deps, 'example-cmdb', sourceBody);
+    await createCollector(deps, {
+      collectorId: 'c1',
+      displayName: 'c',
+      sourceIds: ['example-cmdb'],
+    });
+    // A rename reads the record, then a revocation lands before the rename writes.
+    const stale = (await control.getCollector('c1'))!;
+    expect((await updateCollector(deps, 'c1', { enabled: false })).statusCode).toBe(200);
+    control.getCollector = async () => structuredClone(stale); // the rename still holds its old read
+    const rename = await updateCollector(deps, 'c1', { displayName: 'renamed' });
+    expect(rename.statusCode).toBe(409);
+    delete (control as Partial<typeof control>).getCollector;
+    expect((await control.getCollector('c1'))?.enabled).toBe(false); // the revocation stands
+    expect((await control.getCollector('c1'))?.displayName).toBe('c');
+    // A delete that read the collector before it was deleted and re-created must not remove the new one.
+    const before = (await control.getCollector('c1'))!;
+    await deleteCollector(deps, 'c1');
+    await createCollector(deps, {
+      collectorId: 'c1',
+      displayName: 'again',
+      sourceIds: ['example-cmdb'],
+    });
+    control.getCollector = async () => structuredClone(before);
+    expect((await deleteCollector(deps, 'c1')).statusCode).toBe(409);
+    delete (control as Partial<typeof control>).getCollector;
+    expect((await control.getCollector('c1'))?.displayName).toBe('again');
+  });
+
+  it('keeps history immutable: later writes never alter an earlier version', async () => {
+    await putSchema(deps, SCHEMA);
+    await putSource(deps, 'example-cmdb', sourceBody);
+    const v1 = control.registryVersion;
+    const first = structuredClone(control.history.get(`source example-cmdb ${v1}`));
+    await putSource(deps, 'example-cmdb', { ...sourceBody, displayName: 'Renamed' });
+    expect(control.history.get(`source example-cmdb ${v1}`)).toEqual(first);
+    expect(first).toMatchObject({ displayName: 'Example CMDB', registryVersion: v1 });
+  });
+
+  it('refuses a schema document too large for one control-table item', async () => {
+    const big = structuredClone(SCHEMA) as { assetTypes: Record<string, { description?: string }> };
+    const [name, type] = Object.entries(big.assetTypes)[0]!;
+    big.assetTypes[name] = { ...type, description: 'x'.repeat(310 * 1024) };
+    const r = await putSchema(deps, big);
+    expect(r.statusCode).toBe(413);
+    expect((r.body as { problems: { message: string }[] }).problems[0]!.message).toMatch(/bytes/);
+    expect(control.schemas).toHaveLength(0);
+  });
 });

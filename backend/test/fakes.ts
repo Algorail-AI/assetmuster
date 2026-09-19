@@ -1,7 +1,7 @@
 /** In-memory stand-ins for the store interfaces, so services are tested without AWS. */
 import { compileSchema, type NormalizedObservation } from '@muster/shared';
-import { newRecordId } from '../src/ids.js';
-import { CollectorExistsError } from '../src/store/types.js';
+import { newRecordIdAfter } from '../src/ids.js';
+import { CollectorExistsError, ConcurrentUpdateError } from '../src/store/types.js';
 import type { Logger } from '../src/logging.js';
 import type {
   ActiveSchema,
@@ -26,28 +26,35 @@ export class FakeControlStore implements ControlStore {
   history = new Map<string, unknown>();
   /** Allocate a version and commit history + pointer, forward-only like the real store. */
   private commit(kind: string, id: string, record: unknown): string {
-    const version = newRecordId();
+    const version = newRecordIdAfter(this.registryVersion);
     if (!(version > this.registryVersion)) throw new Error('registry pointer would move backwards');
     const key = `${kind} ${id} ${version}`;
     if (this.history.has(key)) throw new Error(`history already has ${key}`);
-    this.history.set(key, record);
+    this.history.set(key, structuredClone(record)); // history is immutable: never the caller's object
     this.registryVersion = version;
     return version;
   }
+  /** The real store's condition: still the version we read, still the client it was created with. */
+  private unchangedSince(r: CollectorRecord) {
+    const stored = this.collectors.get(r.collectorId);
+    if (!stored || stored.registryVersion !== r.registryVersion || stored.clientId !== r.clientId)
+      throw new ConcurrentUpdateError();
+  }
 
   async getSource(id: string) {
-    return this.sources.get(id);
+    return structuredClone(this.sources.get(id));
   }
   async putSource(r: SourceRecord) {
-    r.registryVersion = this.commit('source', r.sourceId, r);
-    this.sources.set(r.sourceId, r);
+    r.registryVersion = this.commit('source', r.sourceId, { ...r, registryVersion: 'next' });
+    this.history.set(`source ${r.sourceId} ${r.registryVersion}`, structuredClone(r));
+    this.sources.set(r.sourceId, structuredClone(r));
     return r.registryVersion;
   }
   async listSources() {
-    return [...this.sources.values()];
+    return structuredClone([...this.sources.values()]);
   }
   async getCollector(id: string) {
-    return this.collectors.get(id);
+    return structuredClone(this.collectors.get(id));
   }
   async getCollectorByClientId(clientId: string) {
     const c = [...this.collectors.values()].find((x) => x.clientId === clientId);
@@ -60,23 +67,30 @@ export class FakeControlStore implements ControlStore {
     ) {
       throw new CollectorExistsError();
     }
-    r.registryVersion = this.commit('collector', r.collectorId, r);
-    this.collectors.set(r.collectorId, r);
+    r.registryVersion = this.commitCollector(r);
     return r.registryVersion;
   }
   async putCollector(r: CollectorRecord) {
-    if (!this.collectors.has(r.collectorId)) throw new Error('collector does not exist');
-    r.registryVersion = this.commit('collector', r.collectorId, r);
-    this.collectors.set(r.collectorId, r);
+    this.unchangedSince(r);
+    r.registryVersion = this.commitCollector(r);
     return r.registryVersion;
   }
+  /** Commit the record with the version it is committed under, as the real store does. */
+  private commitCollector(r: CollectorRecord): string {
+    const v = this.commit('collector', r.collectorId, r);
+    const committed = { ...r, registryVersion: v };
+    this.history.set(`collector ${r.collectorId} ${v}`, structuredClone(committed));
+    this.collectors.set(r.collectorId, committed);
+    return v;
+  }
   async deleteCollector(r: CollectorRecord) {
+    this.unchangedSince(r);
     const v = this.commit('collector', r.collectorId, { deleted: true, record: r });
     this.collectors.delete(r.collectorId);
     return v;
   }
   async listCollectors() {
-    return [...this.collectors.values()];
+    return structuredClone([...this.collectors.values()]);
   }
   async getActiveSchema(): Promise<ActiveSchema | undefined> {
     const last = this.schemas[this.schemas.length - 1];

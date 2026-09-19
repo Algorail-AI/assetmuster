@@ -11,6 +11,7 @@
  * updated or deleted here (INV-D1).
  */
 import {
+  OBSERVATION_ID_PATTERN,
   validateObservation,
   type NormalizedObservation,
   type ObservationProblem,
@@ -181,7 +182,11 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
       typeof item === 'object' && item !== null
         ? (item as { observationId?: unknown }).observationId
         : undefined;
-    const idLabel = typeof observationId === 'string' ? observationId : undefined;
+    // Only a well-formed id can name a committed observation, so only those reach storage.
+    const idLabel =
+      typeof observationId === 'string' && OBSERVATION_ID_PATTERN.test(observationId)
+        ? observationId
+        : undefined;
     if (!v.ok || !v.observation) {
       // A resubmission of an observation that was already committed under earlier rules must
       // still be able to repair its archive, so check the identity before rejecting.

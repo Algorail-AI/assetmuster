@@ -8,6 +8,7 @@ import { z } from 'zod';
 import type { Logger } from '../logging.js';
 import {
   CollectorExistsError,
+  ConcurrentUpdateError,
   type CollectorIdentity,
   type CollectorRecord,
   type ControlStore,
@@ -225,11 +226,31 @@ export async function listCollectors(deps: AdminDeps): Promise<AdminResult> {
   };
 }
 
+/**
+ * A schema document is stored whole in one control-table item, so it must fit one item with
+ * headroom (DynamoDB's limit is 400 KB per item). The observation limit is the same figure.
+ */
+export const MAX_SCHEMA_DOCUMENT_BYTES = 300 * 1024;
+
 export async function putSchema(
   deps: AdminDeps,
   body: unknown,
   actor?: string,
 ): Promise<AdminResult> {
+  const bytes = Buffer.byteLength(JSON.stringify(body) ?? '', 'utf8');
+  if (bytes > MAX_SCHEMA_DOCUMENT_BYTES)
+    return {
+      statusCode: 413,
+      body: {
+        error: 'schema document is too large',
+        problems: [
+          {
+            path: '',
+            message: `schema is ${bytes} bytes serialized; the limit is ${MAX_SCHEMA_DOCUMENT_BYTES} (shorten descriptions or split content out of the schema)`,
+          },
+        ],
+      },
+    };
   try {
     compileSchema(body);
   } catch (err) {
@@ -298,7 +319,13 @@ export async function updateCollector(
     ...parsed.data,
     updatedAt: now,
   };
-  const registryVersion = await deps.control.putCollector(record);
+  let registryVersion: string;
+  try {
+    registryVersion = await deps.control.putCollector(record);
+  } catch (err) {
+    if (err instanceof ConcurrentUpdateError) return conflict(collectorId);
+    throw err;
+  }
   deps.log.info('audit', {
     action: 'collector.update',
     collectorId,
@@ -308,6 +335,14 @@ export async function updateCollector(
     registryVersion,
   });
   return { statusCode: 200, body: { collector: record, registryVersion } };
+}
+
+/** The record changed between our read and our write: the caller re-reads and decides again. */
+function conflict(collectorId: string): AdminResult {
+  return {
+    statusCode: 409,
+    body: { error: `collector '${collectorId}' changed concurrently; re-read and retry` },
+  };
 }
 
 /** Revoke a collector: delete its app client (no new tokens) and its records. Existing tokens expire within minutes. */
@@ -320,7 +355,13 @@ export async function deleteCollector(
   if (!existing)
     return { statusCode: 404, body: { error: `collector '${collectorId}' not found` } };
   await deps.identity.deleteClient(existing.clientId);
-  const registryVersion = await deps.control.deleteCollector(existing);
+  let registryVersion: string;
+  try {
+    registryVersion = await deps.control.deleteCollector(existing);
+  } catch (err) {
+    if (err instanceof ConcurrentUpdateError) return conflict(collectorId);
+    throw err;
+  }
   deps.log.info('audit', {
     action: 'collector.delete',
     collectorId,

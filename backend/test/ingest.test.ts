@@ -237,6 +237,21 @@ describe('ingest', () => {
     expect([...observations.items.values()][0]!.observation.sourceRegistryVersion).toBe(committed);
   });
 
+  it('never sends a malformed observation id to storage, and still processes the rest of the batch', async () => {
+    const looked: string[] = [];
+    const realGet = observations.getObservation.bind(observations);
+    observations.getObservation = async (s, id) => {
+      looked.push(id);
+      return realGet(s, id);
+    };
+    const valid = OBS('valid/virtual-system-snapshot.json') as Record<string, unknown>;
+    const body = [{ ...valid, observationId: 'x'.repeat(1025) }, valid];
+    const r = await ingest(deps, req(body, true));
+    expect(r.body.accepted).toBe(1);
+    expect(r.body.rejected).toBe(1);
+    expect(looked).toEqual([]);
+  });
+
   it('fails retryably when a duplicate cannot be read back, instead of reporting success', async () => {
     await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
     observations.getObservation = async () => undefined; // simulate a read that misses the committed item
