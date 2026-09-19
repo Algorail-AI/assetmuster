@@ -30,6 +30,12 @@ export interface CollectorRecord {
   /** Cognito app client id the collector authenticates with. */
   clientId: string;
   enabled: boolean;
+  /**
+   * Set (with enabled=false) when a deletion has claimed this record. Ordinary updates are
+   * refused from then on, so nothing can re-enable a collector whose credentials are being
+   * revoked; only a (possibly retried) deletion can finish it.
+   */
+  deleting?: true;
   createdAt: string;
   updatedAt: string;
 }
@@ -62,8 +68,10 @@ export interface ControlStore {
   /**
    * Replaces an existing collector record; versioned like putSource. `record.registryVersion` and
    * `record.clientId` must match the stored record (the version it was read at, and the client it
-   * was created with), otherwise ConcurrentUpdateError: a partial update can never silently undo
-   * a change that landed in between, and can never touch a re-created collector of the same id.
+   * was created with) and must not be in deletion, otherwise ConcurrentUpdateError: a partial
+   * update can never silently undo a change that landed in between, can never touch a re-created
+   * collector of the same id, and can never replace a deletion claim. (The claim itself is an
+   * ordinary put that sets `deleting`.)
    */
   putCollector(record: CollectorRecord): Promise<string>;
   /**

@@ -4,34 +4,35 @@
  * and null, 3 bytes per map or list plus 1 per element). JSON byte counts are not a bound:
  * a nested empty list or a one-digit number costs more in DynamoDB than in JSON. Numbers
  * are counted at one byte per digit plus one, above the documented "digits / 2 + 1".
+ * Iterative, so an arbitrarily deep value cannot exhaust the call stack.
  */
 export function estimateItemBytes(item: Record<string, unknown>): number {
   let total = 0;
+  const stack: unknown[] = [];
   for (const [name, value] of Object.entries(item)) {
     if (value === undefined) continue;
-    total += Buffer.byteLength(name, 'utf8') + valueBytes(value);
+    total += Buffer.byteLength(name, 'utf8');
+    stack.push(value);
+  }
+  while (stack.length) {
+    const value = stack.pop();
+    if (value === null || typeof value === 'boolean') total += 1;
+    else if (typeof value === 'number') total += String(value).replace(/[^0-9]/g, '').length + 1;
+    else if (typeof value === 'bigint') total += String(value).length + 1;
+    else if (typeof value === 'string') total += Buffer.byteLength(value, 'utf8');
+    else if (Buffer.isBuffer(value) || value instanceof Uint8Array) total += value.byteLength;
+    else if (Array.isArray(value)) {
+      total += 3 + value.length;
+      for (const v of value) stack.push(v);
+    } else if (typeof value === 'object') {
+      total += 3;
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (v === undefined) continue;
+        total += 1 + Buffer.byteLength(k, 'utf8');
+        stack.push(v);
+      }
+    }
+    // functions and symbols are not marshalled and count nothing
   }
   return total;
-}
-
-function valueBytes(value: unknown): number {
-  if (value === null || typeof value === 'boolean') return 1;
-  if (typeof value === 'number') return String(value).replace(/[^0-9]/g, '').length + 1;
-  if (typeof value === 'bigint') return String(value).length + 1;
-  if (typeof value === 'string') return Buffer.byteLength(value, 'utf8');
-  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return value.byteLength;
-  if (Array.isArray(value)) {
-    let n = 3;
-    for (const v of value) n += 1 + valueBytes(v);
-    return n;
-  }
-  if (typeof value === 'object') {
-    let n = 3;
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v === undefined) continue;
-      n += 1 + Buffer.byteLength(k, 'utf8') + valueBytes(v);
-    }
-    return n;
-  }
-  return 0; // functions and symbols are not marshalled
 }

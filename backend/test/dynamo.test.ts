@@ -109,8 +109,9 @@ describe('DynamoControlStore registry writes', () => {
     await store.putCollector({ ...collector, registryVersion: 'V-READ' });
     const put = sent[0]!.input.TransactItems![0]!.Put!;
     expect(put.ConditionExpression).toBe(
-      'attribute_exists(pk) AND #r.#v = :readAt AND #r.#c = :client',
+      'attribute_exists(pk) AND #r.#v = :readAt AND #r.#c = :client AND attribute_not_exists(#r.#d)',
     );
+    expect(put.ExpressionAttributeNames).toMatchObject({ '#d': 'deleting' });
     expect(put.ExpressionAttributeValues).toEqual({ ':readAt': 'V-READ', ':client': 'client-1' });
     await store.deleteCollector({ ...collector, registryVersion: 'V-READ' });
     const [client, record] = sent[1]!.input.TransactItems!;

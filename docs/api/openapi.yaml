@@ -233,13 +233,17 @@ paths:
         '200': { description: Updated }
         '400': { description: Invalid or unknown sources }
         '404': { description: Not found }
-        '409': { description: The collector changed concurrently; re-read and retry }
+        '409':
+          {
+            description: The collector changed concurrently (re-read and retry) or is being deleted,
+          }
     delete:
       summary: Revoke a collector (deletes its credentials and records)
       description: >-
-        The collector is disabled first (so requests are refused at ingest immediately), then its
-        app client is deleted (no new tokens), then its records are removed. A failure part-way
-        leaves a disabled collector that a repeated DELETE finishes. Tokens already issued are
+        The record is first marked disabled and deleting (requests are refused at ingest
+        immediately, and no update can re-enable it), then its app client is deleted (no new
+        tokens), then its records are removed. A failure part-way leaves the marked record; a
+        repeated DELETE resumes and finishes. Tokens already issued are
         refused by the disabled record; they expire within 15 minutes plus the gateway's
         five-minute authorizer cache.
       security: [{ awsSigV4: [] }]

@@ -35,10 +35,11 @@ export class FakeControlStore implements ControlStore {
     return version;
   }
   /** The real store's condition: still the version we read, still the client it was created with. */
-  private unchangedSince(r: CollectorRecord) {
+  private unchangedSince(r: CollectorRecord, notDeleting = false) {
     const stored = this.collectors.get(r.collectorId);
     if (!stored || stored.registryVersion !== r.registryVersion || stored.clientId !== r.clientId)
       throw new ConcurrentUpdateError();
+    if (notDeleting && stored.deleting) throw new ConcurrentUpdateError();
   }
 
   async getSource(id: string) {
@@ -71,7 +72,7 @@ export class FakeControlStore implements ControlStore {
     return r.registryVersion;
   }
   async putCollector(r: CollectorRecord) {
-    this.unchangedSince(r);
+    this.unchangedSince(r, true);
     r.registryVersion = this.commitCollector(r);
     return r.registryVersion;
   }

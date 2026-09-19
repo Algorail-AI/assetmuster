@@ -239,6 +239,13 @@ export async function putSchema(
   body: unknown,
   actor?: string,
 ): Promise<AdminResult> {
+  try {
+    compileSchema(body);
+  } catch (err) {
+    if (err instanceof SchemaError)
+      return { statusCode: 400, body: { error: 'schema is invalid', problems: err.problems } };
+    throw err;
+  }
   const now = deps.now().toISOString();
   // The item as the store will write it, with the largest key and version it could ever carry.
   const bytes = estimateItemBytes({
@@ -260,13 +267,6 @@ export async function putSchema(
         ],
       },
     };
-  try {
-    compileSchema(body);
-  } catch (err) {
-    if (err instanceof SchemaError)
-      return { statusCode: 400, body: { error: 'schema is invalid', problems: err.problems } };
-    throw err;
-  }
   const version = await deps.control.putSchema(body, now);
   deps.log.info('audit', { action: 'schema.activate', version, actor: actorOf(actor) });
   return { statusCode: 201, body: { version, activatedAt: now } };
@@ -299,6 +299,7 @@ export async function updateCollector(
   const existing = await deps.control.getCollector(collectorId);
   if (!existing)
     return { statusCode: 404, body: { error: `collector '${collectorId}' not found` } };
+  if (existing.deleting) return beingDeleted(collectorId);
   const parsed = collectorUpdateSchema.safeParse(body);
   if (!parsed.success)
     return {
@@ -353,13 +354,21 @@ function conflict(collectorId: string): AdminResult {
   };
 }
 
+function beingDeleted(collectorId: string): AdminResult {
+  return {
+    statusCode: 409,
+    body: { error: `collector '${collectorId}' is being deleted; repeat the DELETE to finish it` },
+  };
+}
+
 /**
- * Revoke a collector. Three steps, each safe to repeat: (1) disable the record under the version
- * we read, which claims the deletion and fails with 409 before any external side effect if the
- * record changed under us; (2) delete the app client, so no new tokens can be issued (already
- * gone counts as done); (3) remove the record and its client link, conditioned on the version
- * from step 1. A failure after step 1 leaves a disabled collector that a retried DELETE finishes.
- * Existing tokens expire within minutes; the disabled record rejects them immediately at ingest.
+ * Revoke a collector. Three steps, each safe to repeat: (1) claim the record by writing it
+ * disabled and `deleting`, under the version we read; a conflict returns 409 before any external
+ * side effect, and from then on ordinary updates are refused, so nothing can re-enable it;
+ * (2) delete the app client, so no new tokens can be issued (already gone counts as done);
+ * (3) remove the record and its client link, conditioned on the claimed version. A failure after
+ * step 1 leaves a claimed record that a repeated DELETE resumes at step 2. Existing tokens expire
+ * within minutes; the disabled record refuses them immediately at ingest.
  */
 export async function deleteCollector(
   deps: AdminDeps,
@@ -369,18 +378,17 @@ export async function deleteCollector(
   const existing = await deps.control.getCollector(collectorId);
   if (!existing)
     return { statusCode: 404, body: { error: `collector '${collectorId}' not found` } };
-  const claimed: CollectorRecord = {
-    ...existing,
-    enabled: false,
-    updatedAt: deps.now().toISOString(),
-  };
-  try {
-    await deps.control.putCollector(claimed);
-  } catch (err) {
-    if (err instanceof ConcurrentUpdateError) return conflict(collectorId);
-    throw err;
+  let claimed: CollectorRecord = existing;
+  if (!existing.deleting) {
+    claimed = { ...existing, enabled: false, deleting: true, updatedAt: deps.now().toISOString() };
+    try {
+      await deps.control.putCollector(claimed);
+    } catch (err) {
+      if (err instanceof ConcurrentUpdateError) return conflict(collectorId);
+      throw err;
+    }
   }
-  await deps.identity.deleteClient(existing.clientId);
+  await deps.identity.deleteClient(claimed.clientId);
   let registryVersion: string;
   try {
     registryVersion = await deps.control.deleteCollector(claimed);

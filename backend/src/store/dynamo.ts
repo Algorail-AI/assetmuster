@@ -28,10 +28,17 @@ type TransactItem = NonNullable<
 >[number];
 
 /** Condition: the stored collector is still the version we read, created with the client we know. */
-function unchangedSince(registryVersion: string, clientId: string) {
+function unchangedSince(registryVersion: string, clientId: string, notDeleting = false) {
   return {
-    ConditionExpression: 'attribute_exists(pk) AND #r.#v = :readAt AND #r.#c = :client',
-    ExpressionAttributeNames: { '#r': 'record', '#v': 'registryVersion', '#c': 'clientId' },
+    ConditionExpression:
+      'attribute_exists(pk) AND #r.#v = :readAt AND #r.#c = :client' +
+      (notDeleting ? ' AND attribute_not_exists(#r.#d)' : ''),
+    ExpressionAttributeNames: {
+      '#r': 'record',
+      '#v': 'registryVersion',
+      '#c': 'clientId',
+      ...(notDeleting ? { '#d': 'deleting' } : {}),
+    },
     ExpressionAttributeValues: { ':readAt': registryVersion, ':client': clientId },
   };
 }
@@ -213,7 +220,7 @@ export class DynamoControlStore implements ControlStore {
           Put: {
             TableName: this.table,
             Item: this.collectorItem({ ...record, registryVersion: version }),
-            ...unchangedSince(readAt, record.clientId),
+            ...unchangedSince(readAt, record.clientId, true),
           },
         },
         {

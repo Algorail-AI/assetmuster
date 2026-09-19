@@ -13,6 +13,7 @@ import {
   updateCollector,
   type AdminDeps,
 } from '../src/admin/service.js';
+import { ConcurrentUpdateError } from '../src/store/types.js';
 import { FakeControlStore, FakeIdentity, silentLog } from './fakes.js';
 
 const SCHEMA = parseConfigText(
@@ -231,20 +232,44 @@ describe('admin (collector lifecycle)', () => {
     await expect(deleteCollector(deps, 'c1')).rejects.toThrow('cognito down');
     const limbo = await control.getCollector('c1');
     expect(limbo?.enabled).toBe(false); // no access while the deletion is unfinished
+    expect(limbo?.deleting).toBe(true);
+    // Nothing can re-enable a claimed record: not a stale read, not a fresh one.
+    expect((await updateCollector(deps, 'c1', { enabled: true })).statusCode).toBe(409);
+    const fresh = (await control.getCollector('c1'))!;
+    await expect(control.putCollector({ ...fresh, enabled: true })).rejects.toBeInstanceOf(
+      ConcurrentUpdateError,
+    );
+    expect((await control.getCollector('c1'))?.enabled).toBe(false);
     delete (identity as Partial<typeof identity>).deleteClient;
     expect((await deleteCollector(deps, 'c1')).statusCode).toBe(204);
     expect(identity.deleted).toEqual(['client-c1']);
     expect(await control.getCollector('c1')).toBeUndefined();
   });
 
+  it('rejects an over-deep default as invalid, without exhausting the stack', async () => {
+    const deep = structuredClone(SCHEMA) as { fields: unknown[] };
+    let value: unknown = [];
+    for (let i = 0; i < 4000; i++) value = [value];
+    deep.fields.push({ name: 'deep', label: 'd', type: 'object', default: value });
+    const r = await putSchema(deps, deep);
+    expect(r.statusCode).toBe(400);
+    expect(control.schemas).toHaveLength(0);
+  });
+
   it('measures a schema the way DynamoDB does, not by its JSON size', async () => {
-    // Nested empty lists cost 4 bytes each in DynamoDB but 3 in JSON, so a schema can be under
-    // 300 KB as JSON and over it as an item.
-    const big = structuredClone(SCHEMA) as { fields: Record<string, { default?: unknown }> };
-    const [name, field] = Object.entries(big.fields)[0]!;
-    big.fields[name] = { ...field, default: Array.from({ length: 95_000 }, () => []) };
-    const json = Buffer.byteLength(JSON.stringify(big));
-    expect(json).toBeLessThan(300 * 1024);
+    // Nested empty lists cost 4 bytes each in DynamoDB but 3 in JSON, so a valid schema can be
+    // under 300 KB as JSON and over it as an item.
+    const big = structuredClone(SCHEMA) as { fields: unknown[] };
+    let leaf: unknown = [];
+    for (let i = 0; i < 5; i++) leaf = [leaf];
+    for (let i = 0; i < 200; i++)
+      big.fields.push({
+        name: `f${i}`,
+        label: 'f',
+        type: 'object',
+        default: { k: Array.from({ length: 66 }, () => structuredClone(leaf)) },
+      });
+    expect(Buffer.byteLength(JSON.stringify(big))).toBeLessThan(300 * 1024);
     const r = await putSchema(deps, big);
     expect(r.statusCode).toBe(413);
     expect(control.schemas).toHaveLength(0);
@@ -261,9 +286,14 @@ describe('admin (collector lifecycle)', () => {
   });
 
   it('refuses a schema document too large for one control-table item', async () => {
-    const big = structuredClone(SCHEMA) as { assetTypes: Record<string, { description?: string }> };
-    const [name, type] = Object.entries(big.assetTypes)[0]!;
-    big.assetTypes[name] = { ...type, description: 'x'.repeat(310 * 1024) };
+    const big = structuredClone(SCHEMA) as { fields: unknown[] };
+    for (let i = 0; i < 4; i++)
+      big.fields.push({
+        name: `f${i}`,
+        label: 'f',
+        type: 'enum',
+        allowedValues: Array.from({ length: 500 }, (_, j) => `v${j}-` + 'x'.repeat(200)),
+      });
     const r = await putSchema(deps, big);
     expect(r.statusCode).toBe(413);
     expect((r.body as { problems: { message: string }[] }).problems[0]!.message).toMatch(/bytes/);
