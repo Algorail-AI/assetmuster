@@ -149,6 +149,10 @@ export class IngestionStack extends Stack {
           minify: false,
           target: 'node22',
           mainFields: ['module', 'main'],
+          // CommonJS dependencies (the yaml parser, for one) call `require` at load time, which
+          // does not exist in an ES module. Give the bundle one built from the module's own URL.
+          banner:
+            "import { createRequire as __muster_createRequire } from 'node:module'; const require = __muster_createRequire(import.meta.url);",
         },
         ...extra,
       });
@@ -310,12 +314,15 @@ export class IngestionStack extends Stack {
       ['/v1/collectors/{collectorId}', [apigwv2.HttpMethod.PUT, apigwv2.HttpMethod.DELETE]],
       ['/v1/schema', [apigwv2.HttpMethod.GET, apigwv2.HttpMethod.PUT]],
     ] as const) {
-      this.api.addRoutes({
+      const routes = this.api.addRoutes({
         path,
         methods: [...methods],
         integration: adminIntegration,
         authorizer: iamAuth,
       });
+      // The stage's per-route settings below name these routes by key, and API Gateway rejects a
+      // stage that names a route which does not exist yet, so the routes must be created first.
+      for (const route of routes) stage.node.addDependency(route);
     }
 
     // Administration routes get their own throttle bucket, so a noisy or compromised collector
