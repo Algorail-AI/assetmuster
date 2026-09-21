@@ -19,3 +19,4 @@ issue that carries the detail.
 | [0007](ADR-0007-cognito-with-standard-federation.md) | Cognito by default, federation through configuration | Accepted |
 | [0008](ADR-0008-agent-attribution-and-dco.md) | Agent attribution trailers and DCO sign-off | Accepted |
 | [0009](ADR-0009-phase-scope-and-optional-ai.md) | Version 1 scope; AI is optional and never the source of truth | Accepted |
+| [0010](ADR-0010-collector-and-admin-authentication.md) | Collector credentials via Cognito client credentials; admin API via IAM in Phase 1 | Accepted |

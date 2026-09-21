@@ -18,16 +18,18 @@ Where a rule is process-only today, the table says so; that is a gap to close, n
 | INV-S3 | Least-privilege IAM; every function has its own role; no wildcard resources without a recorded justification. | cdk-nag `AwsSolutions` rules in the infrastructure tests; security review | Enforced (rules) + Process (justifications) |
 | INV-S4 | Data encrypted in transit and at rest; S3 denies unencrypted and non-TLS writes. | cdk-nag; infrastructure tests | Enforced |
 | INV-P1 | No AWS partition, region, or account literals in shipped code. | `scripts/check-portability.sh` in `make ci` | Enforced |
-| INV-D1 | Observations are immutable. No code path updates or deletes an observation item except retention expiry. | IAM: the processing role has no `UpdateItem`/`DeleteItem` on the observations table (once services exist); tests | Planned (Phase 1) |
+| INV-D1 | Observations are immutable. No code path updates or deletes an observation item except retention expiry. | IAM: every ingest-role statement on the observations table grants exactly `dynamodb:PutItem` and `dynamodb:GetItem` (conditional put in code; the read repairs a missing archive from the committed item), evidence writes are `s3:PutObject` on the `raw/` and `observations/` prefixes with an if-none-match condition, and the role's control-table access is limited by leading key to registration reads and `HEALTH#` writes; the infrastructure test asserts each of these | Enforced |
 | INV-D2 | Every projection (source view, current record, index, listing) is rebuildable from retained observations; a rebuild command exists and is tested. | Rebuild job + test | Planned (Phase 2) |
 | INV-D3 | Asset identifiers are internal ULIDs; no externally controlled value is a primary key. | Code review; schema of key builders | Process |
 | INV-D4 | Two existing assets are never merged automatically. | Resolver has no merge path; steward action is audited | Planned (Phase 2) |
 | INV-D5 | Business fields are never hard-coded. Field definitions come from the schema configuration. | Review; schema-driven validation tests | Process |
-| INV-D6 | Inventory data is untrusted input at every boundary: validated on ingestion, escaped on export (CSV formula injection), never interpolated into shell, queries, or prompts. | Validation tests; CSV export tests | Planned (Phase 1) |
+| INV-D6 | Inventory data is untrusted input at every boundary: validated on ingestion, escaped on export (CSV formula injection), never interpolated into shell, queries, or prompts. | Ingestion validates every observation against the active schema (shared validator, 79 tests) before anything is stored; schema patterns are matched by Muster's linear-time engine, never RegExp; CSV escaping arrives with the export batch | Enforced (ingestion); Planned (export) |
 | INV-DEP1 | Staging and production deploy only from a commit reachable from `origin/main`; dev accepts any branch. | `make deploy-*` targets (Phase 1) | Planned |
 | INV-DEP2 | Deploys are human-initiated, never automated from a push. | Workflows use `workflow_dispatch` only | Enforced (once deploy workflows exist) |
 | INV-A1 | An agent session's outbound network access to a host outside the allowlist is visible to the human before it happens. | `scripts/claude-hooks/guard-egress.sh` | Cooperative |
 | INV-A2 | Security-reducing changes (removed validator, widened IAM, disabled hook or check) are called out in the pull request, never buried. | PR template; security review; CODEOWNERS on control surfaces | Process |
+| INV-S5 | Every API route has an authorizer: collector routes verify a Cognito access token and its scope, administration routes require IAM. No route is open. | Infrastructure test asserts no route has `AuthorizationType: NONE`; cdk-nag | Enforced |
+| INV-S6 | Collector secrets are returned once at registration and never stored or logged by Muster. | Admin service returns the secret only in the creation response; the logger redacts secret-like keys at any depth; tests | Enforced |
 
 ## Adding or changing an invariant
 

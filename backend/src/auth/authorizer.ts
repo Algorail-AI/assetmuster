@@ -1,0 +1,79 @@
+/**
+ * Lambda authorizer for the observation routes (ADR-0010).
+ *
+ * API Gateway's built-in JWT authorizer needs a fixed audience list, but collector
+ * app clients are created at registration time, so the token is verified here
+ * instead: signature against the user pool's published keys (cached), token use
+ * "access", issuer, expiry, and the ingest scope. Any registered client of the pool
+ * is acceptable at this layer; the ingest handler then maps the client id to a
+ * collector and its allowed sources. Results are cached by API Gateway per token.
+ */
+import { CognitoJwtVerifier } from 'aws-jwt-verify';
+import type {
+  APIGatewayRequestAuthorizerEventV2,
+  APIGatewaySimpleAuthorizerWithContextResult,
+} from 'aws-lambda';
+import { createLogger } from '../logging.js';
+
+export interface AuthorizerContext extends Record<string, string> {
+  clientId: string;
+  scope: string;
+}
+
+export interface TokenVerifier {
+  /** Resolves to the verified claims or throws. */
+  verify(token: string): Promise<{ client_id?: string; sub?: string; scope?: string }>;
+}
+
+export function createAuthorizer(verifier: TokenVerifier, requiredScope: string) {
+  const log = createLogger({ service: 'authorizer' });
+  const deny = (): APIGatewaySimpleAuthorizerWithContextResult<AuthorizerContext> => ({
+    isAuthorized: false,
+    context: { clientId: '', scope: '' },
+  });
+  return async (
+    event: APIGatewayRequestAuthorizerEventV2,
+  ): Promise<APIGatewaySimpleAuthorizerWithContextResult<AuthorizerContext>> => {
+    const header = event.headers?.authorization ?? event.headers?.Authorization ?? '';
+    const m = /^Bearer\s+([A-Za-z0-9._~+/=-]+)$/.exec(header);
+    if (!m) return deny();
+    try {
+      const claims = await verifier.verify(m[1]!);
+      const clientId = claims.client_id ?? claims.sub;
+      const scopes = (claims.scope ?? '').split(' ').filter(Boolean);
+      if (!clientId || !scopes.includes(requiredScope)) {
+        log.warn('token rejected', {
+          reason: !clientId ? 'no client id' : 'missing scope',
+          requestId: event.requestContext?.requestId,
+        });
+        return deny();
+      }
+      return { isAuthorized: true, context: { clientId, scope: scopes.join(' ') } };
+    } catch (err) {
+      log.warn('token rejected', {
+        reason: (err as Error).message,
+        requestId: event.requestContext?.requestId,
+      });
+      return deny();
+    }
+  };
+}
+
+function fromEnvironment() {
+  const userPoolId = process.env.MUSTER_USER_POOL_ID;
+  const scope = process.env.MUSTER_INGEST_SCOPE ?? 'muster-ingest/observations:write';
+  if (!userPoolId) throw new Error('missing environment variable MUSTER_USER_POOL_ID');
+  const verifier = CognitoJwtVerifier.create({
+    userPoolId,
+    tokenUse: 'access',
+    clientId: null,
+    scope,
+  });
+  return createAuthorizer({ verify: (t) => verifier.verify(t) }, scope);
+}
+
+let cached: ReturnType<typeof createAuthorizer> | undefined;
+export const handler = async (event: APIGatewayRequestAuthorizerEventV2) => {
+  cached ??= fromEnvironment();
+  return cached(event);
+};

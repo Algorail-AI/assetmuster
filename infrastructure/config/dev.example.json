@@ -1,5 +1,5 @@
 {
-  "$comment": "Copy to dev.json (gitignored) and fill in your account. Every value here is deployment configuration; nothing in the CDK code assumes an account, region, partition, or organization.",
+  "$comment": "Copy to dev.json (gitignored) and fill in your account. Every value here is deployment configuration; nothing in the CDK code assumes an account, region, partition, or organization. collectorAuthDomainPrefix is optional; set it if the default <namePrefix>-<environment>-auth hosted-domain prefix is already taken in your region.",
   "environment": "dev",
   "namePrefix": "muster",
   "account": "123456789012",
@@ -19,5 +19,8 @@
   },
   "logging": {
     "retentionDays": 90
-  }
+  },
+  "collectorAuthDomainPrefix": "example-org-muster-dev-auth",
+  "fipsEndpoints": false,
+  "ingestConcurrency": 20
 }
