@@ -1,6 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { App } from 'aws-cdk-lib';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/app.js';
@@ -28,7 +30,10 @@ const base = {
  */
 describe('function bundles', () => {
   it('load as ES modules and export a handler', async () => {
-    const { app } = buildApp(parseConfig(base));
+    // An isolated output directory: an inherited CDK_OUTDIR could hold bundles from earlier
+    // synths, and this test must see exactly the functions this synth produced.
+    const outdir = mkdtempSync(join(tmpdir(), 'muster-bundle-'));
+    const { app } = buildApp(parseConfig(base), new App({ outdir }));
     const assembly = app.synth();
     // Every bundled function is staged as `asset.<hash>/index.mjs` in the assembly directory.
     const assetPaths = readdirSync(assembly.directory).filter(
@@ -39,16 +44,26 @@ describe('function bundles', () => {
       const file = join(assembly.directory, assetPath, 'index.mjs');
       // A real Node process, not the test runner's module loader (which quietly provides
       // `require` and would hide exactly the failure this test exists to catch).
+      // Flags and environment as the Lambda runtime sets them: source maps on (the function's
+      // NODE_OPTIONS), require(esm) off. The host Node is what CI provides; the deployed runtime
+      // is NODEJS_LATEST, so keep CI's Node at or above the runtime's major version.
       const result = spawnSync(
         process.execPath,
         [
+          '--no-experimental-require-module',
           '--input-type=module',
           '-e',
           `const m = await import(${JSON.stringify(pathToFileURL(file).href)}); if (typeof m.handler !== 'function') { console.error('no handler export'); process.exit(2); }`,
         ],
-        { encoding: 'utf8', timeout: 30_000 },
+        {
+          encoding: 'utf8',
+          timeout: 30_000,
+          env: { PATH: process.env.PATH ?? '', NODE_OPTIONS: '--enable-source-maps' },
+        },
       );
+      expect(result.error, `${file}: child process did not run`).toBeUndefined();
       expect(result.status, `${file}\n${result.stderr}`).toBe(0);
     }
+    rmSync(outdir, { recursive: true, force: true });
   }, 120_000);
 });
