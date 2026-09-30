@@ -155,6 +155,22 @@ describe('ingestion stack', () => {
     );
   });
 
+  it('creates the admin routes before the stage that names them in its route settings', () => {
+    const stage = Object.entries(template.findResources('AWS::ApiGatewayV2::Stage'))[0]![1] as {
+      DependsOn?: string[];
+    };
+    const routes = template.findResources('AWS::ApiGatewayV2::Route');
+    const adminRouteIds = Object.entries(routes)
+      .filter(([, r]) =>
+        /^(GET|PUT|POST|DELETE) \/v1\/(sources|collectors|schema)/.test(
+          String((r as { Properties: { RouteKey: string } }).Properties.RouteKey),
+        ),
+      )
+      .map(([id]) => id);
+    expect(adminRouteIds).toHaveLength(9);
+    for (const id of adminRouteIds) expect(stage.DependsOn).toContain(id);
+  });
+
   it('does not set FIPS endpoints unless configured', () => {
     expect(json).not.toContain('AWS_USE_FIPS_ENDPOINT');
   });
