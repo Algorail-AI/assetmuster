@@ -19,7 +19,7 @@
     "@muster/shared": "workspace:*"
   },
   "devDependencies": {
-    "aws-cdk": "^2.1140.0",
-    "tsx": "^4.22.4"
+    "aws-cdk": "^2.1143.0",
+    "tsx": "^4.23.15"
   }
 }
