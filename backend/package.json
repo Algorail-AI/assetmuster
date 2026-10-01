@@ -10,14 +10,14 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@aws-sdk/client-cognito-identity-provider": "^3.1000.0",
-    "@aws-sdk/client-dynamodb": "^3.1000.0",
-    "@aws-sdk/client-s3": "^3.1000.0",
-    "@aws-sdk/client-sqs": "^3.1000.0",
-    "@aws-sdk/lib-dynamodb": "^3.1000.0",
+    "@aws-sdk/client-cognito-identity-provider": "^3.1141.0",
+    "@aws-sdk/client-dynamodb": "^3.1141.0",
+    "@aws-sdk/client-s3": "^3.1141.0",
+    "@aws-sdk/client-sqs": "^3.1141.0",
+    "@aws-sdk/lib-dynamodb": "^3.1141.0",
     "@muster/shared": "workspace:*",
     "ulid": "^3.0.2",
-    "zod": "^4.4.0",
+    "zod": "^4.6.5",
     "aws-jwt-verify": "^5.0.0"
   },
   "devDependencies": {
