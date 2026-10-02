@@ -194,6 +194,26 @@ describe('runSweep', () => {
     expect(r.pendingCount).toBe(1);
   });
 
+  it('starts each run at a different shard, so no shard is starved by a large backlog', async () => {
+    const order = async () => {
+      const d = deps({}, ['P00', 'P01', 'P02']);
+      return (await runSweep(d)).shards.map((s) => s.shard);
+    };
+    clock = Date.parse('2026-09-10T12:00:00.000Z'); // minute count divisible by 3
+    const first = await order();
+    clock += MIN;
+    const second = await order();
+    expect(first).toEqual(['P00', 'P01', 'P02']);
+    expect(second).toEqual(['P01', 'P02', 'P00']);
+  });
+
+  it('reports a partial backlog count when counting runs out of time', async () => {
+    arrive(30);
+    table.countRunsOut = true;
+    const r = await runSweep(deps({}, ['P00']));
+    expect(r.pendingCountComplete).toBe(false);
+  });
+
   it('covers all sixteen shards by default', async () => {
     const d = deps();
     delete d.shards;

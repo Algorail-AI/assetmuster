@@ -143,6 +143,12 @@ describe('archive stack', () => {
     });
   });
 
+  it('never lets Lambda retry a sweep, so runs cannot overlap', () => {
+    template.hasResourceProperties('AWS::Lambda::EventInvokeConfig', {
+      MaximumRetryAttempts: 0,
+    });
+  });
+
   it('runs the sweep hourly with a fixed sweep event', () => {
     template.hasResourceProperties('AWS::Events::Rule', {
       ScheduleExpression: 'rate(1 hour)',
@@ -231,16 +237,24 @@ describe('archive stack with the legacy conversion and a customer-managed key', 
     const st = policyStatements(template, 'ArchiveConvertRoleDefaultPolicy');
     const byId = (s: string) => st.find((x) => x.Sid === s)!;
     expect(acts(byId('ScanForLegacy'))).toEqual(['dynamodb:Scan']);
+    // Whole-item reads are refused: Select must be present and SPECIFIC_ATTRIBUTES.
     expect(byId('ScanForLegacy').Condition).toMatchObject({
-      StringEqualsIfExists: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+      StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
     });
-    const update = byId('ConvertAndProbe');
-    expect(acts(update).sort()).toEqual(['dynamodb:GetItem', 'dynamodb:UpdateItem']);
-    expect(update.Condition).toMatchObject({
+    expect(acts(byId('ProbeConverted'))).toEqual(['dynamodb:GetItem']);
+    expect(byId('ProbeConverted').Condition).toEqual({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'instance'] },
+      StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+    });
+    const update = byId('Convert');
+    expect(acts(update)).toEqual(['dynamodb:UpdateItem']);
+    expect(update.Condition).toEqual({
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
       'ForAllValues:StringEquals': {
         'dynamodb:Attributes': ['pk', 'sk', 'ttl', 'instance', 'archivePending'],
       },
+      StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
     });
     expect(st.flatMap(acts).some((a) => a.startsWith('s3:'))).toBe(false);
     template.hasResourceProperties('AWS::Lambda::Function', {

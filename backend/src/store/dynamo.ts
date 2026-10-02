@@ -572,10 +572,14 @@ export class DynamoArchiveStore implements ArchiveObservationStore {
     return first ? String(first.receivedAt) : undefined;
   }
 
-  async countPending(shard: string): Promise<number> {
+  async countPending(
+    shard: string,
+    stopAtMs?: number,
+  ): Promise<{ count: number; complete: boolean }> {
     let count = 0;
     let startKey: Record<string, unknown> | undefined;
     do {
+      if (stopAtMs !== undefined && Date.now() >= stopAtMs) return { count, complete: false };
       const r = await this.doc.send(
         new QueryCommand({
           TableName: this.table,
@@ -590,7 +594,7 @@ export class DynamoArchiveStore implements ArchiveObservationStore {
       count += r.Count ?? 0;
       startKey = r.LastEvaluatedKey;
     } while (startKey);
-    return count;
+    return { count, complete: true };
   }
 }
 

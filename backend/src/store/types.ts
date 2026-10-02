@@ -213,7 +213,11 @@ export interface ArchiveObservationStore {
   ): Promise<PendingPage>;
   /** `receivedAt` of the oldest pending entry in a shard, if any. */
   oldestPending(shard: string): Promise<string | undefined>;
-  countPending(shard: string): Promise<number>;
+  /**
+   * Pending entries in a shard. Stops paging at `stopAtMs` (epoch milliseconds), if given, so a
+   * huge backlog cannot run the function out of time; `complete` is false when it stopped early.
+   */
+  countPending(shard: string, stopAtMs?: number): Promise<{ count: number; complete: boolean }>;
 }
 
 export type ArchiveRead =

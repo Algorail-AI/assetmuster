@@ -49,6 +49,7 @@ describe('stream path', () => {
   it('confirms inserts, ignores everything else, and reports failures for retry', async () => {
     const seen: ItemKey[] = [];
     const metrics: unknown[] = [];
+    const warnings: string[] = [];
     const result = await handleStream(
       {
         confirm: async (k) => {
@@ -56,10 +57,12 @@ describe('stream path', () => {
           if (k.sk === 'OBS#fail') return 'failed';
           if (k.sk === 'OBS#boom') throw new Error('throttled');
           if (k.sk === 'OBS#diff') return 'mismatch';
+          if (k.sk === 'OBS#old') return 'legacy';
+          if (k.sk === 'OBS#gone') return 'missing';
           return 'confirmed';
         },
         metrics: (v) => void metrics.push(v),
-        log: silentLog,
+        log: { ...silentLog, warn: (m: string) => void warnings.push(m) },
       },
       {
         Records: [
@@ -69,10 +72,24 @@ describe('stream path', () => {
           rec('INSERT', 'SRC#a', 'OBS#fail', '4'),
           rec('INSERT', 'SRC#a', 'OBS#boom', '5'),
           rec('INSERT', 'SRC#a', 'OBS#diff', '6'),
+          rec('INSERT', 'SRC#a', 'OBS#old', '7'),
+          rec('INSERT', 'SRC#a', 'OBS#gone', '8'),
         ],
       },
     );
-    expect(seen.map((k) => k.sk)).toEqual(['OBS#ok', 'OBS#fail', 'OBS#boom', 'OBS#diff']);
+    expect(seen.map((k) => k.sk)).toEqual([
+      'OBS#ok',
+      'OBS#fail',
+      'OBS#boom',
+      'OBS#diff',
+      'OBS#old',
+      'OBS#gone',
+    ]);
+    // Legacy and missing are logged, not retried.
+    expect(warnings).toEqual([
+      'observation inserted without an instance; is an old ingestion running?',
+      'inserted observation no longer exists',
+    ]);
     expect(result.batchItemFailures).toEqual([{ itemIdentifier: '4' }, { itemIdentifier: '5' }]);
     expect(metrics).toEqual([{ Confirmations: 1, ContentMismatches: 1, Failures: 2 }]);
   });

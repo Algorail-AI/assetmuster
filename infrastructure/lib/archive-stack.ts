@@ -197,6 +197,10 @@ export class ArchiveStack extends Stack {
         'Added by the stream event source: dynamodb:ListStreams cannot be scoped to a resource. Record reads are limited to the observations stream.',
     });
 
+    // Lambda retries failed asynchronous invocations twice by default. A retried sweep would
+    // overlap the next scheduled one, so the next scheduled run is the only retry.
+    fn.configureAsyncInvoke({ retryAttempts: 0 });
+
     // ----- Sweep -----------------------------------------------------------------------------
     new events.Rule(this, 'SweepSchedule', {
       ruleName: name('archive-sweep'),
@@ -304,6 +308,9 @@ export class ArchiveStack extends Stack {
       );
       const conv = this.conversionFunction;
       const legacyAttributes = ['pk', 'sk', 'ttl', 'observationId', 'instance', 'archivePending'];
+      // Reads must name their attributes: without a projection a request carries no
+      // dynamodb:Attributes, and ForAllValues would pass it. Requiring Select (not ...IfExists)
+      // refuses whole-item reads.
       conv.addToRolePolicy(
         new iam.PolicyStatement({
           sid: 'ScanForLegacy',
@@ -311,24 +318,34 @@ export class ArchiveStack extends Stack {
           resources: [table.tableArn],
           conditions: {
             'ForAllValues:StringEquals': { 'dynamodb:Attributes': legacyAttributes },
-            StringEqualsIfExists: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+            StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
           },
         }),
       );
       conv.addToRolePolicy(
         new iam.PolicyStatement({
-          sid: 'ConvertAndProbe',
-          actions: ['dynamodb:UpdateItem', 'dynamodb:GetItem'],
+          sid: 'ProbeConverted',
+          actions: ['dynamodb:GetItem'],
+          resources: [table.tableArn],
+          conditions: {
+            'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
+            'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'instance'] },
+            StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+          },
+        }),
+      );
+      // IAM cannot tell SET from REMOVE, so this also permits setting ttl; the code only removes it.
+      conv.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: 'Convert',
+          actions: ['dynamodb:UpdateItem'],
           resources: [table.tableArn],
           conditions: {
             'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
             'ForAllValues:StringEquals': {
               'dynamodb:Attributes': ['pk', 'sk', 'ttl', 'instance', 'archivePending'],
             },
-            StringEqualsIfExists: {
-              'dynamodb:ReturnValues': 'NONE',
-              'dynamodb:Select': 'SPECIFIC_ATTRIBUTES',
-            },
+            StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
           },
         }),
       );
@@ -342,6 +359,7 @@ export class ArchiveStack extends Stack {
         );
       }
       new CfnOutput(this, 'ConversionFunctionName', { value: conv.functionName });
+      new CfnOutput(this, 'ConversionRoleName', { value: conv.role!.roleName });
     }
 
     new CfnOutput(this, 'ArchiverFunctionName', { value: fn.functionName });

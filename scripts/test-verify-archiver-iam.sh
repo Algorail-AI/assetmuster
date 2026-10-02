@@ -13,11 +13,14 @@ cat > "$TMPD/bin/aws" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$AWS_LOG"
 case "$*" in
-  *get-caller-identity*) echo "{\"Account\":\"${STUB_ACCOUNT:-123456789012}\",\"Arn\":\"arn:aws:sts::123456789012:assumed-role/r/s\"}" ;;
+  *get-caller-identity*) echo "{\"Account\":\"${STUB_ACCOUNT:-123456789012}\",\"Arn\":\"${STUB_ARN:-arn:aws:sts::123456789012:assumed-role/r/s}\"}" ;;
   *ArchiverRoleName*) echo "${STUB_ROLE-muster-dev-archiverrole}" ;;
   *ObservationsTableName*) echo "muster-dev-observations" ;;
   *EvidenceBucketName*) echo "muster-dev-evidence" ;;
+  *"iam get-role --role-name r "*) echo "arn:aws:iam::123456789012:role/r" ;;
   *"iam get-role"*) [[ -n "${STUB_ROLE_EXISTS:-}" ]] && echo '{}' || exit 254 ;;
+  *ControlTableName*) echo "muster-dev-control" ;;
+  *ConversionRoleName*) echo "None" ;;
   *) exit 0 ;;
 esac
 EOF
@@ -52,5 +55,11 @@ out=$(STUB_ROLE_EXISTS=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
 [[ $rc -eq 2 && "$out" == *"already exists"* ]] && ok "an existing temporary role is refused" || bad "existing role (rc=$rc)"
 grep -q "delete-role\|create-role\|put-item\|delete-item\|delete-object" "$AWS_LOG" && bad "touched a role or items it did not create" ||
   ok "cleanup leaves another run's role alone"
+
+# A caller that is neither an IAM user nor an assumed role is refused before any change.
+: > "$AWS_LOG"
+out=$(STUB_ARN=arn:aws:sts::123456789012:federated-user/x bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"IAM user or an assumed role"* ]] && ! grep -q "create-role" "$AWS_LOG" &&
+  ok "an unsupported caller identity is refused" || bad "federated caller (rc=$rc)"
 
 [[ $fails -eq 0 ]] && echo "PASS verify-archiver-iam" || { echo "FAIL verify-archiver-iam ($fails)"; exit 1; }

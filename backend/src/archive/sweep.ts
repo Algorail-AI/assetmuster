@@ -66,13 +66,20 @@ export interface SweepReport {
   confirmations: number;
   mismatches: number;
   failures: number;
+  /** A lower bound when `pendingCountComplete` is false (the count ran out of time). */
   pendingCount: number;
+  pendingCountComplete: boolean;
   oldestPendingAgeSeconds: number;
 }
 
 export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
-  const shards = deps.shards ?? ARCHIVE_SHARDS;
-  const deadline = deps.now().getTime() + deps.budget.timeBudgetMs;
+  const startMs = deps.now().getTime();
+  // Start each run at a different shard, so a backlog bigger than one run's item budget cannot
+  // starve the shards at the end of the list.
+  const all = deps.shards ?? ARCHIVE_SHARDS;
+  const offset = Math.floor(startMs / 60_000) % all.length;
+  const shards = [...all.slice(offset), ...all.slice(0, offset)];
+  const deadline = startMs + deps.budget.timeBudgetMs;
   const budget = { itemsLeft: deps.budget.maxItems };
 
   const reports = await mapLimit(shards, deps.budget.shardsInParallel, (shard) =>
@@ -83,10 +90,16 @@ export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
   );
 
   // Backlog measured on its own, independent of any checkpoint. Keys-only reads, so cheap.
+  // The count gets two minutes past the confirmation budget, then stops: the run must finish
+  // inside Lambda's limit, or Lambda would retry it and overlap the next one.
+  const countStop = deadline + 2 * 60_000;
   let pendingCount = 0;
+  let pendingCountComplete = true;
   let oldest: string | undefined;
   for (const shard of shards) {
-    pendingCount += await deps.observations.countPending(shard);
+    const c = await deps.observations.countPending(shard, countStop);
+    pendingCount += c.count;
+    pendingCountComplete &&= c.complete;
     const o = await deps.observations.oldestPending(shard);
     if (o && (!oldest || o < oldest)) oldest = o;
   }
@@ -104,6 +117,7 @@ export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
     mismatches: sum('mismatch'),
     failures: sum('failed') + sum('error'),
     pendingCount,
+    pendingCountComplete,
     oldestPendingAgeSeconds,
   };
   for (const r of reports) deps.log.info('sweep shard', { ...r });
@@ -114,6 +128,7 @@ export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
     mismatches: report.mismatches,
     failures: report.failures,
     pendingCount,
+    pendingCountComplete,
     oldestPendingAgeSeconds,
   });
   // The heartbeat is emitted on every run that gets this far, even when nothing is pending.

@@ -51,6 +51,15 @@ export async function handleStream(
       });
     }
     if (outcome === 'confirmed') confirmations++;
+    // A fresh insert without `instance` means an old, ttl-stamping ingestion is still writing (a
+    // forbidden rollback, ADR-0011 decision 5); a missing one is unusual. Neither is retryable.
+    if (outcome === 'legacy')
+      deps.log.warn('observation inserted without an instance; is an old ingestion running?', {
+        pk: key.pk,
+        sk: key.sk,
+      });
+    if (outcome === 'missing')
+      deps.log.warn('inserted observation no longer exists', { pk: key.pk, sk: key.sk });
     // A mismatch is final until a human resolves it: retrying cannot help, so it is not a failure
     // here. It is alarmed, and the item stays pending, so the sweep keeps reporting it.
     if (outcome === 'mismatch') mismatches++;

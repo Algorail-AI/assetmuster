@@ -140,8 +140,10 @@ export class FakeArchiveTable implements ArchiveObservationStore {
   async oldestPending(shard: string) {
     return this.pending(shard)[0]?.it.receivedAt;
   }
+  /** Simulate a count that runs out of time. */
+  countRunsOut = false;
   async countPending(shard: string) {
-    return this.pending(shard).length;
+    return { count: this.pending(shard).length, complete: !this.countRunsOut };
   }
 }
 

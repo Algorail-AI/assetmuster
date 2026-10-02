@@ -150,11 +150,23 @@ describe('DynamoArchiveStore', () => {
     const counted = stubDoc((_c, n) =>
       n === 0 ? { Count: 3, LastEvaluatedKey: { k: 1 } } : { Count: 2 },
     );
-    expect(await new DynamoArchiveStore(counted.doc, 'obs').countPending('P02')).toBe(5);
+    expect(await new DynamoArchiveStore(counted.doc, 'obs').countPending('P02')).toEqual({
+      count: 5,
+      complete: true,
+    });
     expect((counted.sent[1] as QueryCommand).input).toMatchObject({
       Select: 'COUNT',
       ExclusiveStartKey: { k: 1 },
     });
+  });
+});
+
+describe('DynamoArchiveStore count time limit', () => {
+  it('stops counting at the time limit and says the count is partial', async () => {
+    const pages = stubDoc(() => ({ Count: 4, LastEvaluatedKey: { k: 1 } }));
+    const store = new DynamoArchiveStore(pages.doc, 'obs');
+    expect(await store.countPending('P02', Date.now() - 1)).toEqual({ count: 0, complete: false });
+    expect(pages.sent).toHaveLength(0);
   });
 });
 
