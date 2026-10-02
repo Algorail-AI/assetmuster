@@ -19,9 +19,15 @@ So either findings gain a scope, or the screen reads two endpoints.
 
 ## Decision
 
-Findings keep their asset-scoped key. Ingestion errors keep living with the **batch receipt** on
-the control table, where ingestion already records accepted, duplicate and rejected counts and the
-per-observation problems.
+Findings keep their asset-scoped key. Ingestion errors keep living with the **batch receipt** in
+the observations table (`BATCH#<sourceId>` / `<receivedAt>#<requestId>`), where ingestion already
+records the accepted, duplicate and rejected counts.
+
+The receipt does **not** store the per-observation problems today. They are returned to the
+collector in the response and then discarded; only the raw request bytes are kept, in S3. So this
+screen needs ingestion to start recording them on the receipt, bounded so a large rejected batch
+cannot exceed the item size limit (for example, the first N problems plus a total). That is part
+of the Phase 2 batch-detail work, not something that exists now.
 
 The Findings screen presents them as one more tab, backed by a different endpoint
 (`GET /v1/sources/{sourceId}/batches` and its per-batch detail, Phase 2). The tab's rows are
@@ -56,7 +62,9 @@ preference:
 
 ## Consequences
 
-No migration, no key change, and the Phase 2 findings work stays as scoped as it is today. The
+No migration, no key change, and the Phase 2 findings work stays as scoped as it is today. One
+addition to ingestion is needed: recording a bounded list of per-observation problems on the
+batch receipt, which it does not keep today. The
 interface carries a small cost: two endpoints behind one set of tabs, with two row shapes and two
 empty states, and a count in the navigation that is the sum of both.
 

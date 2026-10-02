@@ -64,7 +64,7 @@ the phase that completes it. Role names are from §12.2 of the requirements.
 | Duplicate comparison, read | `DuplicateCompare` | steward | 2 | two asset reads plus the duplicate finding |
 | Merge, split, not-a-duplicate | `DuplicateCompare`, `AssetDetail` | steward | 3 | `POST /v1/merges`, `POST /v1/splits` (proposed) |
 | Sources list and detail | `Sources`, `SourceDetail` | operator, admin | 1 (2) | `GET /v1/sources`, `GET`/`PUT /v1/sources/{id}` — **exist today** |
-| Source health, batches, rejections | `Sources`, `SourceDetail` | operator, admin | 2 | control `SOURCE#id`/`HEALTH`, batch receipts (A13) |
+| Source health, batches, rejections | `Sources`, `SourceDetail` | operator, admin | 2 | control `HEALTH#id`/`STATUS`, batch receipts `BATCH#id` in the observations table (A13); per-observation problems are not stored yet (ADR-0014) |
 | Collectors list and lifecycle | `Collectors` | admin | 1 | `GET`/`POST`/`PUT`/`DELETE /v1/collectors` — **exist today** |
 | Collector credentials, shown once | `CollectorSecret` | admin | 1 | `POST /v1/collectors` response (ADR-0010, INV-S6) |
 | Export, direct CSV | `Exports` | read-only + | 1 | configurable CSV export (Phase 1 scope) |
