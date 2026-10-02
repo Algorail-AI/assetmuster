@@ -1,6 +1,6 @@
 # ADR-0016: Human sign-in and application roles for the administration routes
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-10-02
 
 ## Context

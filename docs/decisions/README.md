@@ -21,4 +21,4 @@ issue that carries the detail.
 | [0009](ADR-0009-phase-scope-and-optional-ai.md) | Version 1 scope; AI is optional and never the source of truth | Accepted |
 | [0010](ADR-0010-collector-and-admin-authentication.md) | Collector credentials via Cognito client credentials; admin API via IAM in Phase 1 | Accepted |
 | [0011](ADR-0011-archive-confirmation-governs-expiry.md) | Confirmed archival governs observation expiry | Accepted |
-| [0016](ADR-0016-human-sign-in-and-roles.md) | Human sign-in and application roles for the administration routes | Proposed |
+| [0016](ADR-0016-human-sign-in-and-roles.md) | Human sign-in and application roles for the administration routes | Accepted |
