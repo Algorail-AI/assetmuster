@@ -25,8 +25,10 @@ Decisions that must not be casually reversed: `docs/decisions/`. Rules with enfo
 ## Non-negotiables
 
 1. **No hard-coded inventory fields.** Business attributes come from the schema configuration.
-2. **Observations are immutable evidence.** Code never updates an observation item. Corrections
-   are new observations or new assignment records.
+2. **Observations are immutable evidence.** Code never updates an observation item, except the
+   archiver's single housekeeping update after it confirms the S3 copy (ADR-0011): `SET ttl,
+   archivedAt REMOVE archivePending`, nothing else. Corrections are new observations or new
+   assignment records.
 3. **Every projection is rebuildable** from observations. Source views, current records, and
    index items are derived state.
 4. **Asset IDs are internal.** Never use a hostname, IP, ARN, serial, or cloud ID as a key.

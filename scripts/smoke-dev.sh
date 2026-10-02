@@ -26,7 +26,8 @@
 #   - Two sources, smoke-test-a and smoke-test-b, left DISABLED. There is no source delete
 #     route; each run re-enables them.
 #   - A handful of observations under those sources. Observations are immutable evidence
-#     (INV-D1) and age out of DynamoDB after retention.observationHotDays.
+#     (INV-D1) and age out of DynamoDB retention.observationHotDays after receipt, once the
+#     archiver has confirmed their S3 copy (ADR-0011).
 # The run's collector is deleted on success, failure, and Ctrl-C. If cleanup cannot finish, the
 # run fails and says what to delete by hand.
 #
@@ -408,6 +409,28 @@ expect "raw request bytes are in S3"
 aws s3api head-object --region "$REGION" --bucket "$BUCKET" \
   --key "observations/$SRC_A/$DAY_PATH/$OID.json" >/dev/null 2>&1
 expect "archived observation is in S3 (written by the first request)"
+
+# The archiver (ADR-0011) confirms the S3 copy from the table's stream, then sets the expiry,
+# counted from receipt. Normally seconds; the stream path batches for up to 5 seconds.
+HOT_DAYS=$(jq -r '.retention.observationHotDays' "$CONFIG")
+WANT_TTL=$(($(date -u -d "$RECEIVED_AT" +%s) + HOT_DAYS * 86400))
+ARCHIVE_DEADLINE=$((SECONDS + ${SMOKE_ARCHIVE_SECONDS:-120}))
+ARCHIVE_START=$SECONDS
+GOT_TTL=""
+while :; do
+  GOT_TTL=$(aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
+    --key "{\"pk\":{\"S\":\"SRC#$SRC_A\"},\"sk\":{\"S\":\"OBS#$OID\"}}" \
+    --projection-expression 'archivedAt, archivePending, #t' --expression-attribute-names '{"#t":"ttl"}' \
+    --output json 2>/dev/null |
+    jq -r 'if .Item.archivedAt.S and (.Item.archivePending | not) then .Item.ttl.N // empty else empty end')
+  [[ -n "$GOT_TTL" ]] && break
+  ((SECONDS >= ARCHIVE_DEADLINE)) && break
+  sleep 3
+done
+[[ -n "$GOT_TTL" ]]
+expect "archiver confirmed the observation ($((SECONDS - ARCHIVE_START))s): archivedAt set, no longer pending"
+[[ "$GOT_TTL" == "$WANT_TTL" ]]
+expect "expiry counts from receipt ($HOT_DAYS days)" "ttl $GOT_TTL, want $WANT_TTL"
 
 check "same observation again is a duplicate (202)" 202 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
 jq -e '.duplicate == 1 and .accepted == 0' "$TMP/body" >/dev/null

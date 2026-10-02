@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Tests for scripts/verify-archiver-iam.sh. Offline: aws is a stub on PATH that logs every call.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="$HERE/verify-archiver-iam.sh"
+TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+fails=0
+ok()  { echo "ok: $1"; }
+bad() { echo "FAIL: $1"; fails=$((fails+1)); }
+
+mkdir -p "$TMPD/bin"
+cat > "$TMPD/bin/aws" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$AWS_LOG"
+case "$*" in
+  *get-caller-identity*) echo "{\"Account\":\"${STUB_ACCOUNT:-123456789012}\",\"Arn\":\"arn:aws:sts::123456789012:assumed-role/r/s\"}" ;;
+  *ArchiverRoleName*) echo "${STUB_ROLE-muster-dev-archiverrole}" ;;
+  *ObservationsTableName*) echo "muster-dev-observations" ;;
+  *EvidenceBucketName*) echo "muster-dev-evidence" ;;
+  *"iam get-role"*) [[ -n "${STUB_ROLE_EXISTS:-}" ]] && echo '{}' || exit 254 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$TMPD/bin/aws"
+export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log"
+cfg() { printf '{"namePrefix":"muster","environment":"%s","region":"example-region-1","account":"123456789012"}\n' "$1" > "$TMPD/cfg.json"; }
+
+bash -n "$SCRIPT" && ok "parses" || bad "syntax error"
+out=$(bash "$SCRIPT" --help); rc=$?
+[[ $rc -eq 0 && "$out" == *"deployed archiver role"* ]] && ok "--help prints usage" || bad "--help (rc=$rc)"
+
+bash "$SCRIPT" "$TMPD/missing.json" >/dev/null 2>&1; rc=$?
+[[ $rc -eq 2 ]] && ok "missing config exits 2" || bad "missing config exited $rc"
+
+: > "$AWS_LOG"; cfg prod
+out=$(bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"VERIFY_CONFIRM=prod"* ]] && ! grep -q "create-role\|put-item" "$AWS_LOG" &&
+  ok "a non-dev environment is refused before any change" || bad "non-dev environment (rc=$rc)"
+
+: > "$AWS_LOG"; cfg dev
+out=$(STUB_ACCOUNT=999999999999 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"not for account"* ]] && ! grep -q "create-role" "$AWS_LOG" &&
+  ok "the wrong account is refused" || bad "wrong account (rc=$rc)"
+
+: > "$AWS_LOG"
+out=$(STUB_ROLE=None bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"no ArchiverRoleName"* ]] && ok "a missing archive stack output is refused" || bad "missing output (rc=$rc)"
+
+# A leftover role from another run is refused, and is NOT deleted by this run's cleanup.
+: > "$AWS_LOG"
+out=$(STUB_ROLE_EXISTS=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"already exists"* ]] && ok "an existing temporary role is refused" || bad "existing role (rc=$rc)"
+grep -q "delete-role\|create-role\|put-item\|delete-item\|delete-object" "$AWS_LOG" && bad "touched a role or items it did not create" ||
+  ok "cleanup leaves another run's role alone"
+
+[[ $fails -eq 0 ]] && echo "PASS verify-archiver-iam" || { echo "FAIL verify-archiver-iam ($fails)"; exit 1; }

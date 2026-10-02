@@ -10,7 +10,7 @@ export default defineConfig({
       reporter: ['text-summary'],
       // Floors, not targets: set to the measured level so a change that drops coverage fails
       // make ci. Raise them when coverage improves; never lower them to make a change pass.
-      thresholds: { statements: 74, branches: 68, functions: 67, lines: 76 },
+      thresholds: { statements: 80, branches: 75, functions: 73, lines: 82 },
     },
   },
 });

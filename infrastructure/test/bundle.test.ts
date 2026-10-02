@@ -33,13 +33,17 @@ describe('function bundles', () => {
     // An isolated output directory: an inherited CDK_OUTDIR could hold bundles from earlier
     // synths, and this test must see exactly the functions this synth produced.
     const outdir = mkdtempSync(join(tmpdir(), 'muster-bundle-'));
-    const { app } = buildApp(parseConfig(base), new App({ outdir }));
+    const { app } = buildApp(
+      parseConfig({ ...base, archive: { legacyConversion: true } }),
+      new App({ outdir }),
+    );
     const assembly = app.synth();
     // Every bundled function is staged as `asset.<hash>/index.mjs` in the assembly directory.
     const assetPaths = readdirSync(assembly.directory).filter(
       (d) => d.startsWith('asset.') && existsSync(join(assembly.directory, d, 'index.mjs')),
     );
-    expect(assetPaths).toHaveLength(3);
+    // ingest, admin, authorizer, archiver, and the (here enabled) legacy conversion.
+    expect(assetPaths).toHaveLength(5);
     for (const assetPath of assetPaths) {
       const file = join(assembly.directory, assetPath, 'index.mjs');
       // A real Node process, not the test runner's module loader (which quietly provides

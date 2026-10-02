@@ -77,6 +77,22 @@ describe('storage stack (AWS-managed keys)', () => {
     });
   });
 
+  it('keeps a sparse, keys-only pending-archive index on observations (ADR-0011)', () => {
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'muster-test-observations',
+      GlobalSecondaryIndexes: Match.arrayWith([
+        {
+          IndexName: 'byArchivePending',
+          KeySchema: [
+            { AttributeName: 'archivePending', KeyType: 'HASH' },
+            { AttributeName: 'receivedAt', KeyType: 'RANGE' },
+          ],
+          Projection: { ProjectionType: 'INCLUDE', NonKeyAttributes: ['instance'] },
+        },
+      ]),
+    });
+  });
+
   it('has the indexes the data model names', () => {
     const tables = template.findResources('AWS::DynamoDB::Table');
     const indexNames = Object.values(tables).flatMap((t) =>
@@ -86,6 +102,7 @@ describe('storage stack (AWS-managed keys)', () => {
       ).map((g) => g.IndexName),
     );
     expect(indexNames.sort()).toEqual([
+      'byArchivePending',
       'byAsset',
       'byCuration',
       'byFreshness',

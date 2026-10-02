@@ -1,0 +1,204 @@
+/**
+ * The archive sweep: the safety net behind the stream path (ADR-0011 decision 4).
+ *
+ * Each run walks the `byArchivePending` shards and confirms entries received before the pass's
+ * cutoff. A pass over a shard uses one cutoff, fixed when the pass starts, so continuing arrivals
+ * cannot make it endless. When a budget runs out part-way, the shard's cursor and cutoff are saved
+ * and the next run resumes there. When a pass completes, the checkpoint resets, so the next pass
+ * starts again from the oldest pending entry and anything that failed earlier is retried.
+ */
+import type { Logger } from '../logging.js';
+import type {
+  ArchiveObservationStore,
+  ItemKey,
+  SweepCheckpoint,
+  SweepCheckpointStore,
+} from '../store/types.js';
+import type { ConfirmOutcome } from './confirm.js';
+import { ArchiveMetric, type MetricsWriter } from './metrics.js';
+import { ARCHIVE_SHARDS } from './shard.js';
+
+export interface SweepBudget {
+  /** Shards worked on at once. */
+  shardsInParallel: number;
+  /** Confirmations in flight per shard. */
+  perShardInFlight: number;
+  /** Most entries one run will attempt. */
+  maxItems: number;
+  /** Wall-clock budget for confirming, kept well inside Lambda's 15-minute limit. */
+  timeBudgetMs: number;
+  /** Entries younger than this are left to the stream path. */
+  minAgeMs: number;
+  /** Index page size. */
+  pageSize: number;
+}
+
+export const DEFAULT_SWEEP_BUDGET: SweepBudget = {
+  shardsInParallel: 4,
+  perShardInFlight: 10,
+  maxItems: 5000,
+  timeBudgetMs: 10 * 60_000,
+  minAgeMs: 15 * 60_000,
+  pageSize: 100,
+};
+
+export interface SweepDeps {
+  observations: ArchiveObservationStore;
+  checkpoints: SweepCheckpointStore;
+  confirm: (key: ItemKey) => Promise<ConfirmOutcome>;
+  metrics: MetricsWriter;
+  log: Logger;
+  now: () => Date;
+  budget: SweepBudget;
+  shards?: readonly string[];
+}
+
+export interface ShardReport {
+  shard: string;
+  completed: boolean;
+  attempted: number;
+  outcomes: Partial<Record<ConfirmOutcome | 'error', number>>;
+}
+
+export interface SweepReport {
+  shardsCompleted: number;
+  shards: ShardReport[];
+  confirmations: number;
+  mismatches: number;
+  failures: number;
+  pendingCount: number;
+  oldestPendingAgeSeconds: number;
+}
+
+export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
+  const shards = deps.shards ?? ARCHIVE_SHARDS;
+  const deadline = deps.now().getTime() + deps.budget.timeBudgetMs;
+  const budget = { itemsLeft: deps.budget.maxItems };
+
+  const reports = await mapLimit(shards, deps.budget.shardsInParallel, (shard) =>
+    sweepShard(deps, shard, deadline, budget).catch((err: unknown): ShardReport => {
+      deps.log.error('sweep shard failed', { shard, error: (err as Error).message });
+      return { shard, completed: false, attempted: 0, outcomes: { error: 1 } };
+    }),
+  );
+
+  // Backlog measured on its own, independent of any checkpoint. Keys-only reads, so cheap.
+  let pendingCount = 0;
+  let oldest: string | undefined;
+  for (const shard of shards) {
+    pendingCount += await deps.observations.countPending(shard);
+    const o = await deps.observations.oldestPending(shard);
+    if (o && (!oldest || o < oldest)) oldest = o;
+  }
+  const nowMs = deps.now().getTime();
+  const oldestPendingAgeSeconds = oldest
+    ? Math.max(0, Math.floor((nowMs - Date.parse(oldest)) / 1000))
+    : 0;
+
+  const sum = (k: ConfirmOutcome | 'error') =>
+    reports.reduce((n, r) => n + (r.outcomes[k] ?? 0), 0);
+  const report: SweepReport = {
+    shardsCompleted: reports.filter((r) => r.completed).length,
+    shards: reports,
+    confirmations: sum('confirmed'),
+    mismatches: sum('mismatch'),
+    failures: sum('failed') + sum('error'),
+    pendingCount,
+    oldestPendingAgeSeconds,
+  };
+  for (const r of reports) deps.log.info('sweep shard', { ...r });
+  deps.log.info('sweep finished', {
+    shardsCompleted: report.shardsCompleted,
+    shardCount: shards.length,
+    confirmations: report.confirmations,
+    mismatches: report.mismatches,
+    failures: report.failures,
+    pendingCount,
+    oldestPendingAgeSeconds,
+  });
+  // The heartbeat is emitted on every run that gets this far, even when nothing is pending.
+  deps.metrics({
+    [ArchiveMetric.pendingCount]: pendingCount,
+    [ArchiveMetric.oldestPendingAgeSeconds]: oldestPendingAgeSeconds,
+    [ArchiveMetric.confirmations]: report.confirmations,
+    [ArchiveMetric.contentMismatches]: report.mismatches,
+    [ArchiveMetric.failures]: report.failures,
+    [ArchiveMetric.sweepHeartbeat]: report.shardsCompleted,
+  });
+  return report;
+}
+
+async function sweepShard(
+  deps: SweepDeps,
+  shard: string,
+  deadline: number,
+  budget: { itemsLeft: number },
+): Promise<ShardReport> {
+  const saved = await deps.checkpoints.getCheckpoint(shard);
+  // Resume a pass part-way through with its own cutoff; otherwise start a new pass.
+  const resuming = saved?.cursor !== undefined && saved.cutoff !== undefined;
+  const cutoff = resuming
+    ? saved.cutoff!
+    : new Date(deps.now().getTime() - deps.budget.minAgeMs).toISOString();
+  let cursor = resuming ? saved.cursor : undefined;
+  const report: ShardReport = { shard, completed: false, attempted: 0, outcomes: {} };
+  const count = (o: ConfirmOutcome | 'error') => {
+    report.outcomes[o] = (report.outcomes[o] ?? 0) + 1;
+  };
+  const save = (c: SweepCheckpoint) => deps.checkpoints.putCheckpoint(shard, c);
+
+  for (;;) {
+    if (deps.now().getTime() >= deadline || budget.itemsLeft <= 0) {
+      await save({
+        cutoff,
+        ...(cursor ? { cursor } : {}),
+        ...(saved?.lastPassCompletedAt ? { lastPassCompletedAt: saved.lastPassCompletedAt } : {}),
+        lastRunAt: deps.now().toISOString(),
+      });
+      return report;
+    }
+    const limit = Math.min(deps.budget.pageSize, budget.itemsLeft);
+    budget.itemsLeft -= limit; // reserve before awaiting, so parallel shards cannot overspend
+    const page = await deps.observations.listPending(shard, cutoff, limit, cursor);
+    budget.itemsLeft += limit - page.entries.length;
+    report.attempted += page.entries.length;
+    await mapLimit(page.entries, deps.budget.perShardInFlight, async (entry) => {
+      try {
+        count(await deps.confirm(entry.key));
+      } catch (err) {
+        count('error');
+        deps.log.error('sweep confirmation failed', {
+          shard,
+          pk: entry.key.pk,
+          sk: entry.key.sk,
+          error: (err as Error).message,
+        });
+      }
+    });
+    cursor = page.next;
+    if (!cursor) {
+      const at = deps.now().toISOString();
+      await save({ lastPassCompletedAt: at, lastRunAt: at }); // reset: next pass starts over
+      report.completed = true;
+      return report;
+    }
+  }
+}
+
+/** Run `fn` over `items` with at most `limit` in flight; results keep input order. */
+export async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return results;
+}

@@ -49,6 +49,20 @@ export interface DeploymentConfig {
   logging: {
     retentionDays: number;
   };
+  /** The archiver (ADR-0011): confirms each observation's S3 copy before it may expire. */
+  archive: {
+    /** Minutes between sweep runs, 5 to 60. The heartbeat alarm assumes at least one an hour. */
+    sweepIntervalMinutes: number;
+    /** Most pending observations one sweep run attempts. */
+    sweepMaxItems: number;
+    /** Minutes one sweep run may spend confirming, 1 to 12 (inside Lambda's 15-minute limit). */
+    sweepTimeBudgetMinutes: number;
+    /**
+     * Deploy the one-time legacy conversion function and its temporary role. Turn on for the
+     * upgrade, run scripts/convert-legacy-observations.sh, then turn off and redeploy.
+     */
+    legacyConversion: boolean;
+  };
 }
 
 const NAME_PREFIX = /^[a-z][a-z0-9-]{1,19}$/;
@@ -63,6 +77,12 @@ function requireNumber(value: unknown, name: string, min: number): number {
     fail(`${name} must be an integer >= ${min}`);
   }
   return value;
+}
+
+function requireRange(value: unknown, name: string, min: number, max: number): number {
+  const n = requireNumber(value, name, min);
+  if (n > max) fail(`${name} must be an integer from ${min} to ${max}`);
+  return n;
 }
 
 function requireBoolean(value: unknown, name: string): boolean {
@@ -106,6 +126,9 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   const ret = (r.retention ?? {}) as Record<string, unknown>;
   const bak = (r.backups ?? {}) as Record<string, unknown>;
   const log = (r.logging ?? {}) as Record<string, unknown>;
+  const arc = (r.archive ?? {}) as Record<string, unknown>;
+  const opt = <T>(v: unknown, fallback: T, check: (v: unknown) => T): T =>
+    v === undefined ? fallback : check(v);
 
   const config: DeploymentConfig = {
     environment: r.environment,
@@ -134,7 +157,25 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       pointInTimeRecovery: requireBoolean(bak.pointInTimeRecovery, 'backups.pointInTimeRecovery'),
     },
     logging: { retentionDays: requireNumber(log.retentionDays, 'logging.retentionDays', 1) },
+    archive: {
+      sweepIntervalMinutes: opt(arc.sweepIntervalMinutes, 60, (v) =>
+        requireRange(v, 'archive.sweepIntervalMinutes', 5, 60),
+      ),
+      sweepMaxItems: opt(arc.sweepMaxItems, 5000, (v) =>
+        requireRange(v, 'archive.sweepMaxItems', 1, 100_000),
+      ),
+      sweepTimeBudgetMinutes: opt(arc.sweepTimeBudgetMinutes, 10, (v) =>
+        requireRange(v, 'archive.sweepTimeBudgetMinutes', 1, 12),
+      ),
+      legacyConversion: opt(arc.legacyConversion, false, (v) =>
+        requireBoolean(v, 'archive.legacyConversion'),
+      ),
+    },
   };
+  // Runs must not overlap: overlapping sweeps would race on the same shard checkpoints.
+  if (config.archive.sweepTimeBudgetMinutes >= config.archive.sweepIntervalMinutes) {
+    fail('archive.sweepTimeBudgetMinutes must be less than archive.sweepIntervalMinutes');
+  }
   if (r.account !== undefined) config.account = String(r.account);
   if (r.region !== undefined) config.region = String(r.region);
   if (r.collectorAuthDomainPrefix !== undefined)

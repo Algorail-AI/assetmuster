@@ -90,7 +90,9 @@ It then drives the public API the way an administrator and a collector would, an
 - Registering a collector issues credentials. A duplicate is refused (409), the list never shows
   secrets, and Cognito issues the collector a token.
 - An observation is accepted (202). Its DynamoDB item, raw request, and archived copy are checked
-  right away, before anything could repair them. A resubmission is a duplicate, invalid values
+  right away, before anything could repair them. The archiver must then confirm it (it gains
+  `archivedAt` and leaves the pending index) within two minutes (`SMOKE_ARCHIVE_SECONDS`), with an
+  expiry counted from its receipt time. A resubmission is a duplicate, invalid values
   are rejected field by field (400), a mixed batch is partly accepted, and an oversized batch is
   refused (413).
 - Requests without a token, or with a token whose signature has been altered, are refused.
@@ -109,8 +111,9 @@ never appear on a command line.
 
 The script always deletes its collector. If cleanup can't finish, the run fails and says what to
 delete by hand. It leaves two disabled sources (`smoke-test-a`, `smoke-test-b`; there is no source
-delete route) and a few immutable observations, which age out of the table with
-`retention.observationHotDays`. Run one copy at a time per environment.
+delete route) and a few immutable observations, which age out of the table
+`retention.observationHotDays` after receipt, once the archiver has confirmed their S3 copy. Run
+one copy at a time per environment.
 
 Two responses are not exercised live, and unit tests cover them instead. "Source not
 registered" (404) can't be reached, because collectors can only be scoped to registered sources.
@@ -118,6 +121,33 @@ registered" (404) can't be reached, because collectors can only be scoped to reg
 
 Also check that the function log groups `/muster/<env>/ingest` and `/muster/<env>/admin` show
 one JSON line per request with the request id.
+
+After a deploy that changes the archiver's permissions, prove them against the real services:
+
+```bash
+scripts/verify-archiver-iam.sh               # uses infrastructure/config/dev.json
+```
+
+It copies the deployed archiver role's policies onto a temporary role, checks that the one
+housekeeping update is allowed and every other kind of write is refused, and deletes the role.
+
+## The archiver
+
+The archiver (ADR-0011) lets an observation expire from DynamoDB only after its S3 copy is
+confirmed. It runs from the observations table's stream and from an hourly sweep, in its own stack
+(`<prefix>-<env>-archive`). Four alarms watch it, all in the `Muster/Archive` metric namespace:
+
+| Alarm | Fires when |
+|---|---|
+| `<prefix>-<env>-archive-content-mismatch` | An archive differs from its item. That item will not expire until a human resolves it. |
+| `<prefix>-<env>-archive-backlog-age` | The oldest unconfirmed observation is over 24 hours old. |
+| `<prefix>-<env>-archive-heartbeat` | The sweep has not finished a run in two of the last three clock hours. |
+| `<prefix>-<env>-archive-incomplete-pass` | A sweep run finished fewer than all 16 shards. |
+
+The alarms have no notification target yet; wire them to your paging or email topic. The sweep's
+interval and budgets are in the optional `archive` section of the deployment configuration (see
+`config/dev.example.json`). Upgrading a deployment that already holds observations needs a
+one-time conversion: `docs/operations/archive-legacy-conversion.md`.
 
 ## Partition notes
 
