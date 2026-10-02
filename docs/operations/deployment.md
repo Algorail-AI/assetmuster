@@ -141,7 +141,7 @@ confirmed. It runs from the observations table's stream and from an hourly sweep
 |---|---|
 | `<prefix>-<env>-archive-content-mismatch` | An archive differs from its item. That item will not expire until a human resolves it. |
 | `<prefix>-<env>-archive-backlog-age` | The oldest unconfirmed observation is over 24 hours old. |
-| `<prefix>-<env>-archive-heartbeat` | The sweep has not finished a run in two of the last three clock hours. |
+| `<prefix>-<env>-archive-heartbeat` | The sweep has not finished a run in two of the last three clock hours. It fires at the top of the second empty clock hour, so between about 2 and 3 hours after the last run. Measured in dev on 2026-10-02: last run 20:33 UTC, schedule stopped 21:01, alarm 23:00 (2 h 27 min after the last run). |
 | `<prefix>-<env>-archive-incomplete-pass` | A sweep run finished fewer than all 16 shards. |
 
 On a brand-new deployment the heartbeat alarm starts in ALARM, because it has no history yet. It
