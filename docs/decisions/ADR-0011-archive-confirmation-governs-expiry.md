@@ -1,6 +1,6 @@
 # ADR-0011: Confirmed archival governs observation expiry
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-10-02
 
 ## Context
@@ -86,7 +86,11 @@ grows for 400 days, so anything that scans it is expensive.
      attributes the role may not touch.
 
    Its other permissions:
-   - S3 `GetObject` and `PutObject` (with if-none-match) on `observations/` only, plus
+   - S3 `GetObject`, and `PutObject` on `observations/` only, allowed only when the request
+     carries `If-None-Match: *` (IAM condition key `s3:if-none-match`). A test proves an
+     unconditional write is denied. That makes write-once an IAM guarantee for the archiver, not
+     just application behavior. The ingest role's existing `PutObject` gets the same condition in
+     the implementing PR. Today it relies on application code alone. Plus
      `ListBucket` limited to the `observations/` prefix. Listing reveals key names, which this
      role can already read.
    - When the deployment uses a customer-managed key, `kms:Decrypt` and `kms:GenerateDataKey` on
@@ -121,13 +125,20 @@ grows for 400 days, so anything that scans it is expensive.
      - at most 5,000 items per run;
      - a 10-minute time budget, inside Lambda's 15-minute limit.
 
-     When a budget runs out, it saves a per-shard checkpoint in the control table, and the next
-     run resumes there. Its index reads are keys-only, so they are cheap; the backlog-age alarm
+     Each full pass over a shard uses a fixed cutoff, set when the pass starts, so continuing
+     arrivals can't make a pass endless. When a budget runs out mid-pass, the sweep saves a
+     per-shard checkpoint in the control table, and the next run resumes there with the same
+     cutoff. When a pass completes, the checkpoint resets, so the next pass starts again from the
+     oldest pending item. An item that failed earlier is therefore retried on every pass, never
+     left behind the cursor. The oldest-pending age is measured by its own query, independent of
+     any checkpoint. Its index reads are keys-only, so they are cheap; the backlog-age alarm
      covers a backlog that outgrows the budget.
-   - *Metrics and alarms:* pending count, age of the oldest pending item, confirmations, archive
-     writes, content mismatches, and failures, per shard where it applies. Every completed sweep
-     pass emits a heartbeat even when nothing is pending, and records its last success per shard
-     in the control table. Alarms fire on:
+   - *Metrics and alarms:* six custom metrics, each published as one overall total with no
+     per-shard dimension: pending count, age of the oldest pending item, confirmations, content
+     mismatches, failures, and the sweep heartbeat, which also carries the number of shards
+     completed. Per-shard detail goes to structured logs, and to the per-shard last-success record
+     in the control table, where it costs nothing extra. Every completed sweep pass emits the
+     heartbeat, even when nothing is pending. Alarms fire on:
      - any content mismatch;
      - the oldest pending item being older than 24 hours;
      - a missing heartbeat. The heartbeat metric uses one-hour periods, alarms on 2 of 3
@@ -186,7 +197,8 @@ grows for 400 days, so anything that scans it is expensive.
 ## Verification (required in the implementing PR)
 
 - A live dev test of the archiver role: allowed housekeeping update; denied evidence update;
-  denied update on `OBS#` and `BATCH#` partitions. Also, under the exact deployed S3 policy, a read
+  denied update on `OBS#` and `BATCH#` partitions; a denied S3 write without `If-None-Match`.
+  Also, under the exact deployed S3 policy, a read
   of a missing archive key must return `404`. If it returns `403`, the fallback path above must
   be shown to repair the archive.
 - Routine tests with a scripted store and S3 for each failure point:
@@ -198,7 +210,11 @@ grows for 400 days, so anything that scans it is expensive.
   - a stale worker against a replacement item at the same key (different `instance`);
   - an S3 write racing with another writer (`412` with matching content, and with different
     content).
-- A legacy-conversion test, and a test that the sweep resumes from its checkpoint.
+- A legacy-conversion test. Sweep tests:
+  - it resumes from its checkpoint with the same cutoff;
+  - a completed pass resets the checkpoint;
+  - under sustained new arrivals, an item that failed in an earlier pass is retried and confirmed;
+  - an index entry that appears late is picked up on a later pass.
 - `make smoke` extended: a fresh observation becomes confirmed (it gains `archivedAt` and `ttl`)
   within the stream path's expected time.
 
@@ -228,6 +244,9 @@ grows for 400 days, so anything that scans it is expensive.
   adds about $0.25 per million, and the sweep's index queries cost in proportion to the backlog.
   All of it is well under the project's $20/month cost flag at any volume dev will see. The PR
   that implements this measures table and index consumption separately and reports them.
+- Fixed monitoring cost: six custom metrics at $0.30 each, plus four standard alarms at $0.10
+  each, is about $2.20 a month at us-east-1 list prices, whatever the volume. Publishing
+  per-shard metrics would cost 16 times as much, which is why they aren't published.
 - An S3 read per confirmation, to verify content: $0.40 per million observations. An S3 write
   ($5 per million) happens only in the rare case where ingestion's own archive write failed.
 - The one-time conversion reads the whole table once and writes each old item once, on the table
