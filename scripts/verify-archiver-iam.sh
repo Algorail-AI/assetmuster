@@ -19,9 +19,9 @@
 #            control-table keys other than the sweep checkpoint are refused.
 #   known gap (expected allowed, reported so it stays visible): an update on a key that does not
 #            exist creates an item; IAM cannot tell create from update (see INV-D1).
-# If the legacy conversion is deployed, its temporary role is probed the same way: projected
-# reads allowed, whole-item reads refused, the conversion update allowed only on SRC# items and
-# only on housekeeping attributes.
+# If the legacy conversion is deployed, its temporary role is probed the same way: a projected
+# scan allowed, whole-item scans and item reads refused, the conversion update allowed only on
+# SRC# items and only on housekeeping attributes.
 # The allowed update runs first and must succeed before any denial counts, so a policy that has
 # not propagated yet cannot pass as "denied".
 #
@@ -256,15 +256,17 @@ if [[ -n "$CONVERSION_ROLE" ]]; then
   probe "conversion: projected scan" allowed projected_scan
   probe "conversion: whole-item scan" denied \
     as_role dynamodb scan --region "$REGION" --table-name "$TABLE" --max-items 1
-  probe "conversion: projected probe read" allowed \
+  probe "conversion: item read (it has none)" denied \
     get --table-name "$TABLE" --key "$LEGACY_KEY" --projection-expression 'pk, #i' --expression-attribute-names '{"#i":"instance"}'
-  probe "conversion: whole-item read" denied get --table-name "$TABLE" --key "$LEGACY_KEY"
-  probe "conversion: whole-item read of an assignment" denied get --table-name "$TABLE" --key "$ASSIGN_KEY"
   probe "conversion: the conversion update" allowed \
     update --key "$LEGACY_KEY" --update-expression 'SET #i = :i, archivePending = :s REMOVE #t' \
     --condition-expression 'attribute_exists(pk) AND attribute_not_exists(#i)' \
     --expression-attribute-names '{"#i":"instance","#t":"ttl"}' \
     --expression-attribute-values '{":i":{"S":"01J00000000000000000000001"},":s":{"S":"P00"}}'
+  probe "conversion: the gone-or-converted probe" allowed \
+    update --key "$LEGACY_KEY" --update-expression 'SET #i = if_not_exists(#i, :n)' \
+    --condition-expression 'attribute_exists(pk) AND attribute_exists(#i)' \
+    --expression-attribute-names '{"#i":"instance"}' --expression-attribute-values '{":n":{"S":""}}'
   probe "conversion: update of the evidence map" denied \
     update --key "$LEGACY_KEY" --update-expression 'SET observation = :o' --expression-attribute-values '{":o":{"M":{}}}'
   probe "conversion: update on an assignment (OBS# partition)" denied \

@@ -308,9 +308,10 @@ export class ArchiveStack extends Stack {
       );
       const conv = this.conversionFunction;
       const legacyAttributes = ['pk', 'sk', 'ttl', 'observationId', 'instance', 'archivePending'];
-      // Reads must name their attributes: without a projection a request carries no
+      // The scan must name its attributes: without a projection a request carries no
       // dynamodb:Attributes, and ForAllValues would pass it. Requiring Select (not ...IfExists)
-      // refuses whole-item reads.
+      // refuses whole-item scans. The role has no item reads at all: GetItem does not carry
+      // dynamodb:Select, so it could not be limited the same way (found by the live probe).
       conv.addToRolePolicy(
         new iam.PolicyStatement({
           sid: 'ScanForLegacy',
@@ -318,18 +319,6 @@ export class ArchiveStack extends Stack {
           resources: [table.tableArn],
           conditions: {
             'ForAllValues:StringEquals': { 'dynamodb:Attributes': legacyAttributes },
-            StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
-          },
-        }),
-      );
-      conv.addToRolePolicy(
-        new iam.PolicyStatement({
-          sid: 'ProbeConverted',
-          actions: ['dynamodb:GetItem'],
-          resources: [table.tableArn],
-          conditions: {
-            'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
-            'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'instance'] },
             StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
           },
         }),

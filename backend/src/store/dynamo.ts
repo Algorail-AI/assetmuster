@@ -622,7 +622,7 @@ export class DynamoSweepCheckpoints implements SweepCheckpointStore {
   }
 }
 
-/** The legacy conversion's access: a projected scan, a conditional housekeeping update, a probe. */
+/** The legacy conversion's access: a projected scan and conditional housekeeping updates, no reads. */
 export class DynamoLegacyConversionStore implements LegacyConversionStore {
   constructor(
     private readonly doc: DynamoDBDocumentClient,
@@ -691,16 +691,28 @@ export class DynamoLegacyConversionStore implements LegacyConversionStore {
     }
   }
 
+  /**
+   * Gone, or converted by someone else? Answered without a read (the conversion role has none):
+   * an update that keeps `instance` as it is, conditioned on the item existing. On a converted
+   * item it changes nothing; on a missing one the condition fails. It never creates an item.
+   */
   async probe(key: ItemKey): Promise<'missing' | 'converted'> {
-    const r = await this.doc.send(
-      new GetCommand({
-        TableName: this.table,
-        Key: key,
-        ConsistentRead: true,
-        ProjectionExpression: '#pk, #instance',
-        ExpressionAttributeNames: { '#pk': 'pk', '#instance': 'instance' },
-      }),
-    );
-    return r.Item ? 'converted' : 'missing';
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.table,
+          Key: key,
+          UpdateExpression: 'SET #instance = if_not_exists(#instance, :none)',
+          ConditionExpression: 'attribute_exists(#pk) AND attribute_exists(#instance)',
+          ExpressionAttributeNames: { '#instance': 'instance', '#pk': 'pk' },
+          ExpressionAttributeValues: { ':none': '' },
+          ReturnValues: 'NONE',
+        }),
+      );
+      return 'converted';
+    } catch (err) {
+      if (isConditionFailure(err)) return 'missing';
+      throw err;
+    }
   }
 }

@@ -241,12 +241,7 @@ describe('archive stack with the legacy conversion and a customer-managed key', 
     expect(byId('ScanForLegacy').Condition).toMatchObject({
       StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
     });
-    expect(acts(byId('ProbeConverted'))).toEqual(['dynamodb:GetItem']);
-    expect(byId('ProbeConverted').Condition).toEqual({
-      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
-      'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'instance'] },
-      StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
-    });
+    expect(st.flatMap(acts)).not.toContain('dynamodb:GetItem'); // no item reads at all
     const update = byId('Convert');
     expect(acts(update)).toEqual(['dynamodb:UpdateItem']);
     expect(update.Condition).toEqual({

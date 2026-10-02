@@ -190,9 +190,12 @@ Recorded when the decision was implemented. They refine the decision without cha
 - **What IAM cannot express.** IAM cannot tell an update that creates an item from one that
   changes an existing item. Nor can it tell `SET ttl` from `REMOVE ttl`. Application code holds
   both lines. `scripts/verify-archiver-iam.sh` reports the first as a known gap.
-- **Whole-item reads by the conversion role** are refused by requiring `dynamodb:Select` to be
+- **Whole-item scans by the conversion role** are refused by requiring `dynamodb:Select` to be
   `SPECIFIC_ATTRIBUTES`. Without a projection, a request carries no `dynamodb:Attributes` at
-  all, which a `ForAllValues` condition would pass.
+  all, which a `ForAllValues` condition would pass. `GetItem` does not carry `dynamodb:Select`,
+  so it can't be limited the same way, a fact the live probe found. The conversion role
+  therefore has no item reads. After a failed conversion, it tells "gone" from "already
+  converted" with a conditional update that changes nothing.
 - **Malformed text.** The validator rejects text that is not well-formed Unicode (unpaired UTF-16
   surrogates), in keys and in values. Such text has no single stored form. A collector could
   otherwise create an observation whose two copies never compare equal, so it would never

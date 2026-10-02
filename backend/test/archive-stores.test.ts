@@ -234,12 +234,21 @@ describe('DynamoLegacyConversionStore', () => {
     const broken = new DynamoLegacyConversionStore(stubDoc(() => new Error('x')).doc, 'obs');
     await expect(broken.convert(KEY, { instance: 'I', archivePending: 'P00' })).rejects.toThrow();
 
-    expect(
-      await new DynamoLegacyConversionStore(stubDoc(() => ({ Item: KEY })).doc, 'obs').probe(KEY),
-    ).toBe('converted');
-    expect(await new DynamoLegacyConversionStore(stubDoc(() => ({})).doc, 'obs').probe(KEY)).toBe(
-      'missing',
+    const probing = stubDoc();
+    expect(await new DynamoLegacyConversionStore(probing.doc, 'obs').probe(KEY)).toBe('converted');
+    const p = probing.sent[0] as UpdateCommand;
+    // A no-op on a converted item, refused on a missing one: never creates or changes anything.
+    expect(p.input.UpdateExpression).toBe('SET #instance = if_not_exists(#instance, :none)');
+    expect(p.input.ConditionExpression).toBe(
+      'attribute_exists(#pk) AND attribute_exists(#instance)',
     );
+    expect(namesIn(p).every((n) => HOUSEKEEPING.includes(n))).toBe(true);
+    expect(
+      await new DynamoLegacyConversionStore(stubDoc(() => conditionFailed()).doc, 'obs').probe(KEY),
+    ).toBe('missing');
+    await expect(
+      new DynamoLegacyConversionStore(stubDoc(() => new Error('x')).doc, 'obs').probe(KEY),
+    ).rejects.toThrow('x');
   });
 });
 
