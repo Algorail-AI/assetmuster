@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — Sources</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+.m-row:hover { background: #F4F7FA; }
+</style>
+</helmet>
+
+<div style="display: flex; width: 100%; min-height: 1120px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45">
+
+  <nav aria-label="Main" style="width: 216px; flex-shrink: 0; background: #FFFFFF; border-right: 1px solid #D4DAE0; display: flex; flex-direction: column">
+    <div style="padding: 16px 16px 14px; display: flex; align-items: center; gap: 9px">
+      <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5" fill="#1C5FA8"></rect><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" fill="#9CBCDF"></rect><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" fill="#9CBCDF"></rect><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5" fill="#1C5FA8"></rect></svg>
+      <span style="font-size: 15px; font-weight: 600">Muster</span>
+    </div>
+    <div style="padding: 0 8px; display: flex; flex-direction: column; gap: 1px">
+      <a href="Main.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none">Overview</a>
+      <a href="Inventory.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none">Inventory</a>
+      <a href="Sources.dc.html" aria-current="page" style="padding: 8px 9px; border-radius: 4px; background: #E4EEF8; color: #164C86; font-weight: 600; text-decoration: none">Sources &amp; collectors</a>
+      <a href="Exports.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none">Exports</a>
+      <div style="height: 1px; background: #E6EAEE; margin: 8px 9px"></div>
+      <a href="Schema.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none">Schema</a>
+      <a href="AuditLog.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none">Audit log</a>
+      <a href="PlatformHealth.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none">Platform health</a>
+    </div>
+    <div style="margin-top: auto; padding: 12px 16px; border-top: 1px solid #E6EAEE; color: #5E6974; font-size: 11px">Role: Administrator<br>Schema version 4</div>
+  </nav>
+
+  <div style="flex-grow: 1; min-width: 0; display: flex; flex-direction: column">
+
+    <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 14px 24px 0">
+      <div style="display: flex; align-items: baseline; gap: 12px">
+        <h1 style="margin: 0; font-size: 20px; font-weight: 600">Sources &amp; collectors</h1>
+        <span style="color: #4A5560; font-size: 12px">A <strong style="font-weight: 600">source</strong> is a system that reports. A <strong style="font-weight: 600">collector</strong> is the machine credential that submits on a source's behalf.</span>
+      </div>
+      <nav aria-label="Sections" style="display: flex; gap: 2px; padding-top: 12px">
+        <span aria-current="page" style="padding: 8px 12px; border-bottom: 2px solid #1C5FA8; font-weight: 600; font-size: 12px">Sources <span style="color: #4A5560; font-weight: 400">5</span></span>
+        <a href="Collectors.dc.html" style="padding: 8px 12px; border-bottom: 2px solid transparent; font-size: 12px; text-decoration: none; color: #14181D">Collectors <span style="color: #4A5560">4</span></a>
+      </nav>
+    </header>
+
+    <main style="padding: 18px 24px 28px; display: flex; flex-direction: column; gap: 16px">
+
+      <div role="alert" style="background: #FDF6F3; border: 1px solid #EFC9BC; border-radius: 6px; padding: 11px 14px; display: flex; align-items: center; gap: 10px; font-size: 12px">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#8A2814" stroke-width="2.2" aria-hidden="true" style="flex-shrink: 0"><path d="M12 4l8.5 15h-17z"></path><path d="M12 10v4M12 16.5v.5"></path></svg>
+        <span><strong style="font-weight: 600">Facilities spreadsheet is failing.</strong> Its last batch was rejected (14 of 22 observations) and nothing has been accepted for 3 days.</span>
+        <a href="SourceDetail.dc.html" style="margin-left: auto; font-weight: 600; text-decoration: none">Open the source →</a>
+      </div>
+
+      <div style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+        <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+          <thead>
+            <tr style="background: #F7F9FB">
+              <th scope="col" style="text-align: left; padding: 8px 16px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Source</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">ID</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Enabled</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Health</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Last success</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Expected</th>
+              <th scope="col" style="text-align: right; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Accepted 24 h</th>
+              <th scope="col" style="text-align: right; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Dupes</th>
+              <th scope="col" style="text-align: right; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Rejected</th>
+              <th scope="col" style="text-align: right; padding: 8px 16px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Assets</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="m-row">
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6"><a href="SourceDetail.dc.html" style="font-weight: 600; text-decoration: none">Example CMDB</a></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">example-cmdb</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Yes</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M8 12.5l2.5 2.5L16 9.5"></path></svg>Healthy</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T08:43:00Z">58 min ago</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">every 6 h</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">216</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">38</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">0</td>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">54</td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6"><a href="SourceDetail.dc.html" style="font-weight: 600; text-decoration: none">Hypervisor inventory</a></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">hypervisor-inventory</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Yes</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M8 12.5l2.5 2.5L16 9.5"></path></svg>Healthy</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T09:29:00Z">12 min ago</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">every 1 h</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">648</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">72</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">2</td>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">27</td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6"><a href="SourceDetail.dc.html" style="font-weight: 600; text-decoration: none">Cloud account scan</a></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">cloud-account-scan</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Yes</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M8 12.5l2.5 2.5L16 9.5"></path></svg>Healthy</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T09:18:00Z">23 min ago</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">every 2 h</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">372</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">24</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">1</td>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">17</td>
+            </tr>
+            <tr class="m-row" style="background: #FDFBF5">
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6"><a href="SourceDetail.dc.html" style="font-weight: 600; text-decoration: none">Network scanner</a></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">network-scanner</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Yes</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3.5 2"></path></svg>Late</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T00:52:00Z">8 h 49 min ago</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">every 4 h</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">72</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">8</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">0</td>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">22</td>
+            </tr>
+            <tr class="m-row" style="background: #FDF8F6">
+              <td style="padding: 9px 16px"><a href="SourceDetail.dc.html" style="font-weight: 600; text-decoration: none">Facilities spreadsheet</a></td>
+              <td style="padding: 9px 10px; font-family: 'IBM Plex Mono', monospace; font-size: 11px">facilities-spreadsheet</td>
+              <td style="padding: 9px 10px">Yes</td>
+              <td style="padding: 9px 10px"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 4l8.5 15h-17z"></path><path d="M12 10v4M12 16.5v.5"></path></svg>Failing</span></td>
+              <td style="padding: 9px 10px"><span title="2026-09-29T06:10:00Z">3 d 3 h ago</span></td>
+              <td style="padding: 9px 10px; color: #4A5560">every 168 h</td>
+              <td style="padding: 9px 10px; text-align: right; font-variant-numeric: tabular-nums">8</td>
+              <td style="padding: 9px 10px; text-align: right; font-variant-numeric: tabular-nums">0</td>
+              <td style="padding: 9px 10px; text-align: right; font-variant-numeric: tabular-nums; color: #8A2814; font-weight: 600">14</td>
+              <td style="padding: 9px 16px; text-align: right; font-variant-numeric: tabular-nums">6</td>
+            </tr>
+          </tbody>
+        </table>
+        <div style="padding: 10px 16px; border-top: 1px solid #E6EAEE; background: #FBFCFD; font-size: 11px; color: #4A5560">
+          “Never reported” is a sixth state, shown for a source that has been created but has never submitted — currently none.
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px">
+        <section aria-labelledby="h-prio" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+          <h2 id="h-prio" style="margin: 0 0 8px; font-size: 12px; font-weight: 600">Precedence, lowest number wins</h2>
+          <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+            <thead><tr style="background: #F7F9FB"><th scope="col" style="text-align: left; padding: 5px 8px; font-weight: 600; border-bottom: 1px solid #E6EAEE">Source</th><th scope="col" style="text-align: right; padding: 5px 8px; font-weight: 600; border-bottom: 1px solid #E6EAEE">Default priority</th><th scope="col" style="text-align: left; padding: 5px 8px; font-weight: 600; border-bottom: 1px solid #E6EAEE">Authoritative for</th></tr></thead>
+            <tbody>
+              <tr><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6">Example CMDB</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">10</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Subsystem, Environment, Authorization identifier</td></tr>
+              <tr><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6">Hypervisor inventory</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">20</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">CPU count, Memory, Network interfaces</td></tr>
+              <tr><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6">Cloud account scan</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">20</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Cloud region, Cloud tags</td></tr>
+              <tr><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6">Network scanner</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">40</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">—</td></tr>
+              <tr><td style="padding: 6px 8px">Facilities spreadsheet</td><td style="padding: 6px 8px; text-align: right; font-variant-numeric: tabular-nums">50</td><td style="padding: 6px 8px; color: #4A5560">Physical location</td></tr>
+            </tbody>
+          </table>
+          <p style="margin: 9px 0 0; font-size: 11px; color: #5E6974">An authoritative field wins regardless of priority. Both are schema configuration, not code.</p>
+        </section>
+
+        <section aria-labelledby="h-admin" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+          <h2 id="h-admin" style="margin: 0 0 8px; font-size: 12px; font-weight: 600">What each role sees here</h2>
+          <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+            <tbody>
+              <tr><th scope="row" style="text-align: left; font-weight: 600; padding: 6px 10px 6px 0; border-bottom: 1px solid #F0F3F6; width: 120px">Operator</th><td style="padding: 6px 0; border-bottom: 1px solid #F0F3F6; color: #4A5560">This list, source detail, submissions, ingestion errors. No editing.</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 600; padding: 6px 10px 6px 0; border-bottom: 1px solid #F0F3F6">Administrator</th><td style="padding: 6px 0; border-bottom: 1px solid #F0F3F6; color: #4A5560">Also edits configuration, enables and disables sources, manages collectors.</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 600; padding: 6px 10px 6px 0; border-bottom: 1px solid #F0F3F6">Auditor</th><td style="padding: 6px 0; border-bottom: 1px solid #F0F3F6; color: #4A5560">Reads configuration and its change history.</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 600; padding: 6px 10px 6px 0">Steward, read-only</th><td style="padding: 6px 0; color: #4A5560">This section is absent from their navigation.</td></tr>
+            </tbody>
+          </table>
+          <div style="padding-top: 12px; display: flex; gap: 8px">
+            <a href="Collectors.dc.html" style="font-size: 12px; font-weight: 600; text-decoration: none; min-height: 36px; box-sizing: border-box; padding: 9px 13px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; color: #14181D">Manage collectors</a>
+            <a href="SourceDetail.dc.html" style="font-size: 12px; text-decoration: none; min-height: 36px; box-sizing: border-box; padding: 9px 13px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; color: #14181D">Add a source</a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — visual language</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 1180px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45; box-sizing: border-box; padding: 24px">
+
+  <div style="display: flex; align-items: baseline; gap: 14px; padding-bottom: 4px">
+    <h1 style="margin: 0; font-size: 24px; font-weight: 600; letter-spacing: -0.01em">Muster visual language</h1>
+    <span style="color: #4A5560; font-size: 13px">Calm, dense, auditable. Nothing decorative; every colour means something.</span>
+  </div>
+
+  <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding-top: 16px">
+
+    <!-- Type -->
+    <section aria-labelledby="v-type" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 16px 18px">
+      <h2 id="v-type" style="margin: 0 0 12px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Type</h2>
+      <div style="font-size: 24px; font-weight: 600; letter-spacing: -0.01em">IBM Plex Sans</div>
+      <p style="margin: 4px 0 12px; font-size: 12px; color: #4A5560">Chosen for a long working day on dense tables: open counters, unambiguous 1/l/I and 0/O, a government-adjacent plainness, and no resemblance to a marketing deck.</p>
+      <div style="font-family: 'IBM Plex Mono', monospace; font-size: 18px">IBM Plex Mono</div>
+      <p style="margin: 4px 0 12px; font-size: 12px; color: #4A5560">Every value a person might copy or compare character by character: asset IDs, serials, ARNs, MACs, IPs, observation IDs, field paths.</p>
+      <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+        <tbody>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0; width: 108px">Page title</th><td style="padding: 4px 0; font-size: 20px; font-weight: 600">20 / 600</td></tr>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0">Asset name</th><td style="padding: 4px 0; font-size: 24px; font-weight: 600">24 / 600</td></tr>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0">Section head</th><td style="padding: 4px 0; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em">11 / 600 CAPS</td></tr>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0">Body</th><td style="padding: 4px 0; font-size: 13px">13 / 400</td></tr>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0">Table cell</th><td style="padding: 4px 0; font-size: 12px">12 / 400 · tabular numerals</td></tr>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0">Chip, caption</th><td style="padding: 4px 0; font-size: 11px">11 / 600 and 11 / 400</td></tr>
+        </tbody>
+      </table>
+      <p style="margin: 10px 0 0; font-size: 11px; color: #5E6974">Numbers in columns use tabular figures so magnitudes line up. Phone body rises to 14 px.</p>
+    </section>
+
+    <!-- Palette -->
+    <section aria-labelledby="v-pal" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 16px 18px">
+      <h2 id="v-pal" style="margin: 0 0 12px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Palette</h2>
+      <div style="font-size: 12px; font-weight: 600; padding-bottom: 6px">Ground &amp; ink — light</div>
+      <div style="display: flex; gap: 2px; padding-bottom: 8px">
+        <div style="flex-grow: 1; height: 34px; background: #F4F6F8; border: 1px solid #D4DAE0; border-radius: 3px 0 0 3px"></div>
+        <div style="flex-grow: 1; height: 34px; background: #FFFFFF; border: 1px solid #D4DAE0"></div>
+        <div style="flex-grow: 1; height: 34px; background: #E6EAEE"></div>
+        <div style="flex-grow: 1; height: 34px; background: #4A5560"></div>
+        <div style="flex-grow: 1; height: 34px; background: #14181D; border-radius: 0 3px 3px 0"></div>
+      </div>
+      <div style="display: flex; gap: 10px; font-size: 10px; font-family: 'IBM Plex Mono', monospace; color: #4A5560; padding-bottom: 12px"><span style="flex-grow: 1">F4F6F8</span><span style="flex-grow: 1">FFFFFF</span><span style="flex-grow: 1">E6EAEE</span><span style="flex-grow: 1">4A5560</span><span style="flex-grow: 1">14181D</span></div>
+
+      <div style="font-size: 12px; font-weight: 600; padding-bottom: 6px">Ground &amp; ink — dark</div>
+      <div style="display: flex; gap: 2px; padding-bottom: 8px">
+        <div style="flex-grow: 1; height: 34px; background: #0E1317; border-radius: 3px 0 0 3px"></div>
+        <div style="flex-grow: 1; height: 34px; background: #161C22"></div>
+        <div style="flex-grow: 1; height: 34px; background: #2C353E"></div>
+        <div style="flex-grow: 1; height: 34px; background: #A6B2BE"></div>
+        <div style="flex-grow: 1; height: 34px; background: #E7ECF1; border-radius: 0 3px 3px 0"></div>
+      </div>
+      <div style="display: flex; gap: 10px; font-size: 10px; font-family: 'IBM Plex Mono', monospace; color: #4A5560; padding-bottom: 12px"><span style="flex-grow: 1">0E1317</span><span style="flex-grow: 1">161C22</span><span style="flex-grow: 1">2C353E</span><span style="flex-grow: 1">A6B2BE</span><span style="flex-grow: 1">E7ECF1</span></div>
+
+      <div style="font-size: 12px; font-weight: 600; padding-bottom: 6px">One accent, for action and provenance</div>
+      <div style="display: flex; gap: 8px; align-items: center; padding-bottom: 12px">
+        <div style="width: 54px; height: 30px; background: #1C5FA8; border-radius: 3px"></div>
+        <div style="width: 54px; height: 30px; background: #E4EEF8; border: 1px solid #D4DAE0; border-radius: 3px"></div>
+        <div style="width: 54px; height: 30px; background: #7FB3EA; border-radius: 3px"></div>
+        <span style="font-size: 11px; color: #4A5560; font-family: 'IBM Plex Mono', monospace">1C5FA8 · E4EEF8 · 7FB3EA (dark)</span>
+      </div>
+      <p style="margin: 0; font-size: 11px; color: #5E6974">A single blue carries links, primary buttons, selection and the provenance affordance. Purple (<span style="font-family: 'IBM Plex Mono', monospace">553093</span>) marks steward work — queue counts and correlation findings — so “there is thinking to do” never looks like “something is broken”.</p>
+    </section>
+
+    <!-- Status -->
+    <section aria-labelledby="v-status" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 16px 18px">
+      <h2 id="v-status" style="margin: 0 0 10px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Status, never by colour alone</h2>
+      <div style="display: flex; flex-direction: column; gap: 8px; padding-bottom: 12px">
+        <div style="display: flex; align-items: center; gap: 9px">
+          <span style="display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M8 12.5l2.5 2.5L16 9.5"></path></svg>Current</span>
+          <span style="font-size: 11px; color: #4A5560">tick in a circle · fill <span style="font-family: 'IBM Plex Mono', monospace">2F7D58</span></span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 9px">
+          <span style="display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3.5 2"></path></svg>Expiring</span>
+          <span style="font-size: 11px; color: #4A5560">clock · fill <span style="font-family: 'IBM Plex Mono', monospace">C98A12</span></span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 9px">
+          <span style="display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 11px; font-weight: 600"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 4l8.5 15h-17z"></path><path d="M12 10v4M12 16.5v.5"></path></svg>Stale</span>
+          <span style="font-size: 11px; color: #4A5560">triangle · fill <span style="font-family: 'IBM Plex Mono', monospace">A3301A</span></span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 9px">
+          <span style="display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 3px; background: #E7EAEE; color: #3D4650; font-size: 11px; font-weight: 600"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M6 18L18 6"></path></svg>Unreported</span>
+          <span style="font-size: 11px; color: #4A5560">barred circle · neutral <span style="font-family: 'IBM Plex Mono', monospace">6B7580</span></span>
+        </div>
+      </div>
+      <p style="margin: 0 0 12px; font-size: 11px; color: #5E6974">Four states, four shapes, four words. The hues also differ in lightness, and the pairs were checked for red–green and blue–yellow colour-vision deficiency as well as for contrast against both surfaces.</p>
+      <div style="border-top: 1px solid #F0F3F6; padding-top: 11px">
+        <div style="font-size: 12px; font-weight: 600; padding-bottom: 7px">Dark re-stepped, not flipped</div>
+        <div style="background: #161C22; border: 1px solid #2C353E; border-radius: 5px; padding: 10px; display: flex; gap: 6px; flex-wrap: wrap">
+          <span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #163427; color: #6FD0A0; font-size: 11px; font-weight: 600">Current</span>
+          <span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #332A12; color: #EAC36A; font-size: 11px; font-weight: 600">Expiring</span>
+          <span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #3A2019; color: #F0A48E; font-size: 11px; font-weight: 600">Stale</span>
+          <span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #232B33; color: #BDC8D3; font-size: 11px; font-weight: 600">Unreported</span>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding-top: 16px">
+
+    <!-- Provenance -->
+    <section aria-labelledby="v-prov" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 16px 18px">
+      <h2 id="v-prov" style="margin: 0 0 10px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Provenance is a first-class control</h2>
+      <p style="margin: 0 0 10px; font-size: 12px; color: #4A5560">Every merged value carries a button naming the source that won. It is the affordance, the answer and the audit trail in one: no hover-only tooltips, nothing hidden behind a kebab menu.</p>
+      <div style="border: 1px solid #E6EAEE; border-radius: 5px; padding: 10px 12px; display: flex; align-items: center; gap: 10px; margin-bottom: 9px">
+        <span style="color: #4A5560; font-size: 12px; width: 92px">Environment</span>
+        <span style="padding: 1px 8px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 12px">production</span>
+        <button type="button" style="margin-left: auto; display: inline-flex; align-items: center; gap: 5px; font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #1C5FA8; border-radius: 3px; background: #E4EEF8; color: #164C86; font-weight: 600; cursor: pointer">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v6M12 7.5v.5"></path></svg>
+          Example CMDB
+        </button>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 7px; font-size: 11px">
+        <div style="display: flex; align-items: center; gap: 8px"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M4 7h16M4 12h7M4 17h11"></path></svg>Conflict</span><span style="color: #4A5560">sources disagree; the losing values are named inline</span></div>
+        <div style="display: flex; align-items: center; gap: 8px"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 19l7-7-4-4-7 7v4z"></path></svg>Manual</span><span style="color: #4A5560">a person set this; who, when, why, and for how long</span></div>
+        <div style="display: flex; align-items: center; gap: 8px"><span style="padding: 1px 7px; border-radius: 3px; background: #EDE4FB; color: #553093; font-weight: 600">Review</span><span style="color: #4A5560">a decision is waiting — steward work, not an error</span></div>
+        <div style="display: flex; align-items: center; gap: 8px"><span style="font-family: 'IBM Plex Mono', monospace; letter-spacing: 0.08em; color: #5E6974">•••••</span><span style="color: #4A5560">confidential and not cleared for your role</span></div>
+        <div style="display: flex; align-items: center; gap: 8px"><span style="color: #5E6974; font-style: italic">not reported</span><span style="color: #4A5560">no source ever sent it — distinct from a reported empty value</span></div>
+      </div>
+    </section>
+
+    <!-- Density -->
+    <section aria-labelledby="v-dens" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 16px 18px">
+      <h2 id="v-dens" style="margin: 0 0 10px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Density &amp; rhythm</h2>
+      <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+        <tbody>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 8px 5px 0; border-bottom: 1px solid #F0F3F6">Spacing step</th><td style="padding: 5px 0; border-bottom: 1px solid #F0F3F6">4 px, used as 4 / 8 / 12 / 16 / 24</td></tr>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 8px 5px 0; border-bottom: 1px solid #F0F3F6">Table row</th><td style="padding: 5px 0; border-bottom: 1px solid #F0F3F6">36 px comfortable · 28 px compact</td></tr>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 8px 5px 0; border-bottom: 1px solid #F0F3F6">Radius</th><td style="padding: 5px 0; border-bottom: 1px solid #F0F3F6">3 px chips · 4 px controls · 6 px cards</td></tr>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 8px 5px 0; border-bottom: 1px solid #F0F3F6">Elevation</th><td style="padding: 5px 0; border-bottom: 1px solid #F0F3F6">one shadow, for things that float over a page</td></tr>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 8px 5px 0; border-bottom: 1px solid #F0F3F6">Desktop target</th><td style="padding: 5px 0; border-bottom: 1px solid #F0F3F6">1280 px and up; 1440 px is the design width</td></tr>
+          <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 8px 5px 0">Phone target</th><td style="padding: 5px 0">390 px · every tap target at least 44 px</td></tr>
+        </tbody>
+      </table>
+      <p style="margin: 10px 0 0; font-size: 11px; color: #5E6974">Borders do the separating, not shadows or alternating stripes: a row can then carry its own tint for conflict, review, or failure without the page looking busy.</p>
+    </section>
+
+    <!-- Controls -->
+    <section aria-labelledby="v-ctrl" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 16px 18px">
+      <h2 id="v-ctrl" style="margin: 0 0 10px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Controls</h2>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding-bottom: 10px">
+        <button type="button" style="font: inherit; font-size: 12px; font-weight: 600; min-height: 36px; padding: 9px 14px; border: none; border-radius: 4px; background: #1C5FA8; color: #FFFFFF; cursor: pointer">Primary</button>
+        <button type="button" style="font: inherit; font-size: 12px; min-height: 36px; padding: 9px 14px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Secondary</button>
+        <button type="button" style="font: inherit; font-size: 12px; min-height: 36px; padding: 9px 14px; border: 1px solid #C97B63; border-radius: 4px; background: #FFFFFF; color: #8A2814; cursor: pointer">Consequential</button>
+        <button type="button" disabled style="font: inherit; font-size: 12px; min-height: 36px; padding: 9px 14px; border: none; border-radius: 4px; background: #E7EAEE; color: #8C98A4; cursor: not-allowed">Blocked</button>
+      </div>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding-bottom: 10px">
+        <span style="display: inline-flex; align-items: center; gap: 6px; padding: 3px 7px 3px 10px; border-radius: 12px; background: #E4EEF8; color: #164C86; font-size: 12px">Filter chip <button type="button" aria-label="Remove this filter" style="border: none; background: none; color: #164C86; cursor: pointer; font-size: 13px; line-height: 1; padding: 0 2px">×</button></span>
+        <input type="text" value="Focused input" style="font: inherit; font-size: 12px; min-height: 36px; padding: 8px 10px; border: 1px solid #1C5FA8; border-radius: 4px; outline: 2px solid #CFE2F5; outline-offset: -1px">
+      </div>
+      <p style="margin: 0 0 10px; font-size: 11px; color: #5E6974">A destructive step is never red-on-red: it is an outlined button plus a confirmation that spells out the effect, and for deletion, the ID typed by hand.</p>
+      <div style="border-top: 1px solid #F0F3F6; padding-top: 11px; font-size: 11px; color: #4A5560">
+        <strong style="color: #14181D; font-weight: 600">Keyboard and screen reader:</strong> real <span style="font-family: 'IBM Plex Mono', monospace">button</span>, <span style="font-family: 'IBM Plex Mono', monospace">a</span>, <span style="font-family: 'IBM Plex Mono', monospace">input</span> and <span style="font-family: 'IBM Plex Mono', monospace">label</span> everywhere — no clickable divs. Tables use real headers with scope, status chips carry text, form errors are tied to their field and announced, and the focus ring is a visible 2 px.
+      </div>
+    </section>
+  </div>
+
+  <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; padding-top: 16px">
+    <section aria-labelledby="v-sch" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 16px 18px">
+      <h2 id="v-sch" style="margin: 0 0 10px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Everything field-shaped comes from the schema</h2>
+      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; font-size: 12px">
+        <div><strong style="font-weight: 600">Column chooser</strong><div style="color: #4A5560">schema fields for the types in view, plus system columns</div></div>
+        <div><strong style="font-weight: 600">Filter rail</strong><div style="color: #4A5560">every low-cardinality field, with counts</div></div>
+        <div><strong style="font-weight: 600">Detail sections</strong><div style="color: #4A5560">whatever applies to this asset type, grouped</div></div>
+        <div><strong style="font-weight: 600">Search suggestions</strong><div style="color: #4A5560">one row per searchable field: “starts with”, “equals”</div></div>
+        <div><strong style="font-weight: 600">Override form</strong><div style="color: #4A5560">only for fields marked manually maintainable</div></div>
+        <div><strong style="font-weight: 600">Export columns</strong><div style="color: #4A5560">labels or internal names, clearance applied</div></div>
+      </div>
+      <p style="margin: 10px 0 0; font-size: 11px; color: #5E6974">Add a field to the YAML and it appears in all six places with no front-end change. Each value is rendered by its declared type: enums as chips, numbers right-aligned with tabular figures, lists as sub-tables, objects as key/value pills, artifacts as a file chip with size and hash, dates as dates and date-times as relative time with exact UTC on hover.</p>
+    </section>
+
+    <section aria-labelledby="v-tone" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 16px 18px">
+      <h2 id="v-tone" style="margin: 0 0 10px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Tone</h2>
+      <div style="display: flex; flex-direction: column; gap: 9px; font-size: 12px">
+        <div><strong style="font-weight: 600">Say what happened, then what it means.</strong> <span style="color: #4A5560">“Example CMDB and Hypervisor inventory disagree on Environment. The precedence rule chose Example CMDB.”</span></div>
+        <div><strong style="font-weight: 600">Spell out consequences before a confirmation.</strong> <span style="color: #4A5560">Disabling a source lists what keeps its value and what drifts to unreported.</span></div>
+        <div><strong style="font-weight: 600">Never imply precision Muster does not have.</strong> <span style="color: #4A5560">“about 12,400”, “best match 0.80 &lt; threshold 0.90”, cursor paging instead of page numbers.</span></div>
+        <div><strong style="font-weight: 600">Name the human.</strong> <span style="color: #4A5560">Decisions and overrides always carry who, when, and the reason they typed.</span></div>
+        <div><strong style="font-weight: 600">Plain English, no jargon tax.</strong> <span style="color: #4A5560">A term like “snapshot mode” is explained where it first appears, then used.</span></div>
+      </div>
+    </section>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1180}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

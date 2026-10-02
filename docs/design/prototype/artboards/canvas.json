@@ -1,0 +1,79 @@
+{
+  "v": 3,
+  "createdOnFiles": { "v": 1, "at": "2026-10-02T00:00:00Z" },
+  "title": "Muster Web Interface Prototype",
+  "launch": { "view": "canvas" },
+  "pages": [],
+  "designSystems": [],
+  "boards": {
+    "Main.dc.html": { "x": 0, "y": 0, "w": 1440, "h": 1020, "title": "Overview", "expand": "fill", "is_interactive": true },
+    "SignIn.dc.html": { "x": 1520, "y": 0, "w": 1440, "h": 1020, "title": "Sign in", "expand": "fill", "is_interactive": true },
+
+    "Inventory.dc.html": { "x": 0, "y": 1440, "w": 1440, "h": 1120, "title": "Inventory list", "expand": "fill", "is_interactive": true },
+    "InventoryDark.dc.html": { "x": 1520, "y": 1440, "w": 1440, "h": 1120, "title": "Inventory list — dark", "expand": "fill", "is_interactive": true },
+    "States.dc.html": { "x": 3040, "y": 1440, "w": 1440, "h": 1120, "title": "List & page states", "expand": "fill" },
+
+    "AssetDetail.dc.html": { "x": 0, "y": 2980, "w": 1440, "h": 1560, "title": "Asset detail", "expand": "fill", "is_interactive": true },
+    "AssetHistory.dc.html": { "x": 1520, "y": 2980, "w": 1440, "h": 1560, "title": "Asset history & provenance", "expand": "fill", "is_interactive": true },
+    "DuplicateCompare.dc.html": { "x": 3040, "y": 2980, "w": 1440, "h": 1560, "title": "Duplicate comparison", "expand": "fill", "is_interactive": true },
+
+    "ReviewQueue.dc.html": { "x": 0, "y": 4960, "w": 1440, "h": 1120, "title": "Review queue", "expand": "fill", "is_interactive": true },
+    "ReviewItem.dc.html": { "x": 1520, "y": 4960, "w": 1440, "h": 1120, "title": "Review decision", "expand": "fill", "is_interactive": true },
+    "Findings.dc.html": { "x": 3040, "y": 4960, "w": 1440, "h": 1120, "title": "Findings", "expand": "fill", "is_interactive": true },
+
+    "Sources.dc.html": { "x": 0, "y": 6500, "w": 1440, "h": 1120, "title": "Sources", "expand": "fill", "is_interactive": true },
+    "SourceDetail.dc.html": { "x": 1520, "y": 6500, "w": 1440, "h": 1120, "title": "Source detail", "expand": "fill", "is_interactive": true },
+    "Collectors.dc.html": { "x": 3040, "y": 6500, "w": 1440, "h": 1120, "title": "Collectors", "expand": "fill", "is_interactive": true },
+    "CollectorSecret.dc.html": { "x": 4560, "y": 6500, "w": 1440, "h": 1120, "title": "Collector secret (shown once)", "expand": "fill", "is_interactive": true },
+
+    "Exports.dc.html": { "x": 0, "y": 8040, "w": 1440, "h": 1120, "title": "Exports", "expand": "fill", "is_interactive": true },
+    "Schema.dc.html": { "x": 1520, "y": 8040, "w": 1440, "h": 1120, "title": "Schema & configuration", "expand": "fill", "is_interactive": true },
+    "SchemaActivate.dc.html": { "x": 3040, "y": 8040, "w": 1440, "h": 1120, "title": "Activate a schema version", "expand": "fill", "is_interactive": true },
+
+    "AuditLog.dc.html": { "x": 0, "y": 9580, "w": 1440, "h": 1120, "title": "Audit log", "expand": "fill", "is_interactive": true },
+    "PlatformHealth.dc.html": { "x": 1520, "y": 9580, "w": 1440, "h": 1120, "title": "Platform health", "expand": "fill", "is_interactive": true },
+
+    "PhoneInventory.dc.html": { "x": 0, "y": 11120, "w": 390, "h": 844, "title": "Phone — inventory & lookup", "is_interactive": true, "radius": 24 },
+    "PhoneAsset.dc.html": { "x": 470, "y": 11120, "w": 390, "h": 844, "title": "Phone — asset detail", "is_interactive": true, "radius": 24 },
+    "PhoneReviewDark.dc.html": { "x": 940, "y": 11120, "w": 390, "h": 844, "title": "Phone — review decision (dark)", "is_interactive": true, "radius": 24 },
+
+    "VisualLanguage.dc.html": { "x": 0, "y": 12384, "w": 1440, "h": 1180, "title": "Visual language", "expand": "fill" }
+  },
+  "order": [
+    "Main.dc.html",
+    "SignIn.dc.html",
+    "Inventory.dc.html",
+    "InventoryDark.dc.html",
+    "States.dc.html",
+    "AssetDetail.dc.html",
+    "AssetHistory.dc.html",
+    "DuplicateCompare.dc.html",
+    "ReviewQueue.dc.html",
+    "ReviewItem.dc.html",
+    "Findings.dc.html",
+    "Sources.dc.html",
+    "SourceDetail.dc.html",
+    "Collectors.dc.html",
+    "CollectorSecret.dc.html",
+    "Exports.dc.html",
+    "Schema.dc.html",
+    "SchemaActivate.dc.html",
+    "AuditLog.dc.html",
+    "PlatformHealth.dc.html",
+    "PhoneInventory.dc.html",
+    "PhoneAsset.dc.html",
+    "PhoneReviewDark.dc.html",
+    "VisualLanguage.dc.html"
+  ],
+  "notes": {
+    "n-entry": { "x": 0, "y": -300, "text": "Entry & overview", "kind": "title1", "maxW": 2960 },
+    "n-inv": { "x": 0, "y": 1140, "text": "Inventory — the main workspace", "kind": "title1", "maxW": 4480 },
+    "n-asset": { "x": 0, "y": 2680, "text": "One asset: what it is, and why we believe it", "kind": "title1", "maxW": 4480 },
+    "n-steward": { "x": 0, "y": 4660, "text": "Steward work: review queue & findings", "kind": "title1", "maxW": 4480 },
+    "n-ops": { "x": 0, "y": 6200, "text": "Sources, collectors & credentials", "kind": "title1", "maxW": 6000 },
+    "n-admin": { "x": 0, "y": 7740, "text": "Exports & schema configuration", "kind": "title1", "maxW": 4480 },
+    "n-audit": { "x": 0, "y": 9280, "text": "Audit & platform health", "kind": "title1", "maxW": 2960 },
+    "n-phone": { "x": 0, "y": 10820, "text": "Phone width (390 px)", "kind": "title1", "maxW": 1330 },
+    "n-phone-note": { "x": 1420, "y": 11120, "w": 320, "text": "Phone supports the three things people do away from a desk: search, identifier lookup, and clearing the review queue. Dense tables become cards.", "fill": "blue" }
+  }
+}

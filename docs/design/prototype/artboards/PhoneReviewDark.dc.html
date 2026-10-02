@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster on a phone — review decision</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #7FB3EA; }
+a:hover { color: #A6CBF2; }
+</style>
+</helmet>
+
+<div style="width: 390px; height: 844px; box-sizing: border-box; background: #0E1317; color: #E7ECF1; font-size: 14px; line-height: 1.45; display: flex; flex-direction: column; overflow: hidden">
+
+  <header style="background: #161C22; border-bottom: 1px solid #2C353E; padding: 8px 10px 12px; flex-shrink: 0">
+    <div style="display: flex; align-items: center; gap: 4px">
+      <a href="PhoneInventory.dc.html" aria-label="Back to the queue" style="width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; text-decoration: none">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#7FB3EA" stroke-width="2" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg>
+      </a>
+      <span style="font-size: 12px; color: #A6B2BE">Review queue · item 3 of 5</span>
+      <span style="margin-left: auto; margin-right: 8px; font-size: 11px; color: #8A97A3">Dark theme</span>
+    </div>
+    <div style="padding: 2px 6px 0">
+      <h1 style="margin: 0 0 7px; font-size: 18px; font-weight: 600">Which asset is this?</h1>
+      <div style="display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 3px; background: #2E2447; color: #C3AEF0; font-size: 11px; font-weight: 600">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 7v6M12 16v.5"></path><circle cx="12" cy="12" r="9"></circle></svg>
+        2 matched · rule hostname-and-ip 0.90
+      </div>
+    </div>
+  </header>
+
+  <div style="flex-grow: 1; overflow: auto; padding: 13px 16px 16px; display: flex; flex-direction: column; gap: 13px">
+
+    <!-- Observation -->
+    <section aria-labelledby="po-obs" style="background: #161C22; border: 1px solid #2C353E; border-radius: 8px; overflow: hidden">
+      <h2 id="po-obs" style="margin: 0; padding: 9px 13px; border-bottom: 1px solid #2C353E; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #A6B2BE">The observation</h2>
+      <div style="padding: 10px 13px; font-size: 12px; display: flex; flex-direction: column; gap: 5px">
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 86px">Source</span><span style="font-weight: 600">Network scanner</span></div>
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 86px">Received</span><span title="2026-10-02T07:41:12Z" style="border-bottom: 1px dotted #6B7580">2 h ago</span></div>
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 86px">Type</span><span>Physical system</span></div>
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 86px">hostname</span><span style="font-family: 'IBM Plex Mono', monospace; background: #332A12; color: #EAC36A; border-radius: 3px; padding: 0 5px">db-02</span></div>
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 86px">ipv4</span><span style="font-family: 'IBM Plex Mono', monospace; background: #332A12; color: #EAC36A; border-radius: 3px; padding: 0 5px">192.0.2.42</span></div>
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 86px">serial</span><span style="color: #8A97A3; font-style: italic">not reported</span></div>
+      </div>
+      <div style="padding: 9px 13px; border-top: 1px solid #222A32; font-size: 11px; color: #8A97A3">Highlighted values are what the rule matched. Both are weak identifiers.</div>
+    </section>
+
+    <!-- Candidate A -->
+    <section aria-labelledby="po-a" style="background: #161C22; border: 2px solid #7FB3EA; border-radius: 8px; overflow: hidden">
+      <div style="padding: 10px 13px; border-bottom: 1px solid #2C353E; display: flex; align-items: center; gap: 8px">
+        <h2 id="po-a" style="margin: 0; font-size: 15px; font-weight: 600">db-02</h2>
+        <span style="padding: 1px 7px; border-radius: 3px; background: #1B3A57; color: #CFE2F5; font-size: 11px; font-weight: 600">Confirmed</span>
+        <span style="margin-left: auto; font-size: 11px; color: #A6B2BE">0.90</span>
+      </div>
+      <div style="padding: 10px 13px; font-size: 12px; display: flex; flex-direction: column; gap: 6px">
+        <div style="display: flex; gap: 5px; flex-wrap: wrap">
+          <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #332A12; color: #EAC36A; border-radius: 3px; padding: 1px 6px">hostname db-02</span>
+          <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #332A12; color: #EAC36A; border-radius: 3px; padding: 1px 6px">ipv4 192.0.2.42</span>
+        </div>
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 90px">OS release</span><span>Example Linux 9.4 <span style="color: #6FD0A0; font-size: 11px; font-weight: 600">matches</span></span></div>
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 90px">Serial</span><span style="font-family: 'IBM Plex Mono', monospace">EX-SN-77301</span></div>
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 90px">Last seen</span><span title="2026-10-02T07:41:00Z">2 h ago</span></div>
+        <button type="button" style="margin-top: 4px; min-height: 48px; font: inherit; font-size: 14px; font-weight: 600; padding: 13px; border: none; border-radius: 6px; background: #7FB3EA; color: #0E1317; cursor: pointer">Attach to db-02</button>
+      </div>
+    </section>
+
+    <!-- Candidate B -->
+    <section aria-labelledby="po-b" style="background: #161C22; border: 1px solid #2C353E; border-radius: 8px; overflow: hidden">
+      <div style="padding: 10px 13px; border-bottom: 1px solid #2C353E; display: flex; align-items: center; gap: 8px">
+        <h2 id="po-b" style="margin: 0; font-size: 15px; font-weight: 600">db-02-old</h2>
+        <span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #3A2019; color: #F0A48E; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 4l8.5 15h-17z"></path><path d="M12 10v4M12 16.5v.5"></path></svg>Stale</span>
+        <span style="margin-left: auto; font-size: 11px; color: #A6B2BE">0.90</span>
+      </div>
+      <div style="padding: 10px 13px; font-size: 12px; display: flex; flex-direction: column; gap: 6px">
+        <div style="display: flex; gap: 5px; flex-wrap: wrap">
+          <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #332A12; color: #EAC36A; border-radius: 3px; padding: 1px 6px">ipv4 192.0.2.42</span>
+          <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #232B33; color: #A6B2BE; border-radius: 3px; padding: 1px 6px">hostname differs</span>
+        </div>
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 90px">OS release</span><span>Example Linux 8.9 <span style="color: #F0A48E; font-size: 11px; font-weight: 600">differs</span></span></div>
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 90px">Serial</span><span style="color: #8A97A3; font-style: italic">never reported</span></div>
+        <div style="display: flex; gap: 8px"><span style="color: #A6B2BE; width: 90px">Last seen</span><span title="2026-09-27T05:12:00Z">5 d ago</span></div>
+        <button type="button" style="margin-top: 4px; min-height: 48px; font: inherit; font-size: 14px; padding: 13px; border: 1px solid #2C353E; border-radius: 6px; background: #161C22; color: #E7ECF1; cursor: pointer">Attach to db-02-old</button>
+      </div>
+    </section>
+
+    <div style="display: flex; gap: 8px">
+      <button type="button" style="flex-grow: 1; min-height: 48px; font: inherit; font-size: 13px; padding: 13px 10px; border: 1px solid #2C353E; border-radius: 6px; background: #161C22; color: #E7ECF1; cursor: pointer">New asset</button>
+      <button type="button" style="flex-grow: 1; min-height: 48px; font: inherit; font-size: 13px; padding: 13px 10px; border: 1px solid #2C353E; border-radius: 6px; background: #161C22; color: #E7ECF1; cursor: pointer">Defer</button>
+    </div>
+  </div>
+
+  <!-- Reason sheet -->
+  <div role="dialog" aria-label="Reason for the decision" style="flex-shrink: 0; background: #1B232A; border-top: 1px solid #2C353E; padding: 13px 16px 16px">
+    <div style="font-size: 13px; font-weight: 600; padding-bottom: 7px">Reason for attaching to db-02</div>
+    <label for="po-reason" style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Reason</label>
+    <input id="po-reason" type="text" placeholder="Required — recorded with your name" style="width: 100%; box-sizing: border-box; min-height: 44px; padding: 11px 12px; font: inherit; font-size: 13px; background: #0E1317; color: #E7ECF1; border: 1px solid #2C353E; border-radius: 6px">
+    <div style="display: flex; gap: 8px; padding-top: 9px">
+      <button type="button" style="flex-grow: 1; min-height: 48px; font: inherit; font-size: 14px; font-weight: 600; padding: 13px; border: none; border-radius: 6px; background: #7FB3EA; color: #0E1317; cursor: pointer">Record &amp; next</button>
+      <button type="button" style="min-height: 48px; font: inherit; font-size: 14px; padding: 13px 16px; border: 1px solid #2C353E; border-radius: 6px; background: #161C22; color: #E7ECF1; cursor: pointer">Cancel</button>
+    </div>
+    <p style="margin: 8px 0 0; font-size: 11px; color: #8A97A3">Clearing the queue is the one stewarding job that works properly on a phone, so the decision and its reason sit within thumb reach.</p>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

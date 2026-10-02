@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster on a phone — app-web-01</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+</style>
+</helmet>
+
+<div style="width: 390px; height: 844px; box-sizing: border-box; background: #F4F6F8; color: #14181D; font-size: 14px; line-height: 1.45; display: flex; flex-direction: column; overflow: hidden">
+
+  <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 8px 10px 12px; flex-shrink: 0">
+    <div style="display: flex; align-items: center; gap: 4px">
+      <a href="PhoneInventory.dc.html" aria-label="Back to inventory" style="width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; text-decoration: none">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#1C5FA8" stroke-width="2" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg>
+      </a>
+      <span style="font-size: 12px; color: #4A5560">Inventory</span>
+      <button type="button" aria-label="Share a link to this asset" style="margin-left: auto; width: 44px; height: 44px; border: none; background: none; cursor: pointer; display: flex; align-items: center; justify-content: center">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#14181D" stroke-width="2" aria-hidden="true"><path d="M10 13a5 5 0 007 0l3-3a5 5 0 00-7-7l-1 1"></path><path d="M14 11a5 5 0 00-7 0l-3 3a5 5 0 007 7l1-1"></path></svg>
+      </button>
+    </div>
+    <div style="padding: 2px 6px 0">
+      <h1 style="margin: 0 0 7px; font-size: 21px; font-weight: 600">app-web-01</h1>
+      <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center">
+        <span style="padding: 2px 8px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Virtual system</span>
+        <span style="padding: 2px 8px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600">Active</span>
+        <span style="padding: 2px 8px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600">Confirmed</span>
+        <span style="display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M8 12.5l2.5 2.5L16 9.5"></path></svg>Current</span>
+      </div>
+      <div style="font-size: 12px; color: #4A5560; padding-top: 7px">Last observed <span title="2026-10-02T09:14:00Z" style="border-bottom: 1px dotted #8C98A4">27 min ago</span> · 2 sources</div>
+      <div style="display: flex; align-items: center; gap: 6px; padding-top: 6px">
+        <span style="font-family: 'IBM Plex Mono', monospace; font-size: 10px; background: #F2F5F7; border: 1px solid #E1E6EB; border-radius: 3px; padding: 2px 5px; word-break: break-all">01J9Z3K8Q4M2V7X5T6R8N0P1AB</span>
+        <button type="button" aria-label="Copy asset ID" style="min-height: 32px; font: inherit; font-size: 11px; padding: 6px 9px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Copy</button>
+      </div>
+    </div>
+  </header>
+
+  <div style="flex-grow: 1; overflow: auto; padding: 13px 16px 18px; display: flex; flex-direction: column; gap: 13px">
+
+    <div style="background: #FDF9EF; border: 1px solid #E8D5A6; border-radius: 8px; padding: 11px 12px; font-size: 12px; display: flex; gap: 9px">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#6F4703" stroke-width="2.2" aria-hidden="true" style="flex-shrink: 0; margin-top: 1px"><path d="M4 7h16M4 12h7M4 17h11"></path></svg>
+      <span><strong style="font-weight: 600">1 conflict:</strong> two sources disagree on Environment. Tap the field to see both values.</span>
+    </div>
+
+    <!-- Fields, grouped -->
+    <section aria-labelledby="pf-identity" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 8px; overflow: hidden">
+      <h2 id="pf-identity" style="margin: 0; padding: 9px 13px; border-bottom: 1px solid #E6EAEE; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #4A5560">Identity</h2>
+
+      <div style="padding: 10px 13px; border-bottom: 1px solid #F0F3F6">
+        <div style="font-size: 12px; color: #4A5560">Device name</div>
+        <div style="display: flex; align-items: center; gap: 8px">
+          <strong style="font-weight: 600">app-web-01</strong>
+          <button type="button" aria-label="Provenance for Device name" style="margin-left: auto; min-height: 36px; font: inherit; font-size: 11px; padding: 8px 10px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; color: #4A5560; cursor: pointer">Hypervisor ⌄</button>
+        </div>
+      </div>
+
+      <div style="padding: 10px 13px; border-bottom: 1px solid #F0F3F6">
+        <div style="font-size: 12px; color: #4A5560">Subsystem</div>
+        <div style="display: flex; align-items: center; gap: 8px">
+          <span>Customer portal</span>
+          <button type="button" aria-label="Provenance for Subsystem" style="margin-left: auto; min-height: 36px; font: inherit; font-size: 11px; padding: 8px 10px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; color: #4A5560; cursor: pointer">CMDB ⌄</button>
+        </div>
+      </div>
+
+      <!-- Expanded conflict + provenance -->
+      <div style="padding: 10px 13px; border-bottom: 1px solid #F0F3F6; background: #FDFBF5">
+        <div style="font-size: 12px; color: #4A5560">Environment</div>
+        <div style="display: flex; align-items: center; gap: 8px; padding-bottom: 9px">
+          <span style="padding: 1px 8px; border-radius: 3px; background: #EEF1F4; color: #3D4650">production</span>
+          <span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M4 7h16M4 12h7M4 17h11"></path></svg>Conflict</span>
+          <button type="button" aria-expanded="true" aria-label="Hide provenance for Environment" style="margin-left: auto; min-height: 36px; font: inherit; font-size: 11px; padding: 8px 10px; border: 1px solid #1C5FA8; border-radius: 4px; background: #E4EEF8; color: #164C86; font-weight: 600; cursor: pointer">CMDB ⌃</button>
+        </div>
+        <div style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 10px 11px; font-size: 12px">
+          <div style="font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #4A5560; padding-bottom: 6px">Provenance</div>
+          <table style="width: 100%; border-collapse: collapse; font-size: 11px">
+            <tbody>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0; width: 86px">Source</th><td style="padding: 3px 0"><strong style="font-weight: 600">Example CMDB</strong> (priority 10)</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">Observation</th><td style="padding: 3px 0; font-family: 'IBM Plex Mono', monospace">cmdb-88213</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">Observed</th><td style="padding: 3px 0"><span title="2026-10-01T22:00:00Z" style="border-bottom: 1px dotted #8C98A4">11 h ago</span></td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">Rule</th><td style="padding: 3px 0; font-family: 'IBM Plex Mono', monospace">precedence:environment</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">Versions</th><td style="padding: 3px 0; color: #4A5560">schema 4 · engine 1.0</td></tr>
+            </tbody>
+          </table>
+          <div style="border-top: 1px solid #F0F3F6; margin-top: 8px; padding-top: 8px">
+            <div style="font-size: 11px; font-weight: 600; color: #6F4703; padding-bottom: 4px">Other sources say…</div>
+            <div style="display: flex; gap: 8px; font-size: 11px">
+              <span style="flex-grow: 1">Hypervisor inventory</span>
+              <strong style="font-weight: 600">staging</strong>
+              <span style="color: #4A5560" title="2026-10-02T09:14:00Z">27 min ago</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div style="padding: 10px 13px">
+        <div style="font-size: 12px; color: #4A5560">Point of contact email <span title="Confidential" style="font-size: 10px; padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-weight: 600">CONF</span></div>
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <span style="word-break: break-all">steward-a@example.com</span>
+          <span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 19l7-7-4-4-7 7v4z"></path></svg>Manual</span>
+        </div>
+        <div style="font-size: 11px; color: #4A5560; padding-top: 3px">Steward A, 2026-09-12 — “Owner confirmed by ticket” · expires 2027-03-31</div>
+      </div>
+    </section>
+
+    <section aria-labelledby="pf-os" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 8px; overflow: hidden">
+      <h2 id="pf-os" style="margin: 0; padding: 9px 13px; border-bottom: 1px solid #E6EAEE; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #4A5560">Operating system &amp; hardware</h2>
+      <div style="padding: 9px 13px; border-bottom: 1px solid #F0F3F6; display: flex; align-items: center; gap: 8px"><span style="font-size: 12px; color: #4A5560; width: 110px">OS family</span><span style="padding: 1px 8px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 12px">linux</span></div>
+      <div style="padding: 9px 13px; border-bottom: 1px solid #F0F3F6; display: flex; align-items: center; gap: 8px"><span style="font-size: 12px; color: #4A5560; width: 110px">OS release</span><span>Example Linux 9.4</span></div>
+      <div style="padding: 9px 13px; border-bottom: 1px solid #F0F3F6; display: flex; align-items: center; gap: 8px"><span style="font-size: 12px; color: #4A5560; width: 110px">CPU count</span><span style="margin-left: auto; font-variant-numeric: tabular-nums">8</span></div>
+      <div style="padding: 9px 13px; border-bottom: 1px solid #F0F3F6; display: flex; align-items: center; gap: 8px"><span style="font-size: 12px; color: #4A5560; width: 110px">Memory (GiB)</span><span style="margin-left: auto; font-variant-numeric: tabular-nums">32</span></div>
+      <div style="padding: 9px 13px; display: flex; align-items: center; gap: 8px"><span style="font-size: 12px; color: #4A5560; width: 110px">Last patched</span><span>2026-09-18</span></div>
+    </section>
+
+    <section aria-labelledby="pf-net" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 8px; overflow: hidden">
+      <h2 id="pf-net" style="margin: 0; padding: 9px 13px; border-bottom: 1px solid #E6EAEE; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #4A5560">Network interfaces</h2>
+      <div style="padding: 10px 13px; font-size: 12px">
+        <div style="padding-bottom: 8px; border-bottom: 1px solid #F0F3F6">
+          <div style="font-family: 'IBM Plex Mono', monospace; font-weight: 500">eth0</div>
+          <div style="font-family: 'IBM Plex Mono', monospace; color: #4A5560; font-size: 11px">02:00:5e:10:00:01 · 192.0.2.24</div>
+        </div>
+        <div style="padding-top: 8px">
+          <div style="font-family: 'IBM Plex Mono', monospace; font-weight: 500">eth1</div>
+          <div style="font-family: 'IBM Plex Mono', monospace; color: #4A5560; font-size: 11px">02:00:5e:10:00:02 · 198.51.100.24, 198.51.100.25</div>
+        </div>
+      </div>
+    </section>
+
+    <div style="display: flex; flex-direction: column; gap: 8px">
+      <a href="AssetHistory.dc.html" style="min-height: 48px; box-sizing: border-box; display: flex; align-items: center; gap: 9px; padding: 13px 14px; background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 8px; text-decoration: none; color: #14181D; font-weight: 600">
+        Identifiers, sources &amp; history
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#5E6974" stroke-width="2" aria-hidden="true" style="margin-left: auto"><path d="M9 6l6 6-6 6"></path></svg>
+      </a>
+      <a href="Findings.dc.html" style="min-height: 48px; box-sizing: border-box; display: flex; align-items: center; gap: 9px; padding: 13px 14px; background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 8px; text-decoration: none; color: #14181D; font-weight: 600">
+        Findings
+        <span style="margin-left: auto; padding: 1px 7px; border-radius: 9px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 700">1</span>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#5E6974" stroke-width="2" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg>
+      </a>
+      <p style="margin: 2px 0 0; font-size: 11px; color: #5E6974">Steward actions — confirm, change lifecycle, merge, split — are available here too, behind a single “Actions” sheet, because they always need a reason typed in.</p>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

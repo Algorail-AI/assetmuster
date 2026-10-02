@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — Schema &amp; configuration</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+.m-row:hover { background: #F7F9FB; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 1120px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45; box-sizing: border-box">
+
+  <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 14px 24px 0">
+    <div style="display: flex; align-items: center; gap: 12px">
+      <h1 style="margin: 0; font-size: 20px; font-weight: 600">Schema &amp; configuration</h1>
+      <span style="padding: 2px 9px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600">Version 4 · active</span>
+      <span style="font-size: 12px; color: #4A5560">activated by Admin D on <span title="2026-10-01T16:02:00Z" style="border-bottom: 1px dotted #8C98A4">2026-10-01 16:02Z</span></span>
+      <div style="margin-left: auto; display: flex; gap: 8px">
+        <a href="SchemaActivate.dc.html" style="font-size: 12px; font-weight: 600; text-decoration: none; padding: 7px 12px; border-radius: 4px; background: #1C5FA8; color: #FFFFFF">Activate a new version</a>
+        <button type="button" style="font: inherit; font-size: 12px; padding: 7px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Download active YAML</button>
+      </div>
+    </div>
+    <p style="margin: 8px 0 0; font-size: 12px; color: #4A5560; max-width: 110ch">The schema is a file an administrator edits and uploads — not a form in this browser. Everything the interface shows, from table columns to filters to detail sections, is drawn from it at runtime.</p>
+    <nav aria-label="Schema sections" style="display: flex; gap: 2px; padding-top: 12px">
+      <span aria-current="page" style="padding: 8px 12px; border-bottom: 2px solid #1C5FA8; font-weight: 600; font-size: 12px">Fields <span style="color: #4A5560; font-weight: 400">21</span></span>
+      <button type="button" style="font: inherit; padding: 8px 12px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Asset types <span style="color: #4A5560">6</span></button>
+      <button type="button" style="font: inherit; padding: 8px 12px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Identifier types <span style="color: #4A5560">8</span></button>
+      <button type="button" style="font: inherit; padding: 8px 12px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Correlation rules <span style="color: #4A5560">7</span></button>
+      <button type="button" style="font: inherit; padding: 8px 12px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Freshness</button>
+      <button type="button" style="font: inherit; padding: 8px 12px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Version history <span style="color: #4A5560">4</span></button>
+    </nav>
+  </header>
+
+  <div style="padding: 18px 24px 28px; display: flex; flex-direction: column; gap: 16px">
+
+    <section aria-labelledby="h-fields" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+      <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE; display: flex; align-items: center; gap: 10px">
+        <h2 id="h-fields" style="margin: 0; font-size: 13px; font-weight: 600">Fields</h2>
+        <span style="font-size: 11px; color: #5E6974">read-only here · auditors see the same view</span>
+        <input type="search" placeholder="Filter fields" aria-label="Filter fields" style="margin-left: auto; font: inherit; font-size: 12px; padding: 5px 9px; border: 1px solid #D4DAE0; border-radius: 4px; width: 200px">
+      </div>
+      <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+        <thead>
+          <tr style="background: #F7F9FB">
+            <th scope="col" style="text-align: left; padding: 7px 16px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Name</th>
+            <th scope="col" style="text-align: left; padding: 7px 8px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Label</th>
+            <th scope="col" style="text-align: left; padding: 7px 8px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Type</th>
+            <th scope="col" style="text-align: left; padding: 7px 8px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Applies to</th>
+            <th scope="col" style="text-align: left; padding: 7px 8px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Flags</th>
+            <th scope="col" style="text-align: left; padding: 7px 8px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Merge</th>
+            <th scope="col" style="text-align: left; padding: 7px 16px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Freshness</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="m-row">
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">subsystem</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">Subsystem</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">string</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">all</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6"><span style="padding: 0 5px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 10px; font-weight: 600">REQUIRED</span> <span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">searchable</span> <span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">sortable</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">precedence</td>
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">type default</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">deviceName</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">Device name <span style="font-size: 10px; padding: 0 5px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-weight: 600">DISPLAY</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">string</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">all</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6"><span style="padding: 0 5px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 10px; font-weight: 600">REQUIRED</span> <span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">searchable</span> <span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">sortable</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">precedence</td>
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">type default</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">physicalLocation</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">Physical location</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">string</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">physical, network-device, specialized</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6"><span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">searchable</span> <span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">sortable</span> <span style="padding: 0 5px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 10px; font-weight: 600">MANUAL OK</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">authoritative</td>
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">type default</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">authorizationIdentifier</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">Authorization identifier <span style="font-size: 10px; padding: 0 5px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-weight: 600">NEW IN v4</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">string</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">all</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6"><span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">searchable</span> <span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">sortable</span> <span style="padding: 0 5px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 10px; font-weight: 600">MANUAL OK</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">precedence</td>
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">type default</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">pointOfContactEmail</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">Point of contact email</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">email</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">all</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6"><span style="padding: 0 5px; border-radius: 3px; background: #EDE4FB; color: #553093; font-size: 10px; font-weight: 600">CONFIDENTIAL</span> <span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">searchable</span> <span style="padding: 0 5px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 10px; font-weight: 600">MANUAL OK</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">precedence</td>
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">type default</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">environment</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">Environment</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">enum <span style="color: #4A5560">· 5 values</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">all</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6"><span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">searchable</span> <span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">low cardinality → filter</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">precedence</td>
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">type default</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">networkInterfaces</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">Network interfaces</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">list of objects <span style="color: #4A5560">· name, mac, ipv4[]</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">physical, virtual, network-device</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #5E6974">—</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">replace whole list</td>
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">type default</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">lastPatched</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">Last patched</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">date</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">all</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6"><span style="padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-size: 10px">sortable</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">most recent wins</td>
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6"><strong style="font-weight: 600">720 h</strong> <span style="color: #4A5560">field override</span></td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">cloudTags</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">Cloud tags</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">object <span style="color: #4A5560">· key/value map</span></td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">cloud-resource, container</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #5E6974">—</td>
+            <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6; color: #4A5560">merge keys</td>
+            <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">type default</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 7px 16px; font-family: 'IBM Plex Mono', monospace; font-size: 11px">latestScannerReport</td>
+            <td style="padding: 7px 8px">Latest scanner report</td>
+            <td style="padding: 7px 8px">artifact <span style="color: #4A5560">· name, size, sha-256</span></td>
+            <td style="padding: 7px 8px; color: #4A5560">all</td>
+            <td style="padding: 7px 8px; color: #5E6974">—</td>
+            <td style="padding: 7px 8px; color: #4A5560">most recent wins</td>
+            <td style="padding: 7px 16px; color: #4A5560">type default</td>
+          </tr>
+        </tbody>
+      </table>
+      <div style="padding: 10px 16px; border-top: 1px solid #E6EAEE; background: #FBFCFD; font-size: 11px; color: #4A5560">11 more fields · <button type="button" style="font: inherit; font-size: 11px; background: none; border: none; color: #1C5FA8; cursor: pointer; padding: 0">show all 21</button></div>
+    </section>
+
+    <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px">
+
+      <section aria-labelledby="h-fresh" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <h2 id="h-fresh" style="margin: 0 0 9px; font-size: 13px; font-weight: 600">Freshness</h2>
+        <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+          <tbody>
+            <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 8px 5px 0; border-bottom: 1px solid #F0F3F6">Default threshold</th><td style="padding: 5px 0; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">24 h</td></tr>
+            <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 8px 5px 0; border-bottom: 1px solid #F0F3F6">Network device</th><td style="padding: 5px 0; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">48 h</td></tr>
+            <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 8px 5px 0; border-bottom: 1px solid #F0F3F6">Specialized equipment</th><td style="padding: 5px 0; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">168 h</td></tr>
+            <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 8px 5px 0; border-bottom: 1px solid #F0F3F6">Field: Last patched</th><td style="padding: 5px 0; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">720 h</td></tr>
+            <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 8px 5px 0">“Expiring” at</th><td style="padding: 5px 0; text-align: right">75% of the threshold</td></tr>
+          </tbody>
+        </table>
+        <p style="margin: 9px 0 0; font-size: 11px; color: #5E6974">A network device is <em>expiring</em> at 36 h and <em>stale</em> at 48 h. The evaluator runs hourly — see <a href="PlatformHealth.dc.html" style="text-decoration: none">platform health</a>.</p>
+      </section>
+
+      <section aria-labelledby="h-ids" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <h2 id="h-ids" style="margin: 0 0 9px; font-size: 13px; font-weight: 600">Identifier types</h2>
+        <table style="width: 100%; border-collapse: collapse; font-size: 11px">
+          <thead><tr style="background: #F7F9FB"><th scope="col" style="text-align: left; padding: 4px 6px; font-weight: 600; border-bottom: 1px solid #E6EAEE">Type</th><th scope="col" style="text-align: left; padding: 4px 6px; font-weight: 600; border-bottom: 1px solid #E6EAEE">Strength</th><th scope="col" style="text-align: left; padding: 4px 6px; font-weight: 600; border-bottom: 1px solid #E6EAEE">Unique within</th></tr></thead>
+          <tbody>
+            <tr><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace">source-native-id</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6">strong</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; color: #4A5560">its source</td></tr>
+            <tr><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace">cloud-resource-id</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6">strong</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; color: #4A5560">global (full ARN)</td></tr>
+            <tr><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace">vm-id</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6">strong</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; color: #4A5560">its hypervisor</td></tr>
+            <tr><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace">serial-number</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6">strong</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; color: #4A5560">its vendor</td></tr>
+            <tr><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace">fqdn</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6">weak</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; color: #4A5560">global</td></tr>
+            <tr><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace">hostname</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6">weak</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; color: #4A5560">global</td></tr>
+            <tr><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace">ipv4</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6">weak</td><td style="padding: 4px 6px; border-bottom: 1px solid #F0F3F6; color: #4A5560">global</td></tr>
+            <tr><td style="padding: 4px 6px; font-family: 'IBM Plex Mono', monospace">mac</td><td style="padding: 4px 6px">weak</td><td style="padding: 4px 6px; color: #4A5560">global</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section aria-labelledby="h-hist" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <h2 id="h-hist" style="margin: 0 0 9px; font-size: 13px; font-weight: 600">Version history</h2>
+        <ul style="margin: 0 0 10px; padding: 0; list-style: none; font-size: 12px; display: flex; flex-direction: column; gap: 9px">
+          <li>
+            <div style="display: flex; align-items: center; gap: 7px"><strong style="font-weight: 600">Version 4</strong><span style="padding: 0 6px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 10px; font-weight: 600">ACTIVE</span><span style="margin-left: auto; color: #4A5560; font-size: 11px"><span title="2026-10-01T16:02:00Z">yesterday</span></span></div>
+            <div style="color: #4A5560; font-size: 11px">Admin D · added Authorization identifier; freshness 720 h on Last patched</div>
+          </li>
+          <li>
+            <div style="display: flex; align-items: center; gap: 7px"><strong style="font-weight: 600">Version 3</strong><span style="margin-left: auto; color: #4A5560; font-size: 11px"><span title="2026-09-05T11:48:00Z">2026-09-05</span></span></div>
+            <div style="color: #4A5560; font-size: 11px">Admin D · made Subsystem required; added specialized-equipment type</div>
+          </li>
+          <li>
+            <div style="display: flex; align-items: center; gap: 7px"><strong style="font-weight: 600">Version 2</strong><span style="margin-left: auto; color: #4A5560; font-size: 11px"><span title="2026-07-14T09:20:00Z">2026-07-14</span></span></div>
+            <div style="color: #4A5560; font-size: 11px">Admin D · added cloud tags and region; raised threshold to 0.9</div>
+          </li>
+          <li>
+            <div style="display: flex; align-items: center; gap: 7px"><strong style="font-weight: 600">Version 1</strong><span style="margin-left: auto; color: #4A5560; font-size: 11px"><span title="2026-05-02T08:00:00Z">2026-05-02</span></span></div>
+            <div style="color: #4A5560; font-size: 11px">Admin D · first activation</div>
+          </li>
+        </ul>
+        <div style="display: flex; gap: 8px; align-items: center">
+          <select aria-label="Compare from version" style="font: inherit; font-size: 11px; padding: 5px 7px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF"><option>Version 3</option><option>Version 2</option><option>Version 1</option></select>
+          <span style="font-size: 11px; color: #4A5560">→</span>
+          <select aria-label="Compare to version" style="font: inherit; font-size: 11px; padding: 5px 7px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF"><option>Version 4</option><option>Version 3</option></select>
+          <a href="SchemaActivate.dc.html" style="font-size: 11px; text-decoration: none; font-weight: 600">Diff →</a>
+        </div>
+        <p style="margin: 9px 0 0; font-size: 11px; color: #5E6974">Provenance records the version in force when each value was chosen, so an old record can be read with the rules that produced it.</p>
+      </section>
+    </div>
+
+    <section aria-labelledby="h-rules2" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+      <div style="display: flex; align-items: baseline; gap: 10px; padding-bottom: 9px">
+        <h2 id="h-rules2" style="margin: 0; font-size: 13px; font-weight: 600">Correlation rules</h2>
+        <span style="font-size: 11px; color: #5E6974">order matters; the first rule that matches wins · threshold 0.90</span>
+      </div>
+      <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+        <thead>
+          <tr style="background: #F7F9FB">
+            <th scope="col" style="text-align: left; padding: 6px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">#</th>
+            <th scope="col" style="text-align: left; padding: 6px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Rule</th>
+            <th scope="col" style="text-align: left; padding: 6px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Identifiers used</th>
+            <th scope="col" style="text-align: left; padding: 6px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Asset types</th>
+            <th scope="col" style="text-align: right; padding: 6px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Confidence</th>
+            <th scope="col" style="text-align: left; padding: 6px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">At the threshold?</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">1</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">cloud-resource-id</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">cloud-resource-id</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">cloud-resource, container</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">1.00</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">no</td></tr>
+          <tr><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">2</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">vm-id</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">vm-id (per hypervisor)</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">virtual-system</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">1.00</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">no</td></tr>
+          <tr><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">3</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">vendor-serial</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">serial-number + vendor</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">physical, network-device, specialized</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">0.98</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">no</td></tr>
+          <tr><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">4</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">same-source-record-id</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">source-native-id</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">all</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">1.00</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">no</td></tr>
+          <tr><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">5</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">fqdn-and-mac</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">fqdn + mac</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">all</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">0.95</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">no</td></tr>
+          <tr style="background: #FDFBF5"><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">6</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">fqdn-only</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6">fqdn</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">all</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">0.90</td><td style="padding: 6px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 0 6px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 10px; font-weight: 600">YES — ties go to review</span></td></tr>
+          <tr style="background: #FDFBF5"><td style="padding: 6px 10px">7</td><td style="padding: 6px 10px; font-family: 'IBM Plex Mono', monospace; font-size: 11px">hostname-and-ip</td><td style="padding: 6px 10px">hostname + ipv4</td><td style="padding: 6px 10px; color: #4A5560">all</td><td style="padding: 6px 10px; text-align: right; font-variant-numeric: tabular-nums">0.90</td><td style="padding: 6px 10px"><span style="padding: 0 6px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 10px; font-weight: 600">YES — ties go to review</span></td></tr>
+        </tbody>
+      </table>
+    </section>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

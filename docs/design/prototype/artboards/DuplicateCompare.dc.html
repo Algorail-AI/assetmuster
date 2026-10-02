@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — compare suspected duplicates</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 1560px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45; box-sizing: border-box">
+
+  <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 14px 24px 14px">
+    <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #5E6974; padding-bottom: 8px">
+      <a href="Findings.dc.html" style="text-decoration: none">Findings</a><span aria-hidden="true">/</span>
+      <span>Suspected duplicates</span><span aria-hidden="true">/</span>
+      <span style="color: #14181D">db-02 and db-02-old</span>
+      <span style="margin-left: auto">Role: <strong style="font-weight: 600; color: #14181D">Data steward</strong></span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 14px">
+      <h1 style="margin: 0; font-size: 20px; font-weight: 600">Are these the same thing?</h1>
+      <span style="display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600">Confidence 0.86 · below the 0.9 threshold</span>
+      <span style="font-size: 12px; color: #4A5560">Matched on <strong style="font-weight: 600">IPv4 192.0.2.42</strong> and a shared vendor serial prefix. Muster will not merge these on its own.</span>
+      <a href="Findings.dc.html" style="margin-left: auto; font-size: 12px; text-decoration: none; padding: 6px 11px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; color: #14181D">Back to findings</a>
+    </div>
+  </header>
+
+  <div style="padding: 18px 24px 28px; display: flex; flex-direction: column; gap: 16px">
+
+    <div style="display: grid; grid-template-columns: 210px minmax(0, 1fr) minmax(0, 1fr); gap: 0; background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+
+      <!-- header row -->
+      <div style="padding: 14px 16px; border-bottom: 1px solid #D4DAE0; background: #F7F9FB"></div>
+      <div style="padding: 14px 16px; border-bottom: 1px solid #D4DAE0; border-left: 1px solid #E6EAEE; background: #F7FAFD">
+        <div style="display: flex; align-items: center; gap: 8px; padding-bottom: 4px">
+          <h2 style="margin: 0; font-size: 16px; font-weight: 600">db-02</h2>
+          <span style="padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600">Active</span>
+          <span style="padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600">Confirmed</span>
+        </div>
+        <div style="font-size: 11px; color: #4A5560; display: flex; align-items: center; gap: 6px">
+          <span style="font-family: 'IBM Plex Mono', monospace; background: #F2F5F7; border: 1px solid #E1E6EB; border-radius: 3px; padding: 1px 5px">01J9Z4T1H7B3C9D2F5G8J0K1A1</span>
+          <a href="AssetDetail.dc.html" style="text-decoration: none">Open</a>
+        </div>
+      </div>
+      <div style="padding: 14px 16px; border-bottom: 1px solid #D4DAE0; border-left: 1px solid #E6EAEE">
+        <div style="display: flex; align-items: center; gap: 8px; padding-bottom: 4px">
+          <h2 style="margin: 0; font-size: 16px; font-weight: 600">db-02-old</h2>
+          <span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 4l8.5 15h-17z"></path><path d="M12 10v4M12 16.5v.5"></path></svg>Stale 5 d</span>
+          <span style="padding: 1px 7px; border-radius: 3px; background: #F2F4F7; color: #4A5560; font-size: 11px; font-weight: 600">Discovered</span>
+        </div>
+        <div style="font-size: 11px; color: #4A5560; display: flex; align-items: center; gap: 6px">
+          <span style="font-family: 'IBM Plex Mono', monospace; background: #F2F5F7; border: 1px solid #E1E6EB; border-radius: 3px; padding: 1px 5px">01J9Z5V2M8N4P6Q8R0S2T4U6C7</span>
+          <a href="AssetDetail.dc.html" style="text-decoration: none">Open</a>
+        </div>
+      </div>
+
+      <!-- fields -->
+      <div style="grid-column: span 3; padding: 8px 16px; background: #F7F9FB; border-bottom: 1px solid #E6EAEE; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Fields · 4 of 11 differ</div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Asset type</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE">Physical system</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE">Physical system</div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Device name</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; background: #FDF9EF"><strong style="font-weight: 600">db-02</strong> <span style="font-size: 11px; color: #6F4703; font-weight: 600">differs</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; background: #FDF9EF"><strong style="font-weight: 600">db-02-old</strong></div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Subsystem</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE">Billing database</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE">Billing database</div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Vendor</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE">Example Systems</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE">Example Systems</div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Environment</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 12px">production</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 12px">production</span></div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Physical location</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; background: #FDF9EF">Example DC 1, rack B14 <span style="font-size: 11px; color: #6F4703; font-weight: 600">differs</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; background: #FDF9EF"><span style="color: #5E6974; font-style: italic">not reported</span></div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">OS release</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; background: #FDF9EF">Example Linux 9.4 <span style="font-size: 11px; color: #6F4703; font-weight: 600">differs</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; background: #FDF9EF">Example Linux 8.9 <span style="font-size: 11px; color: #4A5560">(last seen 5 d ago)</span></div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">CPU count</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; font-variant-numeric: tabular-nums">16</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; font-variant-numeric: tabular-nums">16</div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Point of contact email</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; background: #FDF9EF">dba-team@example.com <span style="font-size: 11px; color: #6F4703; font-weight: 600">differs</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; background: #FDF9EF">ops-team@example.com</div>
+
+      <!-- identifiers -->
+      <div style="grid-column: span 3; padding: 8px 16px; background: #F7F9FB; border-bottom: 1px solid #E6EAEE; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Identifiers · the shared one is highlighted</div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Serial number <span style="font-size: 10px; padding: 0 5px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-weight: 600">STRONG</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; font-family: 'IBM Plex Mono', monospace; font-size: 12px">EX-SN-77301 <span style="font-family: 'IBM Plex Sans', sans-serif; font-size: 11px; color: #4A5560">· vendor Example Systems</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; color: #5E6974; font-style: italic">never reported</div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">IPv4 <span style="font-size: 10px; padding: 0 5px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-weight: 600">WEAK</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; background: #E7F1E9; font-family: 'IBM Plex Mono', monospace; font-size: 12px">192.0.2.42 <span style="font-family: 'IBM Plex Sans', sans-serif; font-size: 11px; color: #155D3C; font-weight: 600">in common</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; background: #E7F1E9; font-family: 'IBM Plex Mono', monospace; font-size: 12px">192.0.2.42 <span style="font-family: 'IBM Plex Sans', sans-serif; font-size: 11px; color: #155D3C; font-weight: 600">in common</span></div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Hostname <span style="font-size: 10px; padding: 0 5px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-weight: 600">WEAK</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; font-family: 'IBM Plex Mono', monospace; font-size: 12px">db-02</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; font-family: 'IBM Plex Mono', monospace; font-size: 12px">db-02-old</div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">MAC <span style="font-size: 10px; padding: 0 5px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-weight: 600">WEAK</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; font-family: 'IBM Plex Mono', monospace; font-size: 12px">02:00:5e:10:00:11</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE; font-family: 'IBM Plex Mono', monospace; font-size: 12px">02:00:5e:10:00:0e</div>
+
+      <!-- sources and history -->
+      <div style="grid-column: span 3; padding: 8px 16px; background: #F7F9FB; border-bottom: 1px solid #E6EAEE; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Sources &amp; history</div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Sources reporting</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE">Example CMDB, Network scanner</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE">Example CMDB <span style="font-size: 11px; color: #4A5560">(stopped reporting 5 d ago)</span></div>
+
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Observations</div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE">212 · first <span title="2026-05-02T09:00:00Z">2026-05-02</span></div>
+      <div style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; border-left: 1px solid #E6EAEE">38 · first <span title="2026-04-11T09:00:00Z">2026-04-11</span>, last <span title="2026-09-27T05:12:00Z">2026-09-27</span></div>
+
+      <div style="padding: 8px 16px; color: #4A5560">Findings</div>
+      <div style="padding: 8px 16px; border-left: 1px solid #E6EAEE"><a href="ReviewItem.dc.html" style="text-decoration: none">1 review-queue item waiting</a></div>
+      <div style="padding: 8px 16px; border-left: 1px solid #E6EAEE">Stale; missing Authorization identifier</div>
+    </div>
+
+    <!-- Decision -->
+    <div style="display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 16px">
+      <section aria-labelledby="h-merge" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px 16px">
+        <h2 id="h-merge" style="margin: 0 0 4px; font-size: 13px; font-weight: 600">Merge them</h2>
+        <p style="margin: 0 0 12px; font-size: 12px; color: #4A5560">
+          Merging keeps every observation from both assets. One asset ID survives; the other becomes a permanent redirect, so old links and exports still resolve.
+          A merge is recorded in the audit log and can be reversed.
+        </p>
+        <fieldset style="border: 1px solid #E6EAEE; border-radius: 5px; margin: 0 0 12px; padding: 10px 12px">
+          <legend style="font-size: 12px; font-weight: 600; padding: 0 5px">Which asset ID survives?</legend>
+          <label style="display: flex; align-items: flex-start; gap: 8px; padding: 5px 0; font-size: 12px">
+            <input type="radio" name="survivor" checked style="margin-top: 3px">
+            <span><strong style="font-weight: 600">db-02</strong> <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #4A5560">01J9Z4T1H7B3C9D2F5G8J0K1A1</span><br><span style="color: #4A5560; font-size: 11px">Recommended: confirmed, actively reported, has the strong serial identifier</span></span>
+          </label>
+          <label style="display: flex; align-items: flex-start; gap: 8px; padding: 5px 0; font-size: 12px">
+            <input type="radio" name="survivor" style="margin-top: 3px">
+            <span><strong style="font-weight: 600">db-02-old</strong> <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #4A5560">01J9Z5V2M8N4P6Q8R0S2T4U6C7</span><br><span style="color: #4A5560; font-size: 11px">Older record; stale and never confirmed</span></span>
+          </label>
+        </fieldset>
+        <label style="display: block; font-size: 12px; color: #4A5560">Reason (required)
+          <textarea rows="2" placeholder="e.g. Same chassis; db-02-old is the pre-rebuild CMDB record. Confirmed with the data centre." style="display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 7px 9px; font: inherit; font-size: 12px; border: 1px solid #D4DAE0; border-radius: 4px; resize: vertical"></textarea>
+        </label>
+        <div style="display: flex; gap: 8px; padding-top: 12px; align-items: center">
+          <button type="button" style="font: inherit; font-size: 12px; font-weight: 600; min-height: 38px; padding: 10px 16px; border: none; border-radius: 4px; background: #1C5FA8; color: #FFFFFF; cursor: pointer">Merge into db-02</button>
+          <button type="button" style="font: inherit; font-size: 12px; min-height: 38px; padding: 10px 14px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Not a duplicate</button>
+          <span style="font-size: 11px; color: #5E6974">“Not a duplicate” also needs a reason and stops this pair being raised again.</span>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-after" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px 16px">
+        <h2 id="h-after" style="margin: 0 0 10px; font-size: 13px; font-weight: 600">What happens if you merge</h2>
+        <ol style="margin: 0 0 12px; padding-left: 18px; font-size: 12px; display: flex; flex-direction: column; gap: 7px">
+          <li>All 250 observations are reassigned to db-02; none is edited or deleted.</li>
+          <li>db-02's record is re-merged from the combined evidence, so Physical location and OS release may change — each new value gets its own provenance.</li>
+          <li>db-02-old's identifiers are added with their original valid-from dates; the hostname <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">db-02-old</span> is kept with an end date.</li>
+          <li>An audit entry records you, the time, the reason, and both IDs. A reversal restores both records exactly.</li>
+        </ol>
+        <div style="background: #F7F9FB; border: 1px solid #E6EAEE; border-radius: 5px; padding: 10px 12px; font-size: 11px; color: #4A5560">
+          <strong style="color: #14181D; font-weight: 600">The other open pair:</strong> ups-rack-b2 and ups-rack-b02, matched on FQDN alone at 0.90.
+          <a href="Findings.dc.html" style="text-decoration: none; font-weight: 600">Compare that pair →</a>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1560}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — Platform health</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 1120px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45; box-sizing: border-box">
+
+  <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 14px 24px 13px; display: flex; align-items: center; gap: 12px">
+    <h1 style="margin: 0; font-size: 20px; font-weight: 600">Platform health</h1>
+    <span style="color: #4A5560; font-size: 12px">Is Muster itself keeping up? Data quality lives in <a href="Findings.dc.html" style="text-decoration: none">findings</a>.</span>
+    <span style="margin-left: auto; font-size: 12px; color: #5E6974">Role: <strong style="font-weight: 600; color: #14181D">Operator</strong> · refreshed <span title="2026-10-02T09:41:00Z">just now</span></span>
+  </header>
+
+  <div style="padding: 18px 24px 28px; display: flex; flex-direction: column; gap: 16px">
+
+    <div role="alert" style="background: #FDF9EF; border: 1px solid #E8D5A6; border-radius: 6px; padding: 11px 14px; display: flex; align-items: center; gap: 10px; font-size: 12px">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#6F4703" stroke-width="2.2" aria-hidden="true" style="flex-shrink: 0"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3.5 2"></path></svg>
+      <span><strong style="font-weight: 600">1 alarm firing:</strong> <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">ArchiveConfirmationBacklogAge</span> — the oldest unconfirmed archive item is 3 h 12 min old (threshold 2 h). Ingestion and processing are unaffected.</span>
+      <button type="button" style="margin-left: auto; font: inherit; font-size: 12px; font-weight: 600; padding: 6px 11px; border: 1px solid #E8D5A6; border-radius: 4px; background: #FFFFFF; cursor: pointer">Alarm detail</button>
+    </div>
+
+    <div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px">
+      <section aria-labelledby="k1" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <h2 id="k1" style="margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #4A5560">Observations received, 24 h</h2>
+        <div style="font-size: 28px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums">1,475</div>
+        <div style="font-size: 12px; color: #4A5560">1,316 accepted · 142 duplicate · 17 rejected</div>
+        <div style="display: flex; gap: 2px; height: 8px; padding-top: 9px">
+          <div title="Accepted 1,316" style="flex-grow: 1316; background: #2F7D58; border-radius: 2px 0 0 2px"></div>
+          <div title="Duplicate 142" style="flex-grow: 142; background: #6B7580"></div>
+          <div title="Rejected 17" style="flex-grow: 17; background: #A3301A; border-radius: 0 2px 2px 0"></div>
+        </div>
+        <div style="display: flex; gap: 12px; padding-top: 7px; font-size: 11px; color: #4A5560">
+          <span style="display: inline-flex; align-items: center; gap: 4px"><span aria-hidden="true" style="width: 8px; height: 8px; border-radius: 2px; background: #2F7D58"></span>accepted</span>
+          <span style="display: inline-flex; align-items: center; gap: 4px"><span aria-hidden="true" style="width: 8px; height: 8px; border-radius: 2px; background: #6B7580"></span>duplicate</span>
+          <span style="display: inline-flex; align-items: center; gap: 4px"><span aria-hidden="true" style="width: 8px; height: 8px; border-radius: 2px; background: #A3301A"></span>rejected</span>
+        </div>
+      </section>
+
+      <section aria-labelledby="k2" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <h2 id="k2" style="margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #4A5560">Processing backlog</h2>
+        <div style="font-size: 28px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums">24</div>
+        <div style="font-size: 12px; color: #4A5560">messages on the queue</div>
+        <div style="padding-top: 9px; font-size: 12px"><span style="display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M8 12.5l2.5 2.5L16 9.5"></path></svg>Healthy</span></div>
+        <div style="padding-top: 7px; font-size: 11px; color: #4A5560">Oldest message 14 s · nothing on the dead-letter queue</div>
+      </section>
+
+      <section aria-labelledby="k3" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <h2 id="k3" style="margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #4A5560">Archive confirmation backlog</h2>
+        <div style="font-size: 28px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums">812</div>
+        <div style="font-size: 12px; color: #4A5560">observations awaiting confirmation</div>
+        <div style="padding-top: 9px; font-size: 12px"><span style="display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3.5 2"></path></svg>Oldest 3 h 12 min</span></div>
+        <div style="padding-top: 7px; font-size: 11px; color: #4A5560">Threshold 2 h. Evidence is already durable; this is the copy to S3 being acknowledged.</div>
+      </section>
+
+      <section aria-labelledby="k4" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <h2 id="k4" style="margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #4A5560">API, last hour</h2>
+        <div style="font-size: 28px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums">0.3%</div>
+        <div style="font-size: 12px; color: #4A5560">5xx rate · p95 latency 240 ms</div>
+        <div style="padding-top: 9px; font-size: 12px"><span style="display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M8 12.5l2.5 2.5L16 9.5"></path></svg>Healthy</span></div>
+        <div style="padding-top: 7px; font-size: 11px; color: #4A5560">4xx 2.1% — mostly the rejected facilities batch</div>
+      </section>
+    </div>
+
+    <div style="display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 16px">
+      <section aria-labelledby="h-jobs" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+        <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE"><h2 id="h-jobs" style="margin: 0; font-size: 13px; font-weight: 600">Scheduled jobs</h2></div>
+        <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+          <thead>
+            <tr style="background: #F7F9FB">
+              <th scope="col" style="text-align: left; padding: 7px 16px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Job</th>
+              <th scope="col" style="text-align: left; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Schedule</th>
+              <th scope="col" style="text-align: left; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Last success</th>
+              <th scope="col" style="text-align: left; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Duration</th>
+              <th scope="col" style="text-align: left; padding: 7px 16px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Next run</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">Freshness evaluation</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">hourly</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T09:05:00Z">36 min ago</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; font-variant-numeric: tabular-nums">4.2 s</td>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T10:05:00Z">in 24 min</span></td>
+            </tr>
+            <tr>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">Archive sweep</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">every 15 min</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T09:30:00Z">11 min ago</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; font-variant-numeric: tabular-nums">38 s</td>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T09:45:00Z">in 4 min</span></td>
+            </tr>
+            <tr>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">Duplicate detection</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">daily 02:00 UTC</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T02:00:00Z">7 h 41 min ago</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; font-variant-numeric: tabular-nums">1 min 12 s</td>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-03T02:00:00Z">in 16 h</span></td>
+            </tr>
+            <tr>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">Source health evaluation</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">every 15 min</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T09:30:00Z">11 min ago</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; font-variant-numeric: tabular-nums">2.1 s</td>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T09:45:00Z">in 4 min</span></td>
+            </tr>
+            <tr>
+              <td style="padding: 9px 16px">Export cleanup <span style="font-size: 11px; color: #4A5560">(expired links)</span></td>
+              <td style="padding: 9px 10px; color: #4A5560">hourly</td>
+              <td style="padding: 9px 10px"><span title="2026-10-02T09:05:00Z">36 min ago</span></td>
+              <td style="padding: 9px 10px; font-variant-numeric: tabular-nums">0.9 s</td>
+              <td style="padding: 9px 16px"><span title="2026-10-02T10:05:00Z">in 24 min</span></td>
+            </tr>
+          </tbody>
+        </table>
+        <div style="padding: 10px 16px; border-top: 1px solid #E6EAEE; background: #FBFCFD; font-size: 11px; color: #4A5560">A job that has never run shows “never”, not a zero. A job that failed shows its last failure and the request ID.</div>
+      </section>
+
+      <div style="display: flex; flex-direction: column; gap: 16px">
+        <section aria-labelledby="h-alarm" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+          <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE; display: flex; align-items: center"><h2 id="h-alarm" style="margin: 0; font-size: 13px; font-weight: 600">Alarms</h2><span style="margin-left: auto; font-size: 11px; color: #4A5560">1 firing · 6 OK</span></div>
+          <ul style="margin: 0; padding: 8px 16px 14px; list-style: none; display: flex; flex-direction: column; gap: 9px; font-size: 12px">
+            <li style="display: flex; align-items: flex-start; gap: 8px">
+              <span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600; flex-shrink: 0"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 4l8.5 15h-17z"></path><path d="M12 10v4M12 16.5v.5"></path></svg>Firing</span>
+              <span><span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">ArchiveConfirmationBacklogAge</span><br><span style="color: #4A5560; font-size: 11px">since <span title="2026-10-02T08:14:00Z">1 h 27 min ago</span> · oldest item 3 h 12 min &gt; 2 h</span></span>
+            </li>
+            <li style="display: flex; align-items: flex-start; gap: 8px"><span style="padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600; flex-shrink: 0">OK</span><span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">ProcessingQueueDepth</span></li>
+            <li style="display: flex; align-items: flex-start; gap: 8px"><span style="padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600; flex-shrink: 0">OK</span><span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">DeadLetterQueueNotEmpty</span></li>
+            <li style="display: flex; align-items: flex-start; gap: 8px"><span style="padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600; flex-shrink: 0">OK</span><span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">ApiServerErrorRate</span></li>
+            <li style="display: flex; align-items: flex-start; gap: 8px"><span style="padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600; flex-shrink: 0">OK</span><span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">IngestionWriteThrottles</span></li>
+            <li style="display: flex; align-items: flex-start; gap: 8px"><span style="padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600; flex-shrink: 0">OK</span><span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">ScheduledJobMissed</span></li>
+            <li style="display: flex; align-items: flex-start; gap: 8px"><span style="padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600; flex-shrink: 0">OK</span><span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">ExportJobFailureRate</span></li>
+          </ul>
+        </section>
+
+        <section aria-labelledby="h-sched" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+          <h2 id="h-sched" style="margin: 0 0 8px; font-size: 13px; font-weight: 600">Ingestion by source, last 24 h</h2>
+          <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+            <thead><tr style="background: #F7F9FB"><th scope="col" style="text-align: left; padding: 5px 8px; font-weight: 600; border-bottom: 1px solid #E6EAEE">Source</th><th scope="col" style="text-align: left; padding: 5px 8px; font-weight: 600; border-bottom: 1px solid #E6EAEE">Share of accepted</th><th scope="col" style="text-align: right; padding: 5px 8px; font-weight: 600; border-bottom: 1px solid #E6EAEE">Count</th></tr></thead>
+            <tbody>
+              <tr><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6">Hypervisor inventory</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6"><span style="display: block; height: 8px; border-radius: 2px; background: #1C5FA8; width: 100%"></span></td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">648</td></tr>
+              <tr><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6">Cloud account scan</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6"><span style="display: block; height: 8px; border-radius: 2px; background: #1C5FA8; width: 57%"></span></td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">372</td></tr>
+              <tr><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6">Example CMDB</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6"><span style="display: block; height: 8px; border-radius: 2px; background: #1C5FA8; width: 33%"></span></td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">216</td></tr>
+              <tr><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6">Network scanner</td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6"><span style="display: block; height: 8px; border-radius: 2px; background: #1C5FA8; width: 11%"></span></td><td style="padding: 6px 8px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">72</td></tr>
+              <tr><td style="padding: 6px 8px">Facilities spreadsheet</td><td style="padding: 6px 8px"><span style="display: block; height: 8px; border-radius: 2px; background: #1C5FA8; width: 2%"></span></td><td style="padding: 6px 8px; text-align: right; font-variant-numeric: tabular-nums">8</td></tr>
+            </tbody>
+          </table>
+          <p style="margin: 9px 0 0; font-size: 11px; color: #5E6974">Counts, not rates — a quiet source is not a broken one. Health is judged against each source's expected frequency on the <a href="Sources.dc.html" style="text-decoration: none">sources page</a>.</p>
+        </section>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

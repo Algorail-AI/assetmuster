@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — app-web-01 history</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+.m-row:hover { background: #F7F9FB; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 1560px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45; box-sizing: border-box">
+
+  <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 14px 24px 0">
+    <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #5E6974; padding-bottom: 8px">
+      <a href="Inventory.dc.html" style="text-decoration: none">Inventory</a><span aria-hidden="true">/</span>
+      <a href="AssetDetail.dc.html" style="text-decoration: none">app-web-01</a><span aria-hidden="true">/</span>
+      <span style="color: #14181D">Identifiers, sources &amp; history</span>
+      <span style="margin-left: auto">Role: <strong style="font-weight: 600; color: #14181D">Auditor</strong> — read-only, with full history</span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 12px; padding-bottom: 10px">
+      <h1 style="margin: 0; font-size: 20px; font-weight: 600">app-web-01</h1>
+      <span style="padding: 2px 8px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Virtual system</span>
+      <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #F2F5F7; border: 1px solid #E1E6EB; border-radius: 3px; padding: 2px 6px">01J9Z3K8Q4M2V7X5T6R8N0P1AB</span>
+    </div>
+    <nav aria-label="Asset sections" style="display: flex; gap: 2px">
+      <a href="AssetDetail.dc.html" style="padding: 8px 12px; border-bottom: 2px solid transparent; font-size: 12px; text-decoration: none; color: #14181D">Fields</a>
+      <span aria-current="page" style="padding: 8px 12px; border-bottom: 2px solid #1C5FA8; font-weight: 600; font-size: 12px">Identifiers &amp; sources</span>
+      <span style="padding: 8px 12px; border-bottom: 2px solid #1C5FA8; font-weight: 600; font-size: 12px">History</span>
+      <a href="Findings.dc.html" style="padding: 8px 12px; border-bottom: 2px solid transparent; font-size: 12px; text-decoration: none; color: #14181D">Findings</a>
+    </nav>
+  </header>
+
+  <div style="padding: 18px 24px 28px; display: flex; flex-direction: column; gap: 16px">
+
+    <!-- Identifiers -->
+    <section aria-labelledby="h-ids" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+      <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE; display: flex; align-items: baseline; gap: 10px">
+        <h2 id="h-ids" style="margin: 0; font-size: 13px; font-weight: 600">Identifiers</h2>
+        <span style="font-size: 11px; color: #5E6974">Strong identifiers point to exactly one asset. Weak ones are evidence — hostnames and IPs get reused.</span>
+      </div>
+      <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+        <thead>
+          <tr style="background: #F7F9FB">
+            <th scope="col" style="text-align: left; padding: 7px 16px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Type</th>
+            <th scope="col" style="text-align: left; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Namespace</th>
+            <th scope="col" style="text-align: left; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Value</th>
+            <th scope="col" style="text-align: left; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Strength</th>
+            <th scope="col" style="text-align: left; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Reported by</th>
+            <th scope="col" style="text-align: left; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Valid from</th>
+            <th scope="col" style="text-align: left; padding: 7px 16px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Valid to</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="m-row">
+            <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6">VM ID</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">hv-cluster-a</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace">vm-5521-a8f3</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 3l7 4v6c0 4-3 7-7 8-4-1-7-4-7-8V7z"></path></svg>Strong</span></td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6">Hypervisor inventory</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-08-30T17:02:11Z">2026-08-30</span></td>
+            <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">—</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6">Source-native ID</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">example-cmdb</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace">CI-0004412</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 3l7 4v6c0 4-3 7-7 8-4-1-7-4-7-8V7z"></path></svg>Strong</span></td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6">Example CMDB</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-08-31T04:00:00Z">2026-08-31</span></td>
+            <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">—</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6">FQDN</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">global</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace">app-web-01.example.com</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M5 12h14"></path></svg>Weak</span></td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6">Network scanner</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-01T06:20:00Z">2026-09-01</span></td>
+            <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">—</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6">IPv4</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">global</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace">192.0.2.24</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M5 12h14"></path></svg>Weak</span></td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6">Network scanner</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-01T06:20:00Z">2026-09-01</span></td>
+            <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">—</td>
+          </tr>
+          <tr class="m-row" style="color: #5E6974">
+            <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6">Cloud resource ID <span style="font-size: 10px; padding: 0 5px; border-radius: 3px; background: #EEF1F4; font-weight: 600">HISTORY</span></td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6">aws:123456789012</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; text-decoration: line-through" title="arn:aws:ec2:us-east-1:123456789012:instance/i-0fff987abc6543210">arn:aws:ec2:us-east-1:1234…:instance/i-0fff987abc6543210</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Strong, ended</span></td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6">Cloud account scan</td>
+            <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-08-30T17:02:11Z">2026-08-30</span></td>
+            <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-14T03:11:00Z">2026-09-14</span> · rebuilt</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 8px 16px">Cloud resource ID</td>
+            <td style="padding: 8px 10px; color: #4A5560">aws:123456789012</td>
+            <td style="padding: 8px 10px; font-family: 'IBM Plex Mono', monospace" title="arn:aws:ec2:us-east-1:123456789012:instance/i-0abc123def4567890">arn:aws:ec2:us-east-1:1234…:instance/i-0abc123def4567890</td>
+            <td style="padding: 8px 10px"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 3l7 4v6c0 4-3 7-7 8-4-1-7-4-7-8V7z"></path></svg>Strong</span></td>
+            <td style="padding: 8px 10px">Cloud account scan</td>
+            <td style="padding: 8px 10px"><span title="2026-09-14T03:11:00Z">2026-09-14</span></td>
+            <td style="padding: 8px 16px; color: #4A5560">—</td>
+          </tr>
+        </tbody>
+      </table>
+      <div style="padding: 10px 16px; border-top: 1px solid #E6EAEE; background: #FBFCFD; font-size: 11px; color: #4A5560">
+        The instance was rebuilt on 2026-09-14. The old ARN kept its history with an end date instead of being overwritten, so January's evidence still resolves.
+      </div>
+    </section>
+
+    <div style="display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 16px">
+
+      <!-- Observations timeline -->
+      <section aria-labelledby="h-obs" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+        <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE; display: flex; align-items: center; gap: 10px">
+          <h2 id="h-obs" style="margin: 0; font-size: 13px; font-weight: 600">Observations</h2>
+          <span style="font-size: 11px; color: #5E6974">immutable evidence · newest first · 184 in total</span>
+          <select aria-label="Filter observations by source" style="margin-left: auto; font: inherit; font-size: 11px; padding: 4px 7px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF">
+            <option>All sources</option>
+            <option>Example CMDB</option>
+            <option>Hypervisor inventory</option>
+            <option>Network scanner</option>
+          </select>
+        </div>
+        <ul style="margin: 0; padding: 0; list-style: none">
+          <li style="padding: 11px 16px; border-bottom: 1px solid #F0F3F6">
+            <div style="display: flex; align-items: center; gap: 8px">
+              <span style="width: 7px; height: 7px; border-radius: 50%; background: #2F7D58; flex-shrink: 0" aria-hidden="true"></span>
+              <a href="SourceDetail.dc.html" style="font-weight: 600; text-decoration: none; font-size: 12px">Hypervisor inventory</a>
+              <span style="padding: 1px 6px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 10px; font-weight: 600">PATCH</span>
+              <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #4A5560">hv-2026-10-02-0914-01</span>
+              <span style="margin-left: auto; font-size: 11px; color: #4A5560">observed <span title="2026-10-02T09:14:00Z">27 min ago</span> · received <span title="2026-10-02T09:14:03Z">+3 s</span></span>
+            </div>
+            <div style="font-size: 11px; color: #4A5560; padding: 4px 0 6px 15px">7 fields · deviceName, environment, cpuCount, memoryGiB, networkInterfaces, hypervisor, osFamily</div>
+            <div style="padding-left: 15px">
+              <div style="background: #11161B; color: #D7E0EA; border-radius: 5px; padding: 10px 12px; font-family: 'IBM Plex Mono', monospace; font-size: 11px; line-height: 1.55; overflow: auto">
+<span style="color: #8FA8C0">{</span>
+  <span style="color: #9CD1A8">"observationId"</span>: <span style="color: #E6C98A">"hv-2026-10-02-0914-01"</span>,
+  <span style="color: #9CD1A8">"sourceId"</span>: <span style="color: #E6C98A">"hypervisor-inventory"</span>,
+  <span style="color: #9CD1A8">"mode"</span>: <span style="color: #E6C98A">"patch"</span>,
+  <span style="color: #9CD1A8">"observedAt"</span>: <span style="color: #E6C98A">"2026-10-02T09:14:00Z"</span>,
+  <span style="color: #9CD1A8">"identifiers"</span>: <span style="color: #8FA8C0">{</span> <span style="color: #9CD1A8">"vmId"</span>: <span style="color: #E6C98A">"vm-5521-a8f3"</span> <span style="color: #8FA8C0">}</span>,
+  <span style="color: #9CD1A8">"attributes"</span>: <span style="color: #8FA8C0">{</span>
+    <span style="color: #9CD1A8">"deviceName"</span>: <span style="color: #E6C98A">"app-web-01"</span>,
+    <span style="color: #9CD1A8">"environment"</span>: <span style="color: #E6C98A">"staging"</span>,
+    <span style="color: #9CD1A8">"cpuCount"</span>: <span style="color: #C9A9E8">8</span>,
+    <span style="color: #9CD1A8">"memoryGiB"</span>: <span style="color: #C9A9E8">32</span>
+  <span style="color: #8FA8C0">}</span>
+<span style="color: #8FA8C0">}</span>
+              </div>
+              <div style="display: flex; gap: 8px; padding-top: 6px">
+                <button type="button" aria-expanded="true" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">Hide raw JSON</button>
+                <button type="button" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">Copy</button>
+              </div>
+            </div>
+          </li>
+          <li style="padding: 11px 16px; border-bottom: 1px solid #F0F3F6">
+            <div style="display: flex; align-items: center; gap: 8px">
+              <span style="width: 7px; height: 7px; border-radius: 50%; background: #6B7580; flex-shrink: 0" aria-hidden="true"></span>
+              <a href="SourceDetail.dc.html" style="font-weight: 600; text-decoration: none; font-size: 12px">Example CMDB</a>
+              <span style="padding: 1px 6px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 10px; font-weight: 600">SNAPSHOT</span>
+              <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #4A5560">cmdb-88213</span>
+              <span style="margin-left: auto; font-size: 11px; color: #4A5560">observed <span title="2026-10-01T22:00:00Z">11 h ago</span></span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 10px; font-size: 11px; color: #4A5560; padding: 4px 0 0 15px">
+              11 fields · snapshot, so fields it stopped sending are treated as no longer reported
+              <button type="button" aria-expanded="false" style="font: inherit; font-size: 11px; padding: 3px 8px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">View raw JSON</button>
+            </div>
+          </li>
+          <li style="padding: 11px 16px; border-bottom: 1px solid #F0F3F6">
+            <div style="display: flex; align-items: center; gap: 8px">
+              <span style="width: 7px; height: 7px; border-radius: 50%; background: #6B7580; flex-shrink: 0" aria-hidden="true"></span>
+              <a href="SourceDetail.dc.html" style="font-weight: 600; text-decoration: none; font-size: 12px">Hypervisor inventory</a>
+              <span style="padding: 1px 6px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 10px; font-weight: 600">PATCH</span>
+              <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #4A5560">hv-2026-10-02-0814-01</span>
+              <span style="margin-left: auto; font-size: 11px; color: #4A5560">observed <span title="2026-10-02T08:14:00Z">1 h 27 min ago</span></span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 10px; font-size: 11px; color: #4A5560; padding: 4px 0 0 15px">7 fields · no change to the merged record
+              <button type="button" aria-expanded="false" style="font: inherit; font-size: 11px; padding: 3px 8px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">View raw JSON</button>
+            </div>
+          </li>
+          <li style="padding: 11px 16px">
+            <div style="display: flex; align-items: center; gap: 8px">
+              <span style="width: 7px; height: 7px; border-radius: 50%; background: #6B7580; flex-shrink: 0" aria-hidden="true"></span>
+              <a href="SourceDetail.dc.html" style="font-weight: 600; text-decoration: none; font-size: 12px">Network scanner</a>
+              <span style="padding: 1px 6px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 10px; font-weight: 600">SNAPSHOT</span>
+              <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #4A5560">nsc-0002291</span>
+              <span style="margin-left: auto; font-size: 11px; color: #4A5560">observed <span title="2026-10-02T00:52:00Z">8 h 49 min ago</span></span>
+            </div>
+            <div style="font-size: 11px; color: #4A5560; padding: 4px 0 0 15px">3 fields · identifiers only (fqdn, ipv4, mac)</div>
+          </li>
+        </ul>
+        <div style="padding: 10px 16px; border-top: 1px solid #E6EAEE; background: #FBFCFD; text-align: center">
+          <button type="button" style="font: inherit; font-size: 12px; font-weight: 600; padding: 6px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Load more observations</button>
+        </div>
+      </section>
+
+      <div style="display: flex; flex-direction: column; gap: 16px">
+
+        <!-- Change log -->
+        <section aria-labelledby="h-chg" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+          <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE">
+            <h2 id="h-chg" style="margin: 0; font-size: 13px; font-weight: 600">Change log</h2>
+            <p style="margin: 3px 0 0; font-size: 11px; color: #5E6974">Why did we believe X in January? Each line is a change to the merged record and the rule behind it.</p>
+          </div>
+          <ul style="margin: 0; padding: 8px 16px 14px; list-style: none; display: flex; flex-direction: column; gap: 11px; font-size: 12px">
+            <li>
+              <div><strong style="font-weight: 600">Environment</strong> stayed <em>production</em>, now in conflict</div>
+              <div style="color: #4A5560; font-size: 11px">Hypervisor inventory reported <em>staging</em>; precedence kept Example CMDB (priority 10 beats 20) · <span title="2026-10-02T09:14:03Z">27 min ago</span></div>
+            </li>
+            <li>
+              <div><strong style="font-weight: 600">Memory (GiB)</strong> 16 → 32</div>
+              <div style="color: #4A5560; font-size: 11px">Hypervisor inventory reported it (rule: precedence:memoryGiB) · <span title="2026-09-21T11:02:00Z">2026-09-21</span></div>
+            </li>
+            <li>
+              <div><strong style="font-weight: 600">Point of contact email</strong> ops-team@example.com → steward-a@example.com</div>
+              <div style="color: #4A5560; font-size: 11px">Manual override by Steward A — “Owner confirmed by ticket”, expires 2027-03-31 · <span title="2026-09-12T14:20:00Z">2026-09-12</span></div>
+            </li>
+            <li>
+              <div><strong style="font-weight: 600">OS release</strong> Example Linux 9.3 → 9.4</div>
+              <div style="color: #4A5560; font-size: 11px">Example CMDB reported it (rule: precedence:os.release) · <span title="2026-09-05T22:00:00Z">2026-09-05</span></div>
+            </li>
+            <li>
+              <div><strong style="font-weight: 600">Record created</strong> from one observation</div>
+              <div style="color: #4A5560; font-size: 11px">No candidate matched; a new asset was created (rule: vm-id) · <span title="2026-08-30T17:02:11Z">2026-08-30</span></div>
+            </li>
+          </ul>
+        </section>
+
+        <!-- Assignment history -->
+        <section aria-labelledby="h-asg" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+          <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE">
+            <h2 id="h-asg" style="margin: 0; font-size: 13px; font-weight: 600">Assignment history</h2>
+            <p style="margin: 3px 0 0; font-size: 11px; color: #5E6974">Which observations were attached here, by which rule or which person — including corrections.</p>
+          </div>
+          <table style="width: 100%; border-collapse: collapse; font-size: 11px">
+            <thead>
+              <tr style="background: #F7F9FB">
+                <th scope="col" style="text-align: left; padding: 6px 16px; border-bottom: 1px solid #E6EAEE; font-weight: 600">When</th>
+                <th scope="col" style="text-align: left; padding: 6px 8px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Observations</th>
+                <th scope="col" style="text-align: left; padding: 6px 16px; border-bottom: 1px solid #E6EAEE; font-weight: 600">By</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="m-row">
+                <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T09:12:00Z">29 min ago</span></td>
+                <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6"><span style="font-family: 'IBM Plex Mono', monospace">nsc-0002291</span> attached</td>
+                <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6">Steward A — “Same host, serial confirmed by ticket INC-4471”</td>
+              </tr>
+              <tr class="m-row">
+                <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-22T08:40:00Z">2026-09-22</span></td>
+                <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6"><span style="font-family: 'IBM Plex Mono', monospace">cmdb-86140</span> moved here from <a href="DuplicateCompare.dc.html" style="text-decoration: none">01J9…C7</a></td>
+                <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6">Steward B — “Wrong host; CMDB record pointed at the retired VM”</td>
+              </tr>
+              <tr class="m-row">
+                <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-14T03:11:00Z">2026-09-14</span></td>
+                <td style="padding: 7px 8px; border-bottom: 1px solid #F0F3F6">42 observations, automatic</td>
+                <td style="padding: 7px 16px; border-bottom: 1px solid #F0F3F6">rule <span style="font-family: 'IBM Plex Mono', monospace">cloud-resource-id</span> (1.00)</td>
+              </tr>
+              <tr class="m-row">
+                <td style="padding: 7px 16px"><span title="2026-08-30T17:02:11Z">2026-08-30</span></td>
+                <td style="padding: 7px 8px">First observation, asset created</td>
+                <td style="padding: 7px 16px">rule <span style="font-family: 'IBM Plex Mono', monospace">vm-id</span> (1.00)</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+
+        <!-- Sources view -->
+        <section aria-labelledby="h-srcv" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+          <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE">
+            <h2 id="h-srcv" style="margin: 0; font-size: 13px; font-weight: 600">What each source currently says</h2>
+          </div>
+          <div style="padding: 10px 16px 14px; display: flex; flex-direction: column; gap: 10px; font-size: 11px">
+            <div style="border: 1px solid #E6EAEE; border-radius: 5px; padding: 9px 11px">
+              <div style="display: flex; align-items: center; gap: 8px; padding-bottom: 5px">
+                <strong style="font-size: 12px; font-weight: 600">Example CMDB</strong>
+                <span style="padding: 1px 6px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-weight: 600">On time</span>
+                <span style="margin-left: auto; color: #4A5560">snapshot · <span title="2026-10-01T22:00:00Z">11 h ago</span></span>
+              </div>
+              <div style="color: #4A5560">deviceName <strong style="color: #14181D">app-web-01</strong> · environment <strong style="color: #14181D">production</strong> · subsystem <strong style="color: #14181D">Customer portal</strong> · osRelease <strong style="color: #14181D">Example Linux 9.4</strong></div>
+            </div>
+            <div style="border: 1px solid #E6EAEE; border-radius: 5px; padding: 9px 11px">
+              <div style="display: flex; align-items: center; gap: 8px; padding-bottom: 5px">
+                <strong style="font-size: 12px; font-weight: 600">Hypervisor inventory</strong>
+                <span style="padding: 1px 6px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-weight: 600">On time</span>
+                <span style="margin-left: auto; color: #4A5560">patch · <span title="2026-10-02T09:14:00Z">27 min ago</span></span>
+              </div>
+              <div style="color: #4A5560">deviceName <strong style="color: #14181D">app-web-01</strong> · environment <strong style="color: #8A2814">staging</strong> · cpuCount <strong style="color: #14181D">8</strong> · memoryGiB <strong style="color: #14181D">32</strong></div>
+            </div>
+            <div style="border: 1px solid #E6EAEE; border-radius: 5px; padding: 9px 11px; background: #FDF9EF">
+              <div style="display: flex; align-items: center; gap: 8px; padding-bottom: 5px">
+                <strong style="font-size: 12px; font-weight: 600">Network scanner</strong>
+                <span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-weight: 600"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3.5 2"></path></svg>Late</span>
+                <span style="margin-left: auto; color: #4A5560">expected every 4 h · last <span title="2026-10-02T00:52:00Z">8 h 49 min ago</span></span>
+              </div>
+              <div style="color: #4A5560">Identifiers only: fqdn <strong style="color: #14181D">app-web-01.example.com</strong> · ipv4 <strong style="color: #14181D">192.0.2.24</strong></div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1560}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>
