@@ -144,7 +144,9 @@ confirmed. It runs from the observations table's stream and from an hourly sweep
 | `<prefix>-<env>-archive-heartbeat` | The sweep has not finished a run in two of the last three clock hours. |
 | `<prefix>-<env>-archive-incomplete-pass` | A sweep run finished fewer than all 16 shards. |
 
-The alarms have no notification target yet; wire them to your paging or email topic. The sweep's
+On a brand-new deployment the heartbeat alarm starts in ALARM, because it has no history yet. It
+clears once the sweep has reported in two of the last three clock hours, about two hours after the
+first deploy. The alarms have no notification target yet; wire them to your paging or email topic. The sweep's
 interval and budgets are in the optional `archive` section of the deployment configuration (see
 `config/dev.example.json`). Upgrading a deployment that already holds observations needs a
 one-time conversion: `docs/operations/archive-legacy-conversion.md`.
