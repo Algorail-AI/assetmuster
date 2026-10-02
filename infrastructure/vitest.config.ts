@@ -4,5 +4,14 @@ export default defineConfig({
   test: {
     include: ['test/**/*.test.ts'],
     testTimeout: 60_000,
+    coverage: {
+      provider: 'v8',
+      include: ['lib/**'],
+      exclude: ['**/*.test.ts'],
+      reporter: ['text-summary'],
+      // Floors, not targets: set to the measured level so a change that drops coverage fails
+      // make ci. Raise them when coverage improves; never lower them to make a change pass.
+      thresholds: { statements: 96, branches: 84, functions: 100, lines: 97 },
+    },
   },
 });

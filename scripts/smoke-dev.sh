@@ -1,0 +1,454 @@
+#!/usr/bin/env bash
+# Smoke test a deployed Muster environment end to end, through the public API.
+#
+# NETWORK: yes. Calls the deployed API, Cognito, CloudFormation, STS, DynamoDB, and S3 with the
+# AWS credentials in your environment. Run it after every deploy:
+#
+#   make smoke                                  # uses infrastructure/config/dev.json
+#   scripts/smoke-dev.sh path/to/config.json    # another deployment configuration
+#
+# Safety:
+#   - Runs only when the configuration's environment is "dev" or "test", unless you set
+#     SMOKE_CONFIRM to the environment name (SMOKE_CONFIRM=staging). It writes permanent
+#     observations, so think before pointing it at an environment people use.
+#   - Refuses to run if your credentials are for a different account than the configuration's.
+#   - Refuses to touch a smoke-test-* source it did not create (checked by its description).
+#   - Run one copy at a time per environment; concurrent runs share the two smoke sources.
+#   - Secrets never appear on a command line or in output; printed response bodies are redacted.
+#
+# Requires: a checkout with dependencies installed (make install), because the preflight runs the
+# test's own observations through the platform validator against the live schema. That schema
+# must accept a virtual-system observation with vm-id and hostname identifiers and the fields
+# deviceName, hypervisor, cpuCount (2), memoryGiB (4), and environment ("test"), and must reject
+# cpuCount 0 and environment "bogus". The example schema does. Checked before any write.
+#
+# What it leaves behind, by design:
+#   - Two sources, smoke-test-a and smoke-test-b, left DISABLED. There is no source delete
+#     route; each run re-enables them.
+#   - A handful of observations under those sources. Observations are immutable evidence
+#     (INV-D1) and age out of DynamoDB after retention.observationHotDays.
+# The run's collector is deleted on success, failure, and Ctrl-C. If cleanup cannot finish, the
+# run fails and says what to delete by hand.
+#
+# Not exercised here (unit-tested in backend/test/ingest.test.ts instead):
+#   - 404 "source not registered": unreachable live, because a collector can only be scoped
+#     to registered sources and sources cannot be deleted.
+#   - 503 "no active schema": would require deactivating the environment's schema.
+#   - PUT /v1/schema: every activation is a permanent new schema version.
+#
+# Exit codes: 0 all checks passed and cleanup finished, 1 a check or cleanup failed,
+# 2 usage, setup, or safety refusal (nothing was changed).
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SRC_A=smoke-test-a
+SRC_B=smoke-test-b
+MARKER="Created by scripts/smoke-dev.sh"
+PASS=0
+FAIL=0
+# Seconds to keep retrying a check that follows a change (reads are eventually consistent).
+SETTLE_SECONDS=${SMOKE_SETTLE_SECONDS:-20}
+COLLECTOR_PENDING=0 # 1 from just before registration until deletion is confirmed
+TMP=""
+
+usage() {
+  sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'
+}
+
+die() {
+  echo "smoke: $*" >&2
+  exit 2
+}
+
+# check NAME "EXPECTED CODES" ACTUAL [BODY]: record one result; print the body on failure.
+check() {
+  local name=$1 expected=$2 actual=$3 body=${4:-}
+  local code
+  for code in $expected; do
+    if [[ "$actual" == "$code" ]]; then
+      PASS=$((PASS + 1))
+      printf 'ok   %-62s %s\n' "$name" "$actual"
+      return 0
+    fi
+  done
+  FAIL=$((FAIL + 1))
+  printf 'FAIL %-62s got %s, want %s\n' "$name" "$actual" "$expected"
+  [[ -n "$body" ]] && printf '     %s\n' "${body:0:600}"
+  return 1
+}
+
+# expect NAME [DETAIL]: record the exit status of the previous command as a pass or fail.
+expect() {
+  local status=$? name=$1
+  if [[ $status -eq 0 ]]; then check "$name" ok ok; else check "$name" ok failed "${2:-}"; fi
+}
+
+# redact: print a response body as one line of JSON with secret-looking values replaced
+# (bodies are untrusted and may end up in logs). A body that is not JSON is never printed,
+# since it cannot be redacted reliably; only its size is shown.
+redact() {
+  local raw out
+  raw=$(cat)
+  if out=$(jq -c 'walk(if type == "object" then with_entries(
+             if (.key | test("secret|token|password"; "i")) then .value = "[redacted]" else . end)
+           else . end)' <<<"$raw" 2>/dev/null) && [[ -n "$out" ]]; then
+    printf '%s\n' "$out" | tr -d '\000-\011\013-\037\177'
+  else
+    printf '[response body is not JSON (%d bytes); not shown]\n' "${#raw}"
+  fi
+}
+
+# HTTP helpers. Each writes the response body to $TMP/body and prints the status code.
+# Credentials go to curl through a config file on a pipe, never on its command line.
+curl_secrets() { # curl_secrets [BEARER-TOKEN]: curl config lines for the current credentials
+  if [[ -n "${1:-}" ]]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$1"
+  else
+    printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
+    [[ -n "${AWS_SESSION_TOKEN:-}" ]] && printf 'header = "x-amz-security-token: %s"\n' "$AWS_SESSION_TOKEN"
+  fi
+  return 0
+}
+admin() { # admin METHOD PATH [JSON]
+  local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X "$1" "$API$2"
+    --aws-sigv4 "aws:amz:$REGION:execute-api" -H 'Content-Type: application/json')
+  [[ $# -ge 3 ]] && args+=(--data "$3")
+  curl -K <(curl_secrets) "${args[@]}"
+}
+ingest() { # ingest PATH BODY-FILE [TOKEN]
+  local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X POST "$API$1"
+    -H 'Content-Type: application/json' --data-binary "@$2")
+  if [[ -n "${3:-}" ]]; then
+    curl -K <(curl_secrets "$3") "${args[@]}"
+  else
+    curl "${args[@]}"
+  fi
+}
+body() { [[ -f "$TMP/body" ]] && redact < "$TMP/body"; }
+error_is() { jq -e --arg p "$1" '(.error // .message // "") | test($p)' "$TMP/body" >/dev/null 2>&1; }
+token_request() { # token_request CLIENT-ID CLIENT-SECRET: body to $TMP/token, status code to stdout
+  curl -sS --proto =https -o "$TMP/token" -w '%{http_code}' -K <(printf 'user = "%s:%s"\n' "$1" "$2") \
+    -d "grant_type=client_credentials&scope=$SCOPE" "$TOKEN_URL" 2>/dev/null || echo "transport-error"
+}
+token_for() { # token_for CLIENT-ID CLIENT-SECRET: print an access token, or nothing
+  [[ "$(token_request "$1" "$2")" == 200 ]] && jq -r '.access_token // empty' "$TMP/token" 2>/dev/null
+  rm -f "$TMP/token"
+}
+# token_refused: prints "refused" only when Cognito rejects the credentials with an OAuth error
+# (HTTP 400, invalid_client or invalid_grant; Cognito answers invalid_grant for an app client
+# that was just deleted), so a network error or service failure can never pass for a revocation.
+token_refused() {
+  local code
+  code=$(token_request "$CLIENT_ID" "$CLIENT_SECRET")
+  if [[ "$code" == 400 ]] && jq -e '.error == "invalid_client" or .error == "invalid_grant"' "$TMP/token" >/dev/null 2>&1; then
+    code=refused
+  elif [[ "$code" == 200 ]]; then
+    code=token-issued
+  fi
+  rm -f "$TMP/token"
+  echo "$code"
+}
+
+# settle NAME "EXPECTED" [PATTERN] -- COMMAND...: retry COMMAND (which prints a status code)
+# until it returns an expected code and, if PATTERN is given, the error matches it; then
+# record one result. Used after a change, because reads are eventually consistent.
+settle() {
+  local name=$1 expected=$2 pattern=${3:-} code="" deadline=$((SECONDS + SETTLE_SECONDS))
+  shift 3
+  [[ "${1:-}" == -- ]] && shift
+  while :; do
+    code=$("$@")
+    if [[ " $expected " == *" $code "* ]] && { [[ -z "$pattern" ]] || error_is "$pattern"; }; then
+      break
+    fi
+    ((SECONDS >= deadline)) && break
+    sleep 2
+  done
+  if [[ -n "$pattern" && " $expected " == *" $code "* ]] && ! error_is "$pattern"; then
+    check "$name" "$expected (error ~ $pattern)" "$code (other reason)" "$(body)"
+    return
+  fi
+  check "$name" "$expected" "$code" "$(body)"
+}
+
+# cleanup: delete this run's collector if it may exist, and disable the smoke sources.
+# Returns non-zero, with instructions, if anything could not be cleaned up.
+cleanup() {
+  local ok=0 code="" try
+  if [[ $COLLECTOR_PENDING -eq 1 ]]; then
+    for try in 1 2 3; do
+      code=$(admin DELETE "/v1/collectors/$COLLECTOR")
+      [[ "$code" == 204 || "$code" == 404 ]] && break
+      sleep 2
+    done
+    if [[ "$code" == 204 || "$code" == 404 ]]; then
+      COLLECTOR_PENDING=0
+    else
+      echo "smoke: CLEANUP FAILED: collector $COLLECTOR may still exist (HTTP $code). Delete it: DELETE /v1/collectors/$COLLECTOR" >&2
+      ok=1
+    fi
+  fi
+  if [[ "${SOURCES_TOUCHED:-0}" -eq 1 ]]; then
+    local src
+    for src in "$SRC_A" "$SRC_B"; do
+      for try in 1 2 3; do
+        code=$(admin PUT "/v1/sources/$src" "$(source_json "$src" false)")
+        [[ "$code" == 200 || "$code" == 201 ]] && break
+        sleep 2
+      done
+      if [[ "$code" != 200 && "$code" != 201 ]]; then
+        echo "smoke: CLEANUP FAILED: source $src may still be enabled (HTTP $code). Disable it: PUT /v1/sources/$src with enabled false" >&2
+        ok=1
+      fi
+    done
+  fi
+  return $ok
+}
+
+on_exit() {
+  local rc=$?
+  trap - EXIT
+  if ! cleanup; then
+    [[ $rc -eq 0 ]] && rc=1
+  fi
+  [[ -n "$TMP" ]] && rm -rf "$TMP"
+  exit $rc
+}
+
+source_json() { # source_json ID ENABLED
+  jq -cn --arg id "$1" --arg marker "$MARKER" --argjson enabled "$2" '{
+    displayName: ("Smoke test source " + $id), description: $marker,
+    enabled: $enabled, defaultObservationMode: "snapshot", allowedAssetTypes: ["virtual-system"],
+    allowedFields: ["deviceName", "hypervisor", "cpuCount", "memoryGiB", "environment"]}'
+}
+
+observation() { # observation SOURCE OBSERVATION-ID [jq-edit]
+  jq -cn --arg s "$1" --arg o "$2" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{
+    sourceId: $s, observationId: $o, observedAt: $t, assetType: "virtual-system",
+    identifiers: { "vm-id": "vm-smoke-0001", hostname: "smoke-vm01.example.com" },
+    attributes: { deviceName: "smoke-vm01", hypervisor: "example-hv", cpuCount: 2,
+                  memoryGiB: 4, environment: "test" }}' | jq -c "${3:-.}"
+}
+
+# tamper JWT: same structure, one signature character changed, so the token is well formed
+# and fresh (a new authorizer cache key) but its signature cannot verify.
+tamper() {
+  local jwt=$1 i c
+  i=$((${#jwt} - 12))
+  c=${jwt:i:1}
+  [[ "$c" == A ]] && c=B || c=A
+  printf '%s' "${jwt:0:i}$c${jwt:i+1}"
+}
+
+listed() { # prints 200 when the list includes $COLLECTOR, "missing" when a well-formed list does not
+  local code
+  code=$(admin GET /v1/collectors)
+  if [[ "$code" == 200 ]]; then
+    if ! jq -e '.collectors | type == "array" and all(type == "object" and (.collectorId | type == "string"))' \
+      "$TMP/body" >/dev/null 2>&1; then
+      code=malformed-list
+    elif ! jq -e --arg c "$COLLECTOR" '.collectors | any(.collectorId == $c)' "$TMP/body" >/dev/null 2>&1; then
+      code=missing
+    fi
+  fi
+  echo "$code"
+}
+absent() { local code; code=$(listed); [[ "$code" == missing ]] && echo gone || echo "$code"; }
+
+# next_obs SOURCE: submit a new observation (unique id per call; settle runs it in a subshell,
+# so no counter would survive). Prints the status code, or "202-not-accepted" if a 202 was not
+# a fresh acceptance, so a duplicate can never pass for an accepted observation.
+next_obs() {
+  local code
+  observation "$1" "smoke-$RUN-$(date +%s%N)" > "$TMP/next.json"
+  code=$(ingest /v1/observations "$TMP/next.json" "$TOKEN")
+  [[ "$code" == 202 ]] && ! jq -e '.accepted == 1' "$TMP/body" >/dev/null 2>&1 && code=202-not-accepted
+  echo "$code"
+}
+
+# Everything above defines functions only; scripts/test-smoke-dev.sh sources it to test them.
+[[ "${SMOKE_LIB_ONLY:-}" == 1 ]] && return 0 2>/dev/null
+
+case "${1:-}" in -h | --help)
+  usage
+  exit 0
+  ;;
+esac
+
+# ---- Setup and safety checks. Nothing is changed before the first write below.
+CONFIG=${1:-${MUSTER_CONFIG:-$ROOT/infrastructure/config/dev.json}}
+for tool in aws curl jq pnpm; do command -v "$tool" >/dev/null || die "$tool is required"; done
+[[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG (pass a path or set MUSTER_CONFIG)"
+PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
+ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
+REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
+ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
+case "$ENVIRONMENT" in
+  dev | test) ;;
+  *) [[ "${SMOKE_CONFIRM:-}" == "$ENVIRONMENT" ]] ||
+    die "refusing to smoke-test environment '$ENVIRONMENT'; it writes permanent observations. Set SMOKE_CONFIRM=$ENVIRONMENT to proceed." ;;
+esac
+
+creds=$(aws configure export-credentials --format process 2>/dev/null) || die "no AWS credentials"
+AWS_ACCESS_KEY_ID=$(jq -er .AccessKeyId <<<"$creds") || die "credentials have no access key"
+AWS_SECRET_ACCESS_KEY=$(jq -er .SecretAccessKey <<<"$creds") || die "credentials have no secret key"
+AWS_SESSION_TOKEN=$(jq -r '.SessionToken // empty' <<<"$creds")
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+unset creds
+CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "cannot identify your AWS account"
+[[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG is for $ACCOUNT"
+
+output() { # output STACK-SUFFIX OUTPUT-KEY
+  aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-$1" \
+    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
+}
+API=$(output ingestion ApiUrl) || die "cannot read stack $PREFIX-$ENVIRONMENT-ingestion"
+API=${API%/}
+TOKEN_URL=$(output ingestion TokenUrl) || die "cannot read TokenUrl"
+SCOPE=$(output ingestion IngestScope) || die "cannot read IngestScope"
+OBS_TABLE=$(output storage ObservationsTableName) || die "cannot read stack $PREFIX-$ENVIRONMENT-storage"
+BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
+[[ "$API" == https://* && "$TOKEN_URL" == https://* ]] || die "stack outputs are not https URLs"
+
+RUN=$(date -u +%Y%m%d%H%M%S)
+COLLECTOR="smoke-$RUN-$(printf '%04x' $((RANDOM % 65536)))"
+TMP=$(mktemp -d)
+CLIENT_ID=""
+CLIENT_SECRET=""
+TOKEN=""
+SOURCES_TOUCHED=0
+trap on_exit EXIT
+trap 'exit 130' INT TERM
+
+echo "smoke: target $PREFIX-$ENVIRONMENT, account $ACCOUNT, $REGION (run $RUN)"
+echo "smoke: API $API"
+
+echo "--- preflight (read-only)"
+check "unsigned admin request is refused" 403 \
+  "$(curl -sS --proto =https -o /dev/null -w '%{http_code}' "$API/v1/schema")"
+code=$(admin GET /v1/schema)
+check "GET /v1/schema" 200 "$code" "$(body)" || exit 1
+# Run the exact observations this test submits through the platform's own validator against
+# the live schema: the good one must pass and the bad one must fail for the expected fields.
+jq .document "$TMP/body" > "$TMP/schema.json"
+observation "$SRC_A" preflight-good > "$TMP/pre-good.json"
+observation "$SRC_A" preflight-bad '.attributes.cpuCount = 0 | .attributes.environment = "bogus"' > "$TMP/pre-bad.json"
+validate() { pnpm --dir "$ROOT" -s muster-config validate-observations --schema "$TMP/schema.json" "$1" 2>&1; }
+validate "$TMP/pre-good.json" > "$TMP/pre-good.out"
+good_rc=$?
+validate "$TMP/pre-bad.json" > "$TMP/pre-bad.out"
+bad_rc=$?
+[[ $good_rc -eq 0 && $bad_rc -eq 1 ]] && grep -q 'attributes.cpuCount' "$TMP/pre-bad.out" &&
+  grep -q 'attributes.environment' "$TMP/pre-bad.out"
+expect "active schema accepts and rejects the test's observations as expected" "$(grep -E 'INVALID|valid|attributes|identifiers' "$TMP/pre-good.out" "$TMP/pre-bad.out" | head -6 | tr '\n' ' ')" || exit 1
+for src in "$SRC_A" "$SRC_B"; do
+  code=$(admin GET "/v1/sources/$src")
+  if [[ "$code" == 200 ]]; then
+    jq -e --arg m "$MARKER" '(.source // .).description == $m' "$TMP/body" >/dev/null
+    expect "existing source $src belongs to the smoke test" || exit 1
+  else
+    check "source $src is absent or ours" 404 "$code" "$(body)" || exit 1
+  fi
+done
+
+echo "--- admin API (IAM-signed)"
+SOURCES_TOUCHED=1
+check "PUT source $SRC_A (enable)" "200 201" "$(admin PUT "/v1/sources/$SRC_A" "$(source_json "$SRC_A" true)")" "$(body)"
+check "PUT source $SRC_B (enable)" "200 201" "$(admin PUT "/v1/sources/$SRC_B" "$(source_json "$SRC_B" true)")" "$(body)"
+check "GET unknown source is 404" 404 "$(admin GET /v1/sources/smoke-test-no-such-source)" "$(body)"
+check "GET /v1/sources" 200 "$(admin GET /v1/sources)" "$(body)"
+COLLECTOR_PENDING=1 # from here on, cleanup deletes $COLLECTOR whatever happens
+check "register collector for unknown source is 400" 400 \
+  "$(admin POST /v1/collectors "{\"collectorId\":\"$COLLECTOR\",\"displayName\":\"x\",\"sourceIds\":[\"smoke-test-no-such-source\"]}")" "$(body)"
+code=$(admin POST /v1/collectors "{\"collectorId\":\"$COLLECTOR\",\"displayName\":\"Smoke test $RUN\",\"sourceIds\":[\"$SRC_A\"]}")
+CLIENT_ID=$(jq -r '.credentials.clientId // empty' "$TMP/body" 2>/dev/null)
+CLIENT_SECRET=$(jq -r '.credentials.clientSecret // empty' "$TMP/body" 2>/dev/null)
+rm -f "$TMP/body" # the only file that ever held the secret
+check "register collector $COLLECTOR" 201 "$code"
+[[ -n "$CLIENT_ID" && -n "$CLIENT_SECRET" ]]
+expect "registration returned credentials" || exit 1
+check "register the same collector again is 409" 409 \
+  "$(admin POST /v1/collectors "{\"collectorId\":\"$COLLECTOR\",\"displayName\":\"x\",\"sourceIds\":[\"$SRC_A\"]}")" "$(body)"
+settle "collector list includes $COLLECTOR" 200 "" -- listed
+! grep -qi secret "$TMP/body"
+expect "collector list carries no secrets"
+
+echo "--- collector token (Cognito client credentials)"
+for attempt in 1 2 3 4 5 6; do
+  TOKEN=$(token_for "$CLIENT_ID" "$CLIENT_SECRET")
+  [[ -n "$TOKEN" ]] && break
+  sleep 5 # a brand-new app client can take a few seconds to become usable
+done
+[[ -n "$TOKEN" ]]
+expect "token issued for $COLLECTOR" || exit 1
+
+echo "--- ingestion"
+OID="smoke-$RUN-1"
+observation "$SRC_A" "$OID" > "$TMP/obs.json"
+check "observation without a token is 401" 401 "$(ingest /v1/observations "$TMP/obs.json")" "$(body)"
+check "observation with a tampered-signature token is 403" 403 \
+  "$(ingest /v1/observations "$TMP/obs.json" "$(tamper "$TOKEN")")" "$(body)"
+
+check "valid observation is accepted (202)" 202 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
+jq -e '.accepted == 1 and .results[0].status == "accepted"' "$TMP/body" >/dev/null
+expect "response reports accepted"
+REQUEST_ID=$(jq -r .requestId "$TMP/body")
+RECEIVED_AT=$(jq -r .receivedAt "$TMP/body")
+
+# Storage is checked before any resubmission, because a duplicate repairs a missing archive.
+aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
+  --key "{\"pk\":{\"S\":\"SRC#$SRC_A\"},\"sk\":{\"S\":\"OBS#$OID\"}}" --query 'Item.sk.S' --output text 2>/dev/null |
+  grep -qx "OBS#$OID"
+expect "observation item is in DynamoDB"
+DAY_PATH=${RECEIVED_AT:0:10}
+DAY_PATH=${DAY_PATH//-//}
+aws s3api head-object --region "$REGION" --bucket "$BUCKET" \
+  --key "raw/$SRC_A/$DAY_PATH/$REQUEST_ID.json" >/dev/null 2>&1
+expect "raw request bytes are in S3"
+aws s3api head-object --region "$REGION" --bucket "$BUCKET" \
+  --key "observations/$SRC_A/$DAY_PATH/$OID.json" >/dev/null 2>&1
+expect "archived observation is in S3 (written by the first request)"
+
+check "same observation again is a duplicate (202)" 202 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
+jq -e '.duplicate == 1 and .accepted == 0' "$TMP/body" >/dev/null
+expect "response reports duplicate"
+
+observation "$SRC_A" "smoke-$RUN-bad" '.attributes.cpuCount = 0 | .attributes.environment = "bogus"' > "$TMP/bad.json"
+check "invalid observation is rejected (400)" 400 "$(ingest /v1/observations "$TMP/bad.json" "$TOKEN")" "$(body)"
+jq -e '[.results[0].problems[].path] | (index("attributes.cpuCount") != null and index("attributes.environment") != null)' \
+  "$TMP/body" >/dev/null
+expect "rejection names both bad fields"
+
+jq -cs . <(observation "$SRC_A" "smoke-$RUN-b1") <(observation "$SRC_A" "smoke-$RUN-b2" '.attributes.cpuCount = 0') > "$TMP/batch.json"
+check "mixed batch is partly accepted (200)" 200 "$(ingest /v1/observations/batch "$TMP/batch.json" "$TOKEN")" "$(body)"
+jq -e '.accepted == 1 and .rejected == 1' "$TMP/body" >/dev/null
+expect "batch reports 1 accepted, 1 rejected"
+
+jq -cn --arg s "$SRC_A" '[range(501) | {sourceId: $s}]' > "$TMP/big.json"
+check "batch of 501 is too large (413)" 413 "$(ingest /v1/observations/batch "$TMP/big.json" "$TOKEN")" "$(body)"
+check "batch body that is not an array is 400" 400 "$(ingest /v1/observations/batch "$TMP/obs.json" "$TOKEN")" "$(body)"
+
+settle "observation for a source outside the collector's scope is 403" 403 "may not submit" -- next_obs "$SRC_B"
+
+echo "--- collector and source changes take effect"
+check "re-scope collector to $SRC_B" 200 \
+  "$(admin PUT "/v1/collectors/$COLLECTOR" "{\"sourceIds\":[\"$SRC_B\"]}")" "$(body)"
+settle "observation for $SRC_B is now accepted" 202 "" -- next_obs "$SRC_B"
+settle "observation for $SRC_A is now refused (scope)" 403 "may not submit" -- next_obs "$SRC_A"
+check "disable source $SRC_B" 200 "$(admin PUT "/v1/sources/$SRC_B" "$(source_json "$SRC_B" false)")" "$(body)"
+settle "observation for a disabled source is refused" 403 "is disabled" -- next_obs "$SRC_B"
+check "re-enable source $SRC_B" 200 "$(admin PUT "/v1/sources/$SRC_B" "$(source_json "$SRC_B" true)")" "$(body)"
+settle "observation for the re-enabled source is accepted" 202 "" -- next_obs "$SRC_B"
+check "disable collector" 200 "$(admin PUT "/v1/collectors/$COLLECTOR" '{"enabled":false}')" "$(body)"
+settle "observation from a disabled collector is refused" 403 "collector is disabled" -- next_obs "$SRC_B"
+
+echo "--- revocation"
+check "delete collector" 204 "$(admin DELETE "/v1/collectors/$COLLECTOR")" "$(body)"
+settle "delete it again is 404" 404 "" -- admin DELETE "/v1/collectors/$COLLECTOR" && COLLECTOR_PENDING=0
+settle "collector is gone from the list" gone "" -- absent
+settle "Cognito refuses the deleted collector's credentials" refused "" -- token_refused
+check "deleted collector's existing token is refused" 403 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
+
+echo
+echo "smoke: $PASS passed, $FAIL failed"
+[[ $FAIL -eq 0 ]]
