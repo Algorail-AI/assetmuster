@@ -65,12 +65,59 @@ five minutes), then `DELETE /v1/collectors/<id>` to remove its credentials.
 
 ## Verify
 
-- `aws cloudformation describe-stacks` shows both stacks `CREATE_COMPLETE` or `UPDATE_COMPLETE`.
-- A collector token request returns an access token.
-- A test observation returns 202 and appears in the observations table and under
-  `observations/` in the evidence bucket.
-- The function log groups `/muster/<env>/ingest` and `/muster/<env>/admin` show one JSON line
-  per request with the request id.
+Run the smoke test after every deploy:
+
+```bash
+make smoke                                   # uses infrastructure/config/dev.json
+MUSTER_CONFIG=config/other.json make smoke   # or name another deployment configuration
+```
+
+It needs the same AWS credentials as the deploy, plus `curl` 7.75 or later, `jq`, and `pnpm`. Before it
+changes anything, it checks four things and stops if any fails:
+
+- The configuration's environment is `dev` or `test`. For any other environment, set
+  `SMOKE_CONFIRM=<environment>`, since the run writes permanent observations.
+- Your credentials are for the configuration's account.
+- The active schema accepts and rejects the test's own observations as expected. The repository's
+  validator checks this, so run it from a checkout after `make install`. The example schema
+  passes.
+- Any existing `smoke-test-*` source was created by the smoke test.
+
+It then drives the public API the way an administrator and a collector would, and checks about
+45 results:
+
+- Admin routes refuse unsigned requests, and return the schema, sources, and collectors.
+- Registering a collector issues credentials. A duplicate is refused (409), the list never shows
+  secrets, and Cognito issues the collector a token.
+- An observation is accepted (202). Its DynamoDB item, raw request, and archived copy are checked
+  right away, before anything could repair them. A resubmission is a duplicate, invalid values
+  are rejected field by field (400), a mixed batch is partly accepted, and an oversized batch is
+  refused (413).
+- Requests without a token, or with a token whose signature has been altered, are refused.
+- Re-scoping, disabling, and re-enabling take effect. Each refusal is checked for its reason: out
+  of scope, source disabled, or collector disabled.
+- After deletion, the collector is gone from the list, Cognito no longer issues it tokens, and its
+  existing token is refused.
+
+Checks that follow a change retry for up to 20 seconds (`SMOKE_SETTLE_SECONDS`), because those
+reads are eventually consistent.
+
+Exit code 0 means every check passed and cleanup finished. Exit 1 means a check or cleanup failed.
+Exit 2 means a setup or safety refusal, and nothing was changed. A failed check prints what it
+got, what it expected, and the response body with any secret-looking values redacted. Secrets
+never appear on a command line.
+
+The script always deletes its collector. If cleanup can't finish, the run fails and says what to
+delete by hand. It leaves two disabled sources (`smoke-test-a`, `smoke-test-b`; there is no source
+delete route) and a few immutable observations, which age out of the table with
+`retention.observationHotDays`. Run one copy at a time per environment.
+
+Two responses are not exercised live, and unit tests cover them instead. "Source not
+registered" (404) can't be reached, because collectors can only be scoped to registered sources.
+"No active schema" (503) would mean deactivating the environment's schema.
+
+Also check that the function log groups `/muster/<env>/ingest` and `/muster/<env>/admin` show
+one JSON line per request with the request id.
 
 ## Partition notes
 

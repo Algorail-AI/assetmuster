@@ -23,8 +23,9 @@ Exactly three points stop for a human decision on the happy path.
 2. **Approve before deploy.** Any deployment to a shared environment is announced (branch, what
    changed in deployable surfaces, cost effect) and waits for approval. Development-account
    deploys of the agent's own branch are announced but do not block.
-3. **Approve before merge.** CI green, review done, failure modes written down: the agent asks
-   "ready to merge?" and waits. No auto-merge.
+3. **Approve before merge.** CI green, review done, failure modes written down, and for any
+   change to a deployable surface, the branch deployed to dev with `make smoke` passing: the agent
+   asks "ready to merge?" and waits. No auto-merge.
 
 ## The two flags
 

@@ -1,4 +1,4 @@
-.PHONY: install setup lint format typecheck test synth test-hooks portability validate-config json-schema check-json-schema audit ci
+.PHONY: install setup lint format typecheck test synth test-hooks portability validate-config json-schema check-json-schema audit smoke ci
 
 install:
 	pnpm install --frozen-lockfile
@@ -14,6 +14,7 @@ lint:
 typecheck:
 	pnpm typecheck
 
+# Unit tests with coverage. Each package's vitest.config.ts sets coverage floors; a drop fails.
 test:
 	pnpm test
 
@@ -65,6 +66,11 @@ check-json-schema:
 
 audit:
 	pnpm audit --audit-level=high
+
+# End-to-end check of a deployed environment through its public API (network + AWS credentials).
+# Run after every deploy; not part of ci. Override the target with MUSTER_CONFIG=path/to/config.json.
+smoke:
+	bash scripts/smoke-dev.sh
 
 # Authoritative pre-merge gate. Requires `make install` first.
 ci: lint typecheck test portability validate-config check-json-schema test-hooks audit

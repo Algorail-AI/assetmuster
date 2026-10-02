@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Tests for scripts/smoke-dev.sh. Offline: aws and curl are replaced by stubs on PATH.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SMOKE="$HERE/smoke-dev.sh"
+TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+fails=0
+ok()  { echo "ok: $1"; }
+bad() { echo "FAIL: $1"; fails=$((fails+1)); }
+
+# Stubs. aws answers the handful of calls the script makes; curl logs its arguments (and any
+# -K config it was handed) and answers with a status code chosen by HTTP method.
+mkdir -p "$TMPD/bin"
+cat > "$TMPD/bin/aws" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *export-credentials*) echo '{"Version":1,"AccessKeyId":"AKIDEXAMPLE","SecretAccessKey":"fakefakefake","SessionToken":"faketokenfake"}' ;;
+  *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
+  *ApiUrl*) echo "https://api.example.com/" ;;
+  *TokenUrl*) echo "https://auth.example.com/oauth2/token" ;;
+  *) echo "stub-value" ;;
+esac
+EOF
+cat > "$TMPD/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+echo "ARGS $*" >> "$CURL_LOG"
+prev=""
+for a in "$@"; do [[ "$prev" == -K ]] && sed 's/^/CONFIG /' "$a" >> "$CURL_LOG"; prev=$a; done
+case "$*" in
+  *"-X DELETE"*) printf '%s' "${DELETE_CODE:-500}" ;;
+  *"-X PUT"*) printf '%s' "${PUT_CODE:-500}" ;;
+  *) printf '%s' "${DEFAULT_CODE:-500}" ;;
+esac
+EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMPD/bin/pnpm"
+chmod +x "$TMPD/bin/aws" "$TMPD/bin/curl" "$TMPD/bin/pnpm"
+export PATH="$TMPD/bin:$PATH" CURL_LOG="$TMPD/curl.log"
+STUB_SK=fakefakefake # the stub credentials' secret half; see the aws stub above
+cfg() { printf '{"namePrefix":"muster","environment":"%s","region":"example-region-1","account":"123456789012"}\n' "$1" > "$TMPD/cfg.json"; }
+
+bash -n "$SMOKE" && ok "parses" || bad "syntax error"
+
+out=$(bash "$SMOKE" --help); rc=$?
+[[ $rc -eq 0 && "$out" == *"Smoke test a deployed Muster environment"* ]] && ok "--help prints usage" || bad "--help (rc=$rc)"
+
+# ---- Setup and safety refusals exit 2 and make no HTTP call.
+bash "$SMOKE" "$TMPD/missing.json" >/dev/null 2>&1; rc=$?
+[[ $rc -eq 2 ]] && ok "missing config exits 2" || bad "missing config exited $rc"
+printf '{"namePrefix":"muster","environment":"dev","account":"123456789012"}\n' > "$TMPD/noregion.json"
+bash "$SMOKE" "$TMPD/noregion.json" >/dev/null 2>&1; rc=$?
+[[ $rc -eq 2 ]] && ok "config without region exits 2" || bad "config without region exited $rc"
+
+: > "$CURL_LOG"; cfg prod
+out=$(bash "$SMOKE" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"SMOKE_CONFIRM=prod"* && ! -s "$CURL_LOG" ]] &&
+  ok "a non-dev environment is refused without SMOKE_CONFIRM" || bad "non-dev environment (rc=$rc)"
+: > "$CURL_LOG"
+SMOKE_CONFIRM=prod bash "$SMOKE" "$TMPD/cfg.json" >/dev/null 2>&1; rc=$?
+[[ $rc -ne 2 && -s "$CURL_LOG" ]] && ok "SMOKE_CONFIRM=<environment> lets it proceed" || bad "SMOKE_CONFIRM (rc=$rc)"
+
+: > "$CURL_LOG"; cfg dev
+out=$(STUB_ACCOUNT=999999999999 bash "$SMOKE" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"account 999999999999"* && ! -s "$CURL_LOG" ]] &&
+  ok "credentials for another account are refused" || bad "account mismatch (rc=$rc)"
+
+# ---- A broken API: the read-only preflight fails, the run fails, and nothing is written.
+: > "$CURL_LOG"; cfg dev
+out=$(bash "$SMOKE" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 1 && "$out" == *"FAIL GET /v1/schema"* ]] && ok "broken API fails the run with a per-check report" || bad "broken API (rc=$rc)"
+! grep -qE -- '-X (PUT|POST|DELETE)' "$CURL_LOG" && ok "a failed preflight changes nothing" || bad "preflight failure still wrote"
+grep -q 'aws:amz:example-region-1:execute-api' "$CURL_LOG" && ok "signs for the configured region" || bad "wrong signing region"
+! grep '^ARGS' "$CURL_LOG" | grep -qE 'fakefakefake|faketokenfake' && grep -q '^CONFIG user = "AKIDEXAMPLE:fakefakefake"' "$CURL_LOG" &&
+  ok "AWS secrets reach curl through -K config, never its command line" || bad "secrets on curl command line"
+
+# ---- Pure helpers, sourced.
+lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
+(
+  lib
+  check a 200 200 >/dev/null; check b "200 201" 201 >/dev/null; check c 200 500 body >/dev/null
+  true; expect d >/dev/null
+  false; expect e >/dev/null
+  [[ $PASS -eq 3 && $FAIL -eq 2 ]]
+) && ok "check/expect count passes and failures" || bad "check/expect bookkeeping"
+(
+  lib
+  out=$(check status 204 500 '{"error":"boom"}')
+  [[ "$out" == *"FAIL"*"got 500, want 204"* && "$out" == *'{"error":"boom"}'* ]]
+) && ok "a failed check prints what it got, what it wanted, and the body" || bad "failure report"
+(
+  lib
+  out=$(printf '{"collectorId":"c","credentials":{"clientId":"id","clientSecret":"s3cr3t"},"access_token":"t0k"}' | redact)
+  [[ "$out" != *s3cr3t* && "$out" != *t0k* && "$out" == *'"clientId":"id"'* ]] || exit 1
+  out=$(printf '<html>clientSecret=s3cr3t \033[31mred</html>' | redact)
+  [[ "$out" != *s3cr3t* && "$out" != *$'\033'* && "$out" == *"not JSON"*"not shown"* ]]
+) && ok "printed bodies have secrets redacted; a non-JSON body is never printed" || bad "redaction"
+(
+  lib
+  TMP=$TMPD; COLLECTOR=smoke-x
+  admin() { echo "$LIST" > "$TMP/body"; echo 200; }
+  LIST='{"collectors":[{"collectorId":"smoke-x"}]}'; [[ "$(listed)" == 200 ]] || exit 1
+  LIST='{"collectors":[]}'; [[ "$(listed)" == missing && "$(absent)" == gone ]] || exit 1
+  LIST='{"oops":true}'; [[ "$(listed)" == malformed-list && "$(absent)" != gone ]] || exit 1
+  LIST='{"collectors":[{"collectorId":"smoke-x"},42]}'; [[ "$(absent)" != gone ]] || exit 1
+  LIST='not json'; [[ "$(absent)" != gone ]]
+) && ok "an unreadable collector list never counts as the collector being gone" || bad "listed/absent"
+(
+  lib
+  TMP=$TMPD; CLIENT_ID=id; CLIENT_SECRET=s
+  token_request() { echo "$TOKBODY" > "$TMP/token"; echo "$TOKCODE"; }
+  TOKCODE=400 TOKBODY='{"error":"invalid_client"}'; [[ "$(token_refused)" == refused ]] || exit 1
+  TOKCODE=400 TOKBODY='{"error":"invalid_grant"}'; [[ "$(token_refused)" == refused ]] || exit 1
+  TOKCODE=400 TOKBODY='{"error":"invalid_request"}'; [[ "$(token_refused)" == 400 ]] || exit 1
+  TOKCODE=500 TOKBODY='{"error":"server_error"}'; [[ "$(token_refused)" == 500 ]] || exit 1
+  TOKCODE=transport-error TOKBODY=''; [[ "$(token_refused)" == transport-error ]] || exit 1
+  TOKCODE=200 TOKBODY='{"access_token":"t"}'; [[ "$(token_refused)" == token-issued ]]
+) && ok "only an OAuth credential refusal counts as a revoked collector" || bad "token_refused"
+(
+  lib
+  jwt="aaaa.bbbb.cccccccccccccccccccccccccccccc"
+  t=$(tamper "$jwt")
+  diff=0; for ((i = 0; i < ${#jwt}; i++)); do [[ "${jwt:i:1}" != "${t:i:1}" ]] && diff=$((diff + 1)); done
+  [[ ${#t} -eq ${#jwt} && $diff -eq 1 && "${t%%.*}" == aaaa && $(tr -cd . <<<"$t" | wc -c) -eq 2 ]]
+) && ok "tamper changes exactly one signature character" || bad "tamper"
+(
+  lib
+  TMP=$TMPD; SETTLE_SECONDS=10; sleep() { :; }; echo 0 > "$TMPD/tries"
+  # settle runs the command in a subshell, so the attempt count lives in a file.
+  flaky() { local t; t=$(( $(cat "$TMPD/tries") + 1 )); echo $t > "$TMPD/tries"; if [[ $t -lt 3 ]]; then echo 403; else echo 202; fi; }
+  out=$(settle "converges" 202 "" -- flaky)
+  [[ "$out" == "ok "* && $(cat "$TMPD/tries") -eq 3 ]]
+) && ok "settle retries until the expected result" || bad "settle retry"
+(
+  lib
+  TMP=$TMPD; RUN=r; TOKEN=t; API=https://api.example.com
+  ingest() { echo '{"accepted":0,"duplicate":1}' > "$TMP/body"; echo 202; }
+  [[ "$(next_obs smoke-test-a)" == 202-not-accepted ]] || exit 1
+  ingest() { echo '{"accepted":1}' > "$TMP/body"; echo 202; }
+  [[ "$(next_obs smoke-test-a)" == 202 ]] || exit 1
+  a=$(observation s "smoke-r-$(date +%s%N)" | jq -r .observationId); b=$(observation s "smoke-r-$(date +%s%N)" | jq -r .observationId)
+  [[ "$a" != "$b" ]]
+) && ok "a duplicate never passes for an accepted observation" || bad "next_obs acceptance"
+(
+  lib
+  TMP=$TMPD; SETTLE_SECONDS=0
+  wrong_reason() { echo '{"error":"source is disabled"}' > "$TMP/body"; echo 403; }
+  out=$(settle "reason" 403 "collector is disabled" -- wrong_reason)
+  [[ "$out" == "FAIL "* ]]
+) && ok "settle fails a refusal given for the wrong reason" || bad "settle reason"
+
+# ---- Cleanup: deletes a pending collector, disables the sources, and reports failure.
+(
+  lib
+  TMP=$TMPD; API=https://api.example.com; REGION=example-region-1
+  AWS_ACCESS_KEY_ID=AKIDEXAMPLE AWS_SECRET_ACCESS_KEY=$STUB_SK; unset AWS_SESSION_TOKEN
+  COLLECTOR=smoke-x; COLLECTOR_PENDING=1; SOURCES_TOUCHED=1
+  : > "$CURL_LOG"
+  DELETE_CODE=204 PUT_CODE=200 cleanup 2>/dev/null || exit 1
+  [[ $COLLECTOR_PENDING -eq 0 ]] || exit 1
+  grep -q -- '-X DELETE https://api.example.com/v1/collectors/smoke-x' "$CURL_LOG" || exit 1
+  [[ $(grep -c '"enabled":false' "$CURL_LOG") -eq 2 ]]
+) && ok "cleanup deletes the collector and disables both sources" || bad "cleanup happy path"
+(
+  lib
+  TMP=$TMPD; API=https://api.example.com; REGION=example-region-1
+  AWS_ACCESS_KEY_ID=AKIDEXAMPLE AWS_SECRET_ACCESS_KEY=$STUB_SK; unset AWS_SESSION_TOKEN
+  COLLECTOR=smoke-x; COLLECTOR_PENDING=1; SOURCES_TOUCHED=1
+  sleep() { :; }
+  err=$(DELETE_CODE=500 PUT_CODE=500 cleanup 2>&1 >/dev/null); rc=$?
+  [[ $rc -ne 0 && "$err" == *"CLEANUP FAILED: collector smoke-x"* && "$err" == *"source smoke-test-a"* ]]
+) && ok "cleanup that cannot finish says what to delete by hand and returns failure" || bad "cleanup failure"
+(
+  lib
+  cleanup() { return 1; }
+  (trap on_exit EXIT; true)
+  [[ $? -eq 1 ]]
+) && ok "a run whose checks pass still fails when cleanup fails" || bad "on_exit exit code"
+
+[[ $fails -eq 0 ]] || { echo "test-smoke-dev: $fails failure(s)"; exit 1; }
+echo "test-smoke-dev: all passed"
