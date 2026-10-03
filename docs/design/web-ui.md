@@ -48,7 +48,7 @@ the phase that completes it. Role names are from §12.2 of the requirements.
 
 | Screen | Artboard | Roles | Phase | Supplied by |
 |---|---|---|---|---|
-| Sign-in, session expiry | `SignIn` | everyone | 1 | Cognito hosted UI, authorization code with PKCE (ADR-0007) |
+| Sign-in, session expiry | `SignIn` | everyone | 1 | Cognito managed login, authorization code with PKCE (ADR-0016) |
 | Navigation shell, theme, "view as" | all | everyone | 1 | token group claims |
 | List and page states | `States` | everyone | 1 | applies to every screen below |
 | Inventory list | `Inventory`, `InventoryDark` | read-only + | 1 (2, 3) | `GET /v1/assets` (proposed) |
@@ -86,10 +86,19 @@ This is the first buildable batch of the web interface, and it is visibly thinne
 prototype. Shipping it with the parts below **absent** is correct; shipping them as empty
 scaffolding is not.
 
-**Prerequisite, and it is not UI work.** Administration routes are authorized by IAM today, and
-ADR-0010 says human sign-in with application roles "arrives with the web interface batch". So the
-first backend task is user-token authorization in front of the existing sources, collectors and
-schema routes, with roles from group claims. Until that lands, no browser can call them.
+**Prerequisite, now done.** User-token authorization in front of the sources, collectors and
+schema routes, with roles from group claims, shipped with ADR-0016. What it means for the
+interface:
+
+- Sign in through Cognito managed login with the authorization code flow, and **always send a
+  PKCE challenge and `state`**. Cognito cannot require PKCE, so the interface must, and its batch
+  carries a test for it.
+- Hold tokens in memory only. Send the access token (never the ID token, which the API refuses) in
+  the `Authorization` header. Refresh through the token endpoint; refresh tokens rotate on use.
+- Sign-out revokes the refresh token, clears held tokens, and ends the managed-login session.
+- The deployment must list the interface's origin in `web.allowedOrigins` and its return addresses
+  in `web.callbackUrls` and `web.logoutUrls`.
+- Navigation filters items by role for convenience only; the API enforces the permission table.
 
 In scope:
 
