@@ -8,7 +8,9 @@
  * archive is re-attempted from the stored item, which repairs an interrupted earlier
  * request. Processing is driven by the observations table's change stream, so there
  * is no separate publish step that could fail after the item exists. Nothing is ever
- * updated or deleted here (INV-D1).
+ * updated or deleted here (INV-D1). No expiry is stamped either: the item carries an
+ * `instance` and an `archivePending` shard, and the archiver sets `ttl` only after it
+ * has confirmed the S3 copy (ADR-0011).
  */
 import {
   OBSERVATION_ID_PATTERN,
@@ -16,6 +18,8 @@ import {
   type NormalizedObservation,
   type ObservationProblem,
 } from '@muster/shared';
+import { archiveShard } from '../archive/shard.js';
+import { newRecordId } from '../ids.js';
 import type { Logger } from '../logging.js';
 import type {
   CollectorRecord,
@@ -31,8 +35,9 @@ export interface IngestDeps {
   evidence: EvidenceStore;
   log: Logger;
   maxBatchSize: number;
-  observationHotDays: number;
   now: () => Date;
+  /** Fresh `instance` per created item; injectable for tests. */
+  newInstance?: () => string;
 }
 
 export type ItemStatus = 'accepted' | 'duplicate' | 'rejected';
@@ -166,7 +171,6 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
 
   const registration = sourceRegistrationOf(source);
   const results: ItemResult[] = [];
-  const ttl = Math.floor(deps.now().getTime() / 1000) + deps.observationHotDays * 86400;
   let accepted = 0;
   let duplicate = 0;
   let rejected = 0;
@@ -233,7 +237,11 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
       continue;
     }
     seenInRequest.add(obs.observationId);
-    const put = await deps.observations.putObservation(obs, ttl);
+    // No expiry here: the archiver sets it once the S3 copy is confirmed (ADR-0011).
+    const put = await deps.observations.putObservation(obs, {
+      instance: (deps.newInstance ?? newRecordId)(),
+      archivePending: archiveShard(obs.observationId),
+    });
     if (put === 'duplicate') {
       // Repair path: archive whatever was committed earlier (write-once, so a no-op when present).
       await repairArchive(deps, sourceId, obs.observationId);

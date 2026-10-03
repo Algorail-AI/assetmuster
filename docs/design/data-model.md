@@ -155,7 +155,7 @@ decision, not a cost optimization.
 
 | Copy | Default | Purpose |
 |---|---|---|
-| Normalized observation in DynamoDB | 400 days, then expired | Hot copy for API reads, history views, rebuilds |
+| Normalized observation in DynamoDB | 400 days from receipt, then expired, but only once its S3 archive is confirmed | Hot copy for API reads, history views, rebuilds |
 | Archived observation in S3 | Retained indefinitely | Permanent evidence; input to rebuilds beyond the hot window. Objects of 128 KB or more move to the cold tier; smaller ones stay in Standard, because S3 does not transition them by default and the cold tiers bill a 128 KB minimum per object |
 | Raw request payload in S3 | Retained indefinitely, cold tier after 90 days | Exact bytes received, for disputes and forensics |
 | Change log in the inventory table | Indefinite | Answers "why did we believe X in January" without reading observations |
@@ -166,7 +166,18 @@ Every observation, assignment, and manual override event is written to S3 when i
 before it is ever eligible to expire from DynamoDB. The archive copy of an observation is written
 from the committed DynamoDB item, so both copies always hold the same content; if the archive
 write is interrupted, the next submission of the same observation (a duplicate) repairs it from
-the item. Identity uniqueness of `(sourceId, observationId)` is guaranteed within the hot window;
+the item.
+
+Confirmed archival governs expiry (ADR-0011). Ingestion stamps no `ttl`. It writes two
+housekeeping attributes beside the evidence: `instance`, a fresh ULID naming this occurrence of
+the key, and `archivePending`, a shard label (`P00` to `P15`) that puts the item in the sparse
+`byArchivePending` index. The archiver confirms each item from the table's stream, with an hourly
+sweep of that index as the safety net. It reads the S3 copy, writes it once if missing, never
+overwrites a copy that differs, and then makes the one permitted update of an observation item:
+`SET ttl, archivedAt REMOVE archivePending`, for the same `instance`, once. `ttl` counts from
+`receivedAt`, so a late confirmation never extends retention. An item whose archive differs is
+left without `ttl`, so it never expires until a human resolves it, and it is alarmed. Any future
+deletion job may delete only items that carry `archivedAt`. Identity uniqueness of `(sourceId, observationId)` is guaranteed within the hot window;
 a resubmission after the hot copy has expired is accepted as a new observation whose archive
 lands under its own received date, and both archives remain as evidence. The hot window, the archive tier, and whether archival is enabled at all are deployment
 configuration. DynamoDB's expiry mechanism is approximate (items typically disappear within a
@@ -344,12 +355,14 @@ with `#` as the separator, each value is percent-encoded first (`%` becomes `%25
 
 | Item | pk | sk | Notes |
 |---|---|---|---|
-| Observation | `SRC#<sourceId>` | `OBS#<observationId>` | Immutable. No `assetId`. The key is the canonical `(sourceId, observationId)` identity, so a conditional put is exact idempotency regardless of timestamps. `ttl` from retention config. |
+| Observation | `SRC#<sourceId>` | `OBS#<observationId>` | Immutable. No `assetId`. The key is the canonical `(sourceId, observationId)` identity, so a conditional put is exact idempotency regardless of timestamps. Carries `instance` and `archivePending` until the archiver confirms the S3 copy and sets `ttl` (ADR-0011). |
 | Assignment | `OBS#<sourceId>#<observationId>` | `ASSIGN#<assignedAt>` | Current one has no `supersededAt`. GSI `byAsset` (`assetId`, `observedAt`) lists an asset's observations in time order. |
 | Batch receipt | `BATCH#<sourceId>` | `<receivedAt>#<requestId>` | Per-request outcome for partial-success reporting and replay protection. |
 
 GSI `bySourceTime` (`sourceId`, `observedAt`) gives a source's observations in time order (A6);
-GSI `byAsset` on assignment items gives an asset's history (A5, A8).
+GSI `byAsset` on assignment items gives an asset's history (A5, A8). Sparse GSI `byArchivePending`
+(`archivePending`, `receivedAt`; keys plus `instance`) lists observations whose archive is not yet
+confirmed, so the archiver's sweep costs follow the backlog, not the table (ADR-0011).
 
 **inventory**
 

@@ -78,13 +78,23 @@ export class StorageStack extends Stack {
         ...(sortKey ? { sortKey: { name: sortKey, type: dynamodb.AttributeType.STRING } } : {}),
       });
 
-    // Evidence: append-only observations, assignments, batch receipts.
+    // Evidence: observations, assignments, batch receipts. Observations expire by `ttl`, which
+    // only the archiver sets, after confirming the S3 copy (ADR-0011).
     this.observationsTable = table('Observations', 'observations', {
       timeToLiveAttribute: 'ttl',
       stream: dynamodb.StreamViewType.NEW_IMAGE,
     });
     gsi(this.observationsTable, 'bySourceTime', 'sourceId', 'observedAt');
     gsi(this.observationsTable, 'byAsset', 'assetId', 'observedAt');
+    // Sparse: only observations whose archival is not yet confirmed carry `archivePending`, so
+    // the sweep's cost follows the backlog, not the table (ADR-0011). Keys plus `instance` only.
+    this.observationsTable.addGlobalSecondaryIndex({
+      indexName: 'byArchivePending',
+      partitionKey: { name: 'archivePending', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'receivedAt', type: dynamodb.AttributeType.STRING },
+      projectionType: dynamodb.ProjectionType.INCLUDE,
+      nonKeyAttributes: ['instance'],
+    });
 
     // Projections plus manual values: current records, identifiers, source views, indexes.
     this.inventoryTable = table('Inventory', 'inventory');

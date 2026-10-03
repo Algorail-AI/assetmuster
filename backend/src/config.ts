@@ -1,14 +1,23 @@
 /** Runtime configuration for the Lambda functions, from environment variables set by CDK. */
+import { DEFAULT_SWEEP_BUDGET, type SweepBudget } from './archive/sweep.js';
+
 export interface BackendConfig {
   observationsTable: string;
   controlTable: string;
   evidenceBucket: string;
-  userPoolId: string;
+  /** Collector user pool; only the admin function needs it, and it requires it there. */
+  userPoolId?: string;
+  /** People pool issuer URL (ADR-0016); only the admin function needs it, and it requires it there. */
+  peopleIssuer?: string;
+  /** App clients whose people-pool access tokens the admin routes accept. */
+  peopleClientIds: string[];
   /** Maximum observations in one batch request. */
   maxBatchSize: number;
   /** Days an observation stays in DynamoDB before expiry (S3 archive is permanent). */
   observationHotDays: number;
   environment: string;
+  /** Archive sweep budgets (ADR-0011 decision 4). */
+  sweep: SweepBudget;
 }
 
 function required(name: string): string {
@@ -30,9 +39,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     observationsTable: required('MUSTER_OBSERVATIONS_TABLE'),
     controlTable: required('MUSTER_CONTROL_TABLE'),
     evidenceBucket: required('MUSTER_EVIDENCE_BUCKET'),
-    userPoolId: required('MUSTER_USER_POOL_ID'),
+    ...(env.MUSTER_USER_POOL_ID ? { userPoolId: env.MUSTER_USER_POOL_ID } : {}),
+    ...(env.MUSTER_PEOPLE_ISSUER ? { peopleIssuer: env.MUSTER_PEOPLE_ISSUER } : {}),
+    peopleClientIds: (env.MUSTER_PEOPLE_CLIENT_IDS ?? '').split(',').filter(Boolean),
     maxBatchSize: num('MUSTER_MAX_BATCH_SIZE', 500),
     observationHotDays: num('MUSTER_OBSERVATION_HOT_DAYS', 400),
     environment: env.MUSTER_ENVIRONMENT ?? 'unknown',
+    sweep: {
+      ...DEFAULT_SWEEP_BUDGET,
+      maxItems: num('MUSTER_SWEEP_MAX_ITEMS', DEFAULT_SWEEP_BUDGET.maxItems),
+      timeBudgetMs:
+        num('MUSTER_SWEEP_TIME_BUDGET_SECONDS', DEFAULT_SWEEP_BUDGET.timeBudgetMs / 1000) * 1000,
+    },
   };
 }

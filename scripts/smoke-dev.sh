@@ -2,7 +2,8 @@
 # Smoke test a deployed Muster environment end to end, through the public API.
 #
 # NETWORK: yes. Calls the deployed API, Cognito, CloudFormation, STS, DynamoDB, and S3 with the
-# AWS credentials in your environment. Run it after every deploy:
+# AWS credentials in your environment. Administration calls go to the IAM-signed /iam/v1 routes,
+# so the deployment must have adminApi.iamRoutes on. Run it after every deploy:
 #
 #   make smoke                                  # uses infrastructure/config/dev.json
 #   scripts/smoke-dev.sh path/to/config.json    # another deployment configuration
@@ -26,15 +27,26 @@
 #   - Two sources, smoke-test-a and smoke-test-b, left DISABLED. There is no source delete
 #     route; each run re-enables them.
 #   - A handful of observations under those sources. Observations are immutable evidence
-#     (INV-D1) and age out of DynamoDB after retention.observationHotDays.
+#     (INV-D1) and age out of DynamoDB retention.observationHotDays after receipt, once the
+#     archiver has confirmed their S3 copy (ADR-0011).
 # The run's collector is deleted on success, failure, and Ctrl-C. If cleanup cannot finish, the
 # run fails and says what to delete by hand.
+#
+# People sign-in (ADR-0016): in dev and test the deployment must have adminApi.testSignIn on.
+# The run creates one temporary user per role plus one in no group, enrolls each in TOTP MFA,
+# signs them in through the test client, checks every administration route for every role, and
+# deletes the users on exit. Each user is a Cognito monthly active user (Plus plan, about
+# $0.02 each), so a run costs about 12 cents. Your credentials need the cognito-idp Admin*
+# actions on the people pool. Elsewhere (SMOKE_CONFIRM) the section is skipped and says so.
 #
 # Not exercised here (unit-tested in backend/test/ingest.test.ts instead):
 #   - 404 "source not registered": unreachable live, because a collector can only be scoped
 #     to registered sources and sources cannot be deleted.
 #   - 503 "no active schema": would require deactivating the environment's schema.
-#   - PUT /v1/schema: every activation is a permanent new schema version.
+#   - PUT /v1/schema: every activation is a permanent new schema version. (The role checks send
+#     an invalid schema, which an administrator gets 400 for and nothing is activated.)
+#   - An expired people token: API Gateway checks expiry; waiting out the 15-minute lifetime
+#     is too slow for a smoke test.
 #
 # Exit codes: 0 all checks passed and cleanup finished, 1 a check or cleanup failed,
 # 2 usage, setup, or safety refusal (nothing was changed).
@@ -109,11 +121,17 @@ curl_secrets() { # curl_secrets [BEARER-TOKEN]: curl config lines for the curren
   fi
   return 0
 }
-admin() { # admin METHOD PATH [JSON]
-  local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X "$1" "$API$2"
+admin() { # admin METHOD PATH [JSON]: IAM-signed, on the /iam prefix (ADR-0016)
+  local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X "$1" "$API/iam$2"
     --aws-sigv4 "aws:amz:$REGION:execute-api" -H 'Content-Type: application/json')
   [[ $# -ge 3 ]] && args+=(--data "$3")
   curl -K <(curl_secrets) "${args[@]}"
+}
+person() { # person METHOD PATH TOKEN [JSON]: a call with a people-pool token
+  local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X "$1" "$API$2"
+    -H 'Content-Type: application/json')
+  [[ $# -ge 4 ]] && args+=(--data "$4")
+  curl -K <(curl_secrets "$3") "${args[@]}"
 }
 ingest() { # ingest PATH BODY-FILE [TOKEN]
   local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X POST "$API$1"
@@ -174,7 +192,19 @@ settle() {
 # cleanup: delete this run's collector if it may exist, and disable the smoke sources.
 # Returns non-zero, with instructions, if anything could not be cleaned up.
 cleanup() {
-  local ok=0 code="" try
+  local ok=0 code="" try user
+  for user in "${PEOPLE_USERS[@]}"; do
+    for try in 1 2 3; do
+      code=$(delete_person "$user")
+      [[ "$code" == deleted || "$code" == absent ]] && break
+      sleep 2
+    done
+    if [[ "$code" != deleted && "$code" != absent ]]; then
+      echo "smoke: CLEANUP FAILED: test user $user may still exist in the people pool. Delete it: aws cognito-idp admin-delete-user --user-pool-id $PEOPLE_POOL --username $user" >&2
+      ok=1
+    fi
+  done
+  PEOPLE_USERS=()
   if [[ $COLLECTOR_PENDING -eq 1 ]]; then
     for try in 1 2 3; do
       code=$(admin DELETE "/v1/collectors/$COLLECTOR")
@@ -266,6 +296,105 @@ next_obs() {
   echo "$code"
 }
 
+# ---- People sign-in helpers (ADR-0016).
+PEOPLE_USERS=()
+# idp OPERATION JSON: one cognito-idp call whose input (which may hold a password, session, or
+# code) goes through a private file, never a command line. Prints the JSON response.
+idp() {
+  local f rc
+  f=$(mktemp "$TMP/idp.XXXXXX") || return 1
+  printf '%s' "$2" > "$f"
+  aws cognito-idp "$1" --region "$REGION" --cli-input-json "file://$f" --output json 2>"$f.err"
+  rc=$?
+  rm -f "$f"
+  [[ $rc -ne 0 ]] && grep -o '([A-Za-z]*Exception)' "$f.err" | head -1 >&2
+  rm -f "$f.err"
+  return $rc
+}
+delete_person() { # prints deleted, absent, or failed
+  local err
+  if err=$(idp admin-delete-user "$(jq -cn --arg p "$PEOPLE_POOL" --arg u "$1" '{UserPoolId: $p, Username: $u}')" 2>&1 >/dev/null); then
+    echo deleted
+  elif [[ "$err" == *UserNotFoundException* ]]; then
+    echo absent
+  else
+    echo failed
+  fi
+}
+# new_person USERNAME [GROUP]: create a user (in GROUP if given), enroll TOTP, sign in through
+# the test client, and leave the tokens in $TMP/tokens-USERNAME.json. Returns non-zero, with a
+# reason on stderr, if any step fails. Call it directly, never in $(...): it records the user
+# for cleanup, and a subshell would lose that record.
+new_person() {
+  local user=$1 group=${2:-} pw r session secret code
+  pw="$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')Aa1!"
+  PEOPLE_USERS+=("$user") # from here on, cleanup deletes it
+  idp admin-create-user "$(jq -cn --arg p "$PEOPLE_POOL" --arg u "$user" \
+    '{UserPoolId: $p, Username: $u, MessageAction: "SUPPRESS"}')" >/dev/null || { echo "create failed" >&2; return 1; }
+  idp admin-set-user-password "$(PW=$pw jq -cn --arg p "$PEOPLE_POOL" --arg u "$user" \
+    '{UserPoolId: $p, Username: $u, Password: env.PW, Permanent: true}')" >/dev/null || { echo "set password failed" >&2; return 1; }
+  if [[ -n "$group" ]]; then
+    idp admin-add-user-to-group "$(jq -cn --arg p "$PEOPLE_POOL" --arg u "$user" --arg g "$group" \
+      '{UserPoolId: $p, Username: $u, GroupName: $g}')" >/dev/null || { echo "add to $group failed" >&2; return 1; }
+  fi
+  r=$(idp admin-initiate-auth "$(PW=$pw jq -cn --arg p "$PEOPLE_POOL" --arg c "$TEST_CLIENT" --arg u "$user" \
+    '{UserPoolId: $p, ClientId: $c, AuthFlow: "ADMIN_USER_PASSWORD_AUTH", AuthParameters: {USERNAME: $u, PASSWORD: env.PW}}')") || { echo "sign-in failed" >&2; return 1; }
+  [[ $(jq -r .ChallengeName <<<"$r") == MFA_SETUP ]] || { echo "expected an MFA_SETUP challenge, got $(jq -r '.ChallengeName // "tokens"' <<<"$r")" >&2; return 1; }
+  session=$(jq -r .Session <<<"$r")
+  r=$(idp associate-software-token "$(S=$session jq -cn '{Session: env.S}')") || { echo "associate failed" >&2; return 1; }
+  secret=$(jq -r .SecretCode <<<"$r")
+  session=$(jq -r .Session <<<"$r")
+  code=$(printf '%s' "$secret" | node "$ROOT/scripts/totp.mjs") || { echo "totp failed" >&2; return 1; }
+  r=$(idp verify-software-token "$(S=$session C=$code jq -cn '{Session: env.S, UserCode: env.C, FriendlyDeviceName: "smoke"}')") || { echo "verify failed" >&2; return 1; }
+  [[ $(jq -r .Status <<<"$r") == SUCCESS ]] || { echo "TOTP verification did not succeed" >&2; return 1; }
+  session=$(jq -r .Session <<<"$r")
+  r=$(idp admin-respond-to-auth-challenge "$(S=$session jq -cn --arg p "$PEOPLE_POOL" --arg c "$TEST_CLIENT" --arg u "$user" \
+    '{UserPoolId: $p, ClientId: $c, ChallengeName: "MFA_SETUP", ChallengeResponses: {USERNAME: $u}, Session: env.S}')") || { echo "MFA setup response failed" >&2; return 1; }
+  (umask 077; jq '.AuthenticationResult' <<<"$r" > "$TMP/tokens-$user.json"; printf '%s' "$pw" > "$TMP/pw-$user")
+  jq -e '.AccessToken and .IdToken' "$TMP/tokens-$user.json" >/dev/null || { echo "no tokens issued" >&2; return 1; }
+}
+# reenrollment_required USERNAME: the lost-authenticator procedure in docs/operations/deployment.md.
+# Removes the user's authenticator, then prints the challenge their next sign-in gets.
+reenrollment_required() {
+  idp admin-delete-software-token "$(jq -cn --arg p "$PEOPLE_POOL" --arg u "$1" '{UserPoolId: $p, Username: $u}')" >/dev/null ||
+    { echo delete-failed; return; }
+  idp admin-initiate-auth "$(PW=$(cat "$TMP/pw-$1") jq -cn --arg p "$PEOPLE_POOL" --arg c "$TEST_CLIENT" --arg u "$1" \
+    '{UserPoolId: $p, ClientId: $c, AuthFlow: "ADMIN_USER_PASSWORD_AUTH", AuthParameters: {USERNAME: $u, PASSWORD: env.PW}}')" 2>/dev/null |
+    jq -r '.ChallengeName // "no-challenge"' 2>/dev/null || echo sign-in-failed
+}
+# direct_sign_in FLOW: try a public (unauthenticated) sign-in API flow on the web client with a
+# user that does not exist. Prints "refused" only when Cognito says the flow is not enabled.
+direct_sign_in() {
+  local err
+  err=$(aws cognito-idp initiate-auth --region "$REGION" --client-id "$WEB_CLIENT" --auth-flow "$1" \
+    --auth-parameters "USERNAME=smoke-no-such-user,PASSWORD=x,SRP_A=$(printf 'a%.0s' {1..256})" 2>&1 >/dev/null)
+  if [[ "$err" == *InvalidParameterException*"not enabled"* || "$err" == *InvalidParameterException*"flow not"* ]]; then
+    echo refused
+  else
+    printf '%s' "${err:-sign-in-flow-open}" | grep -o '([A-Za-z]*Exception)' | head -1 || echo sign-in-flow-open
+  fi
+}
+token_of() { jq -r ".$2" "$TMP/tokens-$1.json"; } # token_of USERNAME AccessToken|IdToken
+
+# The permission table as the smoke test checks it (ADR-0016 decision 3), independent of the
+# code: METHOD|PATH|BODY|ROLES ALLOWED|STATUS FOR AN ALLOWED ROLE. Everyone else gets 403.
+# Writes are harmless: an administrator's bodies are either the current state or invalid, and
+# the collector writes name $ABSENT_COLLECTOR, a per-run id checked absent before the matrix.
+role_matrix() {
+  local viewers="administrator operator auditor"
+  cat <<ROWS
+GET|/v1/schema||administrator steward operator auditor reader|200
+GET|/v1/sources||$viewers|200
+GET|/v1/sources/$SRC_A||$viewers|200
+GET|/v1/collectors||$viewers|200
+PUT|/v1/sources/$SRC_A|$(source_json "$SRC_A" true)|administrator|200
+POST|/v1/collectors|{}|administrator|400
+PUT|/v1/collectors/$ABSENT_COLLECTOR|{"enabled":false}|administrator|404
+DELETE|/v1/collectors/$ABSENT_COLLECTOR||administrator|404
+PUT|/v1/schema|{}|administrator|400
+ROWS
+}
+
 # Everything above defines functions only; scripts/test-smoke-dev.sh sources it to test them.
 [[ "${SMOKE_LIB_ONLY:-}" == 1 ]] && return 0 2>/dev/null
 
@@ -309,6 +438,16 @@ SCOPE=$(output ingestion IngestScope) || die "cannot read IngestScope"
 OBS_TABLE=$(output storage ObservationsTableName) || die "cannot read stack $PREFIX-$ENVIRONMENT-storage"
 BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
 [[ "$API" == https://* && "$TOKEN_URL" == https://* ]] || die "stack outputs are not https URLs"
+[[ "$(output ingestion IamRoutes)" == true ]] ||
+  die "this deployment has adminApi.iamRoutes off; the smoke test administers through /iam/v1"
+PEOPLE_POOL=$(output ingestion PeopleUserPoolId) || die "cannot read PeopleUserPoolId"
+WEB_CLIENT=$(output ingestion PeopleWebClientId) || die "cannot read PeopleWebClientId"
+TEST_CLIENT=$(output ingestion PeopleTestClientId 2>/dev/null)
+TEST_CLIENT=${TEST_CLIENT//None/}
+case "$ENVIRONMENT" in
+  dev | test) [[ -n "$TEST_CLIENT" ]] ||
+    die "set adminApi.testSignIn to true in $CONFIG and deploy; the smoke test signs in as each role" ;;
+esac
 
 RUN=$(date -u +%Y%m%d%H%M%S)
 COLLECTOR="smoke-$RUN-$(printf '%04x' $((RANDOM % 65536)))"
@@ -324,8 +463,10 @@ echo "smoke: target $PREFIX-$ENVIRONMENT, account $ACCOUNT, $REGION (run $RUN)"
 echo "smoke: API $API"
 
 echo "--- preflight (read-only)"
-check "unsigned admin request is refused" 403 \
+check "admin request without a token is refused" 401 \
   "$(curl -sS --proto =https -o /dev/null -w '%{http_code}' "$API/v1/schema")"
+check "unsigned request to the IAM routes is refused" 403 \
+  "$(curl -sS --proto =https -o /dev/null -w '%{http_code}' "$API/iam/v1/schema")"
 code=$(admin GET /v1/schema)
 check "GET /v1/schema" 200 "$code" "$(body)" || exit 1
 # Run the exact observations this test submits through the platform's own validator against
@@ -373,6 +514,48 @@ settle "collector list includes $COLLECTOR" 200 "" -- listed
 ! grep -qi secret "$TMP/body"
 expect "collector list carries no secrets"
 
+echo "--- people sign-in and roles"
+if [[ -z "$TEST_CLIENT" ]]; then
+  echo "SKIPPED: no test sign-in client in $ENVIRONMENT (adminApi.testSignIn is dev and test only)"
+else
+  PEOPLE_OK=1
+  for role in administrator steward operator auditor reader none; do
+    group=muster-$role
+    [[ $role == none ]] && group=""
+    if ! new_person "smoke-$RUN-$role" "$group" 2>"$TMP/why" >/dev/null; then
+      check "sign in as a new $role user (TOTP enrollment)" ok failed "$(cat "$TMP/why")"
+      PEOPLE_OK=0
+    fi
+  done
+  check "temporary users for every role signed in with TOTP" ok "$([[ $PEOPLE_OK == 1 ]] && echo ok || echo failed)" || exit 1
+  # The collector write checks must never touch a real collector: their target is unique to this
+  # run, and it must be absent from the list before any of them is sent.
+  ABSENT_COLLECTOR="smoke-$RUN-absent-$(printf '%04x' $((RANDOM % 65536)))"
+  # In a subshell, so cleanup's target ($COLLECTOR) never changes, even if the run is interrupted.
+  code=$(COLLECTOR=$ABSENT_COLLECTOR && listed)
+  check "the role checks' collector id $ABSENT_COLLECTOR does not exist" missing "$code" "$(body)" || exit 1
+  while IFS='|' read -r method path data allowed want; do
+    for role in administrator steward operator auditor reader none; do
+      expected=403
+      [[ " $allowed " == *" $role "* ]] && expected=$want
+      tok=$(token_of "smoke-$RUN-$role" AccessToken)
+      if [[ -n "$data" ]]; then code=$(person "$method" "$path" "$tok" "$data"); else code=$(person "$method" "$path" "$tok"); fi
+      check "$role: $method $path" "$expected" "$code" "$(body)"
+    done
+  done < <(role_matrix)
+  ADMIN_USER=smoke-$RUN-administrator
+  check "an ID token is refused, though its audience and groups are right" 403 \
+    "$(person GET /v1/schema "$(token_of "$ADMIN_USER" IdToken)")" "$(body)"
+  check "a people token with a tampered signature is refused" 401 \
+    "$(person GET /v1/schema "$(tamper "$(token_of "$ADMIN_USER" AccessToken)")")" "$(body)"
+  check "a people token cannot use the IAM routes" 403 \
+    "$(person GET /iam/v1/schema "$(token_of "$ADMIN_USER" AccessToken)")" "$(body)"
+  check "the web client refuses direct SRP sign-in (managed login only)" refused "$(direct_sign_in USER_SRP_AUTH)"
+  check "the web client refuses direct password sign-in" refused "$(direct_sign_in USER_PASSWORD_AUTH)"
+  check "after its authenticator is removed, a user must enroll a new one" MFA_SETUP \
+    "$(reenrollment_required "smoke-$RUN-reader")"
+fi
+
 echo "--- collector token (Cognito client credentials)"
 for attempt in 1 2 3 4 5 6; do
   TOKEN=$(token_for "$CLIENT_ID" "$CLIENT_SECRET")
@@ -381,6 +564,7 @@ for attempt in 1 2 3 4 5 6; do
 done
 [[ -n "$TOKEN" ]]
 expect "token issued for $COLLECTOR" || exit 1
+check "a collector token cannot use the administration routes" 401 "$(person GET /v1/schema "$TOKEN")" "$(body)"
 
 echo "--- ingestion"
 OID="smoke-$RUN-1"
@@ -408,6 +592,28 @@ expect "raw request bytes are in S3"
 aws s3api head-object --region "$REGION" --bucket "$BUCKET" \
   --key "observations/$SRC_A/$DAY_PATH/$OID.json" >/dev/null 2>&1
 expect "archived observation is in S3 (written by the first request)"
+
+# The archiver (ADR-0011) confirms the S3 copy from the table's stream, then sets the expiry,
+# counted from receipt. Normally seconds; the stream path batches for up to 5 seconds.
+HOT_DAYS=$(jq -r '.retention.observationHotDays' "$CONFIG")
+WANT_TTL=$(($(date -u -d "$RECEIVED_AT" +%s) + HOT_DAYS * 86400))
+ARCHIVE_DEADLINE=$((SECONDS + ${SMOKE_ARCHIVE_SECONDS:-120}))
+ARCHIVE_START=$SECONDS
+GOT_TTL=""
+while :; do
+  GOT_TTL=$(aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
+    --key "{\"pk\":{\"S\":\"SRC#$SRC_A\"},\"sk\":{\"S\":\"OBS#$OID\"}}" \
+    --projection-expression 'archivedAt, archivePending, #t' --expression-attribute-names '{"#t":"ttl"}' \
+    --output json 2>/dev/null |
+    jq -r 'if .Item.archivedAt.S and (.Item.archivePending | not) then .Item.ttl.N // empty else empty end')
+  [[ -n "$GOT_TTL" ]] && break
+  ((SECONDS >= ARCHIVE_DEADLINE)) && break
+  sleep 3
+done
+[[ -n "$GOT_TTL" ]]
+expect "archiver confirmed the observation ($((SECONDS - ARCHIVE_START))s): archivedAt set, no longer pending"
+[[ "$GOT_TTL" == "$WANT_TTL" ]]
+expect "expiry counts from receipt ($HOT_DAYS days)" "ttl $GOT_TTL, want $WANT_TTL"
 
 check "same observation again is a duplicate (202)" 202 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
 jq -e '.duplicate == 1 and .accepted == 0' "$TMP/body" >/dev/null

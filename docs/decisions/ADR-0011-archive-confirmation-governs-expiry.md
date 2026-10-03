@@ -177,6 +177,53 @@ grows for 400 days, so anything that scans it is expensive.
    job from data-model 3.4 is not built yet. When it is, it may delete only items that have
    `archivedAt`.
 
+## Implementation notes
+
+Recorded when the decision was implemented. They refine the decision without changing it.
+
+- **Key permissions.** With a customer-managed key, the archiver and conversion roles get the same
+  four key actions as the ingest role (`kms:Encrypt`, `kms:Decrypt`, `kms:GenerateDataKey`,
+  `kms:DescribeKey`), not just the two listed in decision 3. AWS documents the key policy for
+  DynamoDB callers, not a per-call minimum, and the dev deployment does not use a
+  customer-managed key, so the narrower set could not be verified. Revisit when a deployment
+  with one is tested.
+- **What IAM cannot express.** IAM cannot tell an update that creates an item from one that
+  changes an existing item. Nor can it tell `SET ttl` from `REMOVE ttl`. Application code holds
+  both lines. `scripts/verify-archiver-iam.sh` reports the first as a known gap.
+- **Whole-item scans by the conversion role** are refused by requiring `dynamodb:Select` to be
+  `SPECIFIC_ATTRIBUTES`. Without a projection, a request carries no `dynamodb:Attributes` at
+  all, which a `ForAllValues` condition would pass. `GetItem` does not carry `dynamodb:Select`,
+  so it can't be limited the same way, a fact the live probe found. The conversion role
+  therefore has no item reads. After a failed conversion, it tells "gone" from "already
+  converted" with a conditional update that changes nothing.
+- **Sweep budgets.** Both budgets are split per shard, so one shard full of slow or stuck items
+  cannot take another shard's share:
+  - the item budget is split evenly across the 16 shards (shard labels are a hash, so the backlog
+    spreads evenly too);
+  - each shard gets a slice of the time budget, counted from when it starts. The deadline is
+    checked before every confirmation, not just between pages.
+  - The starting shard rotates. The next run starts at the first shard that got no turn at all,
+    or one further along if every shard got one. This is saved under `SWEEP#archive`. Even
+    confirmations slow enough to overrun their slices cannot skip a shard run after run.
+
+  A page cut short resumes just after the last entry the run actually tried. Untried entries come
+  first next time, and tried-but-unconfirmed ones wait for the next pass, so a page of stuck
+  entries cannot stall a shard. Runs should not overlap, but AWS can redeliver a scheduled event.
+  Overlap is safe, because every step is idempotent and each run saves only a cursor it reached
+  itself.
+- **Conversion accounting.** The conversion scan is strongly consistent, so a resumed run never
+  counts an item twice. A conversion call that fails is retried before anything is counted,
+  because the write may have landed. After a failed condition, a no-op update checks whether the
+  item carries this run's own `instance`. If it does, the write landed (perhaps retried by the SDK
+  itself), and it counts as converted, not as "already converted". Any entry whose outcome stays unknown marks the run
+  interrupted. The operator script then reports deletions before the scan as "unknown". It saves
+  its progress atomically and marks itself interrupted before each invocation, so a killed runner
+  is never mistaken for a clean one.
+- **Malformed text.** The validator rejects text that is not well-formed Unicode (unpaired UTF-16
+  surrogates), in keys and in values. Such text has no single stored form. A collector could
+  otherwise create an observation whose two copies never compare equal, so it would never
+  expire.
+
 ## Alternatives considered
 
 - **Keep `ttl` at ingestion and add a repair sweep.** This is simpler, but expiry can outrun a

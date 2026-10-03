@@ -98,6 +98,18 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
  * outside what JSON and DynamoDB can hold. Everything that passes serializes to
  * exactly what was validated. Returns a problem message or undefined.
  */
+/** A lone surrogate: half of a UTF-16 pair with no partner. Paired halves never match in `u` mode. */
+const LONE_SURROGATE = /\p{Surrogate}/u;
+
+/**
+ * Text must be well-formed Unicode. A lone surrogate has no UTF-8 encoding, so the stored and
+ * archived copies of an observation could not be guaranteed to hold the same text (ADR-0011
+ * compares them before an observation may expire).
+ */
+function stringProblem(value: string): string | undefined {
+  return LONE_SURROGATE.test(value) ? 'text contains an unpaired UTF-16 surrogate' : undefined;
+}
+
 export function nestingProblem(
   value: unknown,
   depth = 0,
@@ -108,6 +120,7 @@ export function nestingProblem(
   if (typeof value === 'bigint' || typeof value === 'function' || typeof value === 'symbol') {
     return `unsupported value type ${typeof value}`;
   }
+  if (typeof value === 'string') return stringProblem(value);
   if (typeof value !== 'object' || value === null) return undefined;
   if (seen.has(value)) return 'value contains a cycle';
   if (depth >= limit) return `value is nested deeper than ${limit} levels`;
@@ -116,6 +129,8 @@ export function nestingProblem(
     if (proto !== Object.prototype && proto !== null) return 'objects must be plain key/value maps';
     for (const key of Object.keys(value)) {
       if (FORBIDDEN_KEYS.has(key)) return `object key '${key}' is not allowed`;
+      const p = stringProblem(key);
+      if (p) return `object key: ${p}`;
     }
   }
   seen.add(value);

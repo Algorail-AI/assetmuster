@@ -361,6 +361,20 @@ describe('validateObservation (review round)', () => {
     expect(() => v(schema, cmdb, base({ attributes: { 'cloud.tags': cyc } }))).not.toThrow();
   });
 
+  it('refuses text that is not well-formed Unicode, in values and in keys', () => {
+    const lone = 'host-\ud800.example.com';
+    const inValue = v(schema, cmdb, base({ attributes: { deviceName: lone } }));
+    expect(inValue.ok).toBe(false);
+    expect(inValue.problems[0]?.message).toMatch(/unpaired UTF-16 surrogate/);
+    const inKey = v(schema, cmdb, base({ attributes: { 'cloud.tags': { ['k\udc00']: 'v' } } }));
+    expect(inKey.problems[0]?.message).toMatch(/object key: text contains an unpaired/);
+    const inEnvelope = v(schema, cmdb, base({ observationId: 'o\ud800' }));
+    expect(inEnvelope.ok).toBe(false);
+    // A properly paired surrogate (an emoji) is ordinary text.
+    const paired = v(schema, cmdb, base({ attributes: { deviceName: 'host-\u{1F600}' } }));
+    expect(paired.problems.some((p) => /surrogate/.test(p.message))).toBe(false);
+  });
+
   it('uses one strict artifact contract in both places', () => {
     const bad = v(
       schema,

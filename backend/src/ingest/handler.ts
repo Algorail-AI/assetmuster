@@ -115,7 +115,6 @@ function fromEnvironment() {
     observations: new DynamoObservationStore(doc, config.observationsTable),
     evidence: new S3EvidenceStore(new S3Client({}), config.evidenceBucket),
     maxBatchSize: config.maxBatchSize,
-    observationHotDays: config.observationHotDays,
     now: () => new Date(),
     requiredScope: process.env.MUSTER_INGEST_SCOPE ?? 'muster-ingest/observations:write',
   });

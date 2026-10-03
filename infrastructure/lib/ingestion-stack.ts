@@ -14,17 +14,18 @@ import {
   HttpIamAuthorizer,
   HttpLambdaAuthorizer,
   HttpLambdaResponseType,
+  HttpJwtAuthorizer,
 } from 'aws-cdk-lib/aws-apigatewayv2-authorizers';
 import { HttpLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
-import { NodejsFunction, OutputFormat } from 'aws-cdk-lib/aws-lambda-nodejs';
+import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import type { Construct } from 'constructs';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
 import type { DeploymentConfig } from './config.js';
+import { musterFunction, retentionFor } from './function.js';
+import { People } from './people.js';
 import type { StorageStack } from './storage-stack.js';
 
 export interface IngestionStackProps extends StackProps {
@@ -32,19 +33,25 @@ export interface IngestionStackProps extends StackProps {
   storage: StorageStack;
 }
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const BACKEND_SRC = join(HERE, '..', '..', 'backend', 'src');
-
 /** The OAuth scope a collector's token must carry to submit observations. */
 export const INGEST_RESOURCE_SERVER = 'muster-ingest';
 export const INGEST_SCOPE_NAME = 'observations:write';
 export const INGEST_SCOPE = `${INGEST_RESOURCE_SERVER}/${INGEST_SCOPE_NAME}`;
 
+/** The administration routes, as served by the admin function (ADR-0010, ADR-0016). */
+export const ADMIN_ROUTES = [
+  ['/v1/sources', ['GET']],
+  ['/v1/sources/{sourceId}', ['GET', 'PUT']],
+  ['/v1/collectors', ['GET', 'POST']],
+  ['/v1/collectors/{collectorId}', ['PUT', 'DELETE']],
+  ['/v1/schema', ['GET', 'PUT']],
+] as const;
+
 /**
- * The ingestion API (ADR-0004, ADR-0007, ADR-0010): a Cognito user pool that issues
- * machine credentials to collectors, an HTTP API with a JWT authorizer for the
- * observation routes and IAM authorization for the administration routes, the
- * Lambda functions behind them, and the processing queue.
+ * The API (ADR-0004, ADR-0007, ADR-0010, ADR-0016): a Cognito user pool that issues machine
+ * credentials to collectors, a separate user pool for people, and an HTTP API. Observation
+ * routes use the collector token authorizer. Administration routes take a people-pool access
+ * token on /v1 and, when enabled, IAM on /iam/v1; the admin function then checks roles.
  */
 export class IngestionStack extends Stack {
   readonly userPool: cognito.UserPool;
@@ -52,6 +59,7 @@ export class IngestionStack extends Stack {
   readonly ingestFunction: NodejsFunction;
   readonly adminFunction: NodejsFunction;
   readonly authorizerFunction: NodejsFunction;
+  readonly people: People;
 
   constructor(scope: Construct, id: string, props: IngestionStackProps) {
     super(scope, id, props);
@@ -97,6 +105,9 @@ export class IngestionStack extends Stack {
       cognitoDomain: { domainPrefix: config.collectorAuthDomainPrefix ?? name('auth') },
     });
 
+    // ----- People -----------------------------------------------------------------------
+    this.people = new People(this, 'People', { config, removalPolicy, name });
+
     // ----- Functions -------------------------------------------------------------------
     const commonEnv = {
       MUSTER_ENVIRONMENT: config.environment,
@@ -110,59 +121,24 @@ export class IngestionStack extends Stack {
       // FIPS-validated SDK endpoints where the partition requires them (GovCloud).
       ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
     };
-    const fn = (id: string, entry: string, extra: Partial<lambda.FunctionProps> = {}) => {
-      const logGroup = new logs.LogGroup(this, `${id}Logs`, {
-        logGroupName: `/muster/${config.environment}/${id.toLowerCase()}`,
-        retention: retentionFor(config.logging.retentionDays),
-        removalPolicy,
-      });
-      // An explicit role with exactly the log permissions this function needs, instead of
-      // the AWSLambdaBasicExecutionRole managed policy (which is not resource-scoped).
-      const role = new iam.Role(this, `${id}Role`, {
-        assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
-        description: `Muster ${id} function execution role`,
-        inlinePolicies: {
-          logs: new iam.PolicyDocument({
-            statements: [
-              new iam.PolicyStatement({
-                actions: ['logs:CreateLogStream', 'logs:PutLogEvents'],
-                resources: [logGroup.logGroupArn],
-              }),
-            ],
-          }),
-        },
-      });
-      return new NodejsFunction(this, id, {
-        functionName: name(id.toLowerCase()),
-        entry: join(BACKEND_SRC, entry),
-        handler: 'handler',
-        runtime: lambda.Runtime.NODEJS_LATEST,
-        architecture: lambda.Architecture.ARM_64,
-        memorySize: 512,
-        timeout: Duration.seconds(29),
-        environment: commonEnv,
-        logGroup,
-        role,
-        bundling: {
-          format: OutputFormat.ESM,
-          sourceMap: true,
-          minify: false,
-          target: 'node22',
-          mainFields: ['module', 'main'],
-          // CommonJS dependencies (the yaml parser, for one) call `require` at load time, which
-          // does not exist in an ES module. Give the bundle one built from the module's own URL.
-          banner:
-            "import { createRequire as __muster_createRequire } from 'node:module'; const require = __muster_createRequire(import.meta.url);",
-        },
-        ...extra,
-      });
-    };
+    const fn = (id: string, entry: string, extra: Partial<lambda.FunctionProps> = {}) =>
+      musterFunction(this, id, entry, config, commonEnv, extra);
 
     this.ingestFunction = fn('Ingest', 'ingest/handler.ts', {
       reservedConcurrentExecutions: config.ingestConcurrency,
     });
     // Reserved capacity: administrators can always revoke, whatever collectors are doing.
-    this.adminFunction = fn('Admin', 'admin/handler.ts', { reservedConcurrentExecutions: 5 });
+    this.adminFunction = fn('Admin', 'admin/handler.ts', {
+      reservedConcurrentExecutions: 5,
+      environment: {
+        ...commonEnv,
+        MUSTER_PEOPLE_ISSUER: this.people.issuer,
+        MUSTER_PEOPLE_CLIENT_IDS: Fn.join(
+          ',',
+          this.people.clients.map((c) => c.userPoolClientId),
+        ),
+      },
+    });
     // The authorizer only verifies tokens; it gets no data-store access at all.
     this.authorizerFunction = fn('Authorizer', 'auth/authorizer.ts', {
       memorySize: 256,
@@ -216,6 +192,9 @@ export class IngestionStack extends Stack {
       new iam.PolicyStatement({
         actions: ['s3:PutObject'],
         resources: [`${evidenceArn}/raw/*`, `${evidenceArn}/observations/*`],
+        // Write-once is an IAM guarantee, not just application behavior: a write without
+        // If-None-Match (one that could overwrite evidence) is refused (ADR-0011).
+        conditions: { StringEquals: { 's3:if-none-match': '*' } },
       }),
     );
     for (const prefix of ['raw/*', 'observations/*']) {
@@ -263,6 +242,25 @@ export class IngestionStack extends Stack {
       apiName: name('api'),
       description: 'Muster ingestion and administration API',
       createDefaultStage: false,
+      // Browsers may call the API only from the configured web origins. Credentials travel in
+      // the Authorization header, never in cookies.
+      ...(config.web.allowedOrigins.length
+        ? {
+            corsPreflight: {
+              allowOrigins: config.web.allowedOrigins,
+              allowHeaders: ['authorization', 'content-type', 'x-request-id'],
+              allowMethods: [
+                apigwv2.CorsHttpMethod.GET,
+                apigwv2.CorsHttpMethod.PUT,
+                apigwv2.CorsHttpMethod.POST,
+                apigwv2.CorsHttpMethod.DELETE,
+              ],
+              exposeHeaders: ['x-request-id'],
+              allowCredentials: false,
+              maxAge: Duration.hours(1),
+            },
+          }
+        : {}),
     });
     const stage = new apigwv2.HttpStage(this, 'Stage', {
       httpApi: this.api,
@@ -305,24 +303,30 @@ export class IngestionStack extends Stack {
       authorizer: jwt,
     });
 
+    // People: the gateway checks the access token's signature, issuer, expiry and client; the
+    // admin function then insists on an access token and checks roles (ADR-0016 decision 3).
+    const peopleAuth = new HttpJwtAuthorizer('PeopleToken', this.people.issuer, {
+      jwtAudience: this.people.clients.map((c) => c.userPoolClientId),
+      identitySource: ['$request.header.Authorization'],
+    });
     const iamAuth = new HttpIamAuthorizer();
     const adminIntegration = new HttpLambdaIntegration('AdminIntegration', this.adminFunction);
-    for (const [path, methods] of [
-      ['/v1/sources', [apigwv2.HttpMethod.GET]],
-      ['/v1/sources/{sourceId}', [apigwv2.HttpMethod.GET, apigwv2.HttpMethod.PUT]],
-      ['/v1/collectors', [apigwv2.HttpMethod.GET, apigwv2.HttpMethod.POST]],
-      ['/v1/collectors/{collectorId}', [apigwv2.HttpMethod.PUT, apigwv2.HttpMethod.DELETE]],
-      ['/v1/schema', [apigwv2.HttpMethod.GET, apigwv2.HttpMethod.PUT]],
-    ] as const) {
-      const routes = this.api.addRoutes({
-        path,
-        methods: [...methods],
-        integration: adminIntegration,
-        authorizer: iamAuth,
-      });
-      // The stage's per-route settings below name these routes by key, and API Gateway rejects a
-      // stage that names a route which does not exist yet, so the routes must be created first.
-      for (const route of routes) stage.node.addDependency(route);
+    const adminRouteKeys: string[] = [];
+    const prefixes: [string, apigwv2.IHttpRouteAuthorizer][] = [['', peopleAuth]];
+    if (config.adminApi.iamRoutes) prefixes.push(['/iam', iamAuth]);
+    for (const [prefix, authorizer] of prefixes) {
+      for (const [path, methods] of ADMIN_ROUTES) {
+        const routes = this.api.addRoutes({
+          path: `${prefix}${path}`,
+          methods: methods.map((m) => apigwv2.HttpMethod[m]),
+          integration: adminIntegration,
+          authorizer,
+        });
+        // The stage's per-route settings below name these routes by key, and API Gateway rejects
+        // a stage that names a route which does not exist yet, so the routes must exist first.
+        for (const route of routes) stage.node.addDependency(route);
+        for (const m of methods) adminRouteKeys.push(`${m} ${prefix}${path}`);
+      }
     }
 
     // Administration routes get their own throttle bucket, so a noisy or compromised collector
@@ -332,17 +336,7 @@ export class IngestionStack extends Stack {
       string,
       { ThrottlingRateLimit: number; ThrottlingBurstLimit: number }
     > = {};
-    for (const key of [
-      'GET /v1/sources',
-      'GET /v1/sources/{sourceId}',
-      'PUT /v1/sources/{sourceId}',
-      'GET /v1/collectors',
-      'POST /v1/collectors',
-      'PUT /v1/collectors/{collectorId}',
-      'DELETE /v1/collectors/{collectorId}',
-      'GET /v1/schema',
-      'PUT /v1/schema',
-    ]) {
+    for (const key of adminRouteKeys) {
       adminRouteSettings[key] = { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 };
     }
     cfnStage.addPropertyOverride('RouteSettings', adminRouteSettings);
@@ -350,7 +344,7 @@ export class IngestionStack extends Stack {
     Validations.of(this).acknowledge({
       id: 'AwsSolutions-APIG4',
       reason:
-        'Every route has an authorizer (Lambda token verifier or IAM); the default stage has none because it has no routes without one.',
+        'Every route has an authorizer (collector token verifier, people-pool JWT, or IAM); the default stage has none because it has no routes without one.',
     });
     Validations.of(this).acknowledge({
       id: 'AwsSolutions-COG3',
@@ -365,15 +359,16 @@ export class IngestionStack extends Stack {
     });
     new CfnOutput(this, 'UserPoolId', { value: this.userPool.userPoolId });
     new CfnOutput(this, 'IngestScope', { value: INGEST_SCOPE });
+    new CfnOutput(this, 'PeopleUserPoolId', { value: this.people.userPool.userPoolId });
+    new CfnOutput(this, 'PeopleWebClientId', { value: this.people.webClient.userPoolClientId });
+    new CfnOutput(this, 'PeopleSignInUrl', {
+      value: this.people.domain.baseUrl({ fips: config.fipsEndpoints }),
+    });
+    new CfnOutput(this, 'IamRoutes', { value: String(config.adminApi.iamRoutes) });
+    if (this.people.testClient)
+      new CfnOutput(this, 'PeopleTestClientId', {
+        value: this.people.testClient.userPoolClientId,
+      });
     void resourceServer;
   }
-}
-
-function retentionFor(days: number): logs.RetentionDays {
-  const allowed = [
-    1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922,
-    3288, 3653,
-  ];
-  const pick = allowed.find((d) => d >= days) ?? 3653;
-  return pick as unknown as logs.RetentionDays;
 }
