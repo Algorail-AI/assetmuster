@@ -211,6 +211,8 @@ export interface ArchiveObservationStore {
     limit: number,
     startKey?: Record<string, unknown>,
   ): Promise<PendingPage>;
+  /** The start key that resumes a shard's listing just after `entry`. */
+  resumeAfter(shard: string, entry: PendingEntry): Record<string, unknown>;
   /** `receivedAt` of the oldest pending entry in a shard, if any. */
   oldestPending(shard: string): Promise<string | undefined>;
   /**

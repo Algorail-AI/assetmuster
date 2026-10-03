@@ -56,40 +56,49 @@ FN=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 STATE="convert-legacy-$PREFIX-$ENVIRONMENT.state.json"
+# save_state JSON: replace the state file atomically, so a crash never leaves half a file.
+save_state() {
+  { printf '%s\n' "$1" > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"; } ||
+    { echo "convert-legacy: cannot write $STATE; stopping" >&2; exit 1; }
+}
+# next_request RESULT-OR-STATE-FILE: the request that continues from it, keeping the run's baseline.
+next_request() {
+  jq -c --arg b "$BASELINE" '{cursor, totals, interrupted} | with_entries(select(.value != null))
+    + (if $b == "" then {} else {baseline: ($b | tonumber)} end)' "$1"
+}
 if [[ -f "$STATE" ]]; then
   jq -e 'type == "object"' "$STATE" >/dev/null 2>&1 || die "$STATE is not a conversion state file; move it aside"
+  SAVED_BASELINE=$(jq -r '.baseline // empty' "$STATE")
+  [[ -z "$BASELINE" || -z "$SAVED_BASELINE" || "$BASELINE" == "$SAVED_BASELINE" ]] ||
+    die "$STATE was started with baseline $SAVED_BASELINE, not $BASELINE"
+  BASELINE=${BASELINE:-$SAVED_BASELINE}
   echo "convert-legacy: resuming from $STATE"
-  request=$(jq -c --arg b "$BASELINE" '{cursor, totals, interrupted} | with_entries(select(.value != null))
-    + (if $b == "" then {} else {baseline: ($b | tonumber)} end)' "$STATE")
+  request=$(next_request "$STATE")
 else
   request=$(jq -nc --arg b "$BASELINE" 'if $b == "" then {} else {baseline: ($b | tonumber)} end')
 fi
-# save_state: record the request the next invocation should send.
-save_state() { printf '%s\n' "$request" > "$STATE"; }
 round=0
 errors=0
 while :; do
   round=$((round + 1))
-  save_state
+  # Pessimistic: until this invocation reports, assume it dies and takes some counts with it. If
+  # this runner is killed meanwhile, the saved state already says so.
+  save_state "$(jq -c '. + {interrupted: true}' <<<"$request")"
   printf '%s' "$request" > "$TMP/request.json"
   if ! aws lambda invoke --region "$REGION" --function-name "$FN" --cli-binary-format raw-in-base64-out \
     --cli-read-timeout 900 --payload "file://$TMP/request.json" "$TMP/result.json" > "$TMP/meta.json" ||
     jq -e '.FunctionError' "$TMP/meta.json" >/dev/null; then
-    # It died without reporting: whatever it converted is not in the totals.
-    request=$(jq -c '. + {interrupted: true}' <<<"$request")
-    save_state
     echo "convert-legacy: invocation $round died without reporting$( [[ -s "$TMP/result.json" ]] && printf ': %s' "$(jq -c '{errorType, errorMessage}' "$TMP/result.json" 2>/dev/null)")" >&2
     echo "convert-legacy: progress saved in $STATE; rerun to resume (deletions before the scan will read 'unknown')" >&2
     exit 1
   fi
   jq -c '{round: '"$round"', done, totals} + (if .error then {error} else {} end)' "$TMP/result.json"
-  request=$(jq -c --arg b "$BASELINE" '{cursor, totals, interrupted} | with_entries(select(.value != null))
-    + (if $b == "" then {} else {baseline: ($b | tonumber)} end)' "$TMP/result.json")
+  request=$(next_request "$TMP/result.json")
+  save_state "$request"
   jq -e '.done' "$TMP/result.json" >/dev/null && break
   if jq -e '.error' "$TMP/result.json" >/dev/null; then
     errors=$((errors + 1))
     if [[ $errors -ge 3 ]]; then
-      save_state
       echo "convert-legacy: stopped after repeated errors; progress saved in $STATE; rerun to resume" >&2
       exit 1
     fi

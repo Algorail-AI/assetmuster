@@ -80,12 +80,24 @@ export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
   const shards = deps.shards ?? ARCHIVE_SHARDS;
   const deadline = deps.now().getTime() + deps.budget.timeBudgetMs;
   const perShard = Math.max(1, Math.ceil(deps.budget.maxItems / shards.length));
+  // Each shard also gets its own slice of the time budget, counted from when it starts, so slow
+  // early shards cannot use up the time of the ones after them. Shards run in waves of
+  // `shardsInParallel`, so the slices of all the waves add up to the whole budget.
+  const slice = Math.max(
+    1,
+    Math.floor(
+      (deps.budget.timeBudgetMs * Math.min(deps.budget.shardsInParallel, shards.length)) /
+        shards.length,
+    ),
+  );
 
   const reports = await mapLimit(shards, deps.budget.shardsInParallel, (shard) =>
-    sweepShard(deps, shard, deadline, perShard).catch((err: unknown): ShardReport => {
-      deps.log.error('sweep shard failed', { shard, error: (err as Error).message });
-      return { shard, completed: false, attempted: 0, outcomes: { error: 1 } };
-    }),
+    sweepShard(deps, shard, Math.min(deadline, deps.now().getTime() + slice), perShard).catch(
+      (err: unknown): ShardReport => {
+        deps.log.error('sweep shard failed', { shard, error: (err as Error).message });
+        return { shard, completed: false, attempted: 0, outcomes: { error: 1 } };
+      },
+    ),
   );
 
   // Backlog measured on its own, independent of any checkpoint. Keys-only reads, so cheap.
@@ -181,6 +193,7 @@ async function sweepShard(
     );
     itemsLeft -= page.entries.length;
     let stoppedEarly = false;
+    let launched = 0; // entries are launched in page order, so the launched ones are a prefix
     await mapLimit(page.entries, deps.budget.perShardInFlight, async (entry) => {
       // The deadline is checked before every confirmation, not just between pages, so a slow page
       // cannot run the function past its time limit.
@@ -188,6 +201,7 @@ async function sweepShard(
         stoppedEarly = true;
         return;
       }
+      launched++;
       report.attempted++;
       try {
         count(await deps.confirm(entry.key));
@@ -201,9 +215,13 @@ async function sweepShard(
         });
       }
     });
-    // A page cut short keeps the cursor where it was: the next run queries the same page again,
-    // and entries confirmed meanwhile have already left the index, so nothing is skipped.
-    if (stoppedEarly) continue;
+    // A page cut short resumes just after the last entry this run actually tried. Entries it
+    // never reached come first next time, and the ones it tried and could not confirm wait for
+    // the next pass, so a page of slow, stuck entries cannot stall the shard forever.
+    if (stoppedEarly) {
+      if (launched > 0) cursor = deps.observations.resumeAfter(shard, page.entries[launched - 1]!);
+      continue;
+    }
     cursor = page.next;
     if (!cursor) {
       const at = deps.now().toISOString();

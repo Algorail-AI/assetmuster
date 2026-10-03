@@ -18,6 +18,7 @@ case "$*" in
   *"lambda invoke"*)
     n=$(cat "$STUB_DIR/n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$STUB_DIR/n"
     for a in "$@"; do [[ "$a" == file://* ]] && cp "${a#file://}" "$STUB_DIR/request-$n.json"; done
+    cp "$STUB_DIR/convert-legacy-muster-dev.state.json" "$STUB_DIR/state-during-$n.json" 2>/dev/null
     out="${@: -1}"
     if [[ -n "${STUB_FAIL:-}" && $n -eq ${STUB_FAIL} ]]; then echo '{"errorType":"Error","errorMessage":"boom"}' > "$out"; echo '{"FunctionError":"Unhandled"}'; exit 0; fi
     if [[ -n "${STUB_ERROR_ONCE:-}" && $n -eq 1 ]]; then
@@ -61,6 +62,9 @@ jq -e '.cursor == {"pk":"x"} and .totals.converted == 2 and .baseline == 3' "$TM
   ok "next invocation passes back the cursor and totals" || bad "second request: $(cat "$TMPD/request-2.json")"
 
 [[ ! -f "$STATE" ]] && ok "the state file is removed when the conversion finishes" || bad "state file left behind"
+jq -e '.interrupted == true' "$TMPD/state-during-1.json" >/dev/null &&
+  ok "while an invocation runs, the saved state already says interrupted (a killed runner is not a clean one)" ||
+  bad "state during invocation: $(cat "$TMPD/state-during-1.json" 2>/dev/null)"
 
 # A crash on the second invocation: progress is saved, marked interrupted, and a rerun resumes.
 rm -f "$TMPD"/n "$TMPD"/request-*.json
@@ -68,11 +72,13 @@ out=$(STUB_FAIL=2 bash "$SCRIPT" "$TMPD/cfg.json" 3 2>&1); rc=$?
 [[ $rc -eq 1 && "$out" == *"boom"* && "$out" == *"rerun to resume"* ]] && ok "a crashed invocation exits 1 and says how to resume" || bad "crash (rc=$rc): $out"
 jq -e '.interrupted == true and .cursor == {"pk":"x"} and .totals.converted == 2 and .baseline == 3' "$STATE" >/dev/null &&
   ok "the saved state carries the cursor, the totals, and the interruption" || bad "state: $(cat "$STATE")"
-out=$(bash "$SCRIPT" "$TMPD/cfg.json" 3 2>&1); rc=$?
+out=$(bash "$SCRIPT" "$TMPD/cfg.json" 4 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"baseline 3, not 4"* ]] && ok "a different baseline on resume is refused" || bad "baseline conflict (rc=$rc)"
+out=$(bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
 [[ $rc -eq 0 && "$out" == *"resuming from"* && "$out" == *'"deletedBeforeScan": "unknown"'* && "$out" == *"died without reporting"* ]] &&
   ok "a rerun resumes and reports deletions as unknown" || bad "resume (rc=$rc): $out"
-jq -e '.interrupted == true and .cursor == {"pk":"x"}' "$TMPD/request-3.json" >/dev/null &&
-  ok "the resumed invocation sends the saved cursor and the interruption" || bad "resumed request: $(cat "$TMPD/request-3.json")"
+jq -e '.interrupted == true and .cursor == {"pk":"x"} and .baseline == 3' "$TMPD/request-3.json" >/dev/null &&
+  ok "the resumed invocation sends the saved cursor, baseline, and interruption" || bad "resumed request: $(cat "$TMPD/request-3.json")"
 [[ ! -f "$STATE" ]] && ok "the state file is removed after a resumed run finishes" || bad "state file left after resume"
 
 # An invocation that reports an error is retried from its cursor, with its exact totals.

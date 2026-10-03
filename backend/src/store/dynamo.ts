@@ -556,6 +556,16 @@ export class DynamoArchiveStore implements ArchiveObservationStore {
     return { entries, ...(r.LastEvaluatedKey ? { next: r.LastEvaluatedKey } : {}) };
   }
 
+  /** A GSI start key is the index keys plus the table keys of the last item read. */
+  resumeAfter(shard: string, entry: { key: ItemKey; receivedAt: string }): Record<string, unknown> {
+    return {
+      archivePending: shard,
+      receivedAt: entry.receivedAt,
+      pk: entry.key.pk,
+      sk: entry.key.sk,
+    };
+  }
+
   async oldestPending(shard: string): Promise<string | undefined> {
     const r = await this.doc.send(
       new QueryCommand({
@@ -636,6 +646,8 @@ export class DynamoLegacyConversionStore implements LegacyConversionStore {
     const r = await this.doc.send(
       new ScanCommand({
         TableName: this.table,
+        // Strongly consistent, so a resumed run never re-meets an item it already converted.
+        ConsistentRead: true,
         Select: 'SPECIFIC_ATTRIBUTES',
         ProjectionExpression: '#pk, #sk, #ttl, #observationId',
         FilterExpression:

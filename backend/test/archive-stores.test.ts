@@ -136,6 +136,16 @@ describe('DynamoArchiveStore', () => {
     expect(empty).toEqual({ entries: [] });
   });
 
+  it('builds a start key that resumes just after an entry (index keys plus table keys)', () => {
+    const store = new DynamoArchiveStore(stubDoc().doc, 'obs');
+    expect(store.resumeAfter('P04', { key: KEY, receivedAt: 't9' })).toEqual({
+      archivePending: 'P04',
+      receivedAt: 't9',
+      pk: KEY.pk,
+      sk: KEY.sk,
+    });
+  });
+
   it('finds the oldest pending entry and counts the backlog across pages', async () => {
     const oldest = stubDoc(() => ({ Items: [{ receivedAt: 't0' }] }));
     expect(await new DynamoArchiveStore(oldest.doc, 'obs').oldestPending('P02')).toBe('t0');
@@ -205,6 +215,7 @@ describe('DynamoLegacyConversionStore', () => {
       next: { pk: 'n' },
     });
     const s = (sent[0] as ScanCommand).input;
+    expect(s.ConsistentRead).toBe(true);
     expect(s.Select).toBe('SPECIFIC_ATTRIBUTES');
     expect(s.FilterExpression).toContain('attribute_not_exists(#instance)');
     expect(s.ExclusiveStartKey).toEqual({ pk: 's' });

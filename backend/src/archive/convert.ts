@@ -12,6 +12,7 @@ import type { LegacyConversionStore } from '../store/types.js';
 import { archiveShard } from './shard.js';
 
 export interface ConversionTotals {
+  /** Scan entries examined. An entry examined again after a retry counts again. */
   scanned: number;
   converted: number;
   /** Converted items whose old `ttl` had already passed: AWS had not deleted them yet. */
@@ -79,21 +80,54 @@ export async function convertLegacy(
   const deadline = deps.now().getTime() + deps.timeBudgetMs;
   let cursor = req.cursor;
   let error: string | undefined;
+  // Set when an error leaves an entry's outcome unknown, so the counts can no longer be trusted.
+  let uncertain = false;
+  const countConverted = (ttl: number | undefined) => {
+    totals.converted++;
+    if (ttl !== undefined && ttl * 1000 <= deps.now().getTime()) totals.convertedPastTtl++;
+  };
   do {
     try {
+      // The scan is strongly consistent, so a resumed run never meets an item this run already
+      // converted (it no longer matches the filter) and cannot count it twice.
       const page = await deps.store.scanLegacy(deps.pageSize ?? 100, cursor);
       for (const entry of page.entries) {
         totals.scanned++;
-        const r = await deps.store.convert(entry.key, {
+        const housekeeping = {
           instance: newRecordId(),
           archivePending: archiveShard(entry.observationId),
-        });
+        };
+        let r: 'converted' | 'conditionFailed';
+        try {
+          r = await deps.store.convert(entry.key, housekeeping);
+        } catch (err) {
+          // The write may or may not have committed. Retry it: the conversion is conditional, so
+          // a retry converts the item if the first call did not, and fails its condition if it
+          // did. (The probe alone cannot tell a missing item from a still-unconverted one.)
+          try {
+            if ((await deps.store.convert(entry.key, housekeeping)) === 'converted')
+              countConverted(entry.ttl);
+            // The scan just showed this item unconverted, so if it is converted now, the first
+            // call did it.
+            else if ((await deps.store.probe(entry.key)) === 'converted') countConverted(entry.ttl);
+            else totals.disappeared++;
+            continue;
+          } catch {
+            uncertain = true;
+            throw err;
+          }
+        }
         if (r === 'converted') {
-          totals.converted++;
-          if (entry.ttl !== undefined && entry.ttl * 1000 <= deps.now().getTime())
-            totals.convertedPastTtl++;
-        } else if ((await deps.store.probe(entry.key)) === 'missing') totals.disappeared++;
-        else totals.alreadyConverted++;
+          countConverted(entry.ttl);
+          continue;
+        }
+        try {
+          if ((await deps.store.probe(entry.key)) === 'missing') totals.disappeared++;
+          else totals.alreadyConverted++;
+        } catch (err) {
+          uncertain = true; // this entry is neither counted nor findable again
+          throw err;
+        }
       }
       cursor = page.next;
     } catch (err) {
@@ -102,6 +136,7 @@ export async function convertLegacy(
       break;
     }
   } while (cursor && deps.now().getTime() < deadline);
+  const interrupted = req.interrupted === true || uncertain;
 
   const done = cursor === undefined && error === undefined;
   const found = totals.converted + totals.disappeared + totals.alreadyConverted;
@@ -109,10 +144,10 @@ export async function convertLegacy(
     done,
     ...(cursor ? { cursor } : {}),
     totals,
-    ...(req.interrupted ? { interrupted: true } : {}),
+    ...(interrupted ? { interrupted: true } : {}),
     ...(error ? { error } : {}),
     deletedBeforeScan:
-      done && req.baseline !== undefined && !req.interrupted
+      done && req.baseline !== undefined && !interrupted
         ? Math.max(0, req.baseline - found)
         : 'unknown',
   };

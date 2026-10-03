@@ -137,6 +137,10 @@ export class FakeArchiveTable implements ArchiveObservationStore {
     };
   }
 
+  resumeAfter(_shard: string, entry: { key: ItemKey; receivedAt: string }) {
+    return { receivedAt: entry.receivedAt, id: `${entry.key.pk}|${entry.key.sk}` };
+  }
+
   async oldestPending(shard: string) {
     return this.pending(shard)[0]?.it.receivedAt;
   }

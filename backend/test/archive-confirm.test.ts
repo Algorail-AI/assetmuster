@@ -176,6 +176,7 @@ describe('confirmArchive: concurrency', () => {
       getForArchive: (k) => table.getForArchive(k),
       markArchived: async () => 'conditionFailed',
       listPending: (...a) => table.listPending(...a),
+      resumeAfter: (...a) => table.resumeAfter(...a),
       oldestPending: (s) => table.oldestPending(s),
       countPending: (s) => table.countPending(s),
     };

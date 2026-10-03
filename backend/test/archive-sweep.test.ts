@@ -222,10 +222,62 @@ describe('runSweep', () => {
     const first = await runSweep(d);
     expect(started).toHaveLength(2); // the third would start after the deadline
     expect(first.shardsCompleted).toBe(0);
-    expect(checkpoints.saved.get('P00')!.cursor).toBeUndefined(); // the cut-short page is redone
+    // It resumes just after the last entry it tried, so the untried two come first next run.
+    expect(checkpoints.saved.get('P00')!.cursor).toEqual({
+      receivedAt: iso(clock - 6 * MIN - 39 * MIN),
+      id: `${keys[1]!.pk}|${keys[1]!.sk}`,
+    });
     clock += 60 * MIN;
     await runSweep(deps({}, ['P00']));
     expect(keys.map(confirmed)).toEqual([true, true, true, true]);
+  });
+
+  it('gives each shard its own slice of the time budget, so slow shards cannot starve later ones', async () => {
+    const shards = ['P00', 'P01', 'P02', 'P03'];
+    for (let i = 0; i < 10; i++) arrive(60, 'P00'); // a slow, deep shard
+    const late = arrive(30, 'P03');
+    const d = deps(
+      { timeBudgetMs: 8 * MIN, shardsInParallel: 1, pageSize: 10, perShardInFlight: 1 },
+      shards,
+    );
+    const confirm = d.confirm;
+    d.confirm = async (k) => {
+      clock += MIN; // every confirmation takes a minute
+      return confirm(k);
+    };
+    await runSweep(d);
+    // One shard at a time, 2 minutes each: P00 is cut off at its slice, and P03 still gets a turn.
+    expect(confirmed(late)).toBe(true);
+  });
+
+  it('a page of slow, stuck entries cannot stall a shard: later entries are reached on later runs', async () => {
+    const stuck: ItemKey[] = [];
+    for (let i = 0; i < 3; i++) {
+      const k = arrive(60 - i);
+      const o = table.get(k)!.observation;
+      s3.objects.set(
+        evidenceKeys.observation(o.sourceId, o.receivedAt, o.observationId),
+        JSON.stringify({ ...o, assetType: 'other' }), // a permanent mismatch
+      );
+      stuck.push(k);
+    }
+    const behind = arrive(40);
+    const slow = (d: SweepDeps) => {
+      const confirm = d.confirm;
+      d.confirm = async (k) => {
+        clock += 2 * MIN; // every confirmation is slow
+        return confirm(k);
+      };
+      return d;
+    };
+    for (let run = 0; run < 3 && !confirmed(behind); run++) {
+      await runSweep(
+        slow(deps({ timeBudgetMs: 3 * MIN, pageSize: 4, perShardInFlight: 1 }, ['P00'])),
+      );
+      clock += 60 * MIN;
+    }
+    expect(confirmed(behind)).toBe(true);
+    expect(stuck.map(confirmed)).toEqual([false, false, false]);
   });
 
   it('reports a partial backlog count when counting runs out of time', async () => {

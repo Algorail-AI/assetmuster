@@ -198,8 +198,11 @@ class FakeLegacyStore implements LegacyConversionStore {
     delete row.ttl;
     return 'converted' as const;
   }
+  /** Like the real probe: "converted" only if the item exists and has an instance. */
   async probe(key: ItemKey) {
-    return this.vanish.has(key.sk) ? ('missing' as const) : ('converted' as const);
+    const row = this.rows.find((r) => r.key.sk === key.sk);
+    if (this.vanish.has(key.sk) || !row) return 'missing' as const;
+    return row.instance || this.raced.has(key.sk) ? ('converted' as const) : ('missing' as const);
   }
 }
 
@@ -269,19 +272,20 @@ describe('convertLegacy', () => {
 
   it('stops on an error with exact totals, and a resumed run counts nothing twice', async () => {
     const s = store(5);
-    let calls = 0;
+    let scans = 0;
     const flaky: LegacyConversionStore = {
-      scanLegacy: (l, k) => s.scanLegacy(l, k),
-      convert: async (key, h) => {
-        if (++calls === 4) throw new Error('throttled');
-        return s.convert(key, h);
+      scanLegacy: (l, k) => {
+        if (++scans === 3) throw new Error('throttled'); // the third page fails to load
+        return s.scanLegacy(l, k);
       },
+      convert: (key, h) => s.convert(key, h),
       probe: (k) => s.probe(k),
     };
     const first = await convertLegacy(deps(flaky), { baseline: 5 });
     expect(first).toMatchObject({ done: false, error: 'throttled', deletedBeforeScan: 'unknown' });
-    expect(first.totals.converted).toBe(3);
-    expect(first.cursor).toEqual({ i: 2 }); // the start of the page that failed
+    expect(first.interrupted).toBeUndefined(); // a failed read leaves nothing uncertain
+    expect(first.totals.converted).toBe(4);
+    expect(first.cursor).toEqual({ i: 4 }); // the start of the page that failed
     const second = await convertLegacy(deps(s), {
       cursor: first.cursor!,
       totals: first.totals,
@@ -290,6 +294,58 @@ describe('convertLegacy', () => {
     expect(second.done).toBe(true);
     expect(second.totals.converted).toBe(5);
     expect(second.deletedBeforeScan).toBe(0);
+  });
+
+  it('counts a write whose call failed but which committed, and marks an unknowable one', async () => {
+    const s = store(3);
+    // The second conversion commits but its call fails (a timeout after the write landed).
+    let calls = 0;
+    const ambiguous: LegacyConversionStore = {
+      scanLegacy: (l, k) => s.scanLegacy(l, k),
+      convert: async (key, h) => {
+        const r = await s.convert(key, h);
+        if (++calls === 2) throw new Error('timed out');
+        return r;
+      },
+      probe: (k) => s.probe(k),
+    };
+    const r = await convertLegacy(deps(ambiguous), { baseline: 3 });
+    expect(r.done).toBe(true);
+    expect(r.totals.converted).toBe(3);
+    expect(r.deletedBeforeScan).toBe(0);
+
+    // A write that failed without committing is retried and converted, not counted as deleted.
+    const v = store(2);
+    let once = true;
+    const dropped: LegacyConversionStore = {
+      scanLegacy: (l, k) => v.scanLegacy(l, k),
+      convert: async (key, h) => {
+        if (once) {
+          once = false;
+          throw new Error('timed out before the write');
+        }
+        return v.convert(key, h);
+      },
+      probe: (k) => v.probe(k),
+    };
+    const w = await convertLegacy(deps(dropped), { baseline: 2 });
+    expect(w.totals).toMatchObject({ converted: 2, disappeared: 0 });
+    expect(v.rows.every((row) => row.instance)).toBe(true);
+
+    // If even the retry fails, that entry's outcome is unknowable: the run says so.
+    const t = store(2);
+    const blind: LegacyConversionStore = {
+      scanLegacy: (l, k) => t.scanLegacy(l, k),
+      convert: async () => {
+        throw new Error('timed out');
+      },
+      probe: async () => {
+        throw new Error('still down');
+      },
+    };
+    const u = await convertLegacy(deps(blind), { baseline: 2 });
+    expect(u).toMatchObject({ done: false, interrupted: true, error: 'timed out' });
+    expect(u.deletedBeforeScan).toBe('unknown');
   });
 
   it('reports deletions as unknown after an invocation died without reporting', async () => {
