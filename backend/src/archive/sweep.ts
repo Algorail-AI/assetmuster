@@ -59,6 +59,8 @@ export interface SweepDeps {
 
 export interface ShardReport {
   shard: string;
+  /** False only when the run's time ran out before this shard could even query its index. */
+  hadTurn: boolean;
   completed: boolean;
   attempted: number;
   outcomes: Partial<Record<ConfirmOutcome | 'error', number>>;
@@ -99,14 +101,16 @@ export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
     sweepShard(deps, shard, Math.min(deadline, deps.now().getTime() + slice), perShard).catch(
       (err: unknown): ShardReport => {
         deps.log.error('sweep shard failed', { shard, error: (err as Error).message });
-        return { shard, completed: false, attempted: 0, outcomes: { error: 1 } };
+        // It failed, but it did get its turn; rotation must move past it, not stick on it.
+        return { shard, hadTurn: true, completed: false, attempted: 0, outcomes: { error: 1 } };
       },
     ),
   );
 
-  // The next run starts at the first shard that got no turn at all (nothing tried, not
-  // completed). If every shard got a turn, it moves on by one, so the order keeps rotating.
-  const starved = reports.findIndex((r) => !r.completed && r.attempted === 0);
+  // The next run starts at the first shard that got no turn at all (time ran out before it could
+  // query). If every shard got a turn, even a failed one, it moves on by one, so the order keeps
+  // rotating.
+  const starved = reports.findIndex((r) => !r.hadTurn);
   const nextStart = (start + (starved === -1 ? 1 : starved)) % all.length;
   if (nextStart !== start) await deps.checkpoints.putStartShard(nextStart);
 
@@ -177,7 +181,13 @@ async function sweepShard(
     ? saved.cutoff!
     : new Date(deps.now().getTime() - deps.budget.minAgeMs).toISOString();
   let cursor = resuming ? saved.cursor : undefined;
-  const report: ShardReport = { shard, completed: false, attempted: 0, outcomes: {} };
+  const report: ShardReport = {
+    shard,
+    hadTurn: false,
+    completed: false,
+    attempted: 0,
+    outcomes: {},
+  };
   const count = (o: ConfirmOutcome | 'error') => {
     report.outcomes[o] = (report.outcomes[o] ?? 0) + 1;
   };
@@ -195,6 +205,7 @@ async function sweepShard(
       });
       return report;
     }
+    report.hadTurn = true;
     const page = await deps.observations.listPending(
       shard,
       cutoff,

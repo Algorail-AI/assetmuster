@@ -275,6 +275,30 @@ describe('runSweep', () => {
     expect(confirmed(last)).toBe(true);
   });
 
+  it('rotates past a first shard whose query fails, so it cannot pin the order', async () => {
+    const shards = ['P00', 'P01', 'P02', 'P03', 'P04'];
+    for (const sh of ['P01', 'P02', 'P03']) for (let i = 0; i < 3; i++) arrive(60, sh);
+    const last = arrive(59, 'P04');
+    table.failList = (sh) => sh === 'P00';
+    const starts: number[] = [];
+    for (let run = 0; run < 4 && !confirmed(last); run++) {
+      starts.push(checkpoints.startShard);
+      const d = deps(
+        { timeBudgetMs: 8 * MIN, shardsInParallel: 1, pageSize: 1, perShardInFlight: 1 },
+        shards,
+      );
+      const confirm = d.confirm;
+      d.confirm = async (k) => {
+        clock += 3 * MIN;
+        return confirm(k);
+      };
+      await runSweep(d);
+      clock += 60 * MIN;
+    }
+    expect(starts[1]).toBe(4); // P00 failed but had its turn; P04 had none, so it goes first
+    expect(confirmed(last)).toBe(true);
+  });
+
   it('a page of slow, stuck entries cannot stall a shard: later entries are reached on later runs', async () => {
     const stuck: ItemKey[] = [];
     for (let i = 0; i < 3; i++) {
