@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig, parseConfig } from '../lib/config.js';
+import { isLoopback, loadConfig, parseConfig } from '../lib/config.js';
 
 const valid = {
   environment: 'dev',
@@ -88,5 +88,165 @@ describe('deployment config', () => {
       parseConfig({ ...valid, archive: { sweepIntervalMinutes: 5, sweepTimeBudgetMinutes: 2 } })
         .archive.sweepTimeBudgetMinutes,
     ).toBe(2);
+  });
+
+  it('defaults the web and admin API settings safely', () => {
+    const c = parseConfig(valid);
+    expect(c.web).toEqual({ allowedOrigins: [], callbackUrls: [], logoutUrls: [] });
+    expect(c.adminApi).toEqual({ iamRoutes: true, testSignIn: false });
+    expect(c.peopleAuthDomainPrefix).toBeUndefined();
+  });
+
+  it('accepts https origins and URLs, and plain http only to this machine', () => {
+    const c = parseConfig({
+      ...valid,
+      web: {
+        allowedOrigins: [
+          'https://muster.example.com',
+          'https://muster.example.com:8443',
+          'http://localhost:5173',
+        ],
+        callbackUrls: ['https://muster.example.com/auth/callback', 'http://127.0.0.1:5173/cb'],
+        logoutUrls: ['https://muster.example.com/'],
+      },
+    });
+    expect(c.web.allowedOrigins).toHaveLength(3);
+    for (const [field, value, message] of [
+      ['allowedOrigins', 'http://muster.example.com', /https/],
+      ['allowedOrigins', 'https://muster.example.com/', /origin only/],
+      ['allowedOrigins', 'https://muster.example.com/app', /origin only/],
+      ['allowedOrigins', 'https://*.example.com', /wildcards/],
+      ['allowedOrigins', '*', /wildcards/],
+      ['allowedOrigins', 'muster.example.com', /not a valid URL/],
+      ['callbackUrls', 'http://muster.example.com/cb', /https/],
+      ['callbackUrls', 'https://user:pw@muster.example.com/cb', /credentials/],
+      ['callbackUrls', 'https://muster.example.com/cb#x', /fragment/],
+      ['callbackUrls', 'javascript:alert(1)', /https/],
+      ['logoutUrls', 42, /wildcards/],
+    ] as const) {
+      expect(
+        () => parseConfig({ ...valid, web: { [field]: [value] } }),
+        `${field} ${value}`,
+      ).toThrow(message);
+    }
+    expect(() =>
+      parseConfig({ ...valid, web: { allowedOrigins: 'https://muster.example.com' } }),
+    ).toThrow(/list of URLs/);
+  });
+
+  it('recognizes every spelling of this machine', () => {
+    for (const url of [
+      'https://localhost',
+      'https://localhost.',
+      'https://app.localhost',
+      'https://LOCALHOST',
+      'https://127.0.0.1',
+      'https://127.0.0.2',
+      'http://127.1',
+      'https://0.0.0.0',
+      'https://[::1]',
+      'https://[::]',
+      'https://[::ffff:127.0.0.1]',
+      'https://[::ffff:127.9.8.7]',
+      'https://[::ffff:0.0.0.0]',
+      'https://[::ffff:0:0]',
+      'https://[::127.0.0.1]',
+      'https://[::0.0.0.0]',
+    ]) {
+      expect(isLoopback(new URL(url).hostname), url).toBe(true);
+      // Refused in production in every list: origins, callbacks and sign-out URLs.
+      const prod = { ...valid, environment: 'prod', removalPolicy: 'retain' };
+      for (const web of [
+        { allowedOrigins: [new URL(url).origin] },
+        { callbackUrls: [`${new URL(url).origin}/cb`] },
+        { logoutUrls: [`${new URL(url).origin}/`] },
+      ])
+        expect(() => parseConfig({ ...prod, web }), `${url} ${JSON.stringify(web)}`).toThrow(
+          /only when environment is 'dev' or 'test'/,
+        );
+    }
+    for (const url of [
+      'https://muster.example.com',
+      'https://localhost.example.com',
+      'https://128.0.0.1',
+      'https://[::2]',
+      'https://[::ffff:128.0.0.1]',
+      'https://[::ffff:10.0.0.1]',
+      'https://[2001:db8::7f00:1]',
+    ])
+      expect(isLoopback(new URL(url).hostname), url).toBe(false);
+    // In dev, plain HTTP is accepted only for the names Cognito accepts; other spellings need https.
+    for (const url of [
+      'http://127.0.0.2/cb',
+      'http://0.0.0.0/cb',
+      'http://app.localhost/cb',
+      'http://localhost./cb',
+    ])
+      expect(() => parseConfig({ ...valid, web: { callbackUrls: [url] } }), url).toThrow(
+        /must use https/,
+      );
+    expect(
+      parseConfig({ ...valid, web: { callbackUrls: ['https://127.0.0.2/cb'] } }).web.callbackUrls,
+    ).toHaveLength(1);
+  });
+
+  it('allows loopback addresses only in dev or test', () => {
+    for (const host of [
+      'http://localhost:5173',
+      'https://localhost:8443',
+      'http://127.0.0.1:5173',
+    ]) {
+      expect(() =>
+        parseConfig({
+          ...valid,
+          environment: 'prod',
+          removalPolicy: 'retain',
+          web: { allowedOrigins: [host] },
+        }),
+      ).toThrow(/only when environment is 'dev' or 'test'/);
+      expect(() =>
+        parseConfig({ ...valid, environment: 'staging', web: { callbackUrls: [`${host}/cb`] } }),
+      ).toThrow(/only when environment is 'dev' or 'test'/);
+      expect(
+        parseConfig({ ...valid, environment: 'test', web: { logoutUrls: [`${host}/`] } }).web
+          .logoutUrls,
+      ).toHaveLength(1);
+    }
+  });
+
+  it('allows the test sign-in client only in dev or test with removalPolicy destroy', () => {
+    expect(parseConfig({ ...valid, adminApi: { testSignIn: true } }).adminApi.testSignIn).toBe(
+      true,
+    );
+    expect(
+      parseConfig({ ...valid, environment: 'test', adminApi: { testSignIn: true } }).adminApi
+        .testSignIn,
+    ).toBe(true);
+    for (const over of [
+      { environment: 'prod' },
+      { environment: 'staging' },
+      { environment: 'dev2' },
+      { environment: 'testing' },
+      { removalPolicy: 'retain' },
+    ]) {
+      expect(
+        () => parseConfig({ ...valid, ...over, adminApi: { testSignIn: true } }),
+        JSON.stringify(over),
+      ).toThrow(/testSignIn/);
+    }
+    expect(() => parseConfig({ ...valid, adminApi: { iamRoutes: 'no' } })).toThrow(/iamRoutes/);
+    expect(parseConfig({ ...valid, adminApi: { iamRoutes: false } }).adminApi.iamRoutes).toBe(
+      false,
+    );
+  });
+
+  it('validates the people sign-in domain prefix', () => {
+    expect(
+      parseConfig({ ...valid, peopleAuthDomainPrefix: 'example-muster-signin' })
+        .peopleAuthDomainPrefix,
+    ).toBe('example-muster-signin');
+    expect(() => parseConfig({ ...valid, peopleAuthDomainPrefix: 'my-cognito-signin' })).toThrow(
+      /peopleAuthDomainPrefix/,
+    );
   });
 });

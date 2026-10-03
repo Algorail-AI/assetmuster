@@ -1,4 +1,6 @@
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
+import { readFileSync } from 'node:fs';
+import { parseConfigText } from '@muster/shared';
 import { describe, expect, it } from 'vitest';
 import { createHandler as createAdminHandler } from '../src/admin/handler.js';
 import { clientRequestIdFrom, parseJsonBody, requestIdFrom } from '../src/http.js';
@@ -157,28 +159,138 @@ describe('ingest handler', () => {
 });
 
 describe('admin handler', () => {
-  it('routes and reports unknown routes', async () => {
+  const ISSUER = 'https://cognito-idp.example.com/people-pool';
+  const access = { issuer: ISSUER, clientIds: ['web-client'] };
+  const user = (groups: string[]) => ({
+    iss: ISSUER,
+    token_use: 'access',
+    client_id: 'web-client',
+    sub: 'sub-1',
+    username: 'pat',
+    'cognito:groups': `[${groups.join(' ')}]`,
+  });
+  type Result = { statusCode: number; body: string };
+  function setup() {
+    const lines: Record<string, unknown>[] = [];
     const handler = createAdminHandler({
       control: new FakeControlStore(),
       identity: new FakeIdentity(),
-      now: () => new Date(),
+      access,
+      now: () => new Date('2026-10-03T12:00:00Z'),
+      log: createLogger({ service: 'admin' }, (l) => lines.push(JSON.parse(l))),
     });
-    const r = (await handler(event({ method: 'GET', path: '/v1/sources' }))) as {
-      statusCode: number;
-      body: string;
+    const call = async (
+      method: string,
+      routeKey: string,
+      path: string,
+      auth: { claims?: Record<string, unknown>; iam?: string },
+      body?: unknown,
+    ) => {
+      const e = event({
+        method,
+        path,
+        ...(auth.claims ? { claims: auth.claims } : {}),
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      e.routeKey = `${method} ${routeKey}`;
+      if (auth.iam)
+        (e.requestContext as unknown as { authorizer: unknown }).authorizer = {
+          iam: { userArn: auth.iam },
+        };
+      return (await handler(e)) as Result;
     };
+    return { call, lines };
+  }
+
+  it('serves a permitted user and refuses an unpermitted one before reading the body', async () => {
+    const { call } = setup();
+    const r = await call('GET', '/v1/sources', '/v1/sources', { claims: user(['muster-auditor']) });
     expect(r.statusCode).toBe(200);
     expect(JSON.parse(r.body)).toEqual({ requestId: 'gw-req-1', sources: [] });
+    const denied = await call('PUT', '/v1/schema', '/v1/schema', {
+      claims: user(['muster-reader']),
+    });
+    expect(denied.statusCode).toBe(403); // not 400, although there is no body
+    expect(JSON.parse(denied.body)).toMatchObject({ requestId: 'gw-req-1', error: /roles/ });
+    const none = await call('GET', '/v1/schema', '/v1/schema', {});
+    expect(none.statusCode).toBe(401);
+  });
+
+  it('serves the same handlers under /iam/v1 for an IAM caller', async () => {
+    const { call, lines } = setup();
+    const r = await call(
+      'PUT',
+      '/iam/v1/sources/{sourceId}',
+      '/iam/v1/sources/new%20src',
+      {
+        iam: 'arn:example:role/ops',
+      },
+      {},
+    );
+    // The id is decoded from the path after the prefix is removed; validation then runs.
+    expect(r.statusCode).toBe(400);
+    expect(JSON.parse(r.body)).toMatchObject({ error: 'invalid source id' });
     expect(
-      (
-        (await handler(event({ method: 'DELETE', path: '/v1/sources/x' }))) as {
-          statusCode: number;
-        }
-      ).statusCode,
-    ).toBe(404);
+      (await call('GET', '/iam/v1/collectors', '/iam/v1/collectors', { iam: 'arn:x' })).statusCode,
+    ).toBe(200);
+    expect(lines.some((l) => l.actor === 'arn:x')).toBe(false); // reads write no audit line
+  });
+
+  it('records the user as the actor of a change, with their username', async () => {
+    const { call, lines } = setup();
+    const r = await call(
+      'PUT',
+      '/v1/collectors/{collectorId}',
+      '/v1/collectors/nope',
+      {
+        claims: user(['muster-administrator']),
+      },
+      { enabled: false },
+    );
+    expect(r.statusCode).toBe(404);
+    const denied = await call('DELETE', '/v1/collectors/{collectorId}', '/v1/collectors/c1', {
+      claims: user(['muster-operator']),
+    });
+    expect(denied.statusCode).toBe(403);
+    const warn = lines.find((l) => l.message === 'access denied')!;
+    expect(warn).toMatchObject({
+      level: 'warn',
+      routeKey: 'DELETE /v1/collectors/{collectorId}',
+      reason: 'your roles do not permit this action',
+    });
+    const schema = readFileSync(
+      new URL('../../config/example-schema.yaml', import.meta.url),
+      'utf8',
+    );
+    const put = await call(
+      'PUT',
+      '/v1/schema',
+      '/v1/schema',
+      {
+        claims: user(['muster-administrator']),
+      },
+      parseConfigText(schema),
+    );
+    expect(put.statusCode).toBe(201);
+    expect(lines.find((l) => l.message === 'audit')).toMatchObject({
+      action: 'schema.activate',
+      actor: 'user:sub-1',
+      actorName: 'pat',
+    });
+  });
+
+  it('answers 404 when the path does not fit the matched route, and 400 for a bad body', async () => {
+    const { call } = setup();
+    const admin = { claims: user(['muster-administrator']) };
+    expect((await call('GET', '/v1/sources/{sourceId}', '/v1/sources/a/b', admin)).statusCode).toBe(
+      404,
+    );
     expect(
-      ((await handler(event({ method: 'GET', path: '/v1/schema' }))) as { statusCode: number })
-        .statusCode,
+      (await call('GET', '/v1/sources/{sourceId}', '/v1/sources/%E0%A4%A', admin)).statusCode,
     ).toBe(404);
+    expect((await call('GET', '/v1/sources/{sourceId}', '/v1/sources/x', admin)).statusCode).toBe(
+      404,
+    );
+    expect((await call('POST', '/v1/collectors', '/v1/collectors', admin)).statusCode).toBe(400);
   });
 });

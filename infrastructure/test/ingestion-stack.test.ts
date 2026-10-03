@@ -47,6 +47,7 @@ describe('ingestion stack', () => {
 
   it('creates a collector user pool with no self-service sign-up and a client-credentials scope', () => {
     template.hasResourceProperties('AWS::Cognito::UserPool', {
+      UserPoolName: 'muster-test-collectors',
       AdminCreateUserConfig: { AllowAdminCreateUserOnly: true },
       MfaConfiguration: 'ON',
     });
@@ -54,16 +55,25 @@ describe('ingestion stack', () => {
       Identifier: 'muster-ingest',
       Scopes: [{ ScopeName: 'observations:write', ScopeDescription: Match.anyValue() }],
     });
-    template.resourceCountIs('AWS::Cognito::UserPoolClient', 0); // clients are created per collector at registration
+    // Collector clients are created per collector at registration; the only client the stack
+    // creates belongs to the people pool.
+    const clients = Object.values(template.findResources('AWS::Cognito::UserPoolClient'));
+    expect(clients).toHaveLength(1);
+    expect(JSON.stringify(clients[0]!.Properties.UserPoolId)).toContain('PeoplePool');
   });
 
-  it('protects observation routes with the token authorizer and admin routes with IAM', () => {
+  it('protects observation routes with the token authorizer and admin routes with people tokens or IAM (INV-S5)', () => {
     const routes = Object.values(template.findResources('AWS::ApiGatewayV2::Route')).map(
-      (r) => r.Properties as { RouteKey: string; AuthorizationType: string },
+      (r) =>
+        r.Properties as {
+          RouteKey: string;
+          AuthorizationType: string;
+          AuthorizerId?: { Ref: string };
+        },
     );
-    const byKey = Object.fromEntries(routes.map((r) => [r.RouteKey, r.AuthorizationType]));
-    expect(byKey['POST /v1/observations']).toBe('CUSTOM');
-    expect(byKey['POST /v1/observations/batch']).toBe('CUSTOM');
+    const byKey = Object.fromEntries(routes.map((r) => [r.RouteKey, r]));
+    expect(byKey['POST /v1/observations']!.AuthorizationType).toBe('CUSTOM');
+    expect(byKey['POST /v1/observations/batch']!.AuthorizationType).toBe('CUSTOM');
     template.hasResourceProperties('AWS::ApiGatewayV2::Authorizer', {
       AuthorizerType: 'REQUEST',
       AuthorizerPayloadFormatVersion: '2.0',
@@ -71,22 +81,146 @@ describe('ingestion stack', () => {
       AuthorizerResultTtlInSeconds: 300,
       IdentitySource: ['$request.header.Authorization'],
     });
-    for (const key of [
+    const adminKeys = [
       'GET /v1/sources',
       'GET /v1/sources/{sourceId}',
       'PUT /v1/sources/{sourceId}',
       'GET /v1/collectors',
       'POST /v1/collectors',
+      'PUT /v1/collectors/{collectorId}',
+      'DELETE /v1/collectors/{collectorId}',
       'GET /v1/schema',
       'PUT /v1/schema',
-    ]) {
-      expect(byKey[key], key).toBe('AWS_IAM');
+    ];
+    const jwtAuthorizers = template.findResources('AWS::ApiGatewayV2::Authorizer', {
+      Properties: { AuthorizerType: 'JWT' },
+    });
+    expect(Object.keys(jwtAuthorizers)).toHaveLength(1);
+    const [jwtId, jwtAuth] = Object.entries(jwtAuthorizers)[0]!;
+    // The people pool's issuer, built per partition, and only the people pool's own clients.
+    expect(jwtAuth.Properties.JwtConfiguration).toEqual({
+      Issuer: {
+        'Fn::Join': [
+          '',
+          [
+            'https://cognito-idp.',
+            { Ref: 'AWS::Region' },
+            '.',
+            { Ref: 'AWS::URLSuffix' },
+            '/',
+            { Ref: expect.stringMatching(/^PeoplePool/) },
+          ],
+        ],
+      },
+      Audience: [{ Ref: expect.stringMatching(/^PeoplePoolWebClient/) }],
+    });
+    for (const key of adminKeys) {
+      expect(byKey[key]?.AuthorizationType, key).toBe('JWT');
+      expect(byKey[key]?.AuthorizerId, key).toEqual({ Ref: jwtId });
+      const iamKey = key.replace(' /v1/', ' /iam/v1/');
+      expect(byKey[iamKey]?.AuthorizationType, iamKey).toBe('AWS_IAM');
     }
+    // Nothing else: every route is one of these, and none is open.
+    expect(routes).toHaveLength(2 + adminKeys.length * 2);
     expect(routes.every((r) => r.AuthorizationType !== 'NONE')).toBe(true);
     template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
       DefaultRouteSettings: { ThrottlingRateLimit: 100, ThrottlingBurstLimit: 200 },
       AccessLogSettings: Match.objectLike({ DestinationArn: Match.anyValue() }),
     });
+  });
+
+  it('gives the admin function the people issuer and accepted clients, matching the gateway', () => {
+    const fn = Object.values(template.findResources('AWS::Lambda::Function')).find(
+      (f) => f.Properties.FunctionName === 'muster-test-admin',
+    )!;
+    const vars = fn.Properties.Environment.Variables;
+    const jwt = Object.values(
+      template.findResources('AWS::ApiGatewayV2::Authorizer', {
+        Properties: { AuthorizerType: 'JWT' },
+      }),
+    )[0]!.Properties.JwtConfiguration;
+    expect(vars.MUSTER_PEOPLE_ISSUER).toEqual(jwt.Issuer);
+    // Fn.join of a single value collapses to the value itself.
+    const ids = vars.MUSTER_PEOPLE_CLIENT_IDS;
+    expect(ids['Fn::Join'] ? ids['Fn::Join'][1] : [ids]).toEqual(jwt.Audience);
+  });
+
+  it('allows no browser origin unless configured', () => {
+    const api = Object.values(template.findResources('AWS::ApiGatewayV2::Api'))[0]!;
+    expect(api.Properties.CorsConfiguration).toBeUndefined();
+  });
+
+  it('creates a people pool with required TOTP, threat protection, the role groups and no self sign-up', () => {
+    template.hasResourceProperties('AWS::Cognito::UserPool', {
+      UserPoolName: 'muster-test-people',
+      AdminCreateUserConfig: { AllowAdminCreateUserOnly: true },
+      MfaConfiguration: 'ON',
+      EnabledMfas: ['SOFTWARE_TOKEN_MFA'],
+      UserPoolTier: 'PLUS',
+      UserPoolAddOns: { AdvancedSecurityMode: 'ENFORCED' },
+      AccountRecoverySetting: { RecoveryMechanisms: [{ Name: 'admin_only', Priority: 1 }] },
+      Policies: {
+        PasswordPolicy: Match.objectLike({
+          MinimumLength: 16,
+          RequireLowercase: true,
+          RequireUppercase: true,
+          RequireNumbers: true,
+          RequireSymbols: true,
+        }),
+      },
+    });
+    const groups = Object.values(template.findResources('AWS::Cognito::UserPoolGroup')).map(
+      (g) => g.Properties.GroupName as string,
+    );
+    expect(groups.sort()).toEqual([
+      'muster-administrator',
+      'muster-auditor',
+      'muster-operator',
+      'muster-reader',
+      'muster-steward',
+    ]);
+    template.hasResourceProperties('AWS::Cognito::UserPoolRiskConfigurationAttachment', {
+      ClientId: 'ALL',
+      CompromisedCredentialsRiskConfiguration: {
+        EventFilter: ['SIGN_IN', 'PASSWORD_CHANGE', 'SIGN_UP'],
+        Actions: { EventAction: 'BLOCK' },
+      },
+    });
+    template.hasResourceProperties('AWS::Cognito::LogDeliveryConfiguration', {
+      LogConfigurations: [Match.objectLike({ EventSource: 'userAuthEvents', LogLevel: 'INFO' })],
+    });
+    // Cognito refuses a log group ARN that ends in ":*".
+    const delivery = Object.values(
+      template.findResources('AWS::Cognito::LogDeliveryConfiguration'),
+    )[0]!;
+    const arn = JSON.stringify(
+      delivery.Properties.LogConfigurations[0].CloudWatchLogsConfiguration.LogGroupArn,
+    );
+    expect(arn).toContain(':log-group:');
+    expect(arn).not.toContain(':*');
+    template.hasResourceProperties('AWS::Cognito::UserPoolDomain', {
+      Domain: 'muster-test-signin',
+      ManagedLoginVersion: 2,
+    });
+  });
+
+  it('gives the web client short tokens, rotation, revocation and no direct sign-in flows', () => {
+    template.hasResourceProperties('AWS::Cognito::UserPoolClient', {
+      ClientName: 'muster-test-web',
+      GenerateSecret: false,
+      // Never empty: Cognito treats [] as unset and enables SRP sign-in on the public API.
+      ExplicitAuthFlows: ['ALLOW_ADMIN_USER_PASSWORD_AUTH'],
+      AccessTokenValidity: 15,
+      IdTokenValidity: 15,
+      RefreshTokenValidity: 720,
+      TokenValidityUnits: { AccessToken: 'minutes', IdToken: 'minutes', RefreshToken: 'minutes' },
+      EnableTokenRevocation: true,
+      RefreshTokenRotation: { Feature: 'ENABLED', RetryGracePeriodSeconds: 10 },
+      PreventUserExistenceErrors: 'ENABLED',
+      // No callback URLs configured, so no OAuth flow at all.
+      AllowedOAuthFlowsUserPoolClient: false,
+    });
+    template.resourceCountIs('AWS::Cognito::ManagedLoginBranding', 0);
   });
 
   it('gives the ingest function create-only access to observations (INV-D1) and key-scoped control access', () => {
@@ -143,6 +277,7 @@ describe('ingestion stack', () => {
     template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
       RouteSettings: Match.objectLike({
         'PUT /v1/schema': { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 },
+        'PUT /iam/v1/schema': { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 },
         'DELETE /v1/collectors/{collectorId}': Match.anyValue(),
       }),
     });
@@ -170,6 +305,15 @@ describe('ingestion stack', () => {
       )
       .map(([id]) => id);
     expect(adminRouteIds).toHaveLength(9);
+    const iamRouteIds = Object.entries(routes)
+      .filter(([, r]) =>
+        String((r as { Properties: { RouteKey: string } }).Properties.RouteKey).includes(
+          ' /iam/v1/',
+        ),
+      )
+      .map(([id]) => id);
+    expect(iamRouteIds).toHaveLength(9);
+    for (const id of iamRouteIds) expect(stage.DependsOn).toContain(id);
     for (const id of adminRouteIds) expect(stage.DependsOn).toContain(id);
   });
 
@@ -258,4 +402,88 @@ describe('ingestion stack (customer-managed key, FIPS)', () => {
     expect(JSON.stringify(template.toJSON())).toContain('"AWS_USE_FIPS_ENDPOINT":"true"');
     expect(nagFindings(nag, ingestion)).toEqual([]);
   }, 120_000);
+});
+
+describe('ingestion stack (web interface configured, test sign-in, IAM routes off)', () => {
+  let template: Template;
+  let findings: string[];
+  beforeAll(() => {
+    const { ingestion, nag } = buildApp(
+      parseConfig({
+        ...base,
+        environment: 'dev',
+        web: {
+          allowedOrigins: ['https://muster.example.com', 'http://localhost:5173'],
+          callbackUrls: ['https://muster.example.com/auth/callback'],
+          logoutUrls: ['https://muster.example.com/'],
+        },
+        adminApi: { iamRoutes: false, testSignIn: true },
+      }),
+    );
+    template = Template.fromStack(ingestion);
+    findings = nagFindings(nag, ingestion);
+  }, 120_000);
+
+  it('passes every cdk-nag AwsSolutions rule', () => {
+    expect(findings).toEqual([]);
+  });
+
+  it('serves no /iam routes when they are turned off', () => {
+    const keys = Object.values(template.findResources('AWS::ApiGatewayV2::Route')).map(
+      (r) => r.Properties.RouteKey as string,
+    );
+    expect(keys.filter((k) => k.includes('/iam/'))).toEqual([]);
+    expect(keys.filter((k) => / \/v1\/(sources|collectors|schema)/.test(k))).toHaveLength(9);
+  });
+
+  it('limits browser access to the configured origins, without cookies', () => {
+    template.hasResourceProperties('AWS::ApiGatewayV2::Api', {
+      CorsConfiguration: {
+        AllowOrigins: ['https://muster.example.com', 'http://localhost:5173'],
+        AllowHeaders: ['authorization', 'content-type', 'x-request-id'],
+        AllowMethods: ['GET', 'PUT', 'POST', 'DELETE'],
+        AllowCredentials: false,
+        ExposeHeaders: ['x-request-id'],
+        MaxAge: 3600,
+      },
+    });
+  });
+
+  it('turns on managed login for the web client with the code flow and exact URLs', () => {
+    template.hasResourceProperties('AWS::Cognito::UserPoolClient', {
+      ClientName: 'muster-dev-web',
+      AllowedOAuthFlowsUserPoolClient: true,
+      AllowedOAuthFlows: ['code'],
+      AllowedOAuthScopes: ['openid'],
+      CallbackURLs: ['https://muster.example.com/auth/callback'],
+      LogoutURLs: ['https://muster.example.com/'],
+      SupportedIdentityProviders: ['COGNITO'],
+      ExplicitAuthFlows: ['ALLOW_ADMIN_USER_PASSWORD_AUTH'],
+    });
+    template.hasResourceProperties('AWS::Cognito::ManagedLoginBranding', {
+      UseCognitoProvidedValues: true,
+      ClientId: { Ref: Match.stringLikeRegexp('^PeoplePoolWebClient') },
+    });
+  });
+
+  it('creates the test sign-in client with admin password sign-in only, and accepts its tokens', () => {
+    template.hasResourceProperties('AWS::Cognito::UserPoolClient', {
+      ClientName: 'muster-dev-test-signin',
+      GenerateSecret: false,
+      ExplicitAuthFlows: ['ALLOW_ADMIN_USER_PASSWORD_AUTH'],
+      AllowedOAuthFlowsUserPoolClient: false,
+      AccessTokenValidity: 15,
+      RefreshTokenRotation: { Feature: 'ENABLED', RetryGracePeriodSeconds: 10 },
+    });
+    template.hasResourceProperties('AWS::ApiGatewayV2::Authorizer', {
+      AuthorizerType: 'JWT',
+      JwtConfiguration: Match.objectLike({
+        Audience: [
+          { Ref: Match.stringLikeRegexp('^PeoplePoolWebClient') },
+          { Ref: Match.stringLikeRegexp('^PeoplePoolTestClient') },
+        ],
+      }),
+    });
+    template.hasOutput('PeopleTestClientId', Match.anyValue());
+  });
 });

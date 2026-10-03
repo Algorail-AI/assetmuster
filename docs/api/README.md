@@ -5,7 +5,9 @@ references the generated JSON Schemas in `../schema/` for the observation envelo
 inventory schema, so there is one definition of each.
 
 - Collectors: see [../collectors/guide.md](../collectors/guide.md).
-- Administrators: the `PUT /v1/schema`, `PUT /v1/sources/{id}`, and `POST /v1/collectors`
-  routes are authorized by IAM. The deployment guide shows how to call them with the AWS CLI.
+- Administration routes (`/v1/schema`, `/v1/sources`, `/v1/collectors`) take a people-pool access
+  token and check the caller's role (ADR-0016). The same routes are served under `/iam/v1/...`
+  with IAM authorization for automation, when the deployment enables them. The deployment guide
+  shows both.
 - Every response carries `requestId`. Quote it when asking for help; it ties the response to the
   access log, the function log, and the raw request kept as evidence.

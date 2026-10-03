@@ -21,8 +21,10 @@ cp infrastructure/config/dev.example.json infrastructure/config/dev.json
 Edit `account`, `region`, `namePrefix`, and `environment`. For anything beyond development set
 `removalPolicy` to `retain` and consider `encryption.customerManagedKey: true`. Set
 `fipsEndpoints: true` where FIPS-validated service endpoints are required (GovCloud). Set
-`collectorAuthDomainPrefix` if the default hosted-domain prefix is already taken in your region. The file is
-gitignored; the reference for every setting is `infrastructure/lib/config.ts`.
+`collectorAuthDomainPrefix` (and `peopleAuthDomainPrefix`) if a default hosted-domain prefix is
+already taken in your region. The `web` and `adminApi` settings are described under
+[People sign-in](#people-sign-in). The file is gitignored; the reference for every setting is
+`infrastructure/lib/config.ts`.
 
 ## Deploy
 
@@ -33,13 +35,17 @@ MUSTER_CONFIG=config/dev.json pnpm -s cdk diff                 # read-only previ
 MUSTER_CONFIG=config/dev.json pnpm -s cdk deploy --all         # storage first, then ingestion
 ```
 
-Stacks: `<prefix>-<env>-storage` (tables, evidence bucket) and `<prefix>-<env>-ingestion`
-(collector user pool, API, functions, queue). The ingestion stack prints the outputs you need:
-`ApiUrl`, `TokenUrl`, `UserPoolId`, `IngestScope`.
+Stacks: `<prefix>-<env>-storage` (tables, evidence bucket), `<prefix>-<env>-ingestion`
+(collector and people user pools, API, functions) and `<prefix>-<env>-archive`. The ingestion
+stack prints the outputs you need: `ApiUrl`, `TokenUrl`, `UserPoolId`, `IngestScope`,
+`PeopleUserPoolId`, `PeopleWebClientId`, `PeopleSignInUrl`, `IamRoutes`, and, where test sign-in is
+on, `PeopleTestClientId`.
 
 ## First-time setup after deploy
 
-All administration calls are IAM-authorized; the AWS CLI signs them for you.
+These steps use the IAM-signed administration routes under `/iam/v1/...`
+(`adminApi.iamRoutes`, on unless you turn it off). People with a role can do the same through
+`/v1/...` with a sign-in token once the web interface ships.
 
 1. **Activate a schema.** Start from the example and edit it outside the repository.
    ```bash
@@ -50,18 +56,103 @@ All administration calls are IAM-authorized; the AWS CLI signs them for you.
    Until a signing helper ships with the collector SDK batch, the simplest way to call the admin
    routes is `awscurl` (`pip install awscurl`):
    ```bash
-   awscurl --service execute-api --region REGION -X PUT "$API_URL/v1/schema" \
+   awscurl --service execute-api --region REGION -X PUT "$API_URL/iam/v1/schema" \
      -H 'Content-Type: application/json' --data "$(pnpm -s muster-config json my-schema.yaml)"
    ```
-2. **Register a source.** `PUT /v1/sources/<source-id>` with the source body from
+2. **Register a source.** `PUT /iam/v1/sources/<source-id>` with the source body from
    `docs/api/openapi.yaml`.
-3. **Register a collector.** `POST /v1/collectors`. Save the returned secret immediately; it is
+3. **Register a collector.** `POST /iam/v1/collectors`. Save the returned secret immediately; it is
    not shown again.
 4. Hand the collector its client id, secret, `TokenUrl`, `ApiUrl`, and scope. See
    `docs/collectors/guide.md`.
 
-To stop a collector, `PUT /v1/collectors/<id>` with `{"enabled": false}` (takes effect within
-five minutes), then `DELETE /v1/collectors/<id>` to remove its credentials.
+To stop a collector, `PUT /iam/v1/collectors/<id>` with `{"enabled": false}` (takes effect
+within five minutes), then `DELETE /iam/v1/collectors/<id>` to remove its credentials.
+
+## People sign-in
+
+People sign in to a separate Cognito user pool, `<prefix>-<env>-people` (ADR-0016). It never
+holds collectors, and the collector pool never holds people.
+
+- **What protects it.** Administrators create every account; there is no self sign-up.
+  - Passwords are at least 16 characters with every character class.
+  - Every sign-in needs a code from an authenticator app (TOTP). There is no SMS.
+  - Cognito blocks sign-in with a password known to have leaked (threat protection, Plus plan).
+  - Access tokens last 15 minutes, and a sign-in session at most 12 hours.
+- **Roles are groups.** The stack creates `muster-administrator`, `muster-steward`,
+  `muster-operator`, `muster-auditor`, and `muster-reader`. A user's roles are their groups; a
+  user in no group can do nothing. The permission table is in
+  `backend/src/admin/access.ts` and in ADR-0016.
+- **Configuration.**
+  - `web.allowedOrigins`: the web interface's origins, such as `https://muster.example.com`.
+    Browsers on any other origin cannot call the API. Empty (the default) means none can.
+  - `web.callbackUrls` and `web.logoutUrls`: where managed login returns after sign-in and
+    sign-out. They must match exactly. Sign-in through managed login is off until
+    `callbackUrls` is set. HTTPS only, except `http://localhost` for local development.
+  - `adminApi.iamRoutes`: keep the IAM-signed `/iam/v1/...` routes. Defaults to on. For a new
+    production installation turn it off unless automation or recovery needs it: it bypasses
+    MFA, groups, and threat protection, and any principal allowed `execute-api:Invoke` on those
+    routes is an administrator. Grant it on exact routes only.
+  - `adminApi.testSignIn`: creates the client the smoke test signs in with. Allowed only for
+    environment `dev` or `test` with `removalPolicy: destroy`.
+- **Cost.** Plus is $0.02 per monthly active person, with no free tier. Each smoke run signs in
+  six temporary users, about 12 cents.
+
+### Managing people
+
+Until the web interface has a user screen, use the Cognito console or the AWS CLI. Creating a
+user who chooses their own password at first sign-in:
+
+```bash
+POOL=$(aws cloudformation describe-stacks --stack-name <prefix>-<env>-ingestion \
+  --query "Stacks[0].Outputs[?OutputKey=='PeopleUserPoolId'].OutputValue" --output text)
+aws cognito-idp admin-create-user --user-pool-id "$POOL" --username pat \
+  --user-attributes Name=email,Value=pat@example.com Name=email_verified,Value=true \
+  --desired-delivery-mediums EMAIL
+aws cognito-idp admin-add-user-to-group --user-pool-id "$POOL" --username pat \
+  --group-name muster-operator
+```
+
+Cognito emails a temporary password, valid for three days. It sends from its own default address,
+which is limited to a few dozen emails a day; for more, configure Amazon SES. Mark the address
+verified only after you have checked it belongs to the person. At first sign-in the person sets a
+password and enrolls an authenticator app.
+
+To remove access: `admin-disable-user`, or `admin-remove-user-from-group` for one role, then
+`admin-user-global-sign-out`. **An access token already issued stays valid until it expires, at
+most 15 minutes later.** That is the reason for the short lifetime.
+
+### Lost authenticator
+
+1. Verify the person out of band: in person, or by a call to a number you already hold. Never
+   on the strength of the request alone.
+2. Remove their authenticator and end their sessions:
+   ```bash
+   aws cognito-idp admin-delete-software-token --user-pool-id "$POOL" --username pat
+   aws cognito-idp admin-user-global-sign-out --user-pool-id "$POOL" --username pat
+   ```
+   Because MFA is required, the person must enroll a new authenticator at their next sign-in.
+   The smoke test checks this on every run.
+3. Record who asked, who verified them, how, and when, in your change log. CloudTrail records
+   the API calls and who made them.
+
+### Sign-in events
+
+Cognito writes sign-in and risk events to `/aws/vendedlogs/<prefix>/<env>/people-auth-events`.
+API calls appear in the API access log (`/muster/<env>/api-access`), and what each call changed
+appears in the admin function's log as `audit` lines naming the actor: `user:<sub>` with the
+username for a person, or the IAM ARN for the `/iam/v1` routes.
+
+### Upgrading from IAM-only administration
+
+**Breaking change.** The unprefixed `/v1/sources`, `/v1/collectors`, and `/v1/schema` routes now
+require a people sign-in token. Scripts that sign requests with IAM must change both:
+
+- the URL, from `$API_URL/v1/...` to `$API_URL/iam/v1/...`, and
+- the resources in their IAM policies, from `arn:...:execute-api:...:<api-id>/<stage>/<METHOD>/v1/...`
+  to `.../<METHOD>/iam/v1/...`.
+
+Leave `adminApi.iamRoutes` unset or `true` through the upgrade. Collector routes are unchanged.
 
 ## Verify
 
@@ -83,10 +174,15 @@ changes anything, it checks four things and stops if any fails:
   passes.
 - Any existing `smoke-test-*` source was created by the smoke test.
 
-It then drives the public API the way an administrator and a collector would, and checks about
-45 results:
+It then drives the public API the way an administrator, people in each role, and a collector
+would, and checks about 110 results:
 
-- Admin routes refuse unsigned requests, and return the schema, sources, and collectors.
+- Admin routes refuse requests without a token or signature, and return the schema, sources,
+  and collectors.
+- People sign-in (dev and test): one temporary user per role, plus one in no group, enrolls in
+  TOTP and signs in. Every administration route is called as every one of them and must answer
+  as the permission table says. An ID token, a tampered token, a collector token, and a people
+  token on the IAM routes are all refused. The users are deleted on exit.
 - Registering a collector issues credentials. A duplicate is refused (409), the list never shows
   secrets, and Cognito issues the collector a token.
 - An observation is accepted (202). Its DynamoDB item, raw request, and archived copy are checked
