@@ -101,17 +101,10 @@ export async function convertLegacy(
         try {
           r = await deps.store.convert(entry.key, housekeeping);
         } catch (err) {
-          // The write may or may not have committed. Retry it: the conversion is conditional, so
-          // a retry converts the item if the first call did not, and fails its condition if it
-          // did. (The probe alone cannot tell a missing item from a still-unconverted one.)
+          // The write may or may not have committed. Retry it: it is conditional, so a retry
+          // converts the item if the first call did not, and fails its condition if it did.
           try {
-            if ((await deps.store.convert(entry.key, housekeeping)) === 'converted')
-              countConverted(entry.ttl);
-            // The scan just showed this item unconverted, so if it is converted now, the first
-            // call did it.
-            else if ((await deps.store.probe(entry.key)) === 'converted') countConverted(entry.ttl);
-            else totals.disappeared++;
-            continue;
+            r = await deps.store.convert(entry.key, housekeeping);
           } catch {
             uncertain = true;
             throw err;
@@ -121,9 +114,14 @@ export async function convertLegacy(
           countConverted(entry.ttl);
           continue;
         }
+        // The condition failed. The item may carry our own instance, because this run's write
+        // landed and the call (or the SDK's own retry of it) reported failure; or someone else
+        // converted it; or it is gone.
         try {
-          if ((await deps.store.probe(entry.key)) === 'missing') totals.disappeared++;
-          else totals.alreadyConverted++;
+          const p = await deps.store.probe(entry.key, housekeeping.instance);
+          if (p === 'ours') countConverted(entry.ttl);
+          else if (p === 'converted') totals.alreadyConverted++;
+          else totals.disappeared++;
         } catch (err) {
           uncertain = true; // this entry is neither counted nor findable again
           throw err;

@@ -250,6 +250,31 @@ describe('runSweep', () => {
     expect(confirmed(late)).toBe(true);
   });
 
+  it('starts each run at the first shard the last run did not complete, so even overrunning confirmations skip no shard forever', async () => {
+    const shards = ['P00', 'P01', 'P02', 'P03'];
+    for (const sh of shards.slice(0, 3)) for (let i = 0; i < 3; i++) arrive(60, sh);
+    const last = arrive(59, 'P03');
+    const attemptsPerRun: number[][] = [];
+    for (let run = 0; run < 6 && !confirmed(last); run++) {
+      const d = deps(
+        { timeBudgetMs: 8 * MIN, shardsInParallel: 1, pageSize: 1, perShardInFlight: 1 },
+        shards,
+      );
+      const confirm = d.confirm;
+      d.confirm = async (k) => {
+        clock += 3 * MIN; // every confirmation overruns its 2-minute slice
+        return confirm(k);
+      };
+      const r = await runSweep(d);
+      attemptsPerRun.push(shards.map((sh) => r.shards.find((x) => x.shard === sh)!.attempted));
+      clock += 60 * MIN;
+    }
+    // Run 1: P00, P01 and P02 each overrun, and P03 gets no turn. Run 2 starts with P03.
+    expect(attemptsPerRun[0]).toEqual([1, 1, 1, 0]);
+    expect(attemptsPerRun[1]![3]).toBe(1);
+    expect(confirmed(last)).toBe(true);
+  });
+
   it('a page of slow, stuck entries cannot stall a shard: later entries are reached on later runs', async () => {
     const stuck: ItemKey[] = [];
     for (let i = 0; i < 3; i++) {

@@ -202,6 +202,9 @@ Recorded when the decision was implemented. They refine the decision without cha
     spreads evenly too);
   - each shard gets a slice of the time budget, counted from when it starts. The deadline is
     checked before every confirmation, not just between pages.
+  - The starting shard rotates. The next run starts at the first shard that got no turn at all,
+    or one further along if every shard got one. This is saved under `SWEEP#archive`. Even
+    confirmations slow enough to overrun their slices cannot skip a shard run after run.
 
   A page cut short resumes just after the last entry the run actually tried. Untried entries come
   first next time, and tried-but-unconfirmed ones wait for the next pass, so a page of stuck
@@ -210,7 +213,9 @@ Recorded when the decision was implemented. They refine the decision without cha
   itself.
 - **Conversion accounting.** The conversion scan is strongly consistent, so a resumed run never
   counts an item twice. A conversion call that fails is retried before anything is counted,
-  because the write may have landed. Any entry whose outcome stays unknown marks the run
+  because the write may have landed. After a failed condition, a no-op update checks whether the
+  item carries this run's own `instance`. If it does, the write landed (perhaps retried by the SDK
+  itself), and it counts as converted, not as "already converted". Any entry whose outcome stays unknown marks the run
   interrupted. The operator script then reports deletions before the scan as "unknown". It saves
   its progress atomically and marks itself interrupted before each invocation, so a killed runner
   is never mistaken for a clean one.

@@ -198,10 +198,11 @@ class FakeLegacyStore implements LegacyConversionStore {
     delete row.ttl;
     return 'converted' as const;
   }
-  /** Like the real probe: "converted" only if the item exists and has an instance. */
-  async probe(key: ItemKey) {
+  /** Like the real probe: ours if it carries our instance, converted if any instance, else missing. */
+  async probe(key: ItemKey, ours: string) {
     const row = this.rows.find((r) => r.key.sk === key.sk);
     if (this.vanish.has(key.sk) || !row) return 'missing' as const;
+    if (row.instance === ours) return 'ours' as const;
     return row.instance || this.raced.has(key.sk) ? ('converted' as const) : ('missing' as const);
   }
 }
@@ -279,7 +280,7 @@ describe('convertLegacy', () => {
         return s.scanLegacy(l, k);
       },
       convert: (key, h) => s.convert(key, h),
-      probe: (k) => s.probe(k),
+      probe: (k, o) => s.probe(k, o),
     };
     const first = await convertLegacy(deps(flaky), { baseline: 5 });
     expect(first).toMatchObject({ done: false, error: 'throttled', deletedBeforeScan: 'unknown' });
@@ -307,7 +308,7 @@ describe('convertLegacy', () => {
         if (++calls === 2) throw new Error('timed out');
         return r;
       },
-      probe: (k) => s.probe(k),
+      probe: (k, o) => s.probe(k, o),
     };
     const r = await convertLegacy(deps(ambiguous), { baseline: 3 });
     expect(r.done).toBe(true);
@@ -326,11 +327,26 @@ describe('convertLegacy', () => {
         }
         return v.convert(key, h);
       },
-      probe: (k) => v.probe(k),
+      probe: (k, o) => v.probe(k, o),
     };
     const w = await convertLegacy(deps(dropped), { baseline: 2 });
     expect(w.totals).toMatchObject({ converted: 2, disappeared: 0 });
     expect(v.rows.every((row) => row.instance)).toBe(true);
+
+    // The SDK retried a write that had already landed, so the call reports a failed condition:
+    // the item carries this run's own instance, so it is counted as converted, not "already".
+    const x = store(1);
+    const sdkRetried: LegacyConversionStore = {
+      scanLegacy: (l, k) => x.scanLegacy(l, k),
+      convert: async (key, h) => {
+        await x.convert(key, h); // the first attempt commits...
+        return 'conditionFailed'; // ...and the SDK's automatic retry fails its condition
+      },
+      probe: (k, o) => x.probe(k, o),
+    };
+    const y = await convertLegacy(deps(sdkRetried), { baseline: 1 });
+    expect(y.totals).toMatchObject({ converted: 1, alreadyConverted: 0, convertedPastTtl: 1 });
+    expect(y.deletedBeforeScan).toBe(0);
 
     // If even the retry fails, that entry's outcome is unknowable: the run says so.
     const t = store(2);

@@ -622,6 +622,23 @@ export class DynamoSweepCheckpoints implements SweepCheckpointStore {
     return (r.Item as { checkpoint?: SweepCheckpoint } | undefined)?.checkpoint;
   }
 
+  async getStartShard(): Promise<number> {
+    const r = await this.doc.send(
+      new GetCommand({ TableName: this.table, Key: { pk: SWEEP_PARTITION, sk: 'ROTATION' } }),
+    );
+    const n = (r.Item as { startShard?: unknown } | undefined)?.startShard;
+    return typeof n === 'number' && Number.isInteger(n) && n >= 0 ? n : 0;
+  }
+
+  async putStartShard(index: number): Promise<void> {
+    await this.doc.send(
+      new PutCommand({
+        TableName: this.table,
+        Item: { pk: SWEEP_PARTITION, sk: 'ROTATION', startShard: index },
+      }),
+    );
+  }
+
   async putCheckpoint(shard: string, checkpoint: SweepCheckpoint): Promise<void> {
     await this.doc.send(
       new PutCommand({
@@ -708,22 +725,31 @@ export class DynamoLegacyConversionStore implements LegacyConversionStore {
    * an update that keeps `instance` as it is, conditioned on the item existing. On a converted
    * item it changes nothing; on a missing one the condition fails. It never creates an item.
    */
-  async probe(key: ItemKey): Promise<'missing' | 'converted'> {
+  async probe(key: ItemKey, ourInstance: string): Promise<'ours' | 'converted' | 'missing'> {
+    if (await this.noOpIf(key, 'attribute_exists(#pk) AND #instance = :ours', ourInstance))
+      return 'ours';
+    return (await this.noOpIf(key, 'attribute_exists(#pk) AND attribute_exists(#instance)'))
+      ? 'converted'
+      : 'missing';
+  }
+
+  /** An update that changes nothing, used only for its condition. Never creates an item. */
+  private async noOpIf(key: ItemKey, condition: string, ours?: string): Promise<boolean> {
     try {
       await this.doc.send(
         new UpdateCommand({
           TableName: this.table,
           Key: key,
           UpdateExpression: 'SET #instance = if_not_exists(#instance, :none)',
-          ConditionExpression: 'attribute_exists(#pk) AND attribute_exists(#instance)',
+          ConditionExpression: condition,
           ExpressionAttributeNames: { '#instance': 'instance', '#pk': 'pk' },
-          ExpressionAttributeValues: { ':none': '' },
+          ExpressionAttributeValues: { ':none': '', ...(ours ? { ':ours': ours } : {}) },
           ReturnValues: 'NONE',
         }),
       );
-      return 'converted';
+      return true;
     } catch (err) {
-      if (isConditionFailure(err)) return 'missing';
+      if (isConditionFailure(err)) return false;
       throw err;
     }
   }

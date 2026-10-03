@@ -185,6 +185,13 @@ export class FakeArchiveS3 implements ArchiveEvidence {
 
 export class FakeCheckpoints implements SweepCheckpointStore {
   saved = new Map<string, SweepCheckpoint>();
+  startShard = 0;
+  async getStartShard() {
+    return this.startShard;
+  }
+  async putStartShard(i: number) {
+    this.startShard = i;
+  }
   async getCheckpoint(shard: string) {
     return structuredClone(this.saved.get(shard));
   }

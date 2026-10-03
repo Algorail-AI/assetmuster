@@ -77,7 +77,11 @@ export interface SweepReport {
 }
 
 export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
-  const shards = deps.shards ?? ARCHIVE_SHARDS;
+  const all = deps.shards ?? ARCHIVE_SHARDS;
+  // Start where the last run said to: a shard that got no turn last time goes first, so even if
+  // confirmations are slow enough to overrun their slices, no shard is skipped run after run.
+  const start = (await deps.checkpoints.getStartShard()) % all.length;
+  const shards = [...all.slice(start), ...all.slice(0, start)];
   const deadline = deps.now().getTime() + deps.budget.timeBudgetMs;
   const perShard = Math.max(1, Math.ceil(deps.budget.maxItems / shards.length));
   // Each shard also gets its own slice of the time budget, counted from when it starts, so slow
@@ -99,6 +103,12 @@ export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
       },
     ),
   );
+
+  // The next run starts at the first shard that got no turn at all (nothing tried, not
+  // completed). If every shard got a turn, it moves on by one, so the order keeps rotating.
+  const starved = reports.findIndex((r) => !r.completed && r.attempted === 0);
+  const nextStart = (start + (starved === -1 ? 1 : starved)) % all.length;
+  if (nextStart !== start) await deps.checkpoints.putStartShard(nextStart);
 
   // Backlog measured on its own, independent of any checkpoint. Keys-only reads, so cheap.
   // The count gets two minutes past the confirmation budget, then stops: the run must finish

@@ -195,6 +195,27 @@ describe('DynamoSweepCheckpoints', () => {
     });
     expect((sent[1] as GetCommand).input.Key).toEqual({ pk: SWEEP_PARTITION, sk: 'SHARD#P03' });
   });
+
+  it("keeps the next run's starting shard under the same partition", async () => {
+    const { doc, sent } = stubDoc((cmd) =>
+      cmd instanceof GetCommand ? { Item: { startShard: 5 } } : {},
+    );
+    const store = new DynamoSweepCheckpoints(doc, 'control');
+    expect(await store.getStartShard()).toBe(5);
+    await store.putStartShard(7);
+    expect((sent[1] as PutCommand).input.Item).toEqual({
+      pk: SWEEP_PARTITION,
+      sk: 'ROTATION',
+      startShard: 7,
+    });
+    const blank = new DynamoSweepCheckpoints(stubDoc(() => ({})).doc, 'control');
+    expect(await blank.getStartShard()).toBe(0);
+    const junk = new DynamoSweepCheckpoints(
+      stubDoc(() => ({ Item: { startShard: 'x' } })).doc,
+      'c',
+    );
+    expect(await junk.getStartShard()).toBe(0);
+  });
 });
 
 describe('DynamoLegacyConversionStore', () => {
@@ -245,20 +266,33 @@ describe('DynamoLegacyConversionStore', () => {
     const broken = new DynamoLegacyConversionStore(stubDoc(() => new Error('x')).doc, 'obs');
     await expect(broken.convert(KEY, { instance: 'I', archivePending: 'P00' })).rejects.toThrow();
 
-    const probing = stubDoc();
-    expect(await new DynamoLegacyConversionStore(probing.doc, 'obs').probe(KEY)).toBe('converted');
-    const p = probing.sent[0] as UpdateCommand;
-    // A no-op on a converted item, refused on a missing one: never creates or changes anything.
-    expect(p.input.UpdateExpression).toBe('SET #instance = if_not_exists(#instance, :none)');
-    expect(p.input.ConditionExpression).toBe(
+    // Ours: the first no-op (instance = ours) succeeds.
+    const ours = stubDoc();
+    expect(await new DynamoLegacyConversionStore(ours.doc, 'obs').probe(KEY, 'MINE')).toBe('ours');
+    const first = ours.sent[0] as UpdateCommand;
+    // A no-op that changes nothing and never creates an item, used only for its condition.
+    expect(first.input.UpdateExpression).toBe('SET #instance = if_not_exists(#instance, :none)');
+    expect(first.input.ConditionExpression).toBe('attribute_exists(#pk) AND #instance = :ours');
+    expect(first.input.ExpressionAttributeValues).toMatchObject({ ':ours': 'MINE' });
+    expect(namesIn(first).every((n) => HOUSEKEEPING.includes(n))).toBe(true);
+
+    // Someone else's: the first condition fails, the second (any instance) succeeds.
+    const theirs = stubDoc((_c, n) => (n === 0 ? conditionFailed() : {}));
+    expect(await new DynamoLegacyConversionStore(theirs.doc, 'obs').probe(KEY, 'MINE')).toBe(
+      'converted',
+    );
+    expect((theirs.sent[1] as UpdateCommand).input.ConditionExpression).toBe(
       'attribute_exists(#pk) AND attribute_exists(#instance)',
     );
-    expect(namesIn(p).every((n) => HOUSEKEEPING.includes(n))).toBe(true);
+    // Gone: both conditions fail.
     expect(
-      await new DynamoLegacyConversionStore(stubDoc(() => conditionFailed()).doc, 'obs').probe(KEY),
+      await new DynamoLegacyConversionStore(stubDoc(() => conditionFailed()).doc, 'obs').probe(
+        KEY,
+        'MINE',
+      ),
     ).toBe('missing');
     await expect(
-      new DynamoLegacyConversionStore(stubDoc(() => new Error('x')).doc, 'obs').probe(KEY),
+      new DynamoLegacyConversionStore(stubDoc(() => new Error('x')).doc, 'obs').probe(KEY, 'M'),
     ).rejects.toThrow('x');
   });
 });

@@ -249,6 +249,9 @@ export interface SweepCheckpoint {
 export interface SweepCheckpointStore {
   getCheckpoint(shard: string): Promise<SweepCheckpoint | undefined>;
   putCheckpoint(shard: string, checkpoint: SweepCheckpoint): Promise<void>;
+  /** Index of the shard the next run starts with (0 when never set). */
+  getStartShard(): Promise<number>;
+  putStartShard(index: number): Promise<void>;
 }
 
 /** One item the legacy conversion found: an observation written before ADR-0011. */
@@ -272,6 +275,10 @@ export interface LegacyConversionStore {
     key: ItemKey,
     housekeeping: ArchiveHousekeeping,
   ): Promise<'converted' | 'conditionFailed'>;
-  /** After a failed condition: is the item gone, or was it converted by someone else? */
-  probe(key: ItemKey): Promise<'missing' | 'converted'>;
+  /**
+   * After a failed condition: did *this* conversion land (the item carries `ourInstance`, for
+   * example after the SDK retried a write that had already committed), was it converted by
+   * someone else, or is it gone?
+   */
+  probe(key: ItemKey, ourInstance: string): Promise<'ours' | 'converted' | 'missing'>;
 }
