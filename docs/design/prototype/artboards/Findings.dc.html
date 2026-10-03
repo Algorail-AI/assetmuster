@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — Findings</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+.m-row:hover { background: #F4F7FA; }
+</style>
+</helmet>
+
+<div style="display: flex; width: 100%; min-height: 1120px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45">
+
+  <nav aria-label="Main" style="width: 216px; flex-shrink: 0; background: #FFFFFF; border-right: 1px solid #D4DAE0; display: flex; flex-direction: column">
+    <div style="padding: 16px 16px 14px; display: flex; align-items: center; gap: 9px">
+      <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5" fill="#1C5FA8"></rect><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" fill="#9CBCDF"></rect><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" fill="#9CBCDF"></rect><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5" fill="#1C5FA8"></rect></svg>
+      <span style="font-size: 15px; font-weight: 600">Muster</span>
+    </div>
+    <div style="padding: 0 8px; display: flex; flex-direction: column; gap: 1px">
+      <a href="Main.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none">Overview</a>
+      <a href="Inventory.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none">Inventory</a>
+      <a href="ReviewQueue.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none; display: flex">Review queue <span style="margin-left: auto; padding: 1px 6px; border-radius: 9px; background: #EDE4FB; color: #553093; font-size: 11px; font-weight: 700">5</span></a>
+      <a href="Findings.dc.html" aria-current="page" style="padding: 8px 9px; border-radius: 4px; background: #E4EEF8; color: #164C86; font-weight: 600; text-decoration: none; display: flex">Findings <span style="margin-left: auto; padding: 1px 6px; border-radius: 9px; background: #553093; color: #FFFFFF; font-size: 11px; font-weight: 700">18</span></a>
+      <a href="Sources.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none">Sources &amp; collectors</a>
+      <a href="Exports.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none">Exports</a>
+      <div style="height: 1px; background: #E6EAEE; margin: 8px 9px"></div>
+      <a href="AuditLog.dc.html" style="padding: 8px 9px; border-radius: 4px; color: #14181D; text-decoration: none">Audit log</a>
+    </div>
+    <div style="margin-top: auto; padding: 12px 16px; border-top: 1px solid #E6EAEE; color: #5E6974; font-size: 11px">Role: Data steward<br>Schema version 4</div>
+  </nav>
+
+  <div style="flex-grow: 1; min-width: 0; display: flex; flex-direction: column">
+
+    <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 14px 24px 0">
+      <div style="display: flex; align-items: baseline; gap: 12px">
+        <h1 style="margin: 0; font-size: 20px; font-weight: 600">Findings</h1>
+        <span style="color: #4A5560; font-size: 12px">Data-quality issues Muster raised on its own. 18 open, 3 acknowledged, 42 resolved in the last 30 days.</span>
+      </div>
+      <nav aria-label="Finding kinds" style="display: flex; gap: 2px; padding-top: 12px; flex-wrap: wrap">
+        <span aria-current="page" style="padding: 8px 11px; border-bottom: 2px solid #1C5FA8; font-weight: 600; font-size: 12px">All open <span style="color: #4A5560; font-weight: 400">18</span></span>
+        <button type="button" style="font: inherit; padding: 8px 11px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Conflicts <span style="color: #4A5560">4</span></button>
+        <button type="button" style="font: inherit; padding: 8px 11px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Suspected duplicates <span style="color: #4A5560">2</span></button>
+        <button type="button" style="font: inherit; padding: 8px 11px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Missing required <span style="color: #4A5560">3</span></button>
+        <button type="button" style="font: inherit; padding: 8px 11px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Stale or unreported <span style="color: #4A5560">4</span></button>
+        <button type="button" style="font: inherit; padding: 8px 11px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Invalid submissions <span style="color: #4A5560">1</span></button>
+        <button type="button" style="font: inherit; padding: 8px 11px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Correlation uncertainty <span style="color: #4A5560">3</span></button>
+        <button type="button" style="font: inherit; padding: 8px 11px; border: none; border-bottom: 2px solid transparent; background: none; cursor: pointer; font-size: 12px">Manual values due <span style="color: #4A5560">1</span></button>
+      </nav>
+    </header>
+
+    <main style="padding: 16px 24px 28px; display: flex; flex-direction: column; gap: 14px">
+
+      <div style="display: flex; align-items: center; gap: 8px">
+        <label for="f-status" style="font-size: 12px; color: #5E6974">Status</label>
+        <select id="f-status" style="font: inherit; font-size: 12px; padding: 5px 8px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF"><option>Open</option><option>Acknowledged</option><option>Resolved</option><option>Any</option></select>
+        <label for="f-first" style="font-size: 12px; color: #5E6974">First seen</label>
+        <select id="f-first" style="font: inherit; font-size: 12px; padding: 5px 8px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF"><option>Any time</option><option>Last 24 hours</option><option>Last 7 days</option></select>
+        <span style="margin-left: auto; font-size: 12px; color: #4A5560">Sorted by severity, then age</span>
+      </div>
+
+      <div style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+        <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+          <thead>
+            <tr style="background: #F7F9FB">
+              <th scope="col" style="text-align: left; padding: 8px 16px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Kind</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Asset</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Field</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Detail</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">First seen</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Status</th>
+              <th scope="col" style="text-align: right; padding: 8px 16px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="m-row">
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M4 7h16M4 12h7M4 17h11"></path></svg>Conflict</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><a href="AssetDetail.dc.html" style="font-weight: 600; text-decoration: none">app-web-01</a></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Environment</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Example CMDB <strong style="font-weight: 600">production</strong> (chosen, priority 10) · Hypervisor inventory <strong style="font-weight: 600">staging</strong></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-18T09:14:00Z">14 d ago</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Open</span></td>
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; text-align: right; white-space: nowrap">
+                <a href="AssetDetail.dc.html" style="font-size: 11px; text-decoration: none; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; color: #14181D">Set a manual value</a>
+                <button type="button" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer; margin-left: 4px">Accept rule</button>
+              </td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><rect x="3" y="3" width="12" height="12"></rect><path d="M9 21h12V9"></path></svg>Duplicate</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><a href="DuplicateCompare.dc.html" style="font-weight: 600; text-decoration: none">db-02</a> <span style="color: #4A5560">and</span> <a href="DuplicateCompare.dc.html" style="font-weight: 600; text-decoration: none">db-02-old</a></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">—</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Shared <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">ipv4 192.0.2.42</span>, same subsystem and vendor · score <strong style="font-weight: 600">0.86</strong></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-28T14:41:00Z">4 d ago</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Open</span></td>
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; text-align: right"><a href="DuplicateCompare.dc.html" style="font-size: 11px; font-weight: 600; text-decoration: none; padding: 4px 9px; border: 1px solid #1C5FA8; border-radius: 3px; background: #1C5FA8; color: #FFFFFF">Open comparison</a></td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><rect x="3" y="3" width="12" height="12"></rect><path d="M9 21h12V9"></path></svg>Duplicate</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><a href="DuplicateCompare.dc.html" style="font-weight: 600; text-decoration: none">ups-rack-b2</a> <span style="color: #4A5560">and</span> <a href="DuplicateCompare.dc.html" style="font-weight: 600; text-decoration: none">ups-rack-b02</a></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">—</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Matched on FQDN alone (0.90); different serials reported · score <strong style="font-weight: 600">0.71</strong></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-30T04:18:00Z">2 d ago</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600">Acknowledged</span></td>
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; text-align: right"><a href="DuplicateCompare.dc.html" style="font-size: 11px; text-decoration: none; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; color: #14181D">Open comparison</a></td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 5v9M12 17v.5"></path><circle cx="12" cy="12" r="9"></circle></svg>Missing required</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><a href="AssetDetail.dc.html" style="font-weight: 600; text-decoration: none">hvac-chiller-02</a></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Subsystem</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Required since schema version 3; no source has ever reported it. Facilities spreadsheet is the only source.</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-05T12:00:00Z">27 d ago</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Open</span></td>
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; text-align: right"><a href="AssetDetail.dc.html" style="font-size: 11px; text-decoration: none; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; color: #14181D">Set a manual value</a></td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 4l8.5 15h-17z"></path><path d="M12 10v4M12 16.5v.5"></path></svg>Invalid submission</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">— <span style="font-size: 11px">(no asset: rejected before correlation)</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">attributes.cpuCount</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Facilities spreadsheet batch <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">fac-2026-09-29-01</span>: 14 of 22 observations rejected · <em>below minimum 1</em></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-29T06:10:00Z">3 d ago</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Open</span></td>
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; text-align: right"><a href="SourceDetail.dc.html" style="font-size: 11px; text-decoration: none; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; color: #14181D">See the batch</a></td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #EDE4FB; color: #553093; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 7v6M12 16v.5"></path><circle cx="12" cy="12" r="9"></circle></svg>Correlation uncertainty</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">— <span style="font-size: 11px">(in the review queue)</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">—</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Network scanner observation matched 2 assets on <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">hostname-and-ip</span> (0.90)</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T07:41:12Z">2 h ago</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Open</span></td>
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; text-align: right"><a href="ReviewItem.dc.html" style="font-size: 11px; font-weight: 600; text-decoration: none; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; color: #14181D">Decide in the queue</a></td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E7EAEE; color: #3D4650; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M6 18L18 6"></path></svg>Unreported</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><a href="AssetDetail.dc.html" style="font-weight: 600; text-decoration: none">app-web-mig-01</a></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">—</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Hypervisor inventory reported this asset daily until <span title="2026-09-24T03:00:00Z">2026-09-24</span>, then stopped. Not retired by anyone.</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-25T03:05:00Z">7 d ago</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Open</span></td>
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; text-align: right"><a href="AssetDetail.dc.html" style="font-size: 11px; text-decoration: none; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; color: #14181D">Change lifecycle</a></td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 10px 16px"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 19l7-7-4-4-7 7v4z"></path></svg>Manual value due</span></td>
+              <td style="padding: 10px 10px"><a href="AssetDetail.dc.html" style="font-weight: 600; text-decoration: none">app-web-01</a></td>
+              <td style="padding: 10px 10px">Point of contact email</td>
+              <td style="padding: 10px 10px">Override by Steward A expires <strong style="font-weight: 600">2027-03-31</strong>; Example CMDB still reports ops-team@example.com</td>
+              <td style="padding: 10px 10px"><span title="2026-10-01T00:00:00Z">yesterday</span></td>
+              <td style="padding: 10px 10px"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Open</span></td>
+              <td style="padding: 10px 16px; text-align: right"><a href="AssetDetail.dc.html" style="font-size: 11px; text-decoration: none; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; color: #14181D">Review the override</a></td>
+            </tr>
+          </tbody>
+        </table>
+        <div style="padding: 12px; display: flex; align-items: center; justify-content: center; gap: 12px; border-top: 1px solid #E6EAEE; background: #FBFCFD">
+          <button type="button" style="font: inherit; font-size: 12px; font-weight: 600; padding: 7px 14px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Load more</button>
+          <span style="font-size: 11px; color: #5E6974">10 more open findings</span>
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px">
+        <section aria-labelledby="h-ack" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+          <h2 id="h-ack" style="margin: 0 0 8px; font-size: 12px; font-weight: 600">Acknowledging a finding</h2>
+          <p style="margin: 0 0 10px; font-size: 12px; color: #4A5560">Acknowledging says “we know, and this is why it will stay”. It needs a note and keeps the finding out of the open count without hiding it.</p>
+          <div style="border: 1px solid #E6EAEE; border-radius: 5px; padding: 10px 12px">
+            <label for="ack-note" style="display: block; font-size: 11px; color: #4A5560">Note
+              <input id="ack-note" type="text" value="Vendor serials differ — these are two separate units in the same rack." style="display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 7px 9px; font: inherit; font-size: 12px; border: 1px solid #D4DAE0; border-radius: 4px">
+            </label>
+            <div style="display: flex; gap: 8px; padding-top: 9px">
+              <button type="button" style="font: inherit; font-size: 12px; font-weight: 600; min-height: 36px; padding: 9px 13px; border: none; border-radius: 4px; background: #1C5FA8; color: #FFFFFF; cursor: pointer">Acknowledge</button>
+              <button type="button" style="font: inherit; font-size: 12px; min-height: 36px; padding: 9px 13px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Cancel</button>
+            </div>
+          </div>
+        </section>
+
+        <section aria-labelledby="h-kinds" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+          <h2 id="h-kinds" style="margin: 0 0 8px; font-size: 12px; font-weight: 600">Where each kind is resolved</h2>
+          <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+            <tbody>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 10px 5px 0">Conflict</th><td style="padding: 5px 0">Manual value, or accept the rule's choice</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 10px 5px 0">Suspected duplicate</th><td style="padding: 5px 0">Side-by-side comparison → merge or “not a duplicate”</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 10px 5px 0">Missing required</th><td style="padding: 5px 0">Fix the source, or set a manual value</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 10px 5px 0">Stale / unreported</th><td style="padding: 5px 0">Lifecycle change, or fix the collector</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 10px 5px 0">Invalid submission</th><td style="padding: 5px 0">Source detail → rejected batch, per-field problems</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 10px 5px 0">Correlation uncertainty</th><td style="padding: 5px 0">Review queue decision</td></tr>
+              <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 5px 10px 5px 0">Manual value due</th><td style="padding: 5px 0">Re-confirm, extend, or release the override</td></tr>
+            </tbody>
+          </table>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

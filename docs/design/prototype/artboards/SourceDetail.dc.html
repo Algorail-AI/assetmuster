@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — Facilities spreadsheet</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+.m-row:hover { background: #F7F9FB; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 1120px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45; box-sizing: border-box">
+
+  <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 14px 24px 13px">
+    <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #5E6974; padding-bottom: 8px">
+      <a href="Sources.dc.html" style="text-decoration: none">Sources &amp; collectors</a><span aria-hidden="true">/</span>
+      <span style="color: #14181D">Facilities spreadsheet</span>
+      <span style="margin-left: auto">Role: <strong style="font-weight: 600; color: #14181D">Administrator</strong></span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 12px">
+      <h1 style="margin: 0; font-size: 20px; font-weight: 600">Facilities spreadsheet</h1>
+      <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #F2F5F7; border: 1px solid #E1E6EB; border-radius: 3px; padding: 2px 6px">facilities-spreadsheet</span>
+      <span style="display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 4l8.5 15h-17z"></path><path d="M12 10v4M12 16.5v.5"></path></svg>Failing</span>
+      <span style="padding: 2px 8px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600">Enabled</span>
+      <div style="margin-left: auto; display: flex; gap: 8px">
+        <button type="button" style="font: inherit; font-size: 12px; font-weight: 600; padding: 7px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Edit configuration</button>
+        <button type="button" style="font: inherit; font-size: 12px; padding: 7px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Disable source…</button>
+      </div>
+    </div>
+  </header>
+
+  <div style="padding: 18px 24px 28px; display: grid; grid-template-columns: 420px minmax(0, 1fr); gap: 18px; align-items: start">
+
+    <!-- Configuration -->
+    <div style="display: flex; flex-direction: column; gap: 16px">
+      <section aria-labelledby="h-cfg" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+        <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE"><h2 id="h-cfg" style="margin: 0; font-size: 13px; font-weight: 600">Configuration</h2></div>
+        <dl style="margin: 0; padding: 10px 16px 14px; font-size: 12px">
+          <div style="display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #F7F9FB"><dt style="width: 150px; flex-shrink: 0; color: #4A5560">Display name</dt><dd style="margin: 0">Facilities spreadsheet</dd></div>
+          <div style="display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #F7F9FB"><dt style="width: 150px; flex-shrink: 0; color: #4A5560">Description</dt><dd style="margin: 0">Weekly export from the facilities team's building-equipment workbook</dd></div>
+          <div style="display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #F7F9FB"><dt style="width: 150px; flex-shrink: 0; color: #4A5560">Owner</dt><dd style="margin: 0">facilities-team@example.com</dd></div>
+          <div style="display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #F7F9FB"><dt style="width: 150px; flex-shrink: 0; color: #4A5560">Allowed asset types</dt><dd style="margin: 0; display: flex; gap: 4px; flex-wrap: wrap"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; font-size: 11px">specialized-equipment</span><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; font-size: 11px">network-device</span></dd></div>
+          <div style="display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #F7F9FB"><dt style="width: 150px; flex-shrink: 0; color: #4A5560">Allowed fields</dt><dd style="margin: 0; color: #4A5560">deviceName, subsystem, physicalLocation, vendor, managementIp, lastPatched <span style="color: #14181D">· 6 of 21</span></dd></div>
+          <div style="display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #F7F9FB"><dt style="width: 150px; flex-shrink: 0; color: #4A5560">Default priority</dt><dd style="margin: 0">50 <span style="color: #4A5560">(lowest of the five sources)</span></dd></div>
+          <div style="display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #F7F9FB"><dt style="width: 150px; flex-shrink: 0; color: #4A5560">Authoritative fields</dt><dd style="margin: 0">Physical location</dd></div>
+          <div style="display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #F7F9FB"><dt style="width: 150px; flex-shrink: 0; color: #4A5560">Default mode</dt><dd style="margin: 0">snapshot <span style="color: #4A5560">— fields it stops sending count as no longer reported</span></dd></div>
+          <div style="display: flex; gap: 10px; padding: 5px 0"><dt style="width: 150px; flex-shrink: 0; color: #4A5560">Expected frequency</dt><dd style="margin: 0">every 168 h (7 days)</dd></div>
+        </dl>
+      </section>
+
+      <section aria-labelledby="h-dis" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <h2 id="h-dis" style="margin: 0 0 8px; font-size: 13px; font-weight: 600">Disable this source — what it means</h2>
+        <ul style="margin: 0 0 12px; padding-left: 17px; font-size: 12px; color: #4A5560; display: flex; flex-direction: column; gap: 6px">
+          <li>New submissions are rejected with <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">403</span>; collectors keep their credentials.</li>
+          <li>Existing observations stay, and remain evidence.</li>
+          <li>Fields this source won <strong style="color: #14181D; font-weight: 600">keep their current values</strong>, with provenance unchanged, until another source reports them.</li>
+          <li>6 assets reported only by this source will drift to <em>unreported</em> after 168 h.</li>
+        </ul>
+        <div style="display: flex; gap: 8px">
+          <button type="button" style="font: inherit; font-size: 12px; font-weight: 600; min-height: 36px; padding: 9px 13px; border: 1px solid #C97B63; border-radius: 4px; background: #FFFFFF; color: #8A2814; cursor: pointer">Disable Facilities spreadsheet</button>
+          <button type="button" style="font: inherit; font-size: 12px; min-height: 36px; padding: 9px 13px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Cancel</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- Submissions -->
+    <div style="display: flex; flex-direction: column; gap: 16px">
+      <section aria-labelledby="h-sub" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+        <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE; display: flex; align-items: baseline; gap: 10px">
+          <h2 id="h-sub" style="margin: 0; font-size: 13px; font-weight: 600">Recent submissions</h2>
+          <span style="font-size: 11px; color: #5E6974">batch = one POST /v1/observations/batch</span>
+        </div>
+        <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+          <thead>
+            <tr style="background: #F7F9FB">
+              <th scope="col" style="text-align: left; padding: 7px 16px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Batch</th>
+              <th scope="col" style="text-align: left; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Received</th>
+              <th scope="col" style="text-align: left; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Collector</th>
+              <th scope="col" style="text-align: right; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Accepted</th>
+              <th scope="col" style="text-align: right; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Duplicate</th>
+              <th scope="col" style="text-align: right; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Rejected</th>
+              <th scope="col" style="text-align: right; padding: 7px 16px; border-bottom: 1px solid #E6EAEE; font-weight: 600"></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr style="background: #FDF8F6">
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">fac-2026-09-29-01</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-29T06:10:00Z">3 d ago</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">col-fac-import</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">8</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">0</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums; color: #8A2814; font-weight: 600">14</td>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; text-align: right"><button type="button" aria-expanded="true" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">Collapse</button></td>
+            </tr>
+            <tr>
+              <td colspan="7" style="padding: 0 16px 14px; border-bottom: 1px solid #F0F3F6; background: #FDF8F6">
+                <div style="background: #FFFFFF; border: 1px solid #EFC9BC; border-radius: 5px; padding: 11px 13px">
+                  <div style="font-size: 12px; font-weight: 600; padding-bottom: 7px">14 rejected observations, by problem</div>
+                  <table style="width: 100%; border-collapse: collapse; font-size: 11px">
+                    <thead>
+                      <tr><th scope="col" style="text-align: left; padding: 4px 8px 4px 0; color: #4A5560; font-weight: 600; border-bottom: 1px solid #F0F3F6">Observation</th><th scope="col" style="text-align: left; padding: 4px 8px 4px 0; color: #4A5560; font-weight: 600; border-bottom: 1px solid #F0F3F6">Path</th><th scope="col" style="text-align: left; padding: 4px 0; color: #4A5560; font-weight: 600; border-bottom: 1px solid #F0F3F6">Problem</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">row-14</td><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">attributes.cpuCount</td><td style="padding: 4px 0">below minimum 1</td></tr>
+                      <tr><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">row-15</td><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">attributes.cpuCount</td><td style="padding: 4px 0">below minimum 1</td></tr>
+                      <tr><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">row-16</td><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">attributes.managementIp</td><td style="padding: 4px 0">not a valid IP address: “n/a”</td></tr>
+                      <tr><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">row-17</td><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">assetType</td><td style="padding: 4px 0">not allowed for this source: “virtual-system”</td></tr>
+                      <tr><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">row-18</td><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">attributes.lastPatched</td><td style="padding: 4px 0">not a date: “Q3”</td></tr>
+                      <tr><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">row-19</td><td style="padding: 4px 8px 4px 0; font-family: 'IBM Plex Mono', monospace">identifiers</td><td style="padding: 4px 0">no identifier present; at least one is required</td></tr>
+                      <tr><td style="padding: 4px 8px 4px 0; color: #4A5560" colspan="3">…8 more, same three problems</td></tr>
+                    </tbody>
+                  </table>
+                  <div style="display: flex; gap: 8px; align-items: center; padding-top: 10px; font-size: 11px">
+                    <span style="color: #4A5560">Request ID <span style="font-family: 'IBM Plex Mono', monospace; background: #F7F9FB; border: 1px solid #E6EAEE; border-radius: 3px; padding: 1px 5px">req-01J9ZX7P4KB2</span></span>
+                    <button type="button" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">Download the rejection report (CSV)</button>
+                    <span style="color: #5E6974">Nothing from a rejected observation is stored as evidence.</span>
+                  </div>
+                </div>
+              </td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">fac-2026-09-22-01</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-09-22T06:08:00Z">10 d ago</span></td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">col-fac-import</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">22</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">0</td>
+              <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; text-align: right; font-variant-numeric: tabular-nums">0</td>
+              <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; text-align: right"><button type="button" aria-expanded="false" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">Expand</button></td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 9px 16px; font-family: 'IBM Plex Mono', monospace; font-size: 11px">fac-2026-09-15-01</td>
+              <td style="padding: 9px 10px"><span title="2026-09-15T06:05:00Z">17 d ago</span></td>
+              <td style="padding: 9px 10px; font-family: 'IBM Plex Mono', monospace; font-size: 11px">col-fac-import</td>
+              <td style="padding: 9px 10px; text-align: right; font-variant-numeric: tabular-nums">21</td>
+              <td style="padding: 9px 10px; text-align: right; font-variant-numeric: tabular-nums">1</td>
+              <td style="padding: 9px 10px; text-align: right; font-variant-numeric: tabular-nums">0</td>
+              <td style="padding: 9px 16px; text-align: right"><button type="button" aria-expanded="false" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">Expand</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px">
+        <section aria-labelledby="h-coll" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+          <h2 id="h-coll" style="margin: 0 0 8px; font-size: 13px; font-weight: 600">Collectors submitting for this source</h2>
+          <div style="border: 1px solid #E6EAEE; border-radius: 5px; padding: 10px 12px; font-size: 12px">
+            <div style="display: flex; align-items: center; gap: 8px">
+              <span style="font-family: 'IBM Plex Mono', monospace; font-weight: 500">col-fac-import</span>
+              <span style="padding: 1px 7px; border-radius: 3px; background: #E7EAEE; color: #3D4650; font-size: 11px; font-weight: 600">Disabled</span>
+              <a href="Collectors.dc.html" style="margin-left: auto; text-decoration: none; font-size: 11px">Manage →</a>
+            </div>
+            <p style="margin: 6px 0 0; color: #4A5560; font-size: 11px">Disabled by Operator B 3 days ago — “Spreadsheet import paused pending format fix”. This is why nothing new has arrived; the rejections came from the batch before it was paused.</p>
+          </div>
+          <p style="margin: 10px 0 0; font-size: 11px; color: #5E6974">A source with no enabled collector shows as failing once it passes its expected frequency.</p>
+        </section>
+
+        <section aria-labelledby="h-assets" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+          <h2 id="h-assets" style="margin: 0 0 8px; font-size: 13px; font-weight: 600">Assets this source reports</h2>
+          <ul style="margin: 0; padding: 0; list-style: none; font-size: 12px; display: flex; flex-direction: column; gap: 6px">
+            <li style="display: flex; gap: 8px"><a href="AssetDetail.dc.html" style="text-decoration: none; font-weight: 600">hvac-chiller-02</a><span style="margin-left: auto; color: #4A5560">only source</span></li>
+            <li style="display: flex; gap: 8px"><a href="AssetDetail.dc.html" style="text-decoration: none; font-weight: 600">ups-rack-b2</a><span style="margin-left: auto; color: #4A5560">only source</span></li>
+            <li style="display: flex; gap: 8px"><a href="AssetDetail.dc.html" style="text-decoration: none; font-weight: 600">ups-rack-b02</a><span style="margin-left: auto; color: #4A5560">only source</span></li>
+            <li style="display: flex; gap: 8px"><a href="AssetDetail.dc.html" style="text-decoration: none; font-weight: 600">gen-set-01</a><span style="margin-left: auto; color: #4A5560">only source</span></li>
+            <li style="display: flex; gap: 8px"><a href="AssetDetail.dc.html" style="text-decoration: none; font-weight: 600">core-sw-01</a><span style="margin-left: auto; color: #4A5560">with Network scanner</span></li>
+            <li style="display: flex; gap: 8px"><a href="AssetDetail.dc.html" style="text-decoration: none; font-weight: 600">core-sw-02</a><span style="margin-left: auto; color: #4A5560">with Network scanner</span></li>
+          </ul>
+          <a href="Inventory.dc.html" style="display: inline-block; margin-top: 10px; font-size: 12px; text-decoration: none">Open these in the inventory list →</a>
+        </section>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

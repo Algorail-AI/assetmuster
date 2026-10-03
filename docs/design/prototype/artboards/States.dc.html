@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — list and page states</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 1120px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45; padding: 20px 24px 28px; box-sizing: border-box">
+
+  <h1 style="margin: 0 0 4px; font-size: 18px; font-weight: 600">States every list and detail view needs</h1>
+  <p style="margin: 0 0 18px; color: #4A5560; font-size: 12px; max-width: 90ch">Each panel below is the content area of a screen; the navigation and top bar stay as they are. Status is never carried by color alone, and every error offers a request ID that support can trace.</p>
+
+  <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px">
+
+    <!-- Loading -->
+    <section aria-labelledby="s-load" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+      <div style="padding: 10px 14px; border-bottom: 1px solid #E6EAEE; display: flex; align-items: center; gap: 8px">
+        <h2 id="s-load" style="margin: 0; font-size: 12px; font-weight: 600">Loading</h2>
+        <span style="margin-left: auto; font-size: 11px; color: #5E6974">skeleton, no spinner</span>
+      </div>
+      <div style="padding: 12px 14px 16px" aria-busy="true" aria-live="polite">
+        <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Loading inventory</span>
+        <div style="display: flex; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid #E6EAEE">
+          <div style="width: 34%; height: 9px; border-radius: 3px; background: #E6EAEE"></div>
+          <div style="width: 22%; height: 9px; border-radius: 3px; background: #E6EAEE"></div>
+          <div style="width: 18%; height: 9px; border-radius: 3px; background: #E6EAEE"></div>
+          <div style="flex-grow: 1; height: 9px; border-radius: 3px; background: #E6EAEE"></div>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 14px; padding-top: 14px">
+          <div style="display: flex; gap: 8px; align-items: center"><div style="width: 38%; height: 11px; border-radius: 3px; background: #EFF2F5"></div><div style="width: 20%; height: 11px; border-radius: 3px; background: #F2F5F7"></div><div style="width: 66px; height: 16px; border-radius: 3px; background: #EFF2F5"></div><div style="flex-grow: 1; height: 11px; border-radius: 3px; background: #F2F5F7"></div></div>
+          <div style="display: flex; gap: 8px; align-items: center"><div style="width: 30%; height: 11px; border-radius: 3px; background: #EFF2F5"></div><div style="width: 24%; height: 11px; border-radius: 3px; background: #F2F5F7"></div><div style="width: 66px; height: 16px; border-radius: 3px; background: #EFF2F5"></div><div style="flex-grow: 1; height: 11px; border-radius: 3px; background: #F2F5F7"></div></div>
+          <div style="display: flex; gap: 8px; align-items: center"><div style="width: 44%; height: 11px; border-radius: 3px; background: #EFF2F5"></div><div style="width: 16%; height: 11px; border-radius: 3px; background: #F2F5F7"></div><div style="width: 66px; height: 16px; border-radius: 3px; background: #EFF2F5"></div><div style="flex-grow: 1; height: 11px; border-radius: 3px; background: #F2F5F7"></div></div>
+          <div style="display: flex; gap: 8px; align-items: center"><div style="width: 26%; height: 11px; border-radius: 3px; background: #EFF2F5"></div><div style="width: 28%; height: 11px; border-radius: 3px; background: #F2F5F7"></div><div style="width: 66px; height: 16px; border-radius: 3px; background: #EFF2F5"></div><div style="flex-grow: 1; height: 11px; border-radius: 3px; background: #F2F5F7"></div></div>
+          <div style="display: flex; gap: 8px; align-items: center"><div style="width: 36%; height: 11px; border-radius: 3px; background: #EFF2F5"></div><div style="width: 18%; height: 11px; border-radius: 3px; background: #F2F5F7"></div><div style="width: 66px; height: 16px; border-radius: 3px; background: #EFF2F5"></div><div style="flex-grow: 1; height: 11px; border-radius: 3px; background: #F2F5F7"></div></div>
+        </div>
+        <p style="margin: 14px 0 0; font-size: 11px; color: #5E6974">Column widths come from the chosen columns, so the skeleton does not reflow when data lands.</p>
+      </div>
+    </section>
+
+    <!-- Empty: filtered -->
+    <section aria-labelledby="s-empty" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+      <div style="padding: 10px 14px; border-bottom: 1px solid #E6EAEE; display: flex; align-items: center; gap: 8px">
+        <h2 id="s-empty" style="margin: 0; font-size: 12px; font-weight: 600">Empty — filters match nothing</h2>
+      </div>
+      <div style="padding: 10px 14px 16px">
+        <div style="display: flex; gap: 6px; flex-wrap: wrap; padding-bottom: 14px">
+          <span style="display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px 3px 9px; border-radius: 12px; background: #E4EEF8; color: #164C86; font-size: 11px">Type: container <button type="button" aria-label="Remove type filter" style="border: none; background: none; color: #164C86; cursor: pointer; padding: 0 2px">×</button></span>
+          <span style="display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px 3px 9px; border-radius: 12px; background: #E4EEF8; color: #164C86; font-size: 11px">Environment: lab <button type="button" aria-label="Remove environment filter" style="border: none; background: none; color: #164C86; cursor: pointer; padding: 0 2px">×</button></span>
+          <span style="display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px 3px 9px; border-radius: 12px; background: #E4EEF8; color: #164C86; font-size: 11px">Freshness: stale <button type="button" aria-label="Remove freshness filter" style="border: none; background: none; color: #164C86; cursor: pointer; padding: 0 2px">×</button></span>
+        </div>
+        <div style="text-align: center; padding: 18px 10px 20px; border: 1px dashed #D4DAE0; border-radius: 6px; background: #FBFCFD">
+          <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#8C98A4" stroke-width="1.6" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M16.5 16.5L21 21"></path><path d="M8 11h6"></path></svg>
+          <p style="margin: 8px 0 4px; font-weight: 600">No assets match these three filters</p>
+          <p style="margin: 0 0 12px; font-size: 12px; color: #4A5560; max-width: 36ch; display: inline-block">Containers in <em>lab</em> are all current. Dropping the freshness filter would show 2 assets.</p>
+          <div style="display: flex; gap: 8px; justify-content: center">
+            <button type="button" style="font: inherit; font-size: 12px; font-weight: 600; min-height: 34px; padding: 7px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Remove “stale”</button>
+            <button type="button" style="font: inherit; font-size: 12px; min-height: 34px; padding: 7px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Clear all filters</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Empty: nothing ingested yet -->
+    <section aria-labelledby="s-first" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+      <div style="padding: 10px 14px; border-bottom: 1px solid #E6EAEE">
+        <h2 id="s-first" style="margin: 0; font-size: 12px; font-weight: 600">Empty — nothing has been ingested yet</h2>
+      </div>
+      <div style="padding: 16px 14px 18px">
+        <p style="margin: 0 0 12px; font-weight: 600">No assets yet</p>
+        <p style="margin: 0 0 12px; font-size: 12px; color: #4A5560">Assets appear on their own as soon as a collector submits observations. There is nothing to create by hand here.</p>
+        <ol style="margin: 0 0 14px; padding-left: 18px; font-size: 12px; color: #14181D; display: flex; flex-direction: column; gap: 7px">
+          <li>Define your fields in the schema file and activate it. <a href="SchemaActivate.dc.html" style="text-decoration: none">Activate a schema →</a></li>
+          <li>Add a source for each system that will report. <a href="Sources.dc.html" style="text-decoration: none">Sources →</a></li>
+          <li>Register a collector and give it the client credentials. <a href="Collectors.dc.html" style="text-decoration: none">Collectors →</a></li>
+          <li>The collector posts to <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">POST /v1/observations</span>; the first batch fills this page.</li>
+        </ol>
+        <div style="background: #F7F9FB; border: 1px solid #E6EAEE; border-radius: 5px; padding: 10px 12px; font-size: 11px; color: #4A5560">Administrators see these steps. Other roles see only the first line — there is nothing for them to do until data arrives.</div>
+      </div>
+    </section>
+
+    <!-- Error -->
+    <section aria-labelledby="s-err" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+      <div style="padding: 10px 14px; border-bottom: 1px solid #E6EAEE">
+        <h2 id="s-err" style="margin: 0; font-size: 12px; font-weight: 600">Error — with per-field problems</h2>
+      </div>
+      <div style="padding: 14px">
+        <div role="alert" style="background: #FDF6F3; border: 1px solid #EFC9BC; border-radius: 6px; padding: 12px 14px">
+          <div style="display: flex; gap: 9px; align-items: flex-start">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#8A2814" stroke-width="2.2" aria-hidden="true" style="flex-shrink: 0; margin-top: 1px"><path d="M12 4l8.5 15h-17z"></path><path d="M12 10v4M12 16.5v.5"></path></svg>
+            <div style="flex-grow: 1">
+              <p style="margin: 0 0 3px; font-weight: 600; color: #8A2814">That manual value could not be saved</p>
+              <p style="margin: 0 0 10px; font-size: 12px; color: #14181D">Validation failed against schema version 4.</p>
+              <ul style="margin: 0 0 10px; padding: 0; list-style: none; font-size: 12px; display: flex; flex-direction: column; gap: 6px">
+                <li style="display: flex; gap: 8px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #FFFFFF; border: 1px solid #EFC9BC; border-radius: 3px; padding: 1px 5px">attributes.cpuCount</span><span>below minimum 1</span></li>
+                <li style="display: flex; gap: 8px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #FFFFFF; border: 1px solid #EFC9BC; border-radius: 3px; padding: 1px 5px">attributes.pointOfContactEmail</span><span>not a valid email address</span></li>
+              </ul>
+              <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+                <button type="button" style="font: inherit; font-size: 12px; font-weight: 600; min-height: 34px; padding: 7px 12px; border: none; border-radius: 4px; background: #1C5FA8; color: #FFFFFF; cursor: pointer">Retry</button>
+                <button type="button" style="font: inherit; font-size: 12px; min-height: 34px; padding: 7px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Back to the field</button>
+                <span style="font-size: 11px; color: #4A5560; display: flex; align-items: center; gap: 5px">Request ID <span style="font-family: 'IBM Plex Mono', monospace; background: #FFFFFF; border: 1px solid #E6EAEE; border-radius: 3px; padding: 1px 5px">req-01JA0C4K8M2</span><button type="button" aria-label="Copy request ID" style="border: none; background: none; cursor: pointer; color: #1C5FA8; font-size: 11px">copy</button></span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p style="margin: 12px 0 0; font-size: 11px; color: #5E6974">Each problem path is linked to its form field, and the field's error text is announced when focus moves to it.</p>
+      </div>
+    </section>
+
+    <!-- Permission denied -->
+    <section aria-labelledby="s-perm" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+      <div style="padding: 10px 14px; border-bottom: 1px solid #E6EAEE">
+        <h2 id="s-perm" style="margin: 0; font-size: 12px; font-weight: 600">Permission denied — reached by shared link</h2>
+      </div>
+      <div style="padding: 20px 14px 22px; text-align: center">
+        <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#5E6974" stroke-width="1.6" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"></rect><path d="M8 10V7a4 4 0 018 0v3"></path></svg>
+        <p style="margin: 8px 0 4px; font-weight: 600">You don't have permission to see the audit log</p>
+        <p style="margin: 0 auto 14px; font-size: 12px; color: #4A5560; max-width: 40ch">Your role is <strong style="font-weight: 600">Operator</strong>. The audit log is available to auditors and administrators. Nothing about this page is hidden from you by accident — ask an administrator if you need the role.</p>
+        <div style="display: flex; gap: 8px; justify-content: center">
+          <a href="PlatformHealth.dc.html" style="font-size: 12px; font-weight: 600; min-height: 34px; box-sizing: border-box; padding: 8px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; text-decoration: none; color: #14181D">Go to platform health</a>
+          <a href="Main.dc.html" style="font-size: 12px; min-height: 34px; box-sizing: border-box; padding: 8px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; text-decoration: none; color: #14181D">Overview</a>
+        </div>
+        <p style="margin: 14px 0 0; font-size: 11px; color: #5E6974">The navigation hides what a role cannot use; this state exists for links shared between people.</p>
+      </div>
+    </section>
+
+    <!-- Not found -->
+    <section aria-labelledby="s-404" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+      <div style="padding: 10px 14px; border-bottom: 1px solid #E6EAEE">
+        <h2 id="s-404" style="margin: 0; font-size: 12px; font-weight: 600">Not found — and the near miss</h2>
+      </div>
+      <div style="padding: 18px 14px 20px">
+        <p style="margin: 0 0 4px; font-weight: 600">No asset with that ID</p>
+        <p style="margin: 0 0 12px; font-size: 12px; color: #4A5560">
+          <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #F2F5F7; border-radius: 3px; padding: 1px 5px">01J9Z3K8Q4M2V7X5T6R8N0P199</span>
+          is a well-formed asset ID, but no asset has it. IDs are internal and permanent, so a wrong one is usually a typo or a record that was merged away.
+        </p>
+        <div style="background: #F7F9FB; border: 1px solid #E6EAEE; border-radius: 5px; padding: 10px 12px; font-size: 12px; margin-bottom: 12px">
+          <strong style="font-weight: 600">Was it merged?</strong> Merged assets keep a redirect. This ID has none, so it never existed in this deployment.
+        </div>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap">
+          <a href="Inventory.dc.html" style="font-size: 12px; font-weight: 600; min-height: 34px; box-sizing: border-box; padding: 8px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; text-decoration: none; color: #14181D">Search by identifier instead</a>
+          <a href="AuditLog.dc.html" style="font-size: 12px; min-height: 34px; box-sizing: border-box; padding: 8px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; text-decoration: none; color: #14181D">Look in the audit log</a>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding-top: 16px">
+    <section aria-labelledby="s-edge" style="grid-column: span 2; background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+      <h2 id="s-edge" style="margin: 0 0 10px; font-size: 12px; font-weight: 600">Data edge cases, in one place</h2>
+      <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+        <thead>
+          <tr style="background: #F7F9FB">
+            <th scope="col" style="text-align: left; padding: 6px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Case</th>
+            <th scope="col" style="text-align: left; padding: 6px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Shown as</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td style="padding: 7px 10px; border-bottom: 1px solid #F0F3F6">Long ARN</td>
+            <td style="padding: 7px 10px; border-bottom: 1px solid #F0F3F6"><span title="arn:aws:ec2:us-east-1:123456789012:instance/i-0abc123def4567890" style="font-family: 'IBM Plex Mono', monospace; font-size: 11px">arn:aws:ec2:us-east-1:1234…:instance/i-0abc123def4567890</span> <button type="button" aria-label="Copy full ARN" style="border: none; background: none; cursor: pointer; color: #1C5FA8; font-size: 11px">copy</button> <span style="color: #5E6974; font-size: 11px">· middle elided, full value on hover</span></td>
+          </tr>
+          <tr>
+            <td style="padding: 7px 10px; border-bottom: 1px solid #F0F3F6">List of objects</td>
+            <td style="padding: 7px 10px; border-bottom: 1px solid #F0F3F6">
+              <table style="border-collapse: collapse; font-size: 11px">
+                <thead><tr><th scope="col" style="text-align: left; padding: 1px 10px 1px 0; color: #4A5560">Interface</th><th scope="col" style="text-align: left; padding: 1px 10px 1px 0; color: #4A5560">MAC</th><th scope="col" style="text-align: left; padding: 1px 0; color: #4A5560">IPv4</th></tr></thead>
+                <tbody>
+                  <tr><td style="padding: 1px 10px 1px 0; font-family: 'IBM Plex Mono', monospace">eth0</td><td style="padding: 1px 10px 1px 0; font-family: 'IBM Plex Mono', monospace">02:00:5e:10:00:01</td><td style="padding: 1px 0; font-family: 'IBM Plex Mono', monospace">192.0.2.24</td></tr>
+                  <tr><td style="padding: 1px 10px 1px 0; font-family: 'IBM Plex Mono', monospace">eth1</td><td style="padding: 1px 10px 1px 0; font-family: 'IBM Plex Mono', monospace">02:00:5e:10:00:02</td><td style="padding: 1px 0; font-family: 'IBM Plex Mono', monospace">198.51.100.24, 198.51.100.25</td></tr>
+                </tbody>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 7px 10px; border-bottom: 1px solid #F0F3F6">Nested object (cloud tags)</td>
+            <td style="padding: 7px 10px; border-bottom: 1px solid #F0F3F6; display: flex; gap: 5px; flex-wrap: wrap">
+              <span style="font-size: 11px; background: #F2F5F7; border: 1px solid #E1E6EB; border-radius: 10px; padding: 1px 8px"><span style="color: #4A5560">owner</span> platform-team</span>
+              <span style="font-size: 11px; background: #F2F5F7; border: 1px solid #E1E6EB; border-radius: 10px; padding: 1px 8px"><span style="color: #4A5560">costCenter</span> CC-1042</span>
+              <span style="font-size: 11px; background: #F2F5F7; border: 1px solid #E1E6EB; border-radius: 10px; padding: 1px 8px"><span style="color: #4A5560">Name</span> app-web-01</span>
+              <span style="font-size: 11px; color: #5E6974">+4</span>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 7px 10px">Artifact (stored file)</td>
+            <td style="padding: 7px 10px">
+              <span style="display: inline-flex; align-items: center; gap: 7px; font-size: 11px; background: #F7F9FB; border: 1px solid #E1E6EB; border-radius: 4px; padding: 3px 8px">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#4A5560" stroke-width="2" aria-hidden="true"><path d="M7 3h7l5 5v13H7z"></path></svg>
+                <span style="font-family: 'IBM Plex Mono', monospace">scan-2026-10-01.json</span>
+                <span style="color: #4A5560">48 KB</span>
+                <span style="color: #4A5560" title="sha256:9f2c4a7e8b1d6c3f5a0e2b8d4c7f1a93e6b5d8c2f4a7e9b1d3c6f8a2e5b7d9c1">sha-256 9f2c4a7e…</span>
+                <a href="Exports.dc.html" style="text-decoration: none; font-weight: 600">Download</a>
+              </span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section aria-labelledby="s-time" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+      <h2 id="s-time" style="margin: 0 0 10px; font-size: 12px; font-weight: 600">Times</h2>
+      <p style="margin: 0 0 10px; font-size: 12px; color: #4A5560">Relative first, exact UTC on hover and in the copy value. Local time is never shown on its own — auditors in another time zone must read the same instant.</p>
+      <ul style="margin: 0; padding: 0; list-style: none; font-size: 12px; display: flex; flex-direction: column; gap: 7px">
+        <li><span title="2026-10-02T09:14:00Z" style="border-bottom: 1px dotted #8C98A4">27 min ago</span> <span style="color: #5E6974">→ 2026-10-02T09:14:00Z</span></li>
+        <li><span title="2026-09-29T20:30:00Z" style="border-bottom: 1px dotted #8C98A4">61 h ago</span> <span style="color: #5E6974">→ 2026-09-29T20:30:00Z</span></li>
+        <li><span title="2026-08-17T22:05:00Z" style="border-bottom: 1px dotted #8C98A4">46 d ago</span> <span style="color: #5E6974">→ 2026-08-17T22:05:00Z</span></li>
+        <li style="color: #4A5560">A date field (<em>Last patched</em>) stays a plain date: 2026-09-18. No pretend precision.</li>
+      </ul>
+    </section>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

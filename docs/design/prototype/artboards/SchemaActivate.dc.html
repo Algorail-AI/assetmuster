@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — activate a schema version</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 1120px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45; box-sizing: border-box">
+
+  <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 14px 24px 13px">
+    <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #5E6974; padding-bottom: 8px">
+      <a href="Schema.dc.html" style="text-decoration: none">Schema &amp; configuration</a><span aria-hidden="true">/</span>
+      <span style="color: #14181D">Activate version 5</span>
+      <span style="margin-left: auto">Role: <strong style="font-weight: 600; color: #14181D">Administrator</strong> — only administrators can activate</span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 12px">
+      <h1 style="margin: 0; font-size: 20px; font-weight: 600">Activate a new schema version</h1>
+      <span style="font-size: 12px; color: #4A5560">Three steps: upload, read the validation and the diff, then activate.</span>
+    </div>
+  </header>
+
+  <div style="padding: 18px 24px 28px; display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: 18px; align-items: start">
+
+    <div style="display: flex; flex-direction: column; gap: 16px">
+      <!-- Step 1 -->
+      <section aria-labelledby="h-up" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <div style="display: flex; align-items: center; gap: 8px; padding-bottom: 9px">
+          <span aria-hidden="true" style="width: 20px; height: 20px; border-radius: 50%; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">1</span>
+          <h2 id="h-up" style="margin: 0; font-size: 13px; font-weight: 600">Upload</h2>
+          <span style="margin-left: auto; padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600">Done</span>
+        </div>
+        <div style="border: 1px dashed #B6BFC9; border-radius: 5px; padding: 12px; text-align: center; background: #FBFCFD">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#5E6974" stroke-width="1.8" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"></path><path d="M4 20h16"></path></svg>
+          <div style="font-size: 12px; font-weight: 600; padding-top: 5px">muster-schema-v5.yaml</div>
+          <div style="font-size: 11px; color: #4A5560">18 KB · YAML · uploaded <span title="2026-10-02T09:36:00Z">5 min ago</span></div>
+          <div style="padding-top: 8px; display: flex; gap: 6px; justify-content: center">
+            <button type="button" style="font: inherit; font-size: 11px; padding: 5px 10px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">Replace file</button>
+            <button type="button" style="font: inherit; font-size: 11px; padding: 5px 10px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">View source</button>
+          </div>
+        </div>
+        <p style="margin: 9px 0 0; font-size: 11px; color: #5E6974">YAML or JSON. The file is the source of truth; nothing here edits it. Keep it in version control alongside your deployment configuration.</p>
+      </section>
+
+      <!-- Step 2 -->
+      <section aria-labelledby="h-val" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <div style="display: flex; align-items: center; gap: 8px; padding-bottom: 9px">
+          <span aria-hidden="true" style="width: 20px; height: 20px; border-radius: 50%; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">2</span>
+          <h2 id="h-val" style="margin: 0; font-size: 13px; font-weight: 600">Validation</h2>
+          <span style="margin-left: auto; padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600">2 errors, 1 warning</span>
+        </div>
+        <div role="alert" style="background: #FDF6F3; border: 1px solid #EFC9BC; border-radius: 5px; padding: 10px 12px; margin-bottom: 10px">
+          <div style="font-size: 12px; font-weight: 600; color: #8A2814; padding-bottom: 6px">Errors — these block activation</div>
+          <ul style="margin: 0; padding: 0; list-style: none; font-size: 11px; display: flex; flex-direction: column; gap: 7px">
+            <li>
+              <div style="font-family: 'IBM Plex Mono', monospace; background: #FFFFFF; border: 1px solid #EFC9BC; border-radius: 3px; padding: 1px 5px; display: inline-block">fields[14].appliesTo[1]</div>
+              <div>unknown asset type “vitual-system” — did you mean “virtual-system”?</div>
+            </li>
+            <li>
+              <div style="font-family: 'IBM Plex Mono', monospace; background: #FFFFFF; border: 1px solid #EFC9BC; border-radius: 3px; padding: 1px 5px; display: inline-block">correlation.rules[8].identifiers[0]</div>
+              <div>identifier type “asset-tag” is not declared in identifierTypes</div>
+            </li>
+          </ul>
+        </div>
+        <div style="background: #FDF9EF; border: 1px solid #E8D5A6; border-radius: 5px; padding: 10px 12px">
+          <div style="font-size: 12px; font-weight: 600; color: #6F4703; padding-bottom: 6px">Warning — allowed, but read it</div>
+          <div style="font-size: 11px">
+            <div style="font-family: 'IBM Plex Mono', monospace; background: #FFFFFF; border: 1px solid #E8D5A6; border-radius: 3px; padding: 1px 5px; display: inline-block">fields[3].sensitivity</div>
+            <div><em>Authorization identifier</em> becomes confidential. 2 export profiles include it and will stop emitting it for uncleared roles.</div>
+          </div>
+        </div>
+        <button type="button" style="margin-top: 10px; font: inherit; font-size: 12px; padding: 7px 12px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Re-validate</button>
+      </section>
+    </div>
+
+    <div style="display: flex; flex-direction: column; gap: 16px">
+      <!-- Diff -->
+      <section aria-labelledby="h-diff" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+        <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE; display: flex; align-items: center; gap: 10px">
+          <h2 id="h-diff" style="margin: 0; font-size: 13px; font-weight: 600">Diff against the active version</h2>
+          <span style="font-size: 11px; color: #5E6974">version 4 → 5 · 7 changes</span>
+          <div role="group" aria-label="Diff view" style="margin-left: auto; display: flex; border: 1px solid #D4DAE0; border-radius: 4px; overflow: hidden">
+            <button type="button" aria-pressed="true" style="font: inherit; font-size: 11px; padding: 4px 9px; border: none; background: #E4EEF8; color: #164C86; font-weight: 600; cursor: pointer">In plain English</button>
+            <button type="button" aria-pressed="false" style="font: inherit; font-size: 11px; padding: 4px 9px; border: none; border-left: 1px solid #D4DAE0; background: #FFFFFF; cursor: pointer">Raw YAML</button>
+          </div>
+        </div>
+        <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+          <thead>
+            <tr style="background: #F7F9FB">
+              <th scope="col" style="text-align: left; padding: 7px 16px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Change</th>
+              <th scope="col" style="text-align: left; padding: 7px 10px; border-bottom: 1px solid #E6EAEE; font-weight: 600">What</th>
+              <th scope="col" style="text-align: left; padding: 7px 16px; border-bottom: 1px solid #E6EAEE; font-weight: 600">Effect on existing data</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600">Added</span></td>
+              <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6">Field <strong style="font-weight: 600">Rack unit</strong> (integer, physical + network device, sortable)</td>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Appears empty until a source reports it. Not required, so no findings.</td>
+            </tr>
+            <tr>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600">Added</span></td>
+              <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6">Identifier type <strong style="font-weight: 600">asset-tag</strong> (weak, unique per site)</td>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">No effect until reported. Rule 8 referencing it is currently invalid.</td>
+            </tr>
+            <tr>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600">Changed</span></td>
+              <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><strong style="font-weight: 600">Authorization identifier</strong> → confidential</td>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Masked for operators and read-only users; dropped from their exports. Values are unchanged.</td>
+            </tr>
+            <tr>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600">Changed</span></td>
+              <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6">Freshness: network device 48 h → <strong style="font-weight: 600">24 h</strong></td>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">3 network devices become stale at the next evaluation; 1 becomes expiring.</td>
+            </tr>
+            <tr>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600">Changed</span></td>
+              <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6">Merge strategy for <strong style="font-weight: 600">OS release</strong>: precedence → most recent wins</td>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">11 assets will change value on re-merge; each gets new provenance recording version 5.</td>
+            </tr>
+            <tr>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 11px; font-weight: 600">Required</span></td>
+              <td style="padding: 8px 10px; border-bottom: 1px solid #F0F3F6"><strong style="font-weight: 600">Physical location</strong> becomes required for specialized equipment</td>
+              <td style="padding: 8px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">2 assets gain a “missing required field” finding immediately.</td>
+            </tr>
+            <tr>
+              <td style="padding: 8px 16px"><span style="padding: 1px 7px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 11px; font-weight: 600">Removed</span></td>
+              <td style="padding: 8px 10px">Field <strong style="font-weight: 600">First seen by source</strong></td>
+              <td style="padding: 8px 16px; color: #4A5560">Stops being shown or exported. Observations keep the value — reinstating the field brings it back.</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- Step 3 -->
+      <section aria-labelledby="h-act" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <div style="display: flex; align-items: center; gap: 8px; padding-bottom: 10px">
+          <span aria-hidden="true" style="width: 20px; height: 20px; border-radius: 50%; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">3</span>
+          <h2 id="h-act" style="margin: 0; font-size: 13px; font-weight: 600">Activate</h2>
+          <span style="margin-left: auto; padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Blocked by 2 errors</span>
+        </div>
+        <div style="background: #F7F9FB; border: 1px solid #E6EAEE; border-radius: 5px; padding: 12px 14px; margin-bottom: 12px">
+          <div style="font-size: 12px; font-weight: 600; padding-bottom: 6px">What activation does</div>
+          <ol style="margin: 0; padding-left: 18px; font-size: 12px; color: #4A5560; display: flex; flex-direction: column; gap: 6px">
+            <li>Version 5 becomes active at once for validation of new observations.</li>
+            <li><strong style="color: #14181D; font-weight: 600">Every asset is re-merged in the background</strong> — about 60 assets, a few minutes here, longer in a large deployment. The inventory stays readable throughout and values update as each asset is rebuilt.</li>
+            <li>Each value's provenance records schema version 5, so later audits see which rules produced it.</li>
+            <li>Freshness is re-evaluated on the next hourly run, which is when the new thresholds bite.</li>
+            <li>Version 4 stays in the history and can be re-uploaded; activating it again is another activation, not an undo.</li>
+          </ol>
+        </div>
+        <label style="display: block; font-size: 12px; color: #4A5560; padding-bottom: 10px">Note for the audit log (required)
+          <input type="text" placeholder="e.g. Adds rack unit for the data-centre audit; tightens network-device freshness" style="display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px 10px; font: inherit; font-size: 12px; border: 1px solid #D4DAE0; border-radius: 4px">
+        </label>
+        <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; padding-bottom: 12px"><input type="checkbox">I understand that 11 assets will change value and 2 will gain findings</label>
+        <div style="display: flex; gap: 8px; align-items: center">
+          <button type="button" disabled style="font: inherit; font-size: 12px; font-weight: 600; min-height: 40px; padding: 11px 16px; border: none; border-radius: 4px; background: #E7EAEE; color: #8C98A4; cursor: not-allowed">Activate version 5</button>
+          <a href="Schema.dc.html" style="font-size: 12px; min-height: 40px; box-sizing: border-box; padding: 11px 14px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; text-decoration: none; color: #14181D">Cancel</a>
+          <span style="font-size: 11px; color: #5E6974">Fix the two errors in the file and upload it again to enable this.</span>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

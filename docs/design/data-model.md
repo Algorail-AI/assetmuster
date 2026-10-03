@@ -473,7 +473,7 @@ repair sweep) and gets its own decision record.
 | A10 | Open review items | control GSI on `status` |
 | A11 | Rebuild every projection after a rules change | batch job over observations (hot copy, then S3 archive if the window is exceeded) |
 | A12 | Audit trail for a day | control `AUDIT#date` |
-| A13 | Source stopped reporting, or stopped reporting a field | control `SOURCE#id` / `HEALTH`; findings |
+| A13 | Source stopped reporting, or stopped reporting a field | control `HEALTH#id` / `STATUS`; findings |
 
 ## 8. Freshness and lifecycle
 

@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — review decision</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 1120px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45; box-sizing: border-box">
+
+  <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 13px 24px">
+    <div style="display: flex; align-items: center; gap: 10px; font-size: 12px; color: #5E6974">
+      <a href="ReviewQueue.dc.html" style="text-decoration: none">Review queue</a><span aria-hidden="true">/</span>
+      <span style="color: #14181D">Item 3 of 5</span>
+      <span style="font-family: 'IBM Plex Mono', monospace">01JA0B7KQ4M2V7X5T6R8N0P1</span>
+      <div style="margin-left: auto; display: flex; align-items: center; gap: 8px">
+        <button type="button" style="font: inherit; font-size: 12px; padding: 5px 10px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">← Previous</button>
+        <button type="button" style="font: inherit; font-size: 12px; padding: 5px 10px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Skip →</button>
+      </div>
+    </div>
+    <div style="display: flex; align-items: center; gap: 12px; padding-top: 10px">
+      <h1 style="margin: 0; font-size: 19px; font-weight: 600">Which asset does this observation describe?</h1>
+      <span style="display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 3px; background: #EDE4FB; color: #553093; font-size: 11px; font-weight: 600">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 7v6M12 16v.5"></path><circle cx="12" cy="12" r="9"></circle></svg>
+        2 assets matched rule hostname-and-ip at 0.90
+      </span>
+      <span style="font-size: 12px; color: #4A5560">The rule's confidence equals the threshold, so one competing candidate is enough to stop and ask.</span>
+    </div>
+  </header>
+
+  <div style="padding: 18px 24px 28px; display: grid; grid-template-columns: 400px minmax(0, 1fr); gap: 18px; align-items: start">
+
+    <!-- The observation -->
+    <section aria-labelledby="h-obs" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+      <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE; display: flex; align-items: center; gap: 8px">
+        <h2 id="h-obs" style="margin: 0; font-size: 13px; font-weight: 600">The observation</h2>
+        <span style="margin-left: auto; padding: 1px 6px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 10px; font-weight: 600">SNAPSHOT</span>
+      </div>
+      <dl style="margin: 0; padding: 10px 16px 4px; font-size: 12px">
+        <div style="display: flex; gap: 10px; padding: 4px 0"><dt style="width: 110px; color: #4A5560">Source</dt><dd style="margin: 0"><a href="SourceDetail.dc.html" style="text-decoration: none; font-weight: 600">Network scanner</a></dd></div>
+        <div style="display: flex; gap: 10px; padding: 4px 0"><dt style="width: 110px; color: #4A5560">Received</dt><dd style="margin: 0"><span title="2026-10-02T07:41:12Z" style="border-bottom: 1px dotted #8C98A4">2 h ago</span></dd></div>
+        <div style="display: flex; gap: 10px; padding: 4px 0"><dt style="width: 110px; color: #4A5560">Observed</dt><dd style="margin: 0"><span title="2026-10-02T07:40:58Z" style="border-bottom: 1px dotted #8C98A4">2 h ago</span></dd></div>
+        <div style="display: flex; gap: 10px; padding: 4px 0"><dt style="width: 110px; color: #4A5560">Asset type</dt><dd style="margin: 0">Physical system</dd></div>
+      </dl>
+      <div style="padding: 6px 16px 10px">
+        <h3 style="margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Identifiers</h3>
+        <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+          <tbody>
+            <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0">hostname <span style="font-size: 10px; padding: 0 5px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-weight: 600">WEAK</span></th><td style="padding: 4px 0; font-family: 'IBM Plex Mono', monospace; background: #FFF6DF">db-02</td></tr>
+            <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0">ipv4 <span style="font-size: 10px; padding: 0 5px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-weight: 600">WEAK</span></th><td style="padding: 4px 0; font-family: 'IBM Plex Mono', monospace; background: #FFF6DF">192.0.2.42</td></tr>
+            <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0">serial</th><td style="padding: 4px 0; color: #5E6974; font-style: italic">not reported</td></tr>
+          </tbody>
+        </table>
+        <p style="margin: 8px 0 0; font-size: 11px; color: #5E6974">Highlighted values are the ones the rule matched on. Both are weak identifiers — hostnames and IPs get reused.</p>
+      </div>
+      <div style="padding: 6px 16px 14px">
+        <h3 style="margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #4A5560">Attributes</h3>
+        <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+          <tbody>
+            <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0">deviceName</th><td style="padding: 4px 0">db-02</td></tr>
+            <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0">os.family</th><td style="padding: 4px 0">linux</td></tr>
+            <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 4px 8px 4px 0">osRelease</th><td style="padding: 4px 0">Example Linux 9.4</td></tr>
+          </tbody>
+        </table>
+        <button type="button" style="margin-top: 10px; font: inherit; font-size: 11px; padding: 5px 10px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">View raw JSON</button>
+      </div>
+    </section>
+
+    <!-- Candidates / decision -->
+    <div style="display: flex; flex-direction: column; gap: 14px">
+
+      <sc-if value="{{open}}" hint-placeholder-val="{{true}}">
+        <div style="display: flex; flex-direction: column; gap: 14px">
+
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px">
+
+            <!-- Candidate A -->
+            <section aria-labelledby="h-ca" style="{{aStyle}}">
+              <div style="padding: 11px 14px; border-bottom: 1px solid #E6EAEE; display: flex; align-items: center; gap: 8px">
+                <h2 id="h-ca" style="margin: 0; font-size: 14px; font-weight: 600">db-02</h2>
+                <span style="padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600">Confirmed</span>
+                <span style="margin-left: auto; font-size: 11px; color: #4A5560">confidence <strong style="font-weight: 600; color: #14181D">0.90</strong></span>
+              </div>
+              <div style="padding: 10px 14px 12px; font-size: 12px; display: flex; flex-direction: column; gap: 8px">
+                <div style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #4A5560">01J9Z4T1H7B3C9D2F5G8J0K1A1</div>
+                <div>
+                  <div style="font-size: 11px; font-weight: 600; color: #4A5560; padding-bottom: 3px">Identifiers in common</div>
+                  <div style="display: flex; gap: 5px; flex-wrap: wrap">
+                    <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #FFF6DF; border: 1px solid #E8D5A6; border-radius: 3px; padding: 1px 6px">hostname db-02</span>
+                    <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #FFF6DF; border: 1px solid #E8D5A6; border-radius: 3px; padding: 1px 6px">ipv4 192.0.2.42</span>
+                  </div>
+                </div>
+                <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+                  <tbody>
+                    <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0; width: 112px">Subsystem</th><td style="padding: 3px 0">Billing database</td></tr>
+                    <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">OS release</th><td style="padding: 3px 0">Example Linux 9.4 <span style="font-size: 11px; color: #155D3C; font-weight: 600">matches</span></td></tr>
+                    <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">Serial</th><td style="padding: 3px 0; font-family: 'IBM Plex Mono', monospace">EX-SN-77301</td></tr>
+                    <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">Last observed</th><td style="padding: 3px 0"><span title="2026-10-02T07:41:00Z">2 h ago</span></td></tr>
+                    <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">Sources</th><td style="padding: 3px 0">Example CMDB, Network scanner</td></tr>
+                  </tbody>
+                </table>
+                <div style="display: flex; gap: 8px; align-items: center; padding-top: 2px">
+                  <button type="button" onClick="{{pickA}}" style="font: inherit; font-size: 12px; font-weight: 600; min-height: 38px; padding: 10px 14px; border: none; border-radius: 4px; background: #1C5FA8; color: #FFFFFF; cursor: pointer">Attach to this asset</button>
+                  <a href="AssetDetail.dc.html" style="font-size: 12px; text-decoration: none">Open db-02</a>
+                </div>
+              </div>
+            </section>
+
+            <!-- Candidate B -->
+            <section aria-labelledby="h-cb" style="{{bStyle}}">
+              <div style="padding: 11px 14px; border-bottom: 1px solid #E6EAEE; display: flex; align-items: center; gap: 8px">
+                <h2 id="h-cb" style="margin: 0; font-size: 14px; font-weight: 600">db-02-old</h2>
+                <span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 4l8.5 15h-17z"></path><path d="M12 10v4M12 16.5v.5"></path></svg>Stale</span>
+                <span style="margin-left: auto; font-size: 11px; color: #4A5560">confidence <strong style="font-weight: 600; color: #14181D">0.90</strong></span>
+              </div>
+              <div style="padding: 10px 14px 12px; font-size: 12px; display: flex; flex-direction: column; gap: 8px">
+                <div style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #4A5560">01J9Z5V2M8N4P6Q8R0S2T4U6C7</div>
+                <div>
+                  <div style="font-size: 11px; font-weight: 600; color: #4A5560; padding-bottom: 3px">Identifiers in common</div>
+                  <div style="display: flex; gap: 5px; flex-wrap: wrap">
+                    <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #FFF6DF; border: 1px solid #E8D5A6; border-radius: 3px; padding: 1px 6px">ipv4 192.0.2.42</span>
+                    <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; background: #F2F5F7; border: 1px solid #E1E6EB; border-radius: 3px; padding: 1px 6px; color: #5E6974">hostname db-02-old — differs</span>
+                  </div>
+                </div>
+                <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+                  <tbody>
+                    <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0; width: 112px">Subsystem</th><td style="padding: 3px 0">Billing database</td></tr>
+                    <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">OS release</th><td style="padding: 3px 0">Example Linux 8.9 <span style="font-size: 11px; color: #8A2814; font-weight: 600">differs</span></td></tr>
+                    <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">Serial</th><td style="padding: 3px 0; color: #5E6974; font-style: italic">never reported</td></tr>
+                    <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">Last observed</th><td style="padding: 3px 0"><span title="2026-09-27T05:12:00Z">5 d ago</span></td></tr>
+                    <tr><th scope="row" style="text-align: left; font-weight: 400; color: #4A5560; padding: 3px 8px 3px 0">Sources</th><td style="padding: 3px 0">Example CMDB</td></tr>
+                  </tbody>
+                </table>
+                <div style="display: flex; gap: 8px; align-items: center; padding-top: 2px">
+                  <button type="button" onClick="{{pickB}}" style="font: inherit; font-size: 12px; font-weight: 600; min-height: 38px; padding: 10px 14px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Attach to this asset</button>
+                  <a href="DuplicateCompare.dc.html" style="font-size: 12px; text-decoration: none">Compare the two</a>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <div style="display: flex; gap: 14px">
+            <section aria-labelledby="h-new" style="flex-grow: 1; background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 12px 14px">
+              <h2 id="h-new" style="margin: 0 0 4px; font-size: 13px; font-weight: 600">Neither — create a new asset</h2>
+              <p style="margin: 0 0 10px; font-size: 12px; color: #4A5560">A new internal ID is minted and the observation becomes its first evidence. Curation state starts at <em>discovered</em>.</p>
+              <button type="button" onClick="{{pickNew}}" style="font: inherit; font-size: 12px; font-weight: 600; min-height: 38px; padding: 10px 14px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Create a new asset</button>
+            </section>
+            <section aria-labelledby="h-defer" style="width: 340px; flex-shrink: 0; background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 12px 14px">
+              <h2 id="h-defer" style="margin: 0 0 4px; font-size: 13px; font-weight: 600">Not sure yet</h2>
+              <p style="margin: 0 0 10px; font-size: 12px; color: #4A5560">Leave it in the queue with a note so the next person knows what you were waiting for.</p>
+              <button type="button" onClick="{{pickDefer}}" style="font: inherit; font-size: 12px; min-height: 38px; padding: 10px 14px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Defer with a note</button>
+            </section>
+          </div>
+
+          <sc-if value="{{choosing}}" hint-placeholder-val="{{true}}">
+            <section aria-labelledby="h-reason" style="background: #FFFFFF; border: 1px solid #1C5FA8; border-radius: 6px; padding: 14px 16px; box-shadow: 0 4px 14px rgba(20, 24, 29, 0.08)">
+              <h2 id="h-reason" style="margin: 0 0 8px; font-size: 13px; font-weight: 600">{{choiceTitle}}</h2>
+              <p style="margin: 0 0 10px; font-size: 12px; color: #4A5560">{{choiceDetail}}</p>
+              <label for="reason" style="display: block; font-size: 12px; color: #4A5560">Reason — required, and recorded with your name and the time
+                <input id="reason" type="text" placeholder="e.g. Same chassis; the scanner picked up the new hostname after the rebuild" style="display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px 10px; font: inherit; font-size: 12px; border: 1px solid #D4DAE0; border-radius: 4px">
+              </label>
+              <div style="display: flex; gap: 8px; align-items: center; padding-top: 12px">
+                <button type="button" onClick="{{confirm}}" style="font: inherit; font-size: 12px; font-weight: 600; min-height: 38px; padding: 10px 16px; border: none; border-radius: 4px; background: #1C5FA8; color: #FFFFFF; cursor: pointer">Record decision</button>
+                <button type="button" onClick="{{cancel}}" style="font: inherit; font-size: 12px; min-height: 38px; padding: 10px 14px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Cancel</button>
+                <span style="font-size: 11px; color: #5E6974">The queue moves to the next item straight after.</span>
+              </div>
+            </section>
+          </sc-if>
+        </div>
+      </sc-if>
+
+      <sc-if value="{{done}}" hint-placeholder-val="{{false}}">
+        <div style="display: flex; flex-direction: column; gap: 14px">
+          <section role="status" style="background: #FFFFFF; border: 1px solid #A9D4BC; border-radius: 6px; padding: 18px 20px">
+            <div style="display: flex; align-items: flex-start; gap: 12px">
+              <span aria-hidden="true" style="width: 32px; height: 32px; flex-shrink: 0; border-radius: 50%; background: #E3F2E9; color: #155D3C; display: flex; align-items: center; justify-content: center">
+                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>
+              </span>
+              <div style="flex-grow: 1">
+                <h2 style="margin: 0 0 4px; font-size: 15px; font-weight: 600">{{doneTitle}}</h2>
+                <p style="margin: 0 0 10px; font-size: 12px; color: #4A5560">{{doneDetail}}</p>
+                <ul style="margin: 0 0 12px; padding-left: 17px; font-size: 12px; color: #4A5560; display: flex; flex-direction: column; gap: 5px">
+                  <li>Recorded as Steward A at <span title="2026-10-02T09:41:00Z">2026-10-02 09:41Z</span>, with your reason.</li>
+                  <li>Visible in the asset's assignment history and in the audit log.</li>
+                  <li>The observation itself was not changed — nothing in Muster ever edits evidence.</li>
+                </ul>
+                <div style="display: flex; gap: 8px; align-items: center">
+                  <button type="button" onClick="{{reset}}" style="font: inherit; font-size: 12px; font-weight: 600; min-height: 38px; padding: 10px 16px; border: none; border-radius: 4px; background: #1C5FA8; color: #FFFFFF; cursor: pointer">Next item (2 left) →</button>
+                  <a href="AssetHistory.dc.html" style="font-size: 12px; text-decoration: none; min-height: 38px; box-sizing: border-box; padding: 10px 14px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; color: #14181D">See the assignment history</a>
+                  <a href="ReviewQueue.dc.html" style="font-size: 12px; text-decoration: none">Back to the queue</a>
+                </div>
+              </div>
+            </div>
+          </section>
+          <p style="margin: 0; font-size: 11px; color: #5E6974">Stubbed in this prototype: nothing is saved, and “Next item” brings this one back.</p>
+        </div>
+      </sc-if>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { choice: null, decided: false };
+  }
+  cardStyle(active) {
+    const base = 'background: #FFFFFF; border-radius: 6px; ';
+    return active
+      ? base + 'border: 2px solid #1C5FA8; box-shadow: 0 4px 14px rgba(28, 95, 168, 0.18)'
+      : base + 'border: 1px solid #D4DAE0';
+  }
+  renderVals() {
+    const c = this.state.choice;
+    const titles = {
+      a: 'Attach this observation to db-02',
+      b: 'Attach this observation to db-02-old',
+      'new': 'Create a new asset from this observation',
+      defer: 'Defer this item'
+    };
+    const details = {
+      a: 'db-02 will be re-merged from its evidence plus this observation. Its OS release already agrees, so no field is expected to change.',
+      b: 'db-02-old is stale and has no serial. Attaching here will revive it as actively reported — if these are the same machine, consider merging the two assets instead.',
+      'new': 'Use this when the scanner has found something genuinely new that happens to share a recycled hostname or IP.',
+      defer: 'The item stays at the top of the queue with your note attached.'
+    };
+    const doneTitles = {
+      a: 'Attached to db-02',
+      b: 'Attached to db-02-old',
+      'new': 'New asset created',
+      defer: 'Item deferred'
+    };
+    const doneDetails = {
+      a: 'The observation is now part of db-02’s evidence and the current record has been re-merged.',
+      b: 'The observation is now part of db-02-old’s evidence. It is no longer stale.',
+      'new': 'A new asset was created with a fresh internal ID, curation state discovered.',
+      defer: 'The item is still open, with your note shown to whoever picks it up next.'
+    };
+    return {
+      open: !this.state.decided,
+      done: this.state.decided,
+      choosing: c !== null && !this.state.decided,
+      choiceTitle: titles[c] || '',
+      choiceDetail: details[c] || '',
+      doneTitle: doneTitles[c] || '',
+      doneDetail: doneDetails[c] || '',
+      aStyle: this.cardStyle(c === 'a'),
+      bStyle: this.cardStyle(c === 'b'),
+      pickA: () => this.setState({ choice: 'a' }),
+      pickB: () => this.setState({ choice: 'b' }),
+      pickNew: () => this.setState({ choice: 'new' }),
+      pickDefer: () => this.setState({ choice: 'defer' }),
+      cancel: () => this.setState({ choice: null }),
+      confirm: () => this.setState({ decided: true }),
+      reset: () => this.setState({ choice: null, decided: false })
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — Audit log</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+.m-row:hover { background: #F7F9FB; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 1120px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45; box-sizing: border-box">
+
+  <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 14px 24px 13px">
+    <div style="display: flex; align-items: baseline; gap: 12px">
+      <h1 style="margin: 0; font-size: 20px; font-weight: 600">Audit log</h1>
+      <span style="color: #4A5560; font-size: 12px">Append-only. Every human and administrative action, with the reason given at the time. Nothing here can be edited or deleted.</span>
+      <span style="margin-left: auto; font-size: 12px; color: #5E6974">Role: <strong style="font-weight: 600; color: #14181D">Auditor</strong></span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 12px">
+      <label for="a-actor" style="font-size: 12px; color: #5E6974">Actor</label>
+      <select id="a-actor" style="font: inherit; font-size: 12px; padding: 5px 8px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF"><option>Anyone</option><option>Steward A</option><option>Steward B</option><option>Operator B</option><option>Admin D</option><option>Auditor E</option><option>collector: col-hv-dc1</option></select>
+      <label for="a-action" style="font-size: 12px; color: #5E6974">Action</label>
+      <select id="a-action" style="font: inherit; font-size: 12px; padding: 5px 8px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF"><option>Any action</option><option>Review decision</option><option>Manual override</option><option>Merge / split</option><option>Lifecycle change</option><option>Source change</option><option>Collector change</option><option>Schema activation</option><option>Export</option><option>Sign-in</option></select>
+      <label for="a-target" style="font-size: 12px; color: #5E6974">Target</label>
+      <input id="a-target" type="search" placeholder="asset ID, source, collector" style="font: inherit; font-size: 12px; padding: 5px 9px; border: 1px solid #D4DAE0; border-radius: 4px; width: 210px">
+      <label for="a-from" style="font-size: 12px; color: #5E6974">From</label>
+      <input id="a-from" type="date" value="2026-09-25" style="font: inherit; font-size: 12px; padding: 5px 8px; border: 1px solid #D4DAE0; border-radius: 4px">
+      <label for="a-to" style="font-size: 12px; color: #5E6974">To</label>
+      <input id="a-to" type="date" value="2026-10-02" style="font: inherit; font-size: 12px; padding: 5px 8px; border: 1px solid #D4DAE0; border-radius: 4px">
+      <button type="button" style="font: inherit; font-size: 12px; font-weight: 600; padding: 6px 11px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Apply</button>
+      <a href="Exports.dc.html" style="margin-left: auto; font-size: 12px; text-decoration: none; padding: 6px 11px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; color: #14181D">Export this view</a>
+    </div>
+  </header>
+
+  <div style="padding: 18px 24px 28px; display: flex; flex-direction: column; gap: 16px">
+
+    <div style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+      <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+        <caption style="text-align: left; padding: 10px 16px; border-bottom: 1px solid #E6EAEE; background: #F7F9FB; font-size: 11px; color: #4A5560">Newest first · times in UTC, as stored</caption>
+        <thead>
+          <tr style="background: #FBFCFD">
+            <th scope="col" style="text-align: left; padding: 8px 16px; border-bottom: 1px solid #D4DAE0; font-weight: 600; width: 160px">Time (UTC)</th>
+            <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600; width: 130px">Actor</th>
+            <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600; width: 180px">Action</th>
+            <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600; width: 230px">Target</th>
+            <th scope="col" style="text-align: left; padding: 8px 16px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Reason / detail</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-10-02 09:12:04</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Steward A</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #EDE4FB; color: #553093; font-size: 11px; font-weight: 600">Review decision</span></td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><a href="AssetDetail.dc.html" style="text-decoration: none">app-web-01</a> <span style="color: #4A5560; font-size: 11px">· obs nsc-0002291</span></td>
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">Attached to asset. “Same host, serial confirmed by ticket INC-4471”</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-10-02 08:02:41</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Auditor E</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Export created</span></td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><a href="Exports.dc.html" style="text-decoration: none">Annual inventory return</a></td>
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">60 rows, 14 columns. Confidential fields included (role cleared).</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-10-02 07:55:12</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Steward B</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600">Manual override set</span></td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><a href="AssetDetail.dc.html" style="text-decoration: none">hvac-chiller-02</a> <span style="color: #4A5560; font-size: 11px">· pointOfContactEmail</span></td>
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">“Facilities confirmed the owner by email” · lifetime: until 2027-03-31 · previous value: not reported</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-10-02 06:14:03</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Steward A</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Sign-in</span></td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">SSO · group muster-stewards</td>
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; color: #4A5560">Roles granted: data steward, read-only user</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-10-01 16:02:08</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Admin D</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600">Schema activated</span></td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><a href="Schema.dc.html" style="text-decoration: none">Version 4</a></td>
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">“Adds the authorization identifier for the annual return.” 60 assets queued for re-merge; 3 values changed.</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-09-30 10:05:22</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Steward A</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #EDE4FB; color: #553093; font-size: 11px; font-weight: 600">Review deferred</span></td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><a href="ReviewItem.dc.html" style="text-decoration: none">queue item 01JA0A…</a></td>
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">“Waiting on the facilities team to confirm the serial”</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-09-29 11:20:47</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Operator B</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #FAE2DB; color: #8A2814; font-size: 11px; font-weight: 600">Collector disabled</span></td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><a href="Collectors.dc.html" style="text-decoration: none; font-family: 'IBM Plex Mono', monospace; font-size: 11px">col-fac-import</a></td>
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">“Spreadsheet import paused pending format fix” · effective within 5 min</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-09-28 14:41:19</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Steward A</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600">Marked duplicate</span></td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><a href="DuplicateCompare.dc.html" style="text-decoration: none">db-02-old</a> <span style="color: #4A5560; font-size: 11px">→ db-02</span></td>
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">“Looks like the pre-rebuild record; needs the data centre to confirm before merging”</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-09-27 09:30:55</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Steward B</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #E4EEF8; color: #164C86; font-size: 11px; font-weight: 600">Split</span></td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><a href="AssetDetail.dc.html" style="text-decoration: none">lab-bench-07</a> <span style="color: #4A5560; font-size: 11px">from 01J9…B4</span></td>
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">12 observations detached into a new asset. “Recycled hostname: two different bench machines.”</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-09-26 15:11:02</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Admin D</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #FAEDD2; color: #6F4703; font-size: 11px; font-weight: 600">Source changed</span></td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><a href="SourceDetail.dc.html" style="text-decoration: none">Network scanner</a></td>
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">Expected frequency 6 h → 4 h. Priority unchanged (40).</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-09-26 08:48:31</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6">Admin D</td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6"><span style="padding: 1px 7px; border-radius: 3px; background: #EEF1F4; color: #3D4650; font-size: 11px; font-weight: 600">Role granted</span></td>
+            <td style="padding: 9px 10px; border-bottom: 1px solid #F0F3F6; color: #4A5560">group muster-operators → Operator</td>
+            <td style="padding: 9px 16px; border-bottom: 1px solid #F0F3F6">“Platform team takes over ingestion monitoring”</td>
+          </tr>
+          <tr class="m-row">
+            <td style="padding: 9px 16px; font-family: 'IBM Plex Mono', monospace; font-size: 11px">2026-09-25 13:02:17</td>
+            <td style="padding: 9px 10px">Steward A</td>
+            <td style="padding: 9px 10px"><span style="padding: 1px 7px; border-radius: 3px; background: #E7EAEE; color: #3D4650; font-size: 11px; font-weight: 600">Lifecycle change</span></td>
+            <td style="padding: 9px 10px"><a href="AssetDetail.dc.html" style="text-decoration: none">bkp-tape-01</a></td>
+            <td style="padding: 9px 16px">suspected-retired → retired. “Decommissioned; removed from the rack on 2026-08-20.” History kept.</td>
+          </tr>
+        </tbody>
+      </table>
+      <div style="padding: 12px; display: flex; align-items: center; justify-content: center; gap: 12px; border-top: 1px solid #E6EAEE; background: #FBFCFD">
+        <button type="button" style="font: inherit; font-size: 12px; font-weight: 600; padding: 7px 14px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Load more</button>
+        <span style="font-size: 11px; color: #5E6974">Cursor paging. Entries are never removed, so the log only grows.</span>
+      </div>
+    </div>
+
+    <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px">
+      <section aria-labelledby="h-what" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <h2 id="h-what" style="margin: 0 0 8px; font-size: 12px; font-weight: 600">What is in here, and what is not</h2>
+        <div style="display: flex; gap: 18px; font-size: 12px">
+          <div style="flex-grow: 1">
+            <div style="font-weight: 600; padding-bottom: 5px">Recorded</div>
+            <ul style="margin: 0; padding-left: 16px; color: #4A5560; display: flex; flex-direction: column; gap: 4px">
+              <li>Steward decisions, merges, splits, lifecycle changes</li>
+              <li>Manual overrides, including the previous value</li>
+              <li>Source, collector, export-profile and schema changes</li>
+              <li>Role grants, sign-ins, export creation</li>
+            </ul>
+          </div>
+          <div style="flex-grow: 1">
+            <div style="font-weight: 600; padding-bottom: 5px">Not here</div>
+            <ul style="margin: 0; padding-left: 16px; color: #4A5560; display: flex; flex-direction: column; gap: 4px">
+              <li>Individual observations — those are evidence, in the asset's history</li>
+              <li>Automatic merges of reported values — the change log on the asset covers those</li>
+              <li>Read access to a page (sign-ins are, page views are not)</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-trace" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; padding: 14px 16px">
+        <h2 id="h-trace" style="margin: 0 0 8px; font-size: 12px; font-weight: 600">Answering “why did we believe X in January?”</h2>
+        <ol style="margin: 0; padding-left: 18px; font-size: 12px; color: #4A5560; display: flex; flex-direction: column; gap: 6px">
+          <li>Open the asset's <a href="AssetHistory.dc.html" style="text-decoration: none">change log</a> for the value in force on that date, with the rule and schema version.</li>
+          <li>Follow the observation link for the raw evidence as submitted.</li>
+          <li>Come here for any human action in between — an override, a merge, a decision — with the reason written at the time.</li>
+        </ol>
+        <p style="margin: 9px 0 0; font-size: 11px; color: #5E6974">Those three together are the audit trail. None of them can be rewritten.</p>
+      </section>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

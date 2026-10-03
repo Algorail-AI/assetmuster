@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muster — Collectors</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+body { margin: 0; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+a { color: #1C5FA8; }
+a:hover { color: #164C86; }
+.m-row:hover { background: #F7F9FB; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 1120px; background: #F4F6F8; color: #14181D; font-size: 13px; line-height: 1.45; box-sizing: border-box">
+
+  <header style="background: #FFFFFF; border-bottom: 1px solid #D4DAE0; padding: 14px 24px 0">
+    <div style="display: flex; align-items: baseline; gap: 12px">
+      <h1 style="margin: 0; font-size: 20px; font-weight: 600">Sources &amp; collectors</h1>
+      <span style="color: #4A5560; font-size: 12px">A collector holds client credentials and may submit for the sources you list. Nothing else.</span>
+      <span style="margin-left: auto; font-size: 12px; color: #5E6974">Role: <strong style="font-weight: 600; color: #14181D">Administrator</strong></span>
+    </div>
+    <nav aria-label="Sections" style="display: flex; gap: 2px; padding-top: 12px">
+      <a href="Sources.dc.html" style="padding: 8px 12px; border-bottom: 2px solid transparent; font-size: 12px; text-decoration: none; color: #14181D">Sources <span style="color: #4A5560">5</span></a>
+      <span aria-current="page" style="padding: 8px 12px; border-bottom: 2px solid #1C5FA8; font-weight: 600; font-size: 12px">Collectors <span style="color: #4A5560; font-weight: 400">4</span></span>
+    </nav>
+  </header>
+
+  <div style="padding: 18px 24px 28px; display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 18px; align-items: start">
+
+    <div style="display: flex; flex-direction: column; gap: 16px">
+      <div style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px; overflow: hidden">
+        <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+          <thead>
+            <tr style="background: #F7F9FB">
+              <th scope="col" style="text-align: left; padding: 8px 16px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Collector ID</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Display name</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">May submit for</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Enabled</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Created</th>
+              <th scope="col" style="text-align: left; padding: 8px 10px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Last used</th>
+              <th scope="col" style="text-align: right; padding: 8px 16px; border-bottom: 1px solid #D4DAE0; font-weight: 600">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="m-row">
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">col-cmdb-prod</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">CMDB nightly exporter</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Example CMDB</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>Enabled</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-05-02T10:11:00Z">2026-05-02</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T08:43:00Z">58 min ago</span></td>
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; text-align: right; white-space: nowrap">
+                <button type="button" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">Change sources</button>
+                <button type="button" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer; margin-left: 4px">Disable</button>
+              </td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">col-hv-dc1</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Hypervisor agent, DC 1</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Hypervisor inventory</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>Enabled</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-05-02T10:14:00Z">2026-05-02</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T09:29:00Z">12 min ago</span></td>
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; text-align: right; white-space: nowrap">
+                <button type="button" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">Change sources</button>
+                <button type="button" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer; margin-left: 4px">Disable</button>
+              </td>
+            </tr>
+            <tr class="m-row">
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; font-family: 'IBM Plex Mono', monospace; font-size: 11px">col-cloud-scan</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Cloud scanner (Lambda)</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6">Cloud account scan, Network scanner</td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E3F2E9; color: #155D3C; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>Enabled</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-06-18T16:40:00Z">2026-06-18</span></td>
+              <td style="padding: 10px 10px; border-bottom: 1px solid #F0F3F6"><span title="2026-10-02T09:18:00Z">23 min ago</span></td>
+              <td style="padding: 10px 16px; border-bottom: 1px solid #F0F3F6; text-align: right; white-space: nowrap">
+                <button type="button" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">Change sources</button>
+                <button type="button" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer; margin-left: 4px">Disable</button>
+              </td>
+            </tr>
+            <tr class="m-row" style="background: #FBFCFD; color: #4A5560">
+              <td style="padding: 10px 16px; font-family: 'IBM Plex Mono', monospace; font-size: 11px">col-fac-import</td>
+              <td style="padding: 10px 10px">Facilities workbook import</td>
+              <td style="padding: 10px 10px">Facilities spreadsheet</td>
+              <td style="padding: 10px 10px"><span style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 3px; background: #E7EAEE; color: #3D4650; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M6 18L18 6"></path></svg>Disabled</span></td>
+              <td style="padding: 10px 10px"><span title="2026-07-07T09:02:00Z">2026-07-07</span></td>
+              <td style="padding: 10px 10px"><span title="2026-09-29T06:10:00Z">3 d ago</span></td>
+              <td style="padding: 10px 16px; text-align: right; white-space: nowrap">
+                <button type="button" style="font: inherit; font-size: 11px; font-weight: 600; padding: 4px 9px; border: 1px solid #D4DAE0; border-radius: 3px; background: #FFFFFF; cursor: pointer">Enable</button>
+                <button type="button" style="font: inherit; font-size: 11px; padding: 4px 9px; border: 1px solid #C97B63; border-radius: 3px; background: #FFFFFF; color: #8A2814; cursor: pointer; margin-left: 4px">Delete…</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div style="padding: 10px 16px; border-top: 1px solid #E6EAEE; background: #FBFCFD; font-size: 11px; color: #4A5560; display: flex; align-items: center; gap: 14px">
+          <span><strong style="color: #14181D; font-weight: 600">Enable and disable take about 5 minutes</strong> to reach the API gateway.</span>
+          <span><strong style="color: #14181D; font-weight: 600">Delete</strong> revokes credentials; tokens already issued stop working within about 20 minutes.</span>
+        </div>
+      </div>
+
+      <!-- Delete confirmation -->
+      <section aria-labelledby="h-del" style="background: #FFFFFF; border: 1px solid #EFC9BC; border-radius: 6px; padding: 14px 16px">
+        <h2 id="h-del" style="margin: 0 0 6px; font-size: 13px; font-weight: 600; color: #8A2814">Delete collector col-fac-import</h2>
+        <ul style="margin: 0 0 12px; padding-left: 17px; font-size: 12px; color: #4A5560; display: flex; flex-direction: column; gap: 5px">
+          <li>Its client credentials are revoked immediately and cannot be restored. Issued tokens stop working within about 20 minutes.</li>
+          <li>Facilities spreadsheet will have no collector and will keep failing until a new one is registered.</li>
+          <li>Observations it already submitted are untouched — evidence is never deleted with a credential.</li>
+        </ul>
+        <label for="confirm-id" style="display: block; font-size: 12px; color: #4A5560">Type the collector ID to confirm
+          <input id="confirm-id" type="text" placeholder="col-fac-import" style="display: block; width: 280px; box-sizing: border-box; margin-top: 4px; padding: 8px 10px; font-family: 'IBM Plex Mono', monospace; font-size: 12px; border: 1px solid #D4DAE0; border-radius: 4px">
+        </label>
+        <div style="display: flex; gap: 8px; padding-top: 12px">
+          <button type="button" disabled style="font: inherit; font-size: 12px; font-weight: 600; min-height: 36px; padding: 9px 14px; border: none; border-radius: 4px; background: #E7EAEE; color: #8C98A4; cursor: not-allowed">Delete collector</button>
+          <button type="button" style="font: inherit; font-size: 12px; min-height: 36px; padding: 9px 14px; border: 1px solid #D4DAE0; border-radius: 4px; background: #FFFFFF; cursor: pointer">Cancel</button>
+          <span style="font-size: 11px; color: #5E6974; align-self: center">The button stays disabled until the ID matches exactly.</span>
+        </div>
+      </section>
+    </div>
+
+    <!-- Register -->
+    <section aria-labelledby="h-reg" style="background: #FFFFFF; border: 1px solid #D4DAE0; border-radius: 6px">
+      <div style="padding: 11px 16px; border-bottom: 1px solid #E6EAEE"><h2 id="h-reg" style="margin: 0; font-size: 13px; font-weight: 600">Register a collector</h2></div>
+      <div style="padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 11px">
+        <label style="font-size: 12px; color: #4A5560">Collector ID
+          <input type="text" value="col-hv-dc2" style="display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px 10px; font-family: 'IBM Plex Mono', monospace; font-size: 12px; border: 1px solid #D4DAE0; border-radius: 4px">
+          <span style="display: block; padding-top: 3px; font-size: 11px; color: #5E6974">Lower case, digits and hyphens. Permanent — it appears in every audit entry.</span>
+        </label>
+        <label style="font-size: 12px; color: #4A5560">Display name
+          <input type="text" value="Hypervisor agent, DC 2" style="display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px 10px; font: inherit; font-size: 12px; border: 1px solid #D4DAE0; border-radius: 4px">
+        </label>
+        <fieldset style="border: 1px solid #E6EAEE; border-radius: 4px; margin: 0; padding: 9px 11px">
+          <legend style="font-size: 12px; color: #4A5560; padding: 0 5px">Sources it may submit for</legend>
+          <label style="display: flex; align-items: center; gap: 7px; font-size: 12px; padding: 3px 0"><input type="checkbox">Example CMDB</label>
+          <label style="display: flex; align-items: center; gap: 7px; font-size: 12px; padding: 3px 0"><input type="checkbox" checked>Hypervisor inventory</label>
+          <label style="display: flex; align-items: center; gap: 7px; font-size: 12px; padding: 3px 0"><input type="checkbox">Cloud account scan</label>
+          <label style="display: flex; align-items: center; gap: 7px; font-size: 12px; padding: 3px 0"><input type="checkbox">Network scanner</label>
+          <label style="display: flex; align-items: center; gap: 7px; font-size: 12px; padding: 3px 0"><input type="checkbox">Facilities spreadsheet</label>
+        </fieldset>
+        <div style="background: #FDF9EF; border: 1px solid #E8D5A6; border-radius: 4px; padding: 10px 12px; font-size: 11px; color: #14181D; display: flex; gap: 8px">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#6F4703" stroke-width="2.2" aria-hidden="true" style="flex-shrink: 0; margin-top: 1px"><path d="M12 4l8.5 15h-17z"></path><path d="M12 10v4M12 16.5v.5"></path></svg>
+          <span>The client secret is shown <strong style="font-weight: 600">once</strong>, on the next screen. Have somewhere to put it before you continue.</span>
+        </div>
+        <a href="CollectorSecret.dc.html" style="font-size: 12px; font-weight: 600; text-align: center; min-height: 40px; box-sizing: border-box; padding: 11px 14px; border-radius: 4px; background: #1C5FA8; color: #FFFFFF; text-decoration: none">Register collector</a>
+        <p style="margin: 0; font-size: 11px; color: #5E6974">Collectors authenticate with the client credentials grant and post to <span style="font-family: 'IBM Plex Mono', monospace">/v1/observations</span>. They cannot read the inventory.</p>
+      </div>
+    </section>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>
