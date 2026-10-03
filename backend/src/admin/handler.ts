@@ -122,6 +122,10 @@ function wrap(result: { statusCode: number; body: unknown }, requestId: string):
   return json(result.statusCode, body, requestId);
 }
 
+function missing(name: string): never {
+  throw new Error(`missing environment variable ${name}`);
+}
+
 function fromEnvironment() {
   const config = loadConfig();
   const doc = documentClient(new DynamoDBClient({}));
@@ -129,7 +133,7 @@ function fromEnvironment() {
     control: new DynamoControlStore(doc, config.controlTable),
     identity: new CognitoCollectorIdentity(
       new CognitoIdentityProviderClient({}),
-      config.userPoolId,
+      config.userPoolId ?? missing('MUSTER_USER_POOL_ID'),
       process.env.MUSTER_INGEST_SCOPE ?? 'muster-ingest/observations:write',
     ),
     now: () => new Date(),

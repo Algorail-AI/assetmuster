@@ -119,11 +119,22 @@ export class CollectorExistsError extends Error {
   }
 }
 
+/**
+ * Housekeeping attributes written beside a new observation (ADR-0011). Neither is evidence: they
+ * live outside the `observation` map and exist so the archiver can confirm this exact occurrence.
+ */
+export interface ArchiveHousekeeping {
+  /** A fresh ULID per created item, so a replacement at the same key is distinguishable. */
+  instance: string;
+  /** Shard label (`P00` to `P15`) in the sparse `byArchivePending` index, until archival is confirmed. */
+  archivePending: string;
+}
+
 export interface ObservationStore {
-  /** Conditional put on (sourceId, observationId). */
+  /** Conditional put on (sourceId, observationId). No expiry is stamped: confirmed archival sets it (ADR-0011). */
   putObservation(
     observation: NormalizedObservation,
-    ttlEpochSeconds: number,
+    housekeeping: ArchiveHousekeeping,
   ): Promise<PutObservationResult>;
   /** The committed observation, if any (used to repair a missing archive after a duplicate). */
   getObservation(
@@ -148,4 +159,126 @@ export interface CollectorIdentity {
   createClient(collectorId: string): Promise<CollectorCredentials>;
   /** Must be idempotent: a client that is already gone counts as deleted. */
   deleteClient(clientId: string): Promise<void>;
+}
+
+// ----- Archival (ADR-0011) ----------------------------------------------------------------
+
+export interface ItemKey {
+  pk: string;
+  sk: string;
+}
+
+/** What the archiver reads of an observation item. */
+export interface ArchiveItem {
+  key: ItemKey;
+  receivedAt: string;
+  observation: NormalizedObservation;
+  instance?: string;
+  archivedAt?: string;
+}
+
+/** One entry of the `byArchivePending` index (keys-only plus `instance`). */
+export interface PendingEntry {
+  key: ItemKey;
+  receivedAt: string;
+  instance?: string;
+}
+
+export interface PendingPage {
+  entries: PendingEntry[];
+  /** Where the next page starts; absent when the shard has nothing more below the cutoff. */
+  next?: Record<string, unknown>;
+}
+
+/** The archiver's view of the observations table. */
+export interface ArchiveObservationStore {
+  /** Strongly consistent read. */
+  getForArchive(key: ItemKey): Promise<ArchiveItem | undefined>;
+  /**
+   * The single permitted mutation of an observation item: `SET ttl, archivedAt REMOVE
+   * archivePending`, conditioned on the same instance and not yet archived.
+   */
+  markArchived(
+    key: ItemKey,
+    instance: string,
+    expiryEpochSeconds: number,
+    archivedAt: string,
+  ): Promise<'marked' | 'conditionFailed'>;
+  /** Pending entries of one shard received strictly before `cutoff`, oldest first. */
+  listPending(
+    shard: string,
+    cutoff: string,
+    limit: number,
+    startKey?: Record<string, unknown>,
+  ): Promise<PendingPage>;
+  /** The start key that resumes a shard's listing just after `entry`. */
+  resumeAfter(shard: string, entry: PendingEntry): Record<string, unknown>;
+  /** `receivedAt` of the oldest pending entry in a shard, if any. */
+  oldestPending(shard: string): Promise<string | undefined>;
+  /**
+   * Pending entries in a shard. Stops paging at `stopAtMs` (epoch milliseconds), if given, so a
+   * huge backlog cannot run the function out of time; `complete` is false when it stopped early.
+   */
+  countPending(shard: string, stopAtMs?: number): Promise<{ count: number; complete: boolean }>;
+}
+
+export type ArchiveRead =
+  | { kind: 'found'; body: string }
+  | { kind: 'missing' }
+  /** The read was refused: not proof the object is missing (ADR-0011 decision 2). */
+  | { kind: 'forbidden' };
+
+/** `exists` is a 412 (someone wrote it first); `conflict` a 409 (a concurrent write in flight). */
+export type ArchiveWrite = 'written' | 'exists' | 'conflict' | 'forbidden';
+
+export interface ArchiveEvidence {
+  readObservation(objectKey: string): Promise<ArchiveRead>;
+  /** PutObject with `If-None-Match: *`; never overwrites. */
+  writeObservationOnce(objectKey: string, body: string): Promise<ArchiveWrite>;
+}
+
+/** Per-shard sweep state, kept in the control table under `SWEEP#archive`. */
+export interface SweepCheckpoint {
+  /** Set while a pass is part-way through: the pass's fixed cutoff and where to resume. */
+  cutoff?: string;
+  cursor?: Record<string, unknown>;
+  lastPassCompletedAt?: string;
+  lastRunAt: string;
+}
+
+export interface SweepCheckpointStore {
+  getCheckpoint(shard: string): Promise<SweepCheckpoint | undefined>;
+  putCheckpoint(shard: string, checkpoint: SweepCheckpoint): Promise<void>;
+  /** Index of the shard the next run starts with (0 when never set). */
+  getStartShard(): Promise<number>;
+  putStartShard(index: number): Promise<void>;
+}
+
+/** One item the legacy conversion found: an observation written before ADR-0011. */
+export interface LegacyEntry {
+  key: ItemKey;
+  observationId: string;
+  ttl?: number;
+}
+
+export interface LegacyConversionStore {
+  /** Observations without `instance`, one scan page at a time (scans have no order). */
+  scanLegacy(
+    limit: number,
+    startKey?: Record<string, unknown>,
+  ): Promise<{
+    entries: LegacyEntry[];
+    next?: Record<string, unknown>;
+  }>;
+  /** `SET instance, archivePending REMOVE ttl` if the item exists and has no `instance` yet. */
+  convert(
+    key: ItemKey,
+    housekeeping: ArchiveHousekeeping,
+  ): Promise<'converted' | 'conditionFailed'>;
+  /**
+   * After a failed condition: did *this* conversion land (the item carries `ourInstance`, for
+   * example after the SDK retried a write that had already committed), was it converted by
+   * someone else, or is it gone?
+   */
+  probe(key: ItemKey, ourInstance: string): Promise<'ours' | 'converted' | 'missing'>;
 }

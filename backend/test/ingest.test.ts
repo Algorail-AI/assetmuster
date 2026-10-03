@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { parseConfigText } from '@muster/shared';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { archiveShard } from '../src/archive/shard.js';
 import { ingest, type IngestDeps } from '../src/ingest/service.js';
 import type { CollectorRecord, SourceRecord } from '../src/store/types.js';
 import { FakeControlStore, FakeEvidenceStore, FakeObservationStore, silentLog } from './fakes.js';
@@ -54,7 +55,7 @@ beforeEach(async () => {
     evidence,
     log: silentLog,
     maxBatchSize: 3,
-    observationHotDays: 400,
+    newInstance: () => '01J00000000000000000000000',
     now: () => new Date('2026-09-09T12:00:00Z'),
   };
 });
@@ -85,7 +86,10 @@ describe('ingest', () => {
       (await control.getSource('example-cmdb'))!.registryVersion,
     );
     expect(stored.observation.receivedAt).toBe('2026-09-09T12:00:00.000000000Z');
-    expect(stored.ttl).toBe(Math.floor(Date.parse('2026-09-09T12:00:00Z') / 1000) + 400 * 86400);
+    // No expiry at ingestion (ADR-0011): an instance and a pending shard instead.
+    expect(stored).not.toHaveProperty('ttl');
+    expect(stored.instance).toBe('01J00000000000000000000000');
+    expect(stored.archivePending).toBe(archiveShard('cmdb-vm-000123-20260907T153120Z'));
     expect(evidence.observations).toHaveLength(1);
     expect(stored.observation.schemaRevision).toBe('1');
     expect(stored.observation.collectorId).toBe('example-collector-01');

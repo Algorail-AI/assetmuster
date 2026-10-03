@@ -63,4 +63,30 @@ describe('deployment config', () => {
   it('rejects a malformed account id', () => {
     expect(() => parseConfig({ ...valid, account: '12345' })).toThrow(/account/);
   });
+
+  it('defaults the archive settings and validates them', () => {
+    expect(parseConfig(valid).archive).toEqual({
+      sweepIntervalMinutes: 60,
+      sweepMaxItems: 5000,
+      sweepTimeBudgetMinutes: 10,
+      legacyConversion: false,
+    });
+    expect(() => parseConfig({ ...valid, archive: { sweepIntervalMinutes: 90 } })).toThrow(
+      /sweepIntervalMinutes must be an integer from 5 to 60/,
+    );
+    expect(() => parseConfig({ ...valid, archive: { sweepTimeBudgetMinutes: 13 } })).toThrow(
+      /sweepTimeBudgetMinutes/,
+    );
+    expect(() => parseConfig({ ...valid, archive: { legacyConversion: 'yes' } })).toThrow(
+      /legacyConversion/,
+    );
+    // A run (budget plus measurement) must fit inside the interval.
+    expect(() =>
+      parseConfig({ ...valid, archive: { sweepIntervalMinutes: 5, sweepTimeBudgetMinutes: 4 } }),
+    ).toThrow(/plus 3 minutes/);
+    expect(
+      parseConfig({ ...valid, archive: { sweepIntervalMinutes: 5, sweepTimeBudgetMinutes: 2 } })
+        .archive.sweepTimeBudgetMinutes,
+    ).toBe(2);
+  });
 });

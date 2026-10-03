@@ -112,7 +112,6 @@ describe('ingest handler', () => {
       observations: new FakeObservationStore(),
       evidence: new FakeEvidenceStore(),
       maxBatchSize: 10,
-      observationHotDays: 1,
       now: () => new Date('2026-09-09T12:00:00Z'),
       requiredScope: SCOPE,
     });

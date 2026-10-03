@@ -6,6 +6,7 @@ import {
   GetCommand,
   PutCommand,
   QueryCommand,
+  ScanCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { compileSchema, type NormalizedObservation } from '@muster/shared';
@@ -15,6 +16,15 @@ import {
   CollectorExistsError,
   ConcurrentUpdateError,
   type ActiveSchema,
+  type ArchiveHousekeeping,
+  type ArchiveItem,
+  type ArchiveObservationStore,
+  type ItemKey,
+  type LegacyConversionStore,
+  type LegacyEntry,
+  type PendingPage,
+  type SweepCheckpoint,
+  type SweepCheckpointStore,
   type BatchReceipt,
   type CollectorRecord,
   type ControlStore,
@@ -386,7 +396,7 @@ export class DynamoObservationStore implements ObservationStore {
 
   async putObservation(
     observation: NormalizedObservation,
-    ttlEpochSeconds: number,
+    housekeeping: ArchiveHousekeeping,
   ): Promise<PutObservationResult> {
     try {
       await this.doc.send(
@@ -399,7 +409,9 @@ export class DynamoObservationStore implements ObservationStore {
             observedAt: observation.observedAt,
             receivedAt: observation.receivedAt,
             assetType: observation.assetType,
-            ttl: ttlEpochSeconds,
+            // Housekeeping, not evidence. No `ttl`: only confirmed archival sets it (ADR-0011).
+            instance: housekeeping.instance,
+            archivePending: housekeeping.archivePending,
             observation,
           },
           ConditionExpression: 'attribute_not_exists(pk)',
@@ -437,5 +449,308 @@ export class DynamoObservationStore implements ObservationStore {
         },
       }),
     );
+  }
+}
+
+/** The sparse index of observations whose archival is not yet confirmed (ADR-0011). */
+export const ARCHIVE_PENDING_INDEX = 'byArchivePending';
+
+/** Control-table partition holding the archive sweep's per-shard checkpoints. */
+export const SWEEP_PARTITION = 'SWEEP#archive';
+
+function isConditionFailure(err: unknown): boolean {
+  return (err as { name?: string }).name === 'ConditionalCheckFailedException';
+}
+
+/**
+ * The archiver's access to the observations table. Every call stays inside what its IAM role
+ * allows: GetItem, Query on the pending index, and the one housekeeping UpdateItem, which names
+ * only `pk`, `sk`, `instance`, `ttl`, `archivedAt`, and `archivePending` and returns nothing.
+ */
+export class DynamoArchiveStore implements ArchiveObservationStore {
+  constructor(
+    private readonly doc: DynamoDBDocumentClient,
+    private readonly table: string,
+  ) {}
+
+  async getForArchive(key: ItemKey): Promise<ArchiveItem | undefined> {
+    const r = await this.doc.send(
+      new GetCommand({ TableName: this.table, Key: key, ConsistentRead: true }),
+    );
+    const item = r.Item as
+      | {
+          receivedAt: string;
+          observation: NormalizedObservation;
+          instance?: string;
+          archivedAt?: string;
+        }
+      | undefined;
+    if (!item) return undefined;
+    return {
+      key,
+      receivedAt: item.receivedAt,
+      observation: item.observation,
+      ...(item.instance ? { instance: item.instance } : {}),
+      ...(item.archivedAt ? { archivedAt: item.archivedAt } : {}),
+    };
+  }
+
+  async markArchived(
+    key: ItemKey,
+    instance: string,
+    expiryEpochSeconds: number,
+    archivedAt: string,
+  ): Promise<'marked' | 'conditionFailed'> {
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.table,
+          Key: key,
+          UpdateExpression: 'SET #ttl = :expiry, #archivedAt = :now REMOVE #pending',
+          ConditionExpression:
+            'attribute_exists(#pk) AND #instance = :instance AND attribute_not_exists(#archivedAt)',
+          ExpressionAttributeNames: {
+            '#ttl': 'ttl',
+            '#archivedAt': 'archivedAt',
+            '#pending': 'archivePending',
+            '#pk': 'pk',
+            '#instance': 'instance',
+          },
+          ExpressionAttributeValues: {
+            ':expiry': expiryEpochSeconds,
+            ':now': archivedAt,
+            ':instance': instance,
+          },
+          ReturnValues: 'NONE',
+        }),
+      );
+      return 'marked';
+    } catch (err) {
+      if (isConditionFailure(err)) return 'conditionFailed';
+      throw err;
+    }
+  }
+
+  async listPending(
+    shard: string,
+    cutoff: string,
+    limit: number,
+    startKey?: Record<string, unknown>,
+  ): Promise<PendingPage> {
+    const r = await this.doc.send(
+      new QueryCommand({
+        TableName: this.table,
+        IndexName: ARCHIVE_PENDING_INDEX,
+        KeyConditionExpression: '#pending = :shard AND #receivedAt < :cutoff',
+        ExpressionAttributeNames: { '#pending': 'archivePending', '#receivedAt': 'receivedAt' },
+        ExpressionAttributeValues: { ':shard': shard, ':cutoff': cutoff },
+        Limit: limit,
+        ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+      }),
+    );
+    const entries = (r.Items ?? []).map((i) => ({
+      key: { pk: String(i.pk), sk: String(i.sk) },
+      receivedAt: String(i.receivedAt),
+      ...(typeof i.instance === 'string' ? { instance: i.instance } : {}),
+    }));
+    return { entries, ...(r.LastEvaluatedKey ? { next: r.LastEvaluatedKey } : {}) };
+  }
+
+  /** A GSI start key is the index keys plus the table keys of the last item read. */
+  resumeAfter(shard: string, entry: { key: ItemKey; receivedAt: string }): Record<string, unknown> {
+    return {
+      archivePending: shard,
+      receivedAt: entry.receivedAt,
+      pk: entry.key.pk,
+      sk: entry.key.sk,
+    };
+  }
+
+  async oldestPending(shard: string): Promise<string | undefined> {
+    const r = await this.doc.send(
+      new QueryCommand({
+        TableName: this.table,
+        IndexName: ARCHIVE_PENDING_INDEX,
+        KeyConditionExpression: '#pending = :shard',
+        ExpressionAttributeNames: { '#pending': 'archivePending' },
+        ExpressionAttributeValues: { ':shard': shard },
+        ScanIndexForward: true,
+        Limit: 1,
+      }),
+    );
+    const first = r.Items?.[0];
+    return first ? String(first.receivedAt) : undefined;
+  }
+
+  async countPending(
+    shard: string,
+    stopAtMs?: number,
+  ): Promise<{ count: number; complete: boolean }> {
+    let count = 0;
+    let startKey: Record<string, unknown> | undefined;
+    do {
+      if (stopAtMs !== undefined && Date.now() >= stopAtMs) return { count, complete: false };
+      const r = await this.doc.send(
+        new QueryCommand({
+          TableName: this.table,
+          IndexName: ARCHIVE_PENDING_INDEX,
+          KeyConditionExpression: '#pending = :shard',
+          ExpressionAttributeNames: { '#pending': 'archivePending' },
+          ExpressionAttributeValues: { ':shard': shard },
+          Select: 'COUNT',
+          ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+        }),
+      );
+      count += r.Count ?? 0;
+      startKey = r.LastEvaluatedKey;
+    } while (startKey);
+    return { count, complete: true };
+  }
+}
+
+/** Sweep checkpoints: one item per shard under `SWEEP#archive` in the control table. */
+export class DynamoSweepCheckpoints implements SweepCheckpointStore {
+  constructor(
+    private readonly doc: DynamoDBDocumentClient,
+    private readonly table: string,
+  ) {}
+
+  async getCheckpoint(shard: string): Promise<SweepCheckpoint | undefined> {
+    const r = await this.doc.send(
+      new GetCommand({ TableName: this.table, Key: { pk: SWEEP_PARTITION, sk: `SHARD#${shard}` } }),
+    );
+    return (r.Item as { checkpoint?: SweepCheckpoint } | undefined)?.checkpoint;
+  }
+
+  async getStartShard(): Promise<number> {
+    const r = await this.doc.send(
+      new GetCommand({ TableName: this.table, Key: { pk: SWEEP_PARTITION, sk: 'ROTATION' } }),
+    );
+    const n = (r.Item as { startShard?: unknown } | undefined)?.startShard;
+    return typeof n === 'number' && Number.isInteger(n) && n >= 0 ? n : 0;
+  }
+
+  async putStartShard(index: number): Promise<void> {
+    await this.doc.send(
+      new PutCommand({
+        TableName: this.table,
+        Item: { pk: SWEEP_PARTITION, sk: 'ROTATION', startShard: index },
+      }),
+    );
+  }
+
+  async putCheckpoint(shard: string, checkpoint: SweepCheckpoint): Promise<void> {
+    await this.doc.send(
+      new PutCommand({
+        TableName: this.table,
+        Item: { pk: SWEEP_PARTITION, sk: `SHARD#${shard}`, checkpoint },
+      }),
+    );
+  }
+}
+
+/** The legacy conversion's access: a projected scan and conditional housekeeping updates, no reads. */
+export class DynamoLegacyConversionStore implements LegacyConversionStore {
+  constructor(
+    private readonly doc: DynamoDBDocumentClient,
+    private readonly table: string,
+  ) {}
+
+  async scanLegacy(
+    limit: number,
+    startKey?: Record<string, unknown>,
+  ): Promise<{ entries: LegacyEntry[]; next?: Record<string, unknown> }> {
+    const r = await this.doc.send(
+      new ScanCommand({
+        TableName: this.table,
+        // Strongly consistent, so a resumed run never re-meets an item it already converted.
+        ConsistentRead: true,
+        Select: 'SPECIFIC_ATTRIBUTES',
+        ProjectionExpression: '#pk, #sk, #ttl, #observationId',
+        FilterExpression:
+          'begins_with(#pk, :src) AND begins_with(#sk, :obs) AND attribute_not_exists(#instance)',
+        ExpressionAttributeNames: {
+          '#pk': 'pk',
+          '#sk': 'sk',
+          '#ttl': 'ttl',
+          '#observationId': 'observationId',
+          '#instance': 'instance',
+        },
+        ExpressionAttributeValues: { ':src': 'SRC#', ':obs': 'OBS#' },
+        Limit: limit,
+        ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+      }),
+    );
+    const entries = (r.Items ?? []).map((i) => ({
+      key: { pk: String(i.pk), sk: String(i.sk) },
+      observationId: String(i.observationId),
+      ...(typeof i.ttl === 'number' ? { ttl: i.ttl } : {}),
+    }));
+    return { entries, ...(r.LastEvaluatedKey ? { next: r.LastEvaluatedKey } : {}) };
+  }
+
+  async convert(
+    key: ItemKey,
+    housekeeping: ArchiveHousekeeping,
+  ): Promise<'converted' | 'conditionFailed'> {
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.table,
+          Key: key,
+          UpdateExpression: 'SET #instance = :instance, #pending = :shard REMOVE #ttl',
+          ConditionExpression: 'attribute_exists(#pk) AND attribute_not_exists(#instance)',
+          ExpressionAttributeNames: {
+            '#instance': 'instance',
+            '#pending': 'archivePending',
+            '#ttl': 'ttl',
+            '#pk': 'pk',
+          },
+          ExpressionAttributeValues: {
+            ':instance': housekeeping.instance,
+            ':shard': housekeeping.archivePending,
+          },
+          ReturnValues: 'NONE',
+        }),
+      );
+      return 'converted';
+    } catch (err) {
+      if (isConditionFailure(err)) return 'conditionFailed';
+      throw err;
+    }
+  }
+
+  /**
+   * Gone, or converted by someone else? Answered without a read (the conversion role has none):
+   * an update that keeps `instance` as it is, conditioned on the item existing. On a converted
+   * item it changes nothing; on a missing one the condition fails. It never creates an item.
+   */
+  async probe(key: ItemKey, ourInstance: string): Promise<'ours' | 'converted' | 'missing'> {
+    if (await this.noOpIf(key, 'attribute_exists(#pk) AND #instance = :ours', ourInstance))
+      return 'ours';
+    return (await this.noOpIf(key, 'attribute_exists(#pk) AND attribute_exists(#instance)'))
+      ? 'converted'
+      : 'missing';
+  }
+
+  /** An update that changes nothing, used only for its condition. Never creates an item. */
+  private async noOpIf(key: ItemKey, condition: string, ours?: string): Promise<boolean> {
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.table,
+          Key: key,
+          UpdateExpression: 'SET #instance = if_not_exists(#instance, :none)',
+          ConditionExpression: condition,
+          ExpressionAttributeNames: { '#instance': 'instance', '#pk': 'pk' },
+          ExpressionAttributeValues: { ':none': '', ...(ours ? { ':ours': ours } : {}) },
+          ReturnValues: 'NONE',
+        }),
+      );
+      return true;
+    } catch (err) {
+      if (isConditionFailure(err)) return false;
+      throw err;
+    }
   }
 }

@@ -1,8 +1,8 @@
 /** S3-backed EvidenceStore: raw request bytes and normalized observations, write-once. */
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import type { NormalizedObservation } from '@muster/shared';
 import { evidenceKeys } from '../keys.js';
-import type { EvidenceStore } from './types.js';
+import type { ArchiveEvidence, ArchiveRead, ArchiveWrite, EvidenceStore } from './types.js';
 
 export class S3EvidenceStore implements EvidenceStore {
   constructor(
@@ -53,4 +53,54 @@ function ignorePreconditionFailed(err: unknown): void {
   const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
   if (e.name === 'PreconditionFailed' || e.$metadata?.httpStatusCode === 412) return;
   throw err;
+}
+
+function statusOf(err: unknown): { name?: string; status?: number } {
+  const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
+  return { name: e.name, status: e.$metadata?.httpStatusCode };
+}
+
+/**
+ * The archiver's S3 access (ADR-0011): read an archived observation, and write one only when it
+ * is absent. Unlike the ingest path, a 412 is reported, not swallowed: the caller must read and
+ * compare before treating the archive as confirmed.
+ */
+export class S3ArchiveEvidence implements ArchiveEvidence {
+  constructor(
+    private readonly s3: S3Client,
+    private readonly bucket: string,
+  ) {}
+
+  async readObservation(objectKey: string): Promise<ArchiveRead> {
+    try {
+      const r = await this.s3.send(new GetObjectCommand({ Bucket: this.bucket, Key: objectKey }));
+      return { kind: 'found', body: (await r.Body?.transformToString('utf-8')) ?? '' };
+    } catch (err) {
+      const { name, status } = statusOf(err);
+      if (name === 'NoSuchKey' || name === 'NotFound' || status === 404) return { kind: 'missing' };
+      if (name === 'AccessDenied' || status === 403) return { kind: 'forbidden' };
+      throw err;
+    }
+  }
+
+  async writeObservationOnce(objectKey: string, body: string): Promise<ArchiveWrite> {
+    try {
+      await this.s3.send(
+        new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: objectKey,
+          Body: body,
+          ContentType: 'application/json',
+          IfNoneMatch: '*',
+        }),
+      );
+      return 'written';
+    } catch (err) {
+      const { name, status } = statusOf(err);
+      if (name === 'PreconditionFailed' || status === 412) return 'exists';
+      if (name === 'ConditionalRequestConflict' || status === 409) return 'conflict';
+      if (name === 'AccessDenied' || status === 403) return 'forbidden';
+      throw err;
+    }
+  }
 }

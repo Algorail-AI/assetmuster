@@ -5,6 +5,7 @@ import { CollectorExistsError, ConcurrentUpdateError } from '../src/store/types.
 import type { Logger } from '../src/logging.js';
 import type {
   ActiveSchema,
+  ArchiveHousekeeping,
   BatchReceipt,
   CollectorCredentials,
   CollectorIdentity,
@@ -111,12 +112,15 @@ export class FakeControlStore implements ControlStore {
 }
 
 export class FakeObservationStore implements ObservationStore {
-  items = new Map<string, { observation: NormalizedObservation; ttl: number }>();
+  items = new Map<
+    string,
+    { observation: NormalizedObservation; instance: string; archivePending: string }
+  >();
   receipts: BatchReceipt[] = [];
   failNext = false;
   async putObservation(
     observation: NormalizedObservation,
-    ttl: number,
+    housekeeping: ArchiveHousekeeping,
   ): Promise<PutObservationResult> {
     if (this.failNext) {
       this.failNext = false;
@@ -124,7 +128,7 @@ export class FakeObservationStore implements ObservationStore {
     }
     const key = `${observation.sourceId} ${observation.observationId}`;
     if (this.items.has(key)) return 'duplicate';
-    this.items.set(key, { observation, ttl });
+    this.items.set(key, { observation, ...housekeeping });
     return 'created';
   }
   async getObservation(sourceId: string, observationId: string) {
