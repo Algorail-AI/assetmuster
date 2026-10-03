@@ -7,6 +7,10 @@ export interface BackendConfig {
   evidenceBucket: string;
   /** Collector user pool; only the admin function needs it, and it requires it there. */
   userPoolId?: string;
+  /** People pool issuer URL (ADR-0016); only the admin function needs it, and it requires it there. */
+  peopleIssuer?: string;
+  /** App clients whose people-pool access tokens the admin routes accept. */
+  peopleClientIds: string[];
   /** Maximum observations in one batch request. */
   maxBatchSize: number;
   /** Days an observation stays in DynamoDB before expiry (S3 archive is permanent). */
@@ -36,6 +40,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     controlTable: required('MUSTER_CONTROL_TABLE'),
     evidenceBucket: required('MUSTER_EVIDENCE_BUCKET'),
     ...(env.MUSTER_USER_POOL_ID ? { userPoolId: env.MUSTER_USER_POOL_ID } : {}),
+    ...(env.MUSTER_PEOPLE_ISSUER ? { peopleIssuer: env.MUSTER_PEOPLE_ISSUER } : {}),
+    peopleClientIds: (env.MUSTER_PEOPLE_CLIENT_IDS ?? '').split(',').filter(Boolean),
     maxBatchSize: num('MUSTER_MAX_BATCH_SIZE', 500),
     observationHotDays: num('MUSTER_OBSERVATION_HOT_DAYS', 400),
     environment: env.MUSTER_ENVIRONMENT ?? 'unknown',

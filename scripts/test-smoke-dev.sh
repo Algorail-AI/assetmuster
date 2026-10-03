@@ -13,11 +13,16 @@ bad() { echo "FAIL: $1"; fails=$((fails+1)); }
 mkdir -p "$TMPD/bin"
 cat > "$TMPD/bin/aws" <<'EOF'
 #!/usr/bin/env bash
+echo "AWS $*" >> "${AWS_LOG:-/dev/null}"
+for a in "$@"; do [[ "$a" == file://* ]] && { printf 'INPUT '; cat "${a#file://}"; echo; } >> "${AWS_LOG:-/dev/null}"; done
+[[ "$*" == *admin-delete-user* && -n "${DELETE_USER_FAILS:-}" ]] && { echo "An error occurred (InternalErrorException)" >&2; exit 254; }
 case "$*" in
   *export-credentials*) echo '{"Version":1,"AccessKeyId":"AKIDEXAMPLE","SecretAccessKey":"fakefakefake","SessionToken":"faketokenfake"}' ;;
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
   *ApiUrl*) echo "https://api.example.com/" ;;
   *TokenUrl*) echo "https://auth.example.com/oauth2/token" ;;
+  *IamRoutes*) echo "${STUB_IAM_ROUTES:-true}" ;;
+  *PeopleTestClientId*) echo "${STUB_TEST_CLIENT-test-client}" ;;
   *) echo "stub-value" ;;
 esac
 EOF
@@ -62,6 +67,15 @@ SMOKE_CONFIRM=prod bash "$SMOKE" "$TMPD/cfg.json" >/dev/null 2>&1; rc=$?
 out=$(STUB_ACCOUNT=999999999999 bash "$SMOKE" "$TMPD/cfg.json" 2>&1); rc=$?
 [[ $rc -eq 2 && "$out" == *"account 999999999999"* && ! -s "$CURL_LOG" ]] &&
   ok "credentials for another account are refused" || bad "account mismatch (rc=$rc)"
+
+: > "$CURL_LOG"; cfg dev
+out=$(STUB_IAM_ROUTES=false bash "$SMOKE" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"iamRoutes off"* && ! -s "$CURL_LOG" ]] &&
+  ok "a deployment without IAM routes is refused" || bad "iamRoutes off (rc=$rc)"
+: > "$CURL_LOG"; cfg dev
+out=$(STUB_TEST_CLIENT=None bash "$SMOKE" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"adminApi.testSignIn"* && ! -s "$CURL_LOG" ]] &&
+  ok "dev without the test sign-in client is refused" || bad "no test client (rc=$rc)"
 
 # ---- A broken API: the read-only preflight fails, the run fails, and nothing is written.
 : > "$CURL_LOG"; cfg dev
@@ -156,7 +170,7 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
   : > "$CURL_LOG"
   DELETE_CODE=204 PUT_CODE=200 cleanup 2>/dev/null || exit 1
   [[ $COLLECTOR_PENDING -eq 0 ]] || exit 1
-  grep -q -- '-X DELETE https://api.example.com/v1/collectors/smoke-x' "$CURL_LOG" || exit 1
+  grep -q -- '-X DELETE https://api.example.com/iam/v1/collectors/smoke-x' "$CURL_LOG" || exit 1
   [[ $(grep -c '"enabled":false' "$CURL_LOG") -eq 2 ]]
 ) && ok "cleanup deletes the collector and disables both sources" || bad "cleanup happy path"
 (
@@ -168,6 +182,47 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
   err=$(DELETE_CODE=500 PUT_CODE=500 cleanup 2>&1 >/dev/null); rc=$?
   [[ $rc -ne 0 && "$err" == *"CLEANUP FAILED: collector smoke-x"* && "$err" == *"source smoke-test-a"* ]]
 ) && ok "cleanup that cannot finish says what to delete by hand and returns failure" || bad "cleanup failure"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; PEOPLE_POOL=pool-1; PEOPLE_USERS=(smoke-1-reader smoke-1-none)
+  export AWS_LOG=$TMPD/aws.log; : > "$AWS_LOG"
+  cleanup 2>/dev/null || exit 1
+  [[ ${#PEOPLE_USERS[@]} -eq 0 && $(grep -c '^AWS cognito-idp admin-delete-user' "$AWS_LOG") -eq 2 ]] || exit 1
+  grep -q '^INPUT {"UserPoolId":"pool-1","Username":"smoke-1-none"}' "$AWS_LOG"
+) && ok "cleanup deletes every temporary user" || bad "cleanup of people users"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; PEOPLE_POOL=pool-1; PEOPLE_USERS=(smoke-1-reader); sleep() { :; }
+  err=$(DELETE_USER_FAILS=1 cleanup 2>&1 >/dev/null); rc=$?
+  [[ $rc -ne 0 && "$err" == *"test user smoke-1-reader may still exist"* ]]
+) && ok "a user that cannot be deleted fails cleanup with instructions" || bad "people cleanup failure"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; export AWS_LOG=$TMPD/aws.log; : > "$AWS_LOG"
+  idp admin-set-user-password '{"Password":"S3cret-value!"}' >/dev/null
+  ! grep '^AWS' "$AWS_LOG" | grep -q 'S3cret' && grep -q '^INPUT .*S3cret' "$AWS_LOG" && [[ -z "$(ls "$TMPD"/idp.* 2>/dev/null)" ]]
+) && ok "Cognito inputs travel in a private file that is removed, never on the command line" || bad "idp input handling"
+(
+  lib
+  # The run's own call pattern: new_person in the main shell must leave the user recorded for
+  # cleanup, even when a later step fails.
+  TMP=$TMPD; REGION=example-region-1; PEOPLE_POOL=pool-1; TEST_CLIENT=client-1; PEOPLE_USERS=()
+  new_person smoke-2-reader muster-reader 2>/dev/null >/dev/null # the stub's sign-in has no challenge
+  [[ "${PEOPLE_USERS[*]}" == smoke-2-reader ]] &&
+    grep -qF 'code=$(COLLECTOR=$ABSENT_COLLECTOR && listed)' "$SMOKE" &&
+    ! grep -q 'saved_collector' "$SMOKE" &&
+    ! grep -q 'new_person "smoke-\$RUN-\$role"[^;]*)' "$SMOKE" &&
+    grep -q 'if ! new_person "smoke-\$RUN-\$role"' "$SMOKE"
+) && ok "a created user stays recorded for cleanup (not lost in a subshell)" || bad "new_person records users"
+(
+  lib
+  SRC_A=smoke-test-a; ABSENT_COLLECTOR=smoke-1-absent-beef
+  rows=$(role_matrix)
+  grep -q '^DELETE|/v1/collectors/smoke-1-absent-beef||administrator|404$' <<<"$rows" || exit 1
+  ! grep -q 'no-such-collector' <<<"$rows" || exit 1
+  [[ $(wc -l <<<"$rows") -eq 9 ]] && [[ $(grep -c '|administrator|' <<<"$rows") -eq 5 ]] &&
+    grep -q '^GET|/v1/schema||administrator steward operator auditor reader|200$' <<<"$rows"
+) && ok "the role matrix covers all nine routes" || bad "role matrix"
 (
   lib
   cleanup() { return 1; }

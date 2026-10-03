@@ -5,13 +5,23 @@ info:
   description: >-
     Ingestion and administration API for Muster, a configurable asset inventory platform.
     Observation routes are called by collectors with an OAuth client-credentials token.
-    Administration routes are authorized by AWS IAM (SigV4) in Phase 1.
+    Administration routes (/v1/sources, /v1/collectors, /v1/schema) take a people-pool access
+    token and check the caller's role against a fixed permission table (ADR-0016); each operation
+    lists its roles in x-muster-roles, and anyone else gets 403. When the deployment enables
+    adminApi.iamRoutes, every administration operation is also served at the same path prefixed
+    with /iam (for example PUT /iam/v1/schema), authorized by AWS IAM (SigV4) instead, and an IAM
+    caller is an administrator there. A people token is refused on /iam routes, and IAM signing is
+    refused on /v1 administration routes.
 servers:
   - url: https://{apiId}.execute-api.{region}.amazonaws.com
     variables:
       apiId: { default: example }
       region: { default: us-east-1 }
 security: []
+x-muster-admin-errors: >-
+  Every administration operation can also answer 401 (no valid token or signature for this
+  route) and 403 (a valid caller whose roles do not permit the operation, an ID token, or a
+  token for another app client).
 components:
   securitySchemes:
     collectorToken:
@@ -22,11 +32,21 @@ components:
           tokenUrl: https://example.auth.us-east-1.amazoncognito.com/oauth2/token
           scopes:
             muster-ingest/observations:write: Submit observations for registered sources
+    peopleToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        An access token (not an ID token) from the people user pool, issued to the web client
+        through managed login (authorization code with PKCE). Lasts 15 minutes. The caller's
+        roles come from their Cognito groups; a user in no group is refused everywhere.
     awsSigV4:
       type: apiKey
       in: header
       name: Authorization
-      description: AWS Signature Version 4 with credentials allowed to invoke this API.
+      description: >-
+        AWS Signature Version 4 with credentials allowed to invoke this API. Accepted only on the
+        /iam/v1 copies of the administration routes, when the deployment enables them.
   schemas:
     Problem:
       type: object
@@ -168,7 +188,8 @@ paths:
   /v1/sources:
     get:
       summary: List sources
-      security: [{ awsSigV4: [] }]
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator, operator, auditor]
       responses:
         '200': { description: Sources }
   /v1/sources/{sourceId}:
@@ -176,13 +197,15 @@ paths:
       - { in: path, name: sourceId, required: true, schema: { type: string } }
     get:
       summary: Get a source
-      security: [{ awsSigV4: [] }]
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator, operator, auditor]
       responses:
         '200': { description: Source }
         '404': { description: Not found }
     put:
       summary: Create or update a source (bumps the source registry version)
-      security: [{ awsSigV4: [] }]
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator]
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/SourceInput' } } }
@@ -197,12 +220,14 @@ paths:
   /v1/collectors:
     get:
       summary: List collectors (never includes secrets)
-      security: [{ awsSigV4: [] }]
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator, operator, auditor]
       responses:
         '200': { description: Collectors }
     post:
       summary: Register a collector and issue its credentials (secret returned once)
-      security: [{ awsSigV4: [] }]
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator]
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/CollectorInput' } } }
@@ -217,7 +242,8 @@ paths:
     put:
       summary: Enable, disable, or re-scope a collector
       description: Takes effect for new requests within the gateway's five-minute authorizer cache.
-      security: [{ awsSigV4: [] }]
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator]
       requestBody:
         required: true
         content:
@@ -246,7 +272,8 @@ paths:
         repeated DELETE resumes and finishes. Tokens already issued are
         refused by the disabled record; they expire within 15 minutes plus the gateway's
         five-minute authorizer cache.
-      security: [{ awsSigV4: [] }]
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator]
       responses:
         '204': { description: Revoked }
         '404': { description: Not found }
@@ -254,13 +281,15 @@ paths:
   /v1/schema:
     get:
       summary: Get the active inventory schema
-      security: [{ awsSigV4: [] }]
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator, steward, operator, auditor, reader]
       responses:
         '200': { description: Active schema with version }
         '404': { description: No active schema }
     put:
       summary: Validate and activate a new schema version
-      security: [{ awsSigV4: [] }]
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator]
       requestBody:
         required: true
         content:

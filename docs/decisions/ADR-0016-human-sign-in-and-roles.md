@@ -206,3 +206,51 @@ Facts that constrain the design. AWS documentation was checked on 2026-10-02.
 - **Later work this does not do:** the interface itself; a user-management screen (administrators
   manage users in the Cognito console or the CLI until then); persisting audit events to the
   control table (they go to structured logs today); federation (decision 6).
+
+## Implementation notes
+
+Added with the implementing change. They record what the build found; the decisions above stand.
+
+- **Where it lives.** The people pool is `infrastructure/lib/people.ts`, inside the ingestion
+  stack because the API is there. The permission table and the token checks are
+  `backend/src/admin/access.ts`. The admin function authorizes every request before it reads the
+  body, so a refused write answers 403, never 400.
+- **Issuer.** The gateway and the function both use
+  `https://cognito-idp.<region>.<partition URL suffix>/<pool id>`, built from parts so it is right
+  in every partition. (The pool's `ProviderURL` attribute was tried first; API Gateway rejected it
+  as an issuer.) The function compares `iss` too, as a second check behind the gateway.
+- **Groups claim.** API Gateway does not document how it passes an array claim to the function.
+  The code accepts a JSON array, a JSON-array string, and the bracketed, space-separated string
+  the gateway is known to send. Anything else yields no roles, so a format change fails closed.
+  The smoke test proves the live format on every run.
+- **PKCE is not enforceable in Cognito.** Cognito checks the PKCE verifier only if the
+  authorization request sent a challenge. The web interface must always send one; its batch
+  carries a test for that.
+- **Refresh-token rotation** rules out the `REFRESH_TOKEN_AUTH` API flow, so browsers refresh
+  through the token endpoint. Rotation has a 10-second grace period for a retried request.
+- **The web client's sign-in flow list is never empty.** Cognito treats an empty list as unset
+  and enables its defaults, including SRP sign-in on the public API. SRP is not covered by
+  compromised-credential detection, and a right password would show as an MFA challenge. The
+  security review found this live in dev. The list now names only `ALLOW_ADMIN_USER_PASSWORD_AUTH`,
+  which needs IAM credentials and is covered by those checks. The smoke test confirms that SRP and
+  plain password sign-in are refused on the web client.
+- **Loopback return URLs** (`localhost`, `127.0.0.1`, `[::1]`) are accepted only in dev and test.
+  Because PKCE is not enforceable, a loopback callback in production would let any local process
+  on a user's machine receive an authorization code.
+- **Group names map to roles only when they are plain** (lowercase letters and hyphens), and the
+  gateway's string form is read one way only, by splitting on spaces. A group whose name embeds
+  quotes or brackets around a role name is never that role.
+- **Managed login** needs a branding style per app client. The web client gets Cognito's default
+  style, created only once `web.callbackUrls` is set. Until then the web client has OAuth turned
+  off, and nothing can sign in through managed login.
+- **Risk configuration.** Compromised credentials are blocked at sign-in, sign-up and password
+  change. Every adaptive-authentication risk level is set to no action, without notification, so
+  no email setup is needed.
+- **Sign-in events** go to `/aws/vendedlogs/<prefix>/<env>/people-auth-events`. The `vendedlogs`
+  prefix avoids adding a CloudWatch Logs resource policy, which is limited to 10 per region.
+- **Account recovery** is administrator-only. There is no self-service reset by email or SMS.
+- **Expired tokens** are refused by the gateway, which the function trusts. The tests cover the
+  claims the function checks, and the smoke test covers a tampered signature, not expiry: waiting
+  out 15 minutes is too slow for a smoke run.
+- **New configuration** beyond the list above: `peopleAuthDomainPrefix`, for when the default
+  `<prefix>-<env>-signin` hosted-domain prefix is taken.

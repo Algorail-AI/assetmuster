@@ -25,6 +25,33 @@ export interface DeploymentConfig {
    * Lowercase letters, digits, and hyphens; may not contain "aws", "amazon", or "cognito".
    */
   collectorAuthDomainPrefix?: string;
+  /**
+   * Prefix of the Cognito hosted domain that serves people's managed login (ADR-0016). Same
+   * rules as collectorAuthDomainPrefix; the default is `<namePrefix>-<environment>-signin`.
+   */
+  peopleAuthDomainPrefix?: string;
+  /** The web interface's addresses (ADR-0016). Empty lists mean no browser can sign in or call the API. */
+  web: {
+    /** Origins allowed to call the API from a browser (CORS), such as https://muster.example.com. */
+    allowedOrigins: string[];
+    /** Where managed login may return after sign-in. Sign-in is unavailable while this is empty. */
+    callbackUrls: string[];
+    /** Where managed login may return after sign-out. */
+    logoutUrls: string[];
+  };
+  adminApi: {
+    /**
+     * Also serve the administration routes under /iam/v1 with IAM authorization, for automation
+     * and break-glass access. Defaults to true so existing deployments keep working; a new
+     * production installation should turn it off unless automation or recovery needs it.
+     */
+    iamRoutes: boolean;
+    /**
+     * Create the smoke test's admin sign-in client. Only for environment dev or test with
+     * removalPolicy destroy.
+     */
+    testSignIn: boolean;
+  };
   /** Use FIPS-validated AWS SDK endpoints in the functions (required in some GovCloud deployments). */
   fipsEndpoints: boolean;
   /** Reserved concurrent executions for the ingest function (bounds collector load and cost). */
@@ -85,6 +112,82 @@ function requireRange(value: unknown, name: string, min: number, max: number): n
   return n;
 }
 
+const DOMAIN_PREFIX = /^[a-z0-9](-?[a-z0-9]){0,62}$/;
+
+function checkDomainPrefix(value: unknown, name: string): string {
+  const v = String(value);
+  if (!DOMAIN_PREFIX.test(v) || /aws|amazon|cognito/.test(v)) {
+    fail(
+      `${name} must be 1-63 lowercase letters, digits, or hyphens and may not contain aws, amazon, or cognito`,
+    );
+  }
+  return v;
+}
+
+/** The only hosts Cognito accepts over plain HTTP in callback and sign-out URLs. */
+const HTTP_LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * Whether a parsed URL's hostname means "this machine": localhost and its subdomains, 127.0.0.0/8,
+ * 0.0.0.0, IPv6 loopback and unspecified, and any of those IPv4 addresses wrapped in IPv6. A
+ * trailing dot is ignored. Expects a hostname from the WHATWG URL parser, which normalizes IPv4
+ * to dotted decimal and IPv6 to compressed hex in brackets.
+ */
+export function isLoopback(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/\.$/, '');
+  if (h === 'localhost' || h.endsWith('.localhost')) return true;
+  if (h === '[::1]' || h === '[::]') return true;
+  // An IPv4 address embedded in IPv6, mapped (::ffff:a.b.c.d) or the old compatible form
+  // (::a.b.c.d): the parser writes it as two hex groups. Unwrap and check it as IPv4.
+  const wrapped = /^\[::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/.exec(h);
+  const ipv4 = wrapped
+    ? [parseInt(wrapped[1]!, 16) >> 8, parseInt(wrapped[1]!, 16) & 255].join('.') +
+      '.' +
+      [parseInt(wrapped[2]!, 16) >> 8, parseInt(wrapped[2]!, 16) & 255].join('.')
+    : h;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ipv4) || ipv4 === '0.0.0.0';
+}
+
+/**
+ * A list of absolute URLs. HTTPS only, except plain HTTP to this machine for local development.
+ * No wildcards, credentials, or fragments. Origins must be scheme, host and optional port only.
+ */
+function requireUrls(
+  value: unknown,
+  name: string,
+  kind: 'origin' | 'url',
+  allowLoopback: boolean,
+): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) fail(`${name} must be a list of URLs`);
+  if (value.length > 20) fail(`${name} may list at most 20 URLs`);
+  return value.map((v, i) => {
+    const where = `${name}[${i}]`;
+    if (typeof v !== 'string' || v.includes('*')) fail(`${where} must be a URL without wildcards`);
+    let u: URL;
+    try {
+      u = new URL(v);
+    } catch {
+      fail(`${where} is not a valid URL`);
+    }
+    // A loopback address in production would let any local process on a user's machine receive
+    // an authorization code (Cognito cannot require PKCE), so loopback is dev and test only.
+    if (isLoopback(u.hostname) && !allowLoopback)
+      fail(`${where} may point at this machine only when environment is 'dev' or 'test'`);
+    // Plain HTTP only to the three loopback names Cognito accepts; any other spelling of this
+    // machine (refused outside dev and test above) must still use https.
+    const local = u.protocol === 'http:' && HTTP_LOOPBACK.has(u.hostname);
+    if (u.protocol !== 'https:' && !local) fail(`${where} must use https (or http to localhost)`);
+    if (u.username || u.password || u.hash)
+      fail(`${where} may not contain credentials or a fragment`);
+    if (kind === 'origin' && v !== u.origin)
+      fail(
+        `${where} must be an origin only, like https://muster.example.com (no path or trailing slash)`,
+      );
+    return v;
+  });
+}
+
 function requireBoolean(value: unknown, name: string): boolean {
   if (typeof value !== 'boolean') fail(`${name} must be true or false`);
   return value;
@@ -114,19 +217,18 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     fail('region does not look like an AWS region name');
   }
 
-  if (r.collectorAuthDomainPrefix !== undefined) {
-    const v = String(r.collectorAuthDomainPrefix);
-    if (!/^[a-z0-9](-?[a-z0-9]){0,62}$/.test(v) || /aws|amazon|cognito/.test(v)) {
-      fail(
-        'collectorAuthDomainPrefix must be 1-63 lowercase letters, digits, or hyphens and may not contain aws, amazon, or cognito',
-      );
-    }
-  }
+  if (r.collectorAuthDomainPrefix !== undefined)
+    checkDomainPrefix(r.collectorAuthDomainPrefix, 'collectorAuthDomainPrefix');
+  if (r.peopleAuthDomainPrefix !== undefined)
+    checkDomainPrefix(r.peopleAuthDomainPrefix, 'peopleAuthDomainPrefix');
   const enc = (r.encryption ?? {}) as Record<string, unknown>;
   const ret = (r.retention ?? {}) as Record<string, unknown>;
   const bak = (r.backups ?? {}) as Record<string, unknown>;
   const log = (r.logging ?? {}) as Record<string, unknown>;
   const arc = (r.archive ?? {}) as Record<string, unknown>;
+  const web = (r.web ?? {}) as Record<string, unknown>;
+  const api = (r.adminApi ?? {}) as Record<string, unknown>;
+  const devOrTest = ['dev', 'test'].includes(r.environment);
   const opt = <T>(v: unknown, fallback: T, check: (v: unknown) => T): T =>
     v === undefined ? fallback : check(v);
 
@@ -171,7 +273,22 @@ export function parseConfig(raw: unknown): DeploymentConfig {
         requireBoolean(v, 'archive.legacyConversion'),
       ),
     },
+    web: {
+      allowedOrigins: requireUrls(web.allowedOrigins, 'web.allowedOrigins', 'origin', devOrTest),
+      callbackUrls: requireUrls(web.callbackUrls, 'web.callbackUrls', 'url', devOrTest),
+      logoutUrls: requireUrls(web.logoutUrls, 'web.logoutUrls', 'url', devOrTest),
+    },
+    adminApi: {
+      iamRoutes: opt(api.iamRoutes, true, (v) => requireBoolean(v, 'adminApi.iamRoutes')),
+      testSignIn: opt(api.testSignIn, false, (v) => requireBoolean(v, 'adminApi.testSignIn')),
+    },
   };
+  // The test sign-in client exists only where nothing real lives (ADR-0016 decision 7).
+  if (config.adminApi.testSignIn && !(devOrTest && config.removalPolicy === 'destroy')) {
+    fail(
+      "adminApi.testSignIn may be true only when environment is 'dev' or 'test' and removalPolicy is 'destroy'",
+    );
+  }
   // A run is its confirmation budget plus up to two minutes measuring the backlog, plus slack.
   // Runs should not overlap. Overlap is safe (every step is idempotent) but wastes work.
   if (config.archive.sweepTimeBudgetMinutes + 3 > config.archive.sweepIntervalMinutes) {
@@ -183,6 +300,8 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   if (r.region !== undefined) config.region = String(r.region);
   if (r.collectorAuthDomainPrefix !== undefined)
     config.collectorAuthDomainPrefix = String(r.collectorAuthDomainPrefix);
+  if (r.peopleAuthDomainPrefix !== undefined)
+    config.peopleAuthDomainPrefix = String(r.peopleAuthDomainPrefix);
   return config;
 }
 
