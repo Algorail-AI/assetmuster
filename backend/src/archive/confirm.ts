@@ -144,5 +144,9 @@ export function sameContent(a: unknown, b: unknown): boolean {
   const bo = b as Record<string, unknown>;
   const ak = Object.keys(ao).filter((k) => ao[k] !== undefined);
   const bk = Object.keys(bo).filter((k) => bo[k] !== undefined);
-  return ak.length === bk.length && ak.every((k) => k in bo && sameContent(ao[k], bo[k]));
+  // Own properties only: `in` would accept an inherited key such as `__proto__` and let a
+  // different archive compare equal.
+  return (
+    ak.length === bk.length && ak.every((k) => Object.hasOwn(bo, k) && sameContent(ao[k], bo[k]))
+  );
 }

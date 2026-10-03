@@ -108,12 +108,17 @@ cleanup() {
     for k in "$OBS_KEY" "$LEGACY_KEY" "$UPSERT_KEY" "$ASSIGN_KEY" "$BATCH_KEY"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
     done
-    for k in "$S3_KEY" "raw/$RUN/probe.json"; do
-      for v in $(aws s3api list-object-versions --region "$REGION" --bucket "$BUCKET" --prefix "$k" \
-        --query '[Versions[].VersionId, DeleteMarkers[].VersionId][]' --output text 2>/dev/null); do
-        [[ "$v" == None ]] && continue
-        aws s3api delete-object --region "$REGION" --bucket "$BUCKET" --key "$k" --version-id "$v" >/dev/null || ok=1
-      done
+    local listing obj vid
+    for k in "observations/$RUN/" "raw/$RUN/"; do
+      # A failed listing is a failed cleanup, not an empty one.
+      if ! listing=$(aws s3api list-object-versions --region "$REGION" --bucket "$BUCKET" --prefix "$k" --output json); then
+        ok=1
+        continue
+      fi
+      while IFS=$'\t' read -r obj vid; do
+        [[ -z "$obj" ]] && continue
+        aws s3api delete-object --region "$REGION" --bucket "$BUCKET" --key "$obj" --version-id "$vid" >/dev/null || ok=1
+      done < <(jq -r '((.Versions // []) + (.DeleteMarkers // []))[] | [.Key, .VersionId] | @tsv' <<<"$listing")
     done
   fi
   if [[ $ROLE_CREATED -eq 1 ]]; then

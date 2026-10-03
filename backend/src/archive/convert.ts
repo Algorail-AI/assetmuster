@@ -29,12 +29,24 @@ export interface ConversionRequest {
   totals?: ConversionTotals;
   /** An earlier count of old observations, if one exists, to estimate deletions before the scan. */
   baseline?: number;
+  /**
+   * Set when an earlier invocation of this run died without reporting (a timeout or crash). Its
+   * partial work is missing from the totals, so deletions before the scan become unknowable.
+   */
+  interrupted?: boolean;
 }
 
 export interface ConversionResult {
   done: boolean;
   cursor?: Record<string, unknown>;
   totals: ConversionTotals;
+  interrupted?: boolean;
+  /**
+   * Set when this invocation stopped on an error. The totals are still exact: they include the
+   * part of the page converted before the error, and the scan filter hides converted items, so
+   * resuming from `cursor` cannot count them twice.
+   */
+  error?: string;
   /**
    * Items AWS deleted before the scan reached them. Unknowable without a baseline; with one, the
    * baseline minus everything the scan found.
@@ -66,36 +78,55 @@ export async function convertLegacy(
   const totals = { ...ZERO, ...req.totals };
   const deadline = deps.now().getTime() + deps.timeBudgetMs;
   let cursor = req.cursor;
+  let error: string | undefined;
   do {
-    const page = await deps.store.scanLegacy(deps.pageSize ?? 100, cursor);
-    for (const entry of page.entries) {
-      totals.scanned++;
-      const r = await deps.store.convert(entry.key, {
-        instance: newRecordId(),
-        archivePending: archiveShard(entry.observationId),
-      });
-      if (r === 'converted') {
-        totals.converted++;
-        if (entry.ttl !== undefined && entry.ttl * 1000 <= deps.now().getTime())
-          totals.convertedPastTtl++;
-      } else if ((await deps.store.probe(entry.key)) === 'missing') totals.disappeared++;
-      else totals.alreadyConverted++;
+    try {
+      const page = await deps.store.scanLegacy(deps.pageSize ?? 100, cursor);
+      for (const entry of page.entries) {
+        totals.scanned++;
+        const r = await deps.store.convert(entry.key, {
+          instance: newRecordId(),
+          archivePending: archiveShard(entry.observationId),
+        });
+        if (r === 'converted') {
+          totals.converted++;
+          if (entry.ttl !== undefined && entry.ttl * 1000 <= deps.now().getTime())
+            totals.convertedPastTtl++;
+        } else if ((await deps.store.probe(entry.key)) === 'missing') totals.disappeared++;
+        else totals.alreadyConverted++;
+      }
+      cursor = page.next;
+    } catch (err) {
+      // Keep the cursor at the start of this page and stop: the caller resumes from here.
+      error = (err as Error).message;
+      break;
     }
-    cursor = page.next;
   } while (cursor && deps.now().getTime() < deadline);
 
-  const done = cursor === undefined;
+  const done = cursor === undefined && error === undefined;
   const found = totals.converted + totals.disappeared + totals.alreadyConverted;
   const result: ConversionResult = {
     done,
     ...(cursor ? { cursor } : {}),
     totals,
+    ...(req.interrupted ? { interrupted: true } : {}),
+    ...(error ? { error } : {}),
     deletedBeforeScan:
-      done && req.baseline !== undefined ? Math.max(0, req.baseline - found) : 'unknown',
+      done && req.baseline !== undefined && !req.interrupted
+        ? Math.max(0, req.baseline - found)
+        : 'unknown',
   };
-  deps.log.info(done ? 'legacy conversion finished' : 'legacy conversion paused', {
-    ...totals,
-    deletedBeforeScan: result.deletedBeforeScan,
-  });
+  deps.log.info(
+    done
+      ? 'legacy conversion finished'
+      : error
+        ? 'legacy conversion stopped on an error'
+        : 'legacy conversion paused',
+    {
+      ...(error ? { error } : {}),
+      ...totals,
+      deletedBeforeScan: result.deletedBeforeScan,
+    },
+  );
   return result;
 }

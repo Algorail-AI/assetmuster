@@ -197,8 +197,10 @@ export class ArchiveStack extends Stack {
         'Added by the stream event source: dynamodb:ListStreams cannot be scoped to a resource. Record reads are limited to the observations stream.',
     });
 
-    // Lambda retries failed asynchronous invocations twice by default. A retried sweep would
-    // overlap the next scheduled one, so the next scheduled run is the only retry.
+    // Lambda retries failed asynchronous invocations twice by default. The next scheduled run is
+    // the retry instead. This does not make runs exclusive: AWS can still redeliver an event or
+    // retry after throttling. Overlapping runs are safe, because every step is idempotent and a
+    // saved cursor is only ever one its own run reached, but they waste work.
     fn.configureAsyncInvoke({ retryAttempts: 0 });
 
     // ----- Sweep -----------------------------------------------------------------------------

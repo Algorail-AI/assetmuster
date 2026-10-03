@@ -80,9 +80,13 @@ describe('deployment config', () => {
     expect(() => parseConfig({ ...valid, archive: { legacyConversion: 'yes' } })).toThrow(
       /legacyConversion/,
     );
-    // Runs may not overlap.
+    // A run (budget plus measurement) must fit inside the interval.
     expect(() =>
-      parseConfig({ ...valid, archive: { sweepIntervalMinutes: 10, sweepTimeBudgetMinutes: 10 } }),
-    ).toThrow(/less than/);
+      parseConfig({ ...valid, archive: { sweepIntervalMinutes: 5, sweepTimeBudgetMinutes: 4 } }),
+    ).toThrow(/plus 3 minutes/);
+    expect(
+      parseConfig({ ...valid, archive: { sweepIntervalMinutes: 5, sweepTimeBudgetMinutes: 2 } })
+        .archive.sweepTimeBudgetMinutes,
+    ).toBe(2);
   });
 });

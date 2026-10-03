@@ -143,7 +143,7 @@ describe('archive stack', () => {
     });
   });
 
-  it('never lets Lambda retry a sweep, so runs cannot overlap', () => {
+  it('does not retry a failed sweep (the next scheduled run is the retry)', () => {
     template.hasResourceProperties('AWS::Lambda::EventInvokeConfig', {
       MaximumRetryAttempts: 0,
     });

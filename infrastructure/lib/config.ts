@@ -53,7 +53,7 @@ export interface DeploymentConfig {
   archive: {
     /** Minutes between sweep runs, 5 to 60. The heartbeat alarm assumes at least one an hour. */
     sweepIntervalMinutes: number;
-    /** Most pending observations one sweep run attempts. */
+    /** Most pending observations one sweep run attempts, split evenly across the 16 shards. */
     sweepMaxItems: number;
     /** Minutes one sweep run may spend confirming, 1 to 12 (inside Lambda's 15-minute limit). */
     sweepTimeBudgetMinutes: number;
@@ -172,9 +172,12 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       ),
     },
   };
-  // Runs must not overlap: overlapping sweeps would race on the same shard checkpoints.
-  if (config.archive.sweepTimeBudgetMinutes >= config.archive.sweepIntervalMinutes) {
-    fail('archive.sweepTimeBudgetMinutes must be less than archive.sweepIntervalMinutes');
+  // A run is its confirmation budget plus up to two minutes measuring the backlog, plus slack.
+  // Runs should not overlap. Overlap is safe (every step is idempotent) but wastes work.
+  if (config.archive.sweepTimeBudgetMinutes + 3 > config.archive.sweepIntervalMinutes) {
+    fail(
+      'archive.sweepTimeBudgetMinutes plus 3 minutes (backlog measurement and slack) must not exceed archive.sweepIntervalMinutes',
+    );
   }
   if (r.account !== undefined) config.account = String(r.account);
   if (r.region !== undefined) config.region = String(r.region);

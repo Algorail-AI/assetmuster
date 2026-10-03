@@ -193,6 +193,19 @@ describe('confirmArchive: archive content and S3 failures', () => {
     expectUntouched();
   });
 
+  it('an archive that names an inherited key (__proto__) is a mismatch, and no expiry is set', async () => {
+    // Same number of attribute keys as the stored copy, but `__proto__` in place of `hostname`.
+    const forged = JSON.stringify(obs).replace(
+      /"attributes":\{[^}]*\}/,
+      '"attributes":{"__proto__":{},"cpu_count":2}',
+    );
+    expect(forged).toContain('"__proto__"');
+    s3.objects.set(objectKey, forged);
+    expect(await confirmArchive(deps, key)).toBe('mismatch');
+    expect(table.marks).toBe(0);
+    expectUntouched();
+  });
+
   it('an archive that is not JSON is a mismatch', async () => {
     s3.objects.set(objectKey, 'not json');
     expect(await confirmArchive(deps, key)).toBe('mismatch');

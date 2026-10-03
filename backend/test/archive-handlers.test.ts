@@ -266,4 +266,36 @@ describe('convertLegacy', () => {
     // A rerun finds nothing left to convert.
     expect((await convertLegacy(deps(s), {})).totals.scanned).toBe(0);
   });
+
+  it('stops on an error with exact totals, and a resumed run counts nothing twice', async () => {
+    const s = store(5);
+    let calls = 0;
+    const flaky: LegacyConversionStore = {
+      scanLegacy: (l, k) => s.scanLegacy(l, k),
+      convert: async (key, h) => {
+        if (++calls === 4) throw new Error('throttled');
+        return s.convert(key, h);
+      },
+      probe: (k) => s.probe(k),
+    };
+    const first = await convertLegacy(deps(flaky), { baseline: 5 });
+    expect(first).toMatchObject({ done: false, error: 'throttled', deletedBeforeScan: 'unknown' });
+    expect(first.totals.converted).toBe(3);
+    expect(first.cursor).toEqual({ i: 2 }); // the start of the page that failed
+    const second = await convertLegacy(deps(s), {
+      cursor: first.cursor!,
+      totals: first.totals,
+      baseline: 5,
+    });
+    expect(second.done).toBe(true);
+    expect(second.totals.converted).toBe(5);
+    expect(second.deletedBeforeScan).toBe(0);
+  });
+
+  it('reports deletions as unknown after an invocation died without reporting', async () => {
+    const r = await convertLegacy(deps(store(2)), { baseline: 9, interrupted: true });
+    expect(r.done).toBe(true);
+    expect(r.interrupted).toBe(true);
+    expect(r.deletedBeforeScan).toBe('unknown');
+  });
 });

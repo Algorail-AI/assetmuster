@@ -194,17 +194,38 @@ describe('runSweep', () => {
     expect(r.pendingCount).toBe(1);
   });
 
-  it('starts each run at a different shard, so no shard is starved by a large backlog', async () => {
-    const order = async () => {
-      const d = deps({}, ['P00', 'P01', 'P02']);
-      return (await runSweep(d)).shards.map((s) => s.shard);
+  it('gives every shard its own share of the item budget, so a stuck shard cannot starve the rest', async () => {
+    // Shard P00 holds more persistent mismatches than one run's whole budget; P01 holds one item.
+    for (let i = 0; i < 6; i++) {
+      const k = arrive(60, 'P00');
+      const o = table.get(k)!.observation;
+      s3.objects.set(
+        evidenceKeys.observation(o.sourceId, o.receivedAt, o.observationId),
+        JSON.stringify({ ...o, assetType: 'other' }),
+      );
+    }
+    const lonely = arrive(30, 'P01');
+    await runSweep(deps({ maxItems: 4 }));
+    expect(confirmed(lonely)).toBe(true);
+  });
+
+  it('stops launching confirmations at the deadline, even part-way through a page, and loses nothing', async () => {
+    const keys = [arrive(40), arrive(39), arrive(38), arrive(37)];
+    const d = deps({ timeBudgetMs: 5 * MIN, pageSize: 4, perShardInFlight: 1 }, ['P00']);
+    const confirm = d.confirm;
+    const started: string[] = [];
+    d.confirm = async (k) => {
+      started.push(k.sk);
+      clock += 3 * MIN; // each confirmation is slow
+      return confirm(k);
     };
-    clock = Date.parse('2026-09-10T12:00:00.000Z'); // minute count divisible by 3
-    const first = await order();
-    clock += MIN;
-    const second = await order();
-    expect(first).toEqual(['P00', 'P01', 'P02']);
-    expect(second).toEqual(['P01', 'P02', 'P00']);
+    const first = await runSweep(d);
+    expect(started).toHaveLength(2); // the third would start after the deadline
+    expect(first.shardsCompleted).toBe(0);
+    expect(checkpoints.saved.get('P00')!.cursor).toBeUndefined(); // the cut-short page is redone
+    clock += 60 * MIN;
+    await runSweep(deps({}, ['P00']));
+    expect(keys.map(confirmed)).toEqual([true, true, true, true]);
   });
 
   it('reports a partial backlog count when counting runs out of time', async () => {

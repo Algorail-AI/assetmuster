@@ -23,7 +23,11 @@ export interface SweepBudget {
   shardsInParallel: number;
   /** Confirmations in flight per shard. */
   perShardInFlight: number;
-  /** Most entries one run will attempt. */
+  /**
+   * Most entries one run will attempt, split evenly across the shards. Shard labels are a hash of
+   * the observation id, so the backlog spreads evenly too, and an even split means no shard can
+   * take another's share (no starvation).
+   */
   maxItems: number;
   /** Wall-clock budget for confirming, kept well inside Lambda's 15-minute limit. */
   timeBudgetMs: number;
@@ -73,17 +77,12 @@ export interface SweepReport {
 }
 
 export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
-  const startMs = deps.now().getTime();
-  // Start each run at a different shard, so a backlog bigger than one run's item budget cannot
-  // starve the shards at the end of the list.
-  const all = deps.shards ?? ARCHIVE_SHARDS;
-  const offset = Math.floor(startMs / 60_000) % all.length;
-  const shards = [...all.slice(offset), ...all.slice(0, offset)];
-  const deadline = startMs + deps.budget.timeBudgetMs;
-  const budget = { itemsLeft: deps.budget.maxItems };
+  const shards = deps.shards ?? ARCHIVE_SHARDS;
+  const deadline = deps.now().getTime() + deps.budget.timeBudgetMs;
+  const perShard = Math.max(1, Math.ceil(deps.budget.maxItems / shards.length));
 
   const reports = await mapLimit(shards, deps.budget.shardsInParallel, (shard) =>
-    sweepShard(deps, shard, deadline, budget).catch((err: unknown): ShardReport => {
+    sweepShard(deps, shard, deadline, perShard).catch((err: unknown): ShardReport => {
       deps.log.error('sweep shard failed', { shard, error: (err as Error).message });
       return { shard, completed: false, attempted: 0, outcomes: { error: 1 } };
     }),
@@ -147,7 +146,7 @@ async function sweepShard(
   deps: SweepDeps,
   shard: string,
   deadline: number,
-  budget: { itemsLeft: number },
+  itemBudget: number,
 ): Promise<ShardReport> {
   const saved = await deps.checkpoints.getCheckpoint(shard);
   // Resume a pass part-way through with its own cutoff; otherwise start a new pass.
@@ -162,8 +161,10 @@ async function sweepShard(
   };
   const save = (c: SweepCheckpoint) => deps.checkpoints.putCheckpoint(shard, c);
 
+  let itemsLeft = itemBudget;
+  const pastDeadline = () => deps.now().getTime() >= deadline;
   for (;;) {
-    if (deps.now().getTime() >= deadline || budget.itemsLeft <= 0) {
+    if (pastDeadline() || itemsLeft <= 0) {
       await save({
         cutoff,
         ...(cursor ? { cursor } : {}),
@@ -172,12 +173,22 @@ async function sweepShard(
       });
       return report;
     }
-    const limit = Math.min(deps.budget.pageSize, budget.itemsLeft);
-    budget.itemsLeft -= limit; // reserve before awaiting, so parallel shards cannot overspend
-    const page = await deps.observations.listPending(shard, cutoff, limit, cursor);
-    budget.itemsLeft += limit - page.entries.length;
-    report.attempted += page.entries.length;
+    const page = await deps.observations.listPending(
+      shard,
+      cutoff,
+      Math.min(deps.budget.pageSize, itemsLeft),
+      cursor,
+    );
+    itemsLeft -= page.entries.length;
+    let stoppedEarly = false;
     await mapLimit(page.entries, deps.budget.perShardInFlight, async (entry) => {
+      // The deadline is checked before every confirmation, not just between pages, so a slow page
+      // cannot run the function past its time limit.
+      if (pastDeadline()) {
+        stoppedEarly = true;
+        return;
+      }
+      report.attempted++;
       try {
         count(await deps.confirm(entry.key));
       } catch (err) {
@@ -190,6 +201,9 @@ async function sweepShard(
         });
       }
     });
+    // A page cut short keeps the cursor where it was: the next run queries the same page again,
+    // and entries confirmed meanwhile have already left the index, so nothing is skipped.
+    if (stoppedEarly) continue;
     cursor = page.next;
     if (!cursor) {
       const at = deps.now().toISOString();

@@ -196,6 +196,12 @@ Recorded when the decision was implemented. They refine the decision without cha
   so it can't be limited the same way, a fact the live probe found. The conversion role
   therefore has no item reads. After a failed conversion, it tells "gone" from "already
   converted" with a conditional update that changes nothing.
+- **Sweep budgets.** The item budget is split evenly across the 16 shards. Shard labels are a
+  hash, so the backlog is spread evenly too, and one shard full of stuck items cannot take another
+  shard's share. The deadline is checked before every confirmation, not just between pages. A
+  page cut short keeps its cursor, so the next run redoes it, and confirmed entries have already
+  left the index. Runs should not overlap, but AWS can redeliver a scheduled event. Overlap is
+  safe, because every step is idempotent and each run saves only a cursor it reached itself.
 - **Malformed text.** The validator rejects text that is not well-formed Unicode (unpaired UTF-16
   surrogates), in keys and in values. Such text has no single stored form. A collector could
   otherwise create an observation whose two copies never compare equal, so it would never
