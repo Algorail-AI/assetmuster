@@ -764,7 +764,7 @@ queries the `D` shards; the decision-archive function alone sweeps them.
 
 | Grant | Actions and prefixes |
 |---|---|
-| Reads | `GetItem` and `Query` on `ASSET#*`, `ID#*` and `PENDING#*`; `Query` on `index/byHead` and `index/byProjectPending` |
+| Reads | `GetItem` and `Query` on `ASSET#*`, `ID#*` and `PENDING#*`. No index queries: `byHead` belongs to the re-merge pass and `byProjectPending` to the projection sweep |
 | Transaction only | `PutItem` and `UpdateItem` on `ASSET#*` and `ID#*`; `PutItem` on `TYPE#*`; `PutItem` and `DeleteItem` on `PENDING#*` |
 | Condition checks | `ConditionCheckItem` on `ASSET#*` and `ID#*` |
 | Standalone | None |
@@ -884,10 +884,11 @@ fallback to an unscoped grant. A script like `verify-archiver-iam.sh` proves:
 - writes to `DECSTEWARD#`, `MANUAL#` and `decisions/steward/` are denied;
 - index queries outside each role's shard letters are denied, for the worker and the archiver,
   against real GSI partition values;
-- the worker cannot list the bucket, query the `D` shards, or write `SWEEP#process-archive`;
-- the worker can read the observations stream and no other stream;
+- no worker role can list the bucket, query the `D` shards, or write `SWEEP#process-archive`;
+- the stream consumer's role can read the observations stream and no other stream;
 - each worker role holds only its own function's grants: only the stream consumer reads the
-  stream, and the projection roles cannot write decisions, reviews or identity items;
+  stream, the resolver roles cannot query `byHead` or `byProjectPending`, and the projection
+  roles cannot write decisions, reviews or identity items;
 - the admin role cannot write `MERGEENGINE`, `SWEEP#` or `REBUILD#`;
 - S3 overwrites of decisions are denied;
 - the permitted transactions, including those with condition checks, succeed;
@@ -1030,8 +1031,9 @@ next starts. Every write is idempotent, so a lost response or a resumed run repe
    rewrites. It checks both directions:
    - **Missing:** for each parked current decision, it reads the deterministic review key
      strongly, and reports any that is missing.
-   - **Extra:** it pages every `REVIEW#<yyyy-mm>` partition, strongly, from the month of the
-     oldest `receivedAt` found in phase 2 through the cutoff month. For each open review, it finds
+   - **Extra:** it pages every `REVIEW#<yyyy-mm>` partition, strongly, from the month of schema revision 1's `activatedAt` through the cutoff month.
+     Ingestion refuses every observation until a schema is active, so no review can be older.
+     That bound does not depend on any decision existing. For each open review, it finds
      the occurrence's current decision from the deterministic S3 decision keys (after the drain,
      every decision is in S3) and reports the review if that decision is absent or not parked.
      Such an orphan would otherwise stay available for steward action.
@@ -1081,7 +1083,8 @@ and compares the logical content of **every** projection with the original's:
 Only documented housekeeping (versions, generations, guard counters, timestamps) is excluded. It
 also asserts that every occurrence ends with exactly one of a decision or a to-do. It exercises:
 - reused keys;
-- an orphaned review and a missing review, both reported;
+- an orphaned review and a missing review, both reported, including an orphan older than every
+  decision and an orphan in a deployment with no decisions;
 - archive-only observations whose hot items have expired;
 - occurrences that were never decided;
 - a blocked asset;
@@ -1274,8 +1277,11 @@ enabled; the archiver's index query narrowed to `P` shards.
 - a change to resolution or fold results deploys only through a quiesced rebuild.
 
 **Security.**
-- A new worker role writes the inventory table and automated decision and review items, with
-  exact, transaction-fenced grants.
+- Each new processing function has its own role. The two resolver roles write the inventory table
+  and automated decision and review items; the two projection roles write only heads, views,
+  current records, findings, the change log and pending-marker deletions; the decision-archive and
+  engine-activation roles hold one narrow job each. Every grant is exact and, for writes,
+  transaction-fenced where the table says so.
 - The ingest and archiver roles are **narrowed**, and the admin role gains explicit denies.
 - No role here can write steward evidence.
 - INV-D1 is unchanged.
