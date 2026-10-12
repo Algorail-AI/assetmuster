@@ -161,7 +161,7 @@ lost response. It checks:
 - the fields allowed for its `kind`;
 - the internal asset-id format;
 - a known `decisionFormat`, and a `schemaRevision` that exists;
-- the presence of `evidenceDigest`.
+- the presence of `evidenceDigest` and `hotUntil`.
 
 A decision that fails is never used; it is alarmed and stops that work item for operator repair.
 Two copies of one decision that differ are never reconciled by choosing a winner.
@@ -203,8 +203,12 @@ redrive is needed for safety.
   - `kind`: `assigned` (with `assetId`) or `parked` (with the candidate summary);
   - `sourceId`, `observationId`, `instance`, `receivedAt`, `observedAt` and `evidenceDigest`;
   - `schemaRevision`, the rule and reasons, `decidedAt`, `decisionFormat` (1) and
-    `resolverVersion`. The resolver version is a record of which code decided, never fenced or
-    compared with the merge engine; the validator accepts every known `decisionFormat`.
+    `resolverVersion`;
+  - `hotUntil`, in epoch seconds: `decidedAt` plus the observation hot window configured at that
+    moment, frozen like the occurrence's (section 1).
+
+  The resolver version is a record of which code decided, never fenced or compared with the merge
+  engine; the validator accepts every known `decisionFormat`.
 - Top level holds only the keys, `receivedAt` and `archivePending = Dxx` (which put it in the
   archive index, section 10), and later `archivedAt` and `ttl`.
 - The S3 copy is the canonical JSON of the payload: sorted keys, no insignificant whitespace.
@@ -682,8 +686,8 @@ component, using `If-None-Match`.
 - On `409`, it retries with backoff.
 - On `412`, it reads the existing object, validates it, and compares canonical bytes. A
   difference is never overwritten; it is counted and alarmed.
-- Then it removes `archivePending`, and sets `archivedAt` and `ttl` (the observation hot window
-  after `archivedAt`), by an update that IAM limits to those attributes. The condition is
+- Then it removes `archivePending`, and sets `archivedAt` and `ttl = hotUntil` (the decision's
+  frozen value, so the immutable S3 copy records exactly when the hot copy expires), by an update that IAM limits to those attributes. The condition is
   `attribute_exists(pk) AND attribute_not_exists(archivedAt) AND archivePending = :shard`. If the
   condition fails, a strong reread that finds `archivedAt` means the work is already done.
 
@@ -734,6 +738,13 @@ uses `ForAllValues:StringLike` on `dynamodb:LeadingKeys`.
   projection is enforced with `dynamodb:Select = SPECIFIC_ATTRIBUTES` and an exact
   `dynamodb:Attributes` list, as ADR-0011's conversion role does.
 
+**Worker roles.** Every processing function has its own role (INV-S3). The two **resolver**
+functions, the stream consumer and the to-do sweep, resolve and then fold and merge; each role
+holds the worker grants in the tables below. Only the stream consumer's role has the stream grant,
+and only the to-do sweep's role has the `T*` index query and `SWEEP#process-todo`. The two
+**projection** functions, the projection sweep and the re-merge pass, only fold and merge. Their
+roles hold the projection subset, listed after the tables.
+
 **Worker: observations table**
 
 | Grant | Actions and prefixes |
@@ -748,8 +759,6 @@ There is no update or delete on `SRC#*`, so INV-D1 is unchanged. `TransactGetIte
 as its `GetItem`s. The worker archives its own decisions inline after each commit, but never
 queries the `D` shards; the decision-archive function alone sweeps them.
 
-The stream consumer, the to-do sweep, the projection sweep and the re-merge pass are separate
-functions (section 12) that share this role.
 
 **Worker: inventory table**
 
@@ -770,7 +779,7 @@ above `foldedGen` can disappear.
 | Strong reads | `GetItem` on `SCHEMA`, `SOURCEREGISTRY` and `MERGEENGINE`; `GetItem` and `Query` on `SOURCE#*`; `GetItem` on `REVIEW#*`, for the orphaned-review check (section 3) |
 | Transaction only | `PutItem` on `REVIEW#*` |
 | Condition checks | `ConditionCheckItem` on `SCHEMA`, `SOURCEREGISTRY` and `MERGEENGINE` |
-| Standalone | `GetItem` and `PutItem` on exactly `SWEEP#process-todo`, `SWEEP#process-project` and `SWEEP#process-remerge` |
+| Standalone | To-do sweep only: `GetItem` and `PutItem` on exactly `SWEEP#process-todo` |
 
 **Worker: S3 and KMS**
 - `PutObject` on `decisions/auto/*`, only with `s3:if-none-match: *`.
@@ -778,6 +787,20 @@ above `foldedGen` can disappear.
   `ListBucket`: every normal operation
   knows its exact key, so a denied read is treated as missing-or-denied and retried.
 - The four named KMS actions on the customer-managed key, when one is configured.
+
+**Projection roles** (projection sweep, re-merge pass) hold only what fold and merge use:
+- observations table: `GetItem` on `SRC#*`, to load an occurrence's content;
+- S3: `GetObject` on `observations/*`;
+- inventory table: `GetItem` and `Query` on `ASSET#*` and `PENDING#*`, plus `Query` on
+  `index/byProjectPending` (projection sweep) or `index/byHead` (re-merge pass); transaction-only `PutItem` and
+  `UpdateItem` on `ASSET#*`, and `DeleteItem` on `PENDING#*`; `ConditionCheckItem` on `ASSET#*`;
+- control table: the strong reads and condition checks on `SCHEMA`, `SOURCEREGISTRY`,
+  `MERGEENGINE` and `SOURCE#*`; and `GetItem` and `PutItem` on exactly its own checkpoint,
+  `SWEEP#process-project` or `SWEEP#process-remerge`;
+- KMS where configured.
+
+They cannot write decisions, reviews, claims, lookups, guards or type listings, delete to-dos, or
+read the stream.
 
 **Decision-archive function.** The decision-archive sweep (section 12) is its own function with
 its own role, so it can keep running while the worker is stopped (section 13). The worker keeps its
@@ -809,30 +832,29 @@ to-do or decision-archive entries.
 **Engine-activation role.** A deployment custom resource writes `MERGEENGINE` / `ACTIVE`. The
 marker has its own partition, so the grant covers nothing else.
 - Its role has only `PutItem` on leading key `MERGEENGINE`, limited by `dynamodb:Attributes` to
-  `pk`, `sk`, `version`, `stackId` and `activatedAt`, with `ReturnValues` `NONE`, plus KMS where
-  configured. `stackId` is the CloudFormation stack's id, which is unique to each stack instance.
+  `pk`, `sk`, `version` and `activatedAt`, with `ReturnValues` `NONE`, plus KMS where
+  configured.
 - **Lifecycle.** CloudFormation re-runs a custom resource only when its properties change, so
   the worker code's asset hash is a property of the resource. Every worker code change therefore
-  updates it. The activation function's environment carries the same hash, baked in by the same
-  deploy, and the function refuses a request whose property differs from it, so old code cannot be
-  reactivated by invocation.
+  re-runs it.
+- **The marker is an assertion, not a transition.** The activation function writes exactly one
+  value: the worker asset hash baked into its own environment by the same deploy. It ignores any
+  version in the invoking event. For a CloudFormation request it first checks that the request's
+  hash property equals its baked hash, and refuses a mismatch, which is a stale request from a
+  superseded deploy or rollback. After a rollback, CloudFormation has already restored the
+  function's environment, so the function asserts the rolled-back hash.
   - The physical resource id is fixed, so an update never triggers a replacement and its delete.
-  - **Create** writes on the condition `attribute_not_exists(pk)`, `version = :new` (a repeated
-    delivery), or `stackId <> :thisStack` (a marker left by a deleted stack whose tables were
-    retained). A delayed duplicate Create from this stack therefore cannot overwrite a newer
-    Update.
-  - **Update**, including a rollback, writes on the condition `version = :old` (the request's
-    old property) or `version = :new`. A delayed or duplicate request carrying a superseded old
-    hash fails the condition and changes nothing; the function reports success only when the
-    marker holds the requested version afterwards.
-  - **Delete** does nothing. If the tables are retained, a new stack's Create replaces the old
-    marker through the `stackId` condition.
-- Its resource policy allows invocation only by the CloudFormation service for this stack
-  (`aws:SourceAccount` and `aws:SourceArn`). No application or administrator role holds
-  `lambda:InvokeFunction` on it, or `iam:PassRole` for its role.
+  - **Delete** does nothing. A deleted stack's function no longer exists, so it cannot write.
+  - **Self-healing.** An EventBridge schedule also invokes the function every 15 minutes, and it
+    re-asserts its baked hash. Any stale write that slips through (for example an invocation that
+    began before a deploy and finished after it) is therefore corrected within 15 minutes. Until
+    then, merges stop and retry; they never publish under the wrong engine.
+- Its resource policy allows invocation only by the CloudFormation service for this stack and by
+  that one schedule rule (`aws:SourceAccount` and `aws:SourceArn`). No application or
+  administrator role holds `lambda:InvokeFunction` on it, or `iam:PassRole` for its role.
 
-Tests cover duplicate delivery, two consecutive deploys, a rollback, a stale delayed update and
-stack deletion. The live test proves a direct invocation fails, and that the role is denied every
+Tests cover duplicate delivery, two consecutive deploys, a rollback, a stale request refused after
+a rollback, a wrong marker corrected by the schedule, and stack deletion. The live test proves a direct invocation fails, and that the role is denied every
 other key.
 
 **Admin role.** The exact-grant rule above applies to the roles this record creates or narrows.
@@ -864,6 +886,8 @@ fallback to an unscoped grant. A script like `verify-archiver-iam.sh` proves:
   against real GSI partition values;
 - the worker cannot list the bucket, query the `D` shards, or write `SWEEP#process-archive`;
 - the worker can read the observations stream and no other stream;
+- each worker role holds only its own function's grants: only the stream consumer reads the
+  stream, and the projection roles cannot write decisions, reviews or identity items;
 - the admin role cannot write `MERGEENGINE`, `SWEEP#` or `REBUILD#`;
 - S3 overwrites of decisions are denied;
 - the permitted transactions, including those with condition checks, succeed;
@@ -887,8 +911,9 @@ its own reserved concurrency, sized by the dev measurement. Reserved concurrency
 function, so a stream backlog can throttle only the stream consumer; it cannot take the capacity a
 sweep needs. Each scheduled invocation is asynchronous, with two retries and a maximum event age
 of 15 minutes; a lost run is simply replaced by the next. Every sweep writes its checkpoint's
-`lastRunAt` at the end of each run, and an alarm fires when any sweep has not completed a run for
-three of its intervals.
+`lastRunAt` at the end of each run and emits its own completed-runs metric. Each sweep has its own
+alarm, which fires when it has completed no run in three of its intervals, with missing data
+treated as breaching, so a sweep that never starts still alarms.
 
 | Sweep | Every | Cutoff | Covers |
 |---|---|---|---|
@@ -906,7 +931,7 @@ generation it read. Overlapping runs are safe, because every step is conditional
 
 **Re-merge pass**, as in section 7.
 
-**Metrics** (EMF, namespace `Muster/Processing`, no dimensions beyond the metric name), 16
+**Metrics** (EMF, namespace `Muster/Processing`, no dimensions beyond the metric name), 19
 series:
 - resolutions: new, matched, parked;
 - parked for the source limit;
@@ -921,9 +946,9 @@ series:
 - corruption cases;
 - blocked merges;
 - re-merge pass completion;
-- sweep run age (the oldest `lastRunAt` across the four sweeps).
+- completed runs, one series per sweep: to-do, decision archive, projection and re-merge.
 
-**Alarms** (10):
+**Alarms** (13):
 - oldest to-do age;
 - oldest unarchived decision age, at 10 minutes;
 - oldest unarchived observation age, at 10 minutes, on ADR-0011's existing metric;
@@ -933,7 +958,7 @@ series:
 - missing pending markers and corruption cases;
 - failures;
 - re-merge incomplete for more than 24 hours;
-- a sweep that has not completed a run for three of its intervals.
+- one per sweep (four), for no completed run in three of its intervals.
 
 **Gate.** Processing is deployed only when `processing.enabled` is true. It defaults to false.
 Enabling it sets the observation sweep's timing (section 10).
@@ -1002,8 +1027,14 @@ next starts. Every write is idempotent, so a lost response or a resumed run repe
    generations are written afterwards, from counts. Generations are housekeeping, numbered in
    ledger order.
 5. **Reviews, verified only.** Review items live in the control table, which the rebuild never
-   rewrites. For each parked current decision, it reads the deterministic review key strongly, and
-   reports any that is missing.
+   rewrites. It checks both directions:
+   - **Missing:** for each parked current decision, it reads the deterministic review key
+     strongly, and reports any that is missing.
+   - **Extra:** it pages every `REVIEW#<yyyy-mm>` partition, strongly, from the month of the
+     oldest `receivedAt` found in phase 2 through the cutoff month. For each open review, it finds
+     the occurrence's current decision from the deterministic S3 decision keys (after the drain,
+     every decision is in S3) and reports the review if that decision is absent or not parked.
+     Such an orphan would otherwise stay available for steward action.
 6. **To-dos.** Untouched, because the live table's transactions are atomic. The rebuild verifies
    that no to-do has a decision, and reports any that does.
 7. **Views.** Heads are enumerated by paging every `TYPE#<assetType>` partition of the new table
@@ -1033,8 +1064,8 @@ next starts. Every write is idempotent, so a lost response or a resumed run repe
 - **S3:** `ListBucket` on the bucket ARN, conditioned on `s3:prefix` of `decisions/`;
   `GetObject` on the object ARNs under `decisions/` and `observations/`. No writes.
 - **Control:** `GetItem` and `Query` on `SCHEMA`, `SOURCEREGISTRY`, `SOURCE#*` and `MERGEENGINE`;
-  condition checks on `SCHEMA`, `SOURCEREGISTRY` and `MERGEENGINE`; `GetItem` on `REVIEW#*`;
-  `GetItem` and `PutItem` on `REBUILD#*`. Nothing on `SWEEP#`, and no write to `REVIEW#`.
+  condition checks on `SCHEMA`, `SOURCEREGISTRY` and `MERGEENGINE`; `GetItem` and `Query` on
+  `REVIEW#*`; `GetItem` and `PutItem` on `REBUILD#*`. Nothing on `SWEEP#`, and no write to `REVIEW#`.
 - **KMS**, where configured.
 
 **Acceptance.** A test runs a repair rebuild of a synthetic deployment into a fresh inventory table
@@ -1050,6 +1081,7 @@ and compares the logical content of **every** projection with the original's:
 Only documented housekeeping (versions, generations, guard counters, timestamps) is excluded. It
 also asserts that every occurrence ends with exactly one of a decision or a to-do. It exercises:
 - reused keys;
+- an orphaned review and a missing review, both reported;
 - archive-only observations whose hot items have expired;
 - occurrences that were never decided;
 - a blocked asset;
@@ -1136,7 +1168,7 @@ objects or by using replication instead of AWS Backup. It needs the maintainer's
 - A full re-merge after a rules or registry change costs about 30 write units per asset, about
   $2 per 100,000 assets.
 - The three sweeps read only their backlogs.
-- Monitoring: 16 metric series and 10 alarms, about $5.80 a month.
+- Monitoring: 19 metric series and 13 alarms, about $7 a month.
 - Five processing functions instead of one add no request cost; idle functions are free.
 
 **Repair rebuild**, an occasional operation: about $3.50 per million decisions replayed (mainly
