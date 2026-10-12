@@ -26,3 +26,4 @@ issue that carries the detail.
 | [0014](ADR-0014-finding-scope-and-ingestion-errors.md) | Findings stay asset-scoped; ingestion errors stay with batch receipts | Proposed |
 | [0015](ADR-0015-read-api-for-the-web-ui.md) | Read-API shapes for the web interface | Proposed |
 | [0016](ADR-0016-human-sign-in-and-roles.md) | Human sign-in and application roles for the administration routes | Accepted |
+| [0017](ADR-0017-processing-pipeline.md) | The processing pipeline: resolution, source views, merge, recovery, and rebuild | Proposed |
