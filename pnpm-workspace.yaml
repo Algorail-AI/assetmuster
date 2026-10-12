@@ -17,8 +17,8 @@ allowBuilds:
 # Note: aws-cdk-lib bundles its own brace-expansion copy, which this cannot reach;
 # that is fixed by a CDK release that bundles a patched version.
 #
-# Security floor for GHSA-68fv-2mgg-jv7q (source-map-js, dev-only via vitest -> vite -> postcss).
-# Remove once vite's dependency tree resolves source-map-js >=1.2.2 without it.
+# Security floor for GHSA-68fv-2mgg-jv7q (source-map-js, dev-only via vitest -> vite -> postcss
+# and @vitest/coverage-v8 -> magicast). Remove once both paths resolve >=1.2.2 without it.
 overrides:
   'brace-expansion@>=5.0.0 <5.0.12': '5.0.12'
-  'source-map-js@<1.2.2': '1.2.2'
+  'source-map-js@>=1.0.0 <1.2.2': '1.2.2'
