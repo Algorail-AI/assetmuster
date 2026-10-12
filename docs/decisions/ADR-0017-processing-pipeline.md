@@ -13,7 +13,7 @@ confirms its S3 copy before it may expire (ADR-0011). Nothing yet turns observat
 - merge the views into the current record, with provenance;
 - keep every projection rebuildable from evidence (INV-D2).
 
-Codex reviewed a first build plan and four drafts of this record between 2026-10-03 and
+Codex reviewed a first build plan and five drafts of this record between 2026-10-03 and
 2026-10-06, and found the designs unsafe in many places. The findings are summarized here because
 they shape every decision below:
 
@@ -142,7 +142,7 @@ lost response. It checks:
 - that the key and the payload name the same occurrence;
 - the fields allowed for its `kind`;
 - the internal asset-id format;
-- the engine and schema versions;
+- a known `decisionFormat`, and a `schemaRevision` that exists;
 - the presence of `evidenceDigest`.
 
 A decision that fails is never used; it is alarmed and stops that work item for operator repair.
@@ -184,7 +184,9 @@ redrive is needed for safety.
 - A nested, immutable `decision` map holds the payload:
   - `kind`: `assigned` (with `assetId`) or `parked` (with the candidate summary);
   - `sourceId`, `observationId`, `instance`, `receivedAt`, `observedAt` and `evidenceDigest`;
-  - `schemaRevision`, the rule and reasons, `decidedAt`, and the engine version.
+  - `schemaRevision`, the rule and reasons, `decidedAt`, `decisionFormat` (1) and
+    `resolverVersion`. The resolver version is a record of which code decided, never fenced or
+    compared with the merge engine; the validator accepts every known `decisionFormat`.
 - Top level holds only the keys, `receivedAt` and `archivePending = Dxx` (which put it in the
   archive index, section 10), and later `archivedAt` and `ttl`.
 - The S3 copy is the canonical JSON of the payload: sorted keys, no insignificant whitespace.
@@ -232,9 +234,14 @@ Strong claims and candidate heads are read by strong `GetItem`.
       consulted that value.
   - **Type listing.** For a new asset, `Put` `TYPE#<assetType>` / `ASSET#<id>`.
 - For **parked**:
-  - `Put` the review item on `attribute_not_exists`, keyed `REVIEW#<yyyy-mm of receivedAt>` /
-    `<receivedAt>#<reviewId>`, with `reviewId` derived from the occurrence. It carries
-    `status = open`, and `createdAt = updatedAt = decidedAt`, so it enters the `byStatus` queue.
+  - `Put` the review item, keyed `REVIEW#<yyyy-mm of receivedAt>` / `<receivedAt>#<reviewId>`,
+    with `reviewId` derived from the occurrence. It carries the occurrence, `status = open`, and
+    `createdAt = updatedAt = decidedAt`, so it enters the `byStatus` queue. Its condition is
+    `attribute_not_exists(pk)`, or an existing review for this exact occurrence that is still
+    `open` with no steward action recorded. A review left behind by a decision lost in a restore
+    is therefore reused. A review that a steward has already acted on fails the condition every
+    time; after the retries, the occurrence is alarmed and quarantined for an operator, never
+    retried forever.
   - `ConditionCheck` every guard consulted, every claim read, and the head of every candidate
     whose source limit was consulted.
 
@@ -277,6 +284,10 @@ Resolution uses the correlation rules, identifier types and asset types of the o
 immutable, so a worker may cache them by revision. Identifiers are the stored normalized values;
 they are never re-normalized. A schema activation therefore cannot change how an
 already-accepted observation resolves. The decision records the revision.
+
+**Confidence.** The schema compiler refuses any correlation rule below the confidence threshold,
+so every rule is eligible to match automatically. Review-only rules do not exist in this version.
+Data-model section 4's below-threshold sentence and the compiler's comment are amended to say so.
 
 **Candidate sets.** For the observation's asset type, every applicable rule whose identifier
 types are all present on the observation yields a candidate set. A rule's set is the
@@ -428,17 +439,20 @@ Each source's view is three items, written together:
 | Artifacts | `SRC#<sourceId>#ARTIFACTS` | The winning artifact list and its origin | One observation's list, under 300 KB |
 
 The origins map is keyed by occurrence, so it is canonical: equal register states produce
-identical items whatever the arrival order. Unreferenced origins are dropped. The implementing
-work builds the maximum object of each item and measures it with
-`backend/src/store/item-size.ts`, as a test. Every view item therefore fits with margin, and no
+identical items whatever the arrival order. Unreferenced origins are dropped.
+
+Every origin member has a validator limit: `instance` 26 bytes, `observationId` 200, `observedAt`
+40, `receivedAt` 24, `seq` 4, `schemaRevision` a number, and `schemaVersion` 64. That last limit
+is new: the schema compiler gains a 64-byte maximum for `schemaVersion`. The implementing work
+builds the maximum object of each item from the real validators and measures it with
+`backend/src/store/item-size.ts`, as a test that gates the pull request. Every view item therefore fits with margin, and no
 eviction is needed.
 
 **Fold.** It proceeds in chunks of at most 100 generations, so each step is bounded and resumable.
 1. Read the head strongly: `G = assignGen`, `F = foldedGen`. If `G = F`, there is nothing to
    fold. Let `F' = min(G, F + 100)`.
 2. Query `PENDING#<id>` from generation `F + 1` to `F'`, strongly. A missing generation is
-   corruption: alarm, and leave the asset for repair by rebuild. The `byAsset` index is never
-   used for correctness.
+   corruption: alarm, and leave the asset for repair by rebuild.
 3. For each source with markers in the chunk, read its view items strongly. Load each marker's
    occurrence (section 1) and apply it to the registers. Applying is idempotent.
 4. Write each changed source in one transaction:
@@ -465,7 +479,7 @@ in.
    - the active schema pointer, and its revision item `R` (immutable, so cacheable by revision);
    - the registry pointer `Reg`, and for each source in the views, its latest registration at or
      before `Reg` (the source-registration read);
-   - the active merge engine version, `PROCESSING` / `MERGEENGINE`.
+   - the active merge engine version, `MERGEENGINE` / `ACTIVE`.
 
    A missing expected item is a retryable failure, never "use the previous one". If the active
    merge engine version is not this code's, the merge stops and retries later.
@@ -483,11 +497,14 @@ in.
      - `ConditionCheck` the schema pointer (`revision = R`), the registry pointer
        (`version = Reg`), and the merge engine item (`version = ` this code's).
    - **Blocked** (an output would exceed its budget):
-     - the same head update and conditions, but setting `mergeBlocked = {V, G, targetKey}` and
-       leaving `mergedState` as it was;
+     - the same head update and conditions, but setting `mergeBlocked = {V, G, targetKey}`;
      - the same three checks;
+     - `Put` the current record as a bounded **blocked envelope**: the asset's identity,
+       `blocked: true` and the sizes, with no attributes. The previous record is not kept as the
+       current record, so the projection stays a deterministic function of the evidence and a
+       rebuild produces the same envelope;
      - a findings item holding only `record-too-large`, with the sizes;
-     - no current record and no change log.
+     - a change-log entry noting the block, so belief history keeps what was displaced.
 
    A blocked asset is retried when a new decision, a view write, or a target change produces a
    different `{V, G, targetKey}`. Folding is never suppressed.
@@ -517,7 +534,7 @@ Identifier queries use claims and lookups.
 **What makes a merge stale.** A merge is stale when its `targetKey` differs from the active one:
 - `schemaRevision` is the active schema revision;
 - `registryVersion` is the registry pointer's version;
-- `mergeEngineVersion` is the active version in `PROCESSING` / `MERGEENGINE`.
+- `mergeEngineVersion` is the active version in `MERGEENGINE` / `ACTIVE`.
 
 Every registry change, including a collector-only change, therefore triggers a full re-merge.
 Registry changes are rare administrative acts, and a full re-merge costs about $2 per 100,000
@@ -526,8 +543,8 @@ admin API is unchanged. Provenance records `registryVersion`, so two merges unde
 produce identical logical content.
 
 **The merge engine version is activated, not assumed.** It covers the merge only. Deploying new
-worker code is followed by a deployment step that writes the new version to `PROCESSING` /
-`MERGEENGINE`.
+worker code is followed by a deployment step that writes the new version to `MERGEENGINE` /
+`ACTIVE`.
 - Until then, the new code's merges stop at step 3 and retry.
 - After it, old code still running fails the check, and the merge is redone by new code.
 
@@ -719,16 +736,28 @@ above `foldedGen` can disappear.
 
 | Grant | Actions and prefixes |
 |---|---|
-| Strong reads | `GetItem` on `SCHEMA`, `SOURCEREGISTRY` and `PROCESSING`; `GetItem` and `Query` on `SOURCE#*` |
+| Strong reads | `GetItem` on `SCHEMA`, `SOURCEREGISTRY` and `MERGEENGINE`; `GetItem` and `Query` on `SOURCE#*` |
 | Transaction only | `PutItem` on `REVIEW#*` |
-| Condition checks | `ConditionCheckItem` on `SCHEMA`, `SOURCEREGISTRY` and `PROCESSING` |
+| Condition checks | `ConditionCheckItem` on `SCHEMA`, `SOURCEREGISTRY` and `MERGEENGINE` |
 | Standalone | `GetItem` and `PutItem` on `SWEEP#process-*` |
 
 **Worker: S3 and KMS**
 - `PutObject` on `decisions/auto/*`, only with `s3:if-none-match: *`.
-- `GetObject` on `decisions/auto/*` and `observations/*`. No `ListBucket`: every normal operation
+- `GetObject` on `decisions/auto/*` and `observations/*`, granted on object ARNs only. No
+  `ListBucket`: every normal operation
   knows its exact key, so a denied read is treated as missing-or-denied and retried.
 - The four named KMS actions on the customer-managed key, when one is configured.
+
+**Decision-archive function.** The decision-archive sweep (section 12) is its own function with
+its own role, so it can keep running while the worker is stopped (section 13). The worker keeps its
+grants for archiving inline after each commit. The sweep's role holds only:
+- `Query` on `index/byArchivePending` for partitions `D*`;
+- `GetItem` on `DECAUTO#*`, and the standalone housekeeping `UpdateItem` on `DECAUTO#*` exactly as
+  the worker has it;
+- `PutObject` on `decisions/auto/*`, only with `s3:if-none-match: *`, and `GetObject` on
+  `decisions/auto/*` for the `412` comparison;
+- `GetItem` and `PutItem` on `SWEEP#process-archive`;
+- KMS where configured.
 
 **Ingest role.** Narrowed from today's table-wide observations grant. Everything it keeps is
 listed:
@@ -746,14 +775,23 @@ listed:
 **Archiver role.** Its `byArchivePending` query is narrowed to partitions `P*`. It cannot read
 to-do or decision-archive entries.
 
-**Engine-activation role.** A deployment custom resource writes `PROCESSING` / `MERGEENGINE`. Its
-role has only `PutItem` on leading key `PROCESSING`, limited by `dynamodb:Attributes` to `pk`,
-`sk`, `version` and `activatedAt`, with `ReturnValues` `NONE`, plus KMS where configured. Only
-CloudFormation can invoke it. The live test proves it is denied every other control prefix.
+**Engine-activation role.** A deployment custom resource writes `MERGEENGINE` / `ACTIVE`. The
+marker has its own partition, so the grant covers nothing else.
+- Its role has only `PutItem` on leading key `MERGEENGINE`, limited by `dynamodb:Attributes` to
+  `pk`, `sk`, `version` and `activatedAt`, with `ReturnValues` `NONE`, plus KMS where configured.
+- The version it writes is the worker code's asset hash, baked into the activation function's
+  environment by the same deploy. It ignores any version in the invoking event, so old code
+  cannot be reactivated by invocation.
+- Its resource policy allows invocation only by the CloudFormation service for this stack
+  (`aws:SourceAccount` and `aws:SourceArn`). No application or administrator role holds
+  `lambda:InvokeFunction` on it, or `iam:PassRole` for its role.
+
+The live test proves a direct invocation fails, and that the role is denied every other key.
 
 **Admin role.** The exact-grant rule above applies to the roles this record creates or narrows.
 The existing admin role keeps its table-wide control grant in this batch, with an explicit deny on
-`PROCESSING`, `SWEEP#*` and `REBUILD#*`, so an administrator cannot fake engine activation, sweep
+`MERGEENGINE`, `SWEEP#*` and `REBUILD#*`, written with `ForAnyValue:StringLike` so that a
+transaction mixing allowed and denied keys is still denied, so an administrator cannot fake engine activation, sweep
 progress or rebuild state. The residual risk is stated plainly: an authenticated administrator
 can still write other control items, including `REVIEW#`. Narrowing the admin role to exact
 prefixes is a follow-up.
@@ -778,7 +816,7 @@ fallback to an unscoped grant. A script like `verify-archiver-iam.sh` proves:
 - index queries outside each role's shard letters are denied, for the worker and the archiver,
   against real GSI partition values;
 - the worker cannot list the bucket;
-- the admin role cannot write `PROCESSING`, `SWEEP#` or `REBUILD#`;
+- the admin role cannot write `MERGEENGINE`, `SWEEP#` or `REBUILD#`;
 - S3 overwrites of decisions are denied;
 - the permitted transactions, including those with condition checks, succeed;
 - the ingest role can no longer write outside its prefixes.
@@ -797,7 +835,7 @@ that fails is counted and skipped for that run, and revisited by the next.
 | Sweep | Every | Cutoff | Covers |
 |---|---|---|---|
 | To-do | 15 minutes | 15 minutes before start | `T` shards of `byArchivePending` |
-| Decision archive | 5 minutes | 5 minutes before start | `D` shards of `byArchivePending` |
+| Decision archive (its own function) | 5 minutes | 5 minutes before start | `D` shards of `byArchivePending` |
 | Projection | 15 minutes | 15 minutes before start | `Q` shards of the new sparse index `byProjectPending` (`projectPendingShard`, `projectPendingAt`) |
 
 Because the classes never share a run, a backlog in one cannot starve another.
@@ -844,42 +882,75 @@ Enabling it sets the observation sweep's timing (section 10).
 as the pipeline, so no deployment ever holds projections it cannot rebuild. Its only evidence
 input is S3. It has two modes:
 
-| Mode | When | Observations table | Inventory table |
-|---|---|---|---|
-| **Repair** | The tables are intact, but projections are wrong, or a pipeline-incompatible change is deploying (section 7) | Kept as is | A fresh, empty table |
-| **Restore** | Any recovery from loss or a backup (section 10) | A fresh, empty table | A fresh, empty table |
+| Mode | When | Ingestion | Observations table | Inventory table |
+|---|---|---|---|---|
+| **Repair** | The tables are intact, but projections are wrong, or a pipeline-incompatible change is deploying (section 7) | Continues | Kept as is | A fresh, empty table |
+| **Restore** | Any recovery from loss or a backup (section 10) | Paused until hot observations are rehydrated | A fresh, empty table | A fresh, empty table |
 
 Fresh tables are selected by `observations.tableGeneration` and `inventory.tableGeneration`
 settings. Previous tables are retained, never deleted, until the operator verifies the result.
 
-**Quiesce.** No worker may run during a rebuild.
-1. Set `processing.enabled` false and deploy. That removes the event source mapping, the to-do
-   and projection sweeps and the re-merge pass, and sets the worker's reserved concurrency to
-   zero, so no new invocation can start.
-2. Wait 15 minutes, the Lambda maximum, and confirm the worker's concurrent-executions metric is
-   zero.
-3. **Repair mode only: drain the archives.** The decision-archive sweep runs as its own function
-   and keeps running until the `D` and `P` shards of `byArchivePending` are empty. Every decision
-   and every observation is then in S3.
-4. Write a durable cutoff, `REBUILD#<runId>` / `RUN`, recording the start time and mode. Nothing
-   can commit a decision after it.
+**Runner and trust.** The rebuild runs as a dedicated Lambda function that exists only while
+`rebuild.enabled` is set, driven by `scripts/rebuild.sh`, which invokes it repeatedly until its
+checkpoint says done. Each invocation stays within Lambda's 15 minutes. Its role trusts only the
+Lambda service, with `aws:SourceArn` set to that function. No application or administrator role
+holds `lambda:InvokeFunction` on it or `iam:PassRole` for its role; only the operator's own
+deployment credentials can invoke it. Deploying with `rebuild.enabled` false removes the function
+and the role. Deployed-policy tests check all of this.
 
-Ingestion continues throughout. Its new observations and to-dos wait for the switch.
+**Repair mode.**
+1. **Quiesce.** Set `processing.enabled` false and deploy. That removes the event source mapping,
+   the to-do and projection sweeps and the re-merge pass, and sets the worker's reserved
+   concurrency to zero. Wait 15 minutes, the Lambda maximum, and confirm the worker's
+   concurrent-executions metric is zero.
+2. **Cutoff.** Write `REBUILD#<runId>` / `RUN`, with the mode and the cutoff time. No decision can
+   commit after it.
+3. **Drain.** Wait until the decision-archive function (section 11) has emptied the `D` shards,
+   and the observation archiver has emptied every `P` entry received before the cutoff. Every
+   decision, and every observation a decision refers to, is then in S3. Observations received
+   after the cutoff are not needed, and wait for normal processing after the switch.
+4. Run the phases below.
+5. **Switch.** Deploy with the new inventory generation and `processing.enabled` true.
+
+**Restore mode.**
+1. **Quiesce workers**, as in repair mode.
+2. **Pause ingestion.** Set `ingestion.paused` true and deploy. The ingest API answers `503` with
+   `Retry-After`, and the ingest function's reserved concurrency is zero. Wait out the ingest
+   function's timeout. No writer now touches S3 evidence.
+3. **Fresh tables.** Deploy with new observations and inventory generations, still paused.
+4. **Cutoff**, as in repair mode.
+5. **Configuration check** and **enumeration** (phases 1 to 3 below).
+6. **Rehydrate hot observations.** For every S3 occurrence still inside the hot window, put its
+   observation item into the fresh table: the original `instance` and `receivedAt`, its index
+   attributes, `archivedAt` (the S3 copy is the source, so it is confirmed), and `ttl` computed
+   from the original `receivedAt` as ADR-0011 does. An undecided occurrence gets its to-do in the
+   same transaction. Each write is conditioned on `attribute_not_exists(pk)`. Two occurrences of
+   one key inside the hot window cannot arise normally; if found, the rebuild stops and reports
+   them. An undecided occurrence outside the hot window gets a to-do alone.
+7. **Resume ingestion.** Set `ingestion.paused` false and deploy. Duplicate detection works again,
+   because the hot keys are back. New observations and to-dos land in the fresh table, and wait.
+8. Run the remaining phases below.
+9. **Switch.** Deploy with `processing.enabled` true.
+
+During a restore, Muster cannot accept observations until step 7. Collectors retry, as they do for
+any `503`.
 
 **Phases.** Each phase is checkpointed in `REBUILD#<runId>` and finishes completely before the
 next starts. Every write is idempotent, so a lost response or a resumed run repeats it harmlessly.
-1. **Configuration check.** Prove the control table is referentially closed:
-   - the active schema pointer and its revision exist;
-   - every frozen `schemaRevision` named by an occurrence or decision exists;
-   - the registry pointer exists, and every source-history version that a merge or a frozen
-     registry version needs exists.
+1. **Configuration check.** The restored or live control table must be usable with the evidence:
+   - the active schema pointer and its revision exist, and the active revision passes the
+     section 5 compatibility check against every revision named by an occurrence or decision;
+   - the registry pointer exists, is at or after every frozen registry version named by the
+     evidence, and every source-history version that a merge or a frozen registry version needs
+     exists.
 
-   A gap stops the rebuild, with the instruction to restore an earlier control-table point.
+   A failure stops the rebuild, with the instruction to recover the control table at a later,
+   consistent point.
 2. **Enumerate decisions.** List `decisions/auto/` and `decisions/steward/` in S3 completely, and
    validate every object (section 1). In repair mode, also scan the observations table's decision
-   items. Every table decision must equal its S3 copy, canonical byte for canonical byte. A
-   difference, or a table decision without an S3 copy, stops the rebuild. No winner is ever
-   chosen.
+   items with `ConsistentRead`; workers are stopped, so the scan sees a stable table. Every table
+   decision must equal its S3 copy, canonical byte for canonical byte. A difference, or a table
+   decision without an S3 copy, stops the rebuild. No winner is ever chosen.
 3. **Current decisions.** For each occurrence, the highest-sequence steward decision, else the
    automated one. Each is checked against its evidence by `evidenceDigest`. A mismatch stops the
    rebuild for an operator decision.
@@ -892,59 +963,61 @@ next starts. Every write is idempotent, so a lost response or a resumed run repe
    The original decisions were mutually consistent, so no claim can conflict. Heads, guards and
    generations are written afterwards, from counts. Generations are housekeeping, numbered in
    ledger order.
-5. **Reviews.** Parked current decisions recreate review items, with `attribute_not_exists`.
-   Existing review items, and any steward state on them, are left untouched. After a restore, an
-   existing review can name a decision that was lost within the recovery point. Phase 3's review
-   handling must therefore treat a review whose decision is absent as stale.
-6. **To-dos.**
-   - **Restore mode:** every S3 occurrence with no current decision gets a to-do in the fresh
-     observations table. That is how unprocessed evidence re-enters the pipeline. The fresh table
-     holds no restored decision or to-do, so no restored state can conflict.
-   - **Repair mode:** to-dos are untouched, because the live table's transactions are atomic.
-     The rebuild verifies that no to-do has a decision, and reports any that does.
+5. **Reviews.** Parked current decisions recreate review items, under the same condition as the
+   decision transaction (section 3). Existing review items, and any steward state on them, are left
+   untouched. A review whose decision was lost in a restore is reused if its occurrence is decided
+   again and parks; if a steward had acted on it, the occurrence is quarantined (section 3).
+6. **To-dos in repair mode.** Untouched, because the live table's transactions are atomic. The
+   rebuild verifies that no to-do has a decision, and reports any that does.
 7. **Views.** For every head, fold its whole ledger directly into its views, in chunks, without
    pending markers. The head is written with `foldedGen = assignGen`.
 8. **Belief history.** When a previous inventory table is readable, copy every `CHANGE#` entry of
    each asset, and set the head's `mergeGen` to the highest copied generation.
 9. **Publish.** Merge every asset under the active rules, with a rebuild-specific publish. It
-   writes the current record, the findings, and exactly one `rebuilt` change entry at the next
-   generation, and sets `rebuiltBy = runId` on the head, on the condition that `rebuiltBy` is
-   absent. If a response is lost, a reread that finds `rebuiltBy = runId` means it is done.
-   After an evidence-only restore, the `rebuilt` entry is the asset's only history.
-10. **Switch.** Deploy with the new table generations and `processing.enabled` true. The to-dos
-    then process normally.
+   writes the current record (or the blocked envelope), the findings, and exactly one `rebuilt`
+   change entry at the next generation. It sets `rebuiltBy = runId` on the head, on the condition
+   that `rebuiltBy` is absent. If a response is lost, a reread that finds `rebuiltBy = runId`
+   means it is done. After an evidence-only restore, the `rebuilt` entry is the asset's only
+   history.
 
-**Rebuild role**, temporary, removed afterwards. It runs the same fold and merge code as the
-worker, so it holds the worker's inventory and control grants, pointed at the new inventory table.
-Every write grant carries `dynamodb:ReturnValues = NONE`. In addition:
-- **Inventory:** standalone `PutItem` and `UpdateItem` on the new table's `ASSET#*`, `ID#*` and
-  `TYPE#*`, for the idempotent identity, view and history phases; `Query` on the previous table's
-  `ASSET#*`, read-only, for belief history.
-- **Observations, repair mode:** `Scan` restricted to `dynamodb:Select = SPECIFIC_ATTRIBUTES` and
-  the exact attributes it needs (keys, `instance`, `receivedAt`, and the decision payload). A
-  table-wide key scan is unavoidable, because decisions are not enumerable any other way. Also
-  `GetItem` on `TODO#*`, `DECAUTO#*` and `DECSTEWARD#*`.
-- **Observations, restore mode:** `PutItem` on the fresh table's `TODO#*` only.
-- **S3:** `GetObject` and `ListBucket` on `decisions/` and `observations/`. No writes.
-- **Control:** `GetItem` and `Query` on `SCHEMA`, `SOURCEREGISTRY` and `SOURCE#*`; `GetItem` and
-  `PutItem` on `REBUILD#*`; `PutItem` on `REVIEW#*`, transaction only.
+**Rebuild role**, temporary. Every write grant carries `dynamodb:ReturnValues = NONE`.
+- **New inventory table:** `GetItem` and `Query` on `ASSET#*` and `ID#*`; standalone `PutItem`
+  and `UpdateItem` on `ASSET#*`, `ID#*` and `TYPE#*`, for the idempotent identity, view and
+  history phases; transaction-only `PutItem` and `UpdateItem` on `ASSET#*`, and condition checks
+  on `ASSET#*`, for the publish.
+- **Previous inventory table:** `Query` on `ASSET#*`, read-only, for belief history.
+- **Observations table, repair mode:** `Scan` restricted to `dynamodb:Select =
+  SPECIFIC_ATTRIBUTES` and the exact attributes it needs (keys, `instance`, `receivedAt`, and the
+  decision payload). A table-wide key scan is unavoidable, because decisions are not enumerable
+  any other way. Also `GetItem` on `TODO#*`, `DECAUTO#*` and `DECSTEWARD#*`.
+- **Observations table, restore mode:** transaction-only `PutItem` on the fresh table's `SRC#*`
+  and `TODO#*`.
+- **S3:** `ListBucket` on the bucket ARN, conditioned on `s3:prefix` of `decisions/` or
+  `observations/`; `GetObject` on the object ARNs under those prefixes. No writes.
+- **Control:** `GetItem` and `Query` on `SCHEMA`, `SOURCEREGISTRY`, `SOURCE#*` and `MERGEENGINE`;
+  condition checks on `SCHEMA`, `SOURCEREGISTRY` and `MERGEENGINE`; `GetItem` and `PutItem` on
+  `REBUILD#*`; transaction-only `PutItem` on `REVIEW#*`. Nothing on `SWEEP#`.
 - **KMS**, where configured.
 
 **Acceptance.** A test restores a synthetic deployment from evidence alone and compares the
 logical content of **every** projection with the original's:
-- source views and current records;
+- source views, and current records or blocked envelopes;
 - findings;
 - claims and lookups, with owners and raw spellings;
 - type listings;
 - heads' identity and source sets;
-- the set of ledger entries.
+- the set of ledger entries;
+- the rehydrated hot observation items.
 
 Only documented housekeeping (versions, generations, guard counters, timestamps) is excluded. It
 also asserts that every occurrence ends with exactly one of a decision or a to-do. It exercises:
 - reused keys;
 - archive-only observations;
 - decisions archived just before the loss;
-- occurrences that were never decided.
+- occurrences that were never decided;
+- a blocked asset;
+- a review left behind by a lost decision;
+- a resubmitted observation after the restore, which must be refused as a duplicate.
 
 That is the Phase 2 acceptance check in data-model section 9. `make smoke` runs a repair-mode
 rebuild in dev using only the rebuild role:
@@ -975,17 +1048,17 @@ every merge.
 | Resolution reads: claim, two guards, two holder probes, head | — | 6 |
 | Decision: to-do delete and index removal (3); decision and index insert (5); head and `byProjectPending` insert (3); ledger (2); pending marker (2); three condition checks | 15 | 6 |
 | Fold: head, markers, three view items and the observation, read strongly; view write with the head (16); `foldedGen` advance (2); marker clean-up (2, plus one check) | 20 | 10 |
-| Merge: head, views, current record, schema, registry, source history and engine, read strongly; head with its two index updates (4); current record (10); `byFreshness` delete and put (6); `byCuration` delete and put (6); findings (2); three checks | 28 | 17 |
+| Merge: head, views, current record, schema, registry, source history and engine, read strongly; head with its two index updates (4); current record (10); `byFreshness` delete and put (10); `byCuration` delete and put (10); findings (2); three checks | 36 | 17 |
 | Decision archive confirmation and index removal | 3 | — |
-| **Total** | **About 96** | **About 39** |
+| **Total** | **About 104** | **About 39** |
 
-That is about $60 per million observations in writes and $5 in reads. Three S3 PUTs (raw,
+That is about $65 per million observations in writes and $5 in reads. Three S3 PUTs (raw,
 observation and decision) add $15 per million. Lambda adds about $2 per million, assuming 512 MB
 functions, stream batches of 10, and 150 ms of compute per observation across all steps.
-**Request processing totals about $85 per million observations.** About $35 of that is ingestion
+**Request processing totals about $90 per million observations.** About $35 of that is ingestion
 and archiving that exist today. Storage, monitoring and rebuilds follow separately.
 
-**Worst case.** About 7,000 write units per observation, roughly **$4.50 per thousand
+**Worst case.** About 8,400 write units per observation, roughly **$5.20 per thousand
 observations**:
 - a 300 KB observation and its index copies;
 - a 54-action decision;
@@ -1002,11 +1075,11 @@ observations a month.
 
 | Item | Monthly cost | Source |
 |---|---|---|
-| Request processing | About $1,900 | This record. Most of it is rewriting the current record and its two index copies for `lastObservedAt`; moving freshness to the head is a measured follow-up |
+| Request processing | About $2,000 | This record. Most of it is rewriting the current record and its two index copies for `lastObservedAt`; moving freshness to the head is a measured follow-up |
 | Hot observations and their `bySourceTime` copy, at the 400-day window | About $715 at steady state (about 2.9 TB) | ADR-0011, existing |
-| Point-in-time recovery on that storage | About $290 at steady state | Existing |
-| Decisions, until they expire with the hot window | About $110 at steady state (about 430 GB) | This record |
-| Ledger entries, which do not expire in this version | Grows about $2.75 a month, every month | This record |
+| Point-in-time recovery on the observations base table (PITR covers base tables, not indexes) | About $290 at steady state (about 1.45 TB) | Existing |
+| Decisions, until they expire with the hot window | About $110 at steady state (about 430 GB), plus about $86 of point-in-time recovery | This record |
+| Ledger entries, which do not expire in this version | Grows about $5 a month, every month, including point-in-time recovery | This record |
 | Belief history | Small; entries are written only when content changes | This record |
 | S3 decision copies | Grows about $0.50 a month, every month | This record |
 
@@ -1085,6 +1158,10 @@ The implementing work measures consumed capacity in dev and reports it against t
 - new items: to-do, head, ledger, pending marker, guard, three-item source views, findings in the
   inventory table, and the merge engine version;
 - new indexes: `byHead` and `byProjectPending`;
+- the observations table's `byAsset` index is removed, because decisions keep `assetId` inside
+  their payload. The inventory ledger is the asset-history access path, and A5 and A8 are amended
+  to use it;
+- correlation rules below the confidence threshold are refused, not review-only;
 - claims and lookups carry raw spellings;
 - manual overrides move to `MANUAL#<assetId>`;
 - section 1's evidence-ordering sentence and the minimum recovery set state the recovery-point
@@ -1104,6 +1181,8 @@ timing when processing is enabled; the archiver's index query narrowed to `P` sh
   archive, and rejects more than 24 identifiers per observation;
 - schema activation refuses incompatible changes, and gains retirement;
 - every registry change triggers a re-merge;
+- an `ingestion.paused` setting makes the ingest API answer `503` with `Retry-After`, used only
+  during a restore-mode rebuild;
 - evidence-only restores have a recovery-point objective of about 15 minutes, and every recovery
   is an evidence restore into fresh tables, never a table-backup restore;
 - a change to resolution or fold results deploys only through a quiesced rebuild.
