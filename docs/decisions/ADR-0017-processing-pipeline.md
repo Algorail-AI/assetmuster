@@ -1,6 +1,6 @@
 # ADR-0017: The processing pipeline: resolution, source views, merge, and repair rebuild
 
-**Status:** Proposed
+**Status:** Accepted (2026-10-13)
 **Date:** 2026-10-03
 
 ## Context
@@ -1233,6 +1233,15 @@ The implementing work measures consumed capacity in dev and reports it against t
   schedules.
 
 ## Consequences
+
+**Product decisions confirmed by the maintainer** (2026-10-12 and 2026-10-13), each as written
+above:
+- weak-only correlation rules may match automatically (section 4);
+- the change log is belief history, appended to and never rewritten (section 8);
+- a higher source-priority number wins (section 9);
+- for `authoritative_only`, a source is authoritative for a field if either the schema names it
+  on the field or its registration names the field (section 9);
+- an observation carries at most 24 identifiers (section 4).
 
 **Data-model amendments,** made in the implementing work:
 - assignments become automated and steward decisions under separate prefixes, keyed by
