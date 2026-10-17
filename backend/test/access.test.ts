@@ -26,6 +26,9 @@ const EXPECTED: Record<string, Role[]> = {
   'PUT /v1/collectors/{collectorId}': ['administrator'],
   'DELETE /v1/collectors/{collectorId}': ['administrator'],
   'PUT /v1/schema': ['administrator'],
+  // ADR-0015 read routes: every role reads; sensitive fields are masked in the response.
+  'GET /v1/assets': ['administrator', 'steward', 'operator', 'auditor', 'reader'],
+  'GET /v1/assets/{assetId}': ['administrator', 'steward', 'operator', 'auditor', 'reader'],
 };
 
 function accessClaims(over: Record<string, unknown> = {}): Record<string, unknown> {

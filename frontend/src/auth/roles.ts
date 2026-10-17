@@ -42,6 +42,7 @@ export function identityFrom(accessToken: string): Identity {
 
 /** Who may see each screen. Mirrors the API's permission table; the API is what decides. */
 export const SCREEN_ROLES = {
+  inventory: ROLES,
   sources: ['administrator', 'operator', 'auditor'],
   collectors: ['administrator', 'operator', 'auditor'],
   schema: ROLES,

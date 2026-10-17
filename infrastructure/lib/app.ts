@@ -4,6 +4,7 @@ import { AwsSolutionsChecks } from 'cdk-nag';
 import { ArchiveStack } from './archive-stack.js';
 import type { DeploymentConfig } from './config.js';
 import { IngestionStack } from './ingestion-stack.js';
+import { ProcessingStack } from './processing-stack.js';
 import { StorageStack } from './storage-stack.js';
 import { WebStack } from './web-stack.js';
 
@@ -12,6 +13,8 @@ export interface MusterApp {
   storage: StorageStack;
   ingestion: IngestionStack;
   archive: ArchiveStack;
+  /** The processing pipeline; present only when processing.enabled is on. */
+  processing?: ProcessingStack;
   /** The web interface's hosting; present only when web.hosting is on. */
   web?: WebStack;
   /** The cdk-nag rule pack registered on the app; tests call `validateScope` on it. */
@@ -58,6 +61,11 @@ export function buildApp(
   ingestion.addDependency(storage);
   const archive = new ArchiveStack(app, stackName('archive'), { config, env, storage });
   archive.addDependency(storage);
+  let processing: ProcessingStack | undefined;
+  if (config.processing.enabled) {
+    processing = new ProcessingStack(app, stackName('processing'), { config, env, storage });
+    processing.addDependency(storage);
+  }
   let web: WebStack | undefined;
   if (config.web.hosting) {
     web = new WebStack(app, stackName('web'), {
@@ -74,5 +82,13 @@ export function buildApp(
   const nag = new AwsSolutionsChecks(app, { verbose: true });
   Validations.of(app).addPlugins(nag);
 
-  return { app, storage, ingestion, archive, ...(web ? { web } : {}), nag };
+  return {
+    app,
+    storage,
+    ingestion,
+    archive,
+    ...(processing ? { processing } : {}),
+    ...(web ? { web } : {}),
+    nag,
+  };
 }

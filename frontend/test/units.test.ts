@@ -111,6 +111,10 @@ describe('router', () => {
     ['', { screen: 'home' }],
     ['#/', { screen: 'home' }],
     ['#/sources', { screen: 'sources' }],
+    ['#/inventory', { screen: 'inventory' }],
+    ['#/inventory/virtual-system', { screen: 'inventory', assetType: 'virtual-system' }],
+    ['#/assets/01JA', { screen: 'asset', assetId: '01JA' }],
+    ['#/assets/%E0%A4%A', { screen: 'unknown', path: '/assets/%E0%A4%A' }],
     ['#/add-source', { screen: 'source-new' }],
     ['#/sources/example-cmdb', { screen: 'source', sourceId: 'example-cmdb' }],
     ['#/collectors', { screen: 'collectors' }],
@@ -124,7 +128,16 @@ describe('router', () => {
   });
 
   it('round-trips through href', () => {
-    for (const hash of ['#/sources', '#/sources/a-b', '#/schema/activate', '#/collectors', '#/'])
+    for (const hash of [
+      '#/sources',
+      '#/sources/a-b',
+      '#/schema/activate',
+      '#/collectors',
+      '#/',
+      '#/inventory',
+      '#/inventory/t',
+      '#/assets/01JA',
+    ])
       expect(href(parseRoute(hash))).toBe(hash);
     expect(href({ screen: 'source', sourceId: 'a/b' })).toBe('#/sources/a%2Fb');
   });

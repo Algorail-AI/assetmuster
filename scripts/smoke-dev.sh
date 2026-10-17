@@ -29,8 +29,11 @@
 #   - A handful of observations under those sources. Observations are immutable evidence
 #     (INV-D1) and age out of DynamoDB retention.observationHotDays after receipt, once the
 #     archiver has confirmed their S3 copy (ADR-0011).
-#   - One processing to-do per accepted observation (ADR-0017). Until the processing worker is
-#     deployed, nothing consumes them, so they stay; they are a few bytes each.
+#   - One processing to-do per accepted observation, when the processing worker is not deployed
+#     (nothing consumes them; a few bytes each).
+#   - With the worker deployed (processing.enabled): two new assets per run, an open review item
+#     for the deliberately ambiguous observation, and the decisions that justify them. They are
+#     evidence and projections of synthetic data; a rebuild or a fresh deployment clears them.
 # The run's collector is deleted on success, failure, and Ctrl-C. If cleanup cannot finish, the
 # run fails and says what to delete by hand.
 #
@@ -303,6 +306,39 @@ next_obs() {
   echo "$code"
 }
 
+# ---- Processing helpers (ADR-0017).
+ABSENT_ASSET=01ZZZZZZZZZZZZZZZZZZZZZZZZ
+instance_of() { # instance_of SOURCE OBSERVATION-ID: the stored occurrence's instance
+  aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
+    --key "{\"pk\":{\"S\":\"SRC#$1\"},\"sk\":{\"S\":\"OBS#$2\"}}" --projection-expression 'instance' \
+    --output json 2>/dev/null | jq -r '.Item.instance.S // empty'
+}
+decision_of() { # decision_of SOURCE OBSERVATION-ID INSTANCE: wait for the worker's decision, print it
+  local deadline=$((SECONDS + ${SMOKE_PROCESS_SECONDS:-90})) d
+  while :; do
+    d=$(aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
+      --key "{\"pk\":{\"S\":\"DECAUTO#$1#$2\"},\"sk\":{\"S\":\"$3\"}}" --output json 2>/dev/null |
+      jq -c '.Item.decision.M // empty')
+    [[ -n "$d" ]] && { jq -c 'with_entries(.value |= (.S // .N // .BOOL // .))' <<<"$d"; return 0; }
+    ((SECONDS >= deadline)) && return 1
+    sleep 2
+  done
+}
+asset_where() { # asset_where ASSET-ID JQ-TEST: wait until the asset read satisfies the test; prints the code
+  local deadline=$((SECONDS + ${SMOKE_PROCESS_SECONDS:-90})) code
+  while :; do
+    code=$(admin GET "/v1/assets/$1")
+    [[ "$code" == 200 ]] && jq -e "$2" "$TMP/body" >/dev/null 2>&1 && { echo ok; return 0; }
+    ((SECONDS >= deadline)) && { echo "$code"; return 1; }
+    sleep 2
+  done
+}
+submit() { # submit OBSERVATION-ID [jq-edit]: one observation for SRC_A; prints its instance
+  observation "$SRC_A" "$1" "${2:-.}" > "$TMP/p.json"
+  [[ "$(ingest /v1/observations "$TMP/p.json" "$TOKEN")" == 202 ]] || return 1
+  instance_of "$SRC_A" "$1"
+}
+
 # ---- People sign-in helpers (ADR-0016).
 PEOPLE_USERS=()
 # idp OPERATION JSON: one cognito-idp call whose input (which may hold a password, session, or
@@ -399,6 +435,8 @@ POST|/v1/collectors|{}|administrator|400
 PUT|/v1/collectors/$ABSENT_COLLECTOR|{"enabled":false}|administrator|404
 DELETE|/v1/collectors/$ABSENT_COLLECTOR||administrator|404
 PUT|/v1/schema|{}|administrator|400
+GET|/v1/assets?type=virtual-system||administrator steward operator auditor reader|200
+GET|/v1/assets/$ABSENT_ASSET||administrator steward operator auditor reader|404
 ROWS
 }
 
@@ -443,6 +481,7 @@ API=${API%/}
 TOKEN_URL=$(output ingestion TokenUrl) || die "cannot read TokenUrl"
 SCOPE=$(output ingestion IngestScope) || die "cannot read IngestScope"
 OBS_TABLE=$(output storage ObservationsTableName) || die "cannot read stack $PREFIX-$ENVIRONMENT-storage"
+CONTROL_TABLE=$(output storage ControlTableName) || die "cannot read ControlTableName"
 BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
 [[ "$API" == https://* && "$TOKEN_URL" == https://* ]] || die "stack outputs are not https URLs"
 [[ "$(output ingestion IamRoutes)" == true ]] ||
@@ -642,6 +681,49 @@ check "same observation again is a duplicate (202)" 202 "$(ingest /v1/observatio
 jq -e '.duplicate == 1 and .accepted == 0' "$TMP/body" >/dev/null
 expect "response reports duplicate"
 
+PROCESSING=$(output processing WorkerFunctionName 2>/dev/null || true)
+if [[ -z "$PROCESSING" || "$PROCESSING" == None ]]; then
+  echo "skip processing: stack $PREFIX-$ENVIRONMENT-processing is not deployed"
+else
+  echo "--- processing: observations become assets (ADR-0017)"
+  D=$(decision_of "$SRC_A" "$OID" "$INSTANCE") || D=""
+  ASSET_A=$(jq -r 'select(.kind == "assigned") | .assetId' <<<"${D:-null}" 2>/dev/null)
+  [[ -n "$ASSET_A" ]]
+  expect "the worker assigned the observation to an asset" "${D:0:300}"
+  check "the asset reads back with this run's observation as provenance" ok \
+    "$(asset_where "$ASSET_A" "[.asset.attributes[] | .provenance.observationId? // empty] | index(\"$OID\") != null")" "$(body)"
+  jq -e '.asset.attributes.deviceName.provenance | (.sourceId and .instance and .rule and .registryVersion and .mergeEngineVersion)' "$TMP/body" >/dev/null
+  expect "provenance names the source, occurrence, rule and versions"
+
+  I=$(submit "smoke-$RUN-new" ".identifiers[\"vm-id\"] = \"vm-smoke-$RUN\"") && D=$(decision_of "$SRC_A" "smoke-$RUN-new" "$I") || D=""
+  jq -e --arg a "$ASSET_A" '.kind == "assigned" and .created == true and .assetId != $a' <<<"${D:-null}" >/dev/null 2>&1
+  expect "a new vm-id creates a new asset" "${D:0:300}"
+
+  I=$(submit "smoke-$RUN-b" ".identifiers = {\"vm-id\": \"vm-smoke-$RUN-b\", \"source-native-id\": \"nat-$RUN\"}") &&
+    D=$(decision_of "$SRC_A" "smoke-$RUN-b" "$I") || D=""
+  ASSET_B=$(jq -r 'select(.kind == "assigned") | .assetId' <<<"${D:-null}" 2>/dev/null)
+  [[ -n "$ASSET_B" && "$ASSET_B" != "$ASSET_A" ]]
+  expect "a second new asset holds a source-native id" "${D:0:300}"
+
+  # Strong identifiers of two different assets on one observation: parked for a person, never merged.
+  I=$(submit "smoke-$RUN-park" ".identifiers = {\"vm-id\": \"vm-smoke-0001\", \"source-native-id\": \"nat-$RUN\"}") &&
+    D=$(decision_of "$SRC_A" "smoke-$RUN-park" "$I") || D=""
+  jq -e '.kind == "parked"' <<<"${D:-null}" >/dev/null 2>&1
+  expect "an observation naming two assets is parked, not merged" "${D:0:300}"
+  if [[ -n "$D" ]]; then
+    RECEIVED=$(jq -r .receivedAt <<<"$D")
+    REVIEW_ID="R$(printf '["%s","%s","%s"]' "$SRC_A" "smoke-$RUN-park" "$I" | sha256sum | cut -c1-32)"
+    aws dynamodb get-item --region "$REGION" --table-name "$CONTROL_TABLE" --consistent-read \
+      --key "{\"pk\":{\"S\":\"REVIEW#${RECEIVED:0:7}\"},\"sk\":{\"S\":\"$RECEIVED#$REVIEW_ID\"}}" \
+      --output json 2>/dev/null | jq -e '.Item.status.S == "open"' >/dev/null
+    expect "the parked observation has an open review item"
+  fi
+
+  check "the inventory list for virtual-system answers" 200 "$(admin GET '/v1/assets?type=virtual-system')" "$(body)"
+  jq -e '.assets | length > 0' "$TMP/body" >/dev/null
+  expect "the list holds assets"
+fi
+
 observation "$SRC_A" "smoke-$RUN-bad" '.attributes.cpuCount = 0 | .attributes.environment = "bogus"' > "$TMP/bad.json"
 check "invalid observation is rejected (400)" 400 "$(ingest /v1/observations "$TMP/bad.json" "$TOKEN")" "$(body)"
 jq -e '[.results[0].problems[].path] | (index("attributes.cpuCount") != null and index("attributes.environment") != null)' \
@@ -675,6 +757,10 @@ check "disable source $SRC_B" 200 "$(admin PUT "/v1/sources/$SRC_B" "$(source_js
 settle "observation for a disabled source is refused" 403 "is disabled" -- next_obs "$SRC_B"
 check "re-enable source $SRC_B" 200 "$(admin PUT "/v1/sources/$SRC_B" "$(source_json "$SRC_B" true)")" "$(body)"
 settle "observation for the re-enabled source is accepted" 202 "" -- next_obs "$SRC_B"
+if [[ -n "${ASSET_A:-}" ]]; then
+  check "the asset now merges views from both smoke sources" ok \
+    "$(asset_where "$ASSET_A" "[.asset.sources[].sourceId] | (index(\"$SRC_A\") != null and index(\"$SRC_B\") != null)")" "$(body)"
+fi
 check "disable collector" 200 "$(admin PUT "/v1/collectors/$COLLECTOR" '{"enabled":false}')" "$(body)"
 settle "observation from a disabled collector is refused" 403 "collector is disabled" -- next_obs "$SRC_B"
 

@@ -74,6 +74,48 @@ export interface ActiveSchema {
   document: unknown;
 }
 
+/** A field as the API returns it: value and provenance, or masked. */
+export type AssetField =
+  { masked: true } | { value: unknown; provenance?: Record<string, unknown> };
+
+export interface AssetSummary {
+  assetId: string;
+  assetType: string;
+  pending?: true;
+  blocked?: true;
+  lastObservedAt?: string;
+  updatedAt?: string;
+  sourceCount?: number;
+  attributes?: Record<string, AssetField>;
+}
+
+export interface AssetPage {
+  assets: AssetSummary[];
+  columns: string[];
+  nextCursor?: string;
+}
+
+export interface Asset {
+  assetId: string;
+  assetType: string;
+  blocked?: true;
+  lastObservedAt?: string;
+  updatedAt?: string;
+  curationState?: string;
+  attributes: Record<string, AssetField>;
+  sources: { sourceId: string; lastObservedAt?: string; lastReceivedAt?: string }[];
+  artifacts: {
+    sha256: string;
+    mediaType: string;
+    bytes: number;
+    uri?: string;
+    kind?: string;
+    sourceId: string;
+  }[];
+  schemaRevision?: string;
+  registryVersion?: string;
+}
+
 export class Api {
   constructor(
     private readonly baseUrl: string,
@@ -128,6 +170,13 @@ export class Api {
   }
   deleteCollector(collectorId: string) {
     return this.call<unknown>('DELETE', `/v1/collectors/${enc(collectorId)}`).then(() => undefined);
+  }
+  listAssets(assetType: string, cursor?: string) {
+    const q = new URLSearchParams({ type: assetType, ...(cursor ? { cursor } : {}) });
+    return this.call<AssetPage>('GET', `/v1/assets?${q}`);
+  }
+  getAsset(assetId: string) {
+    return this.call<{ asset: Asset }>('GET', `/v1/assets/${enc(assetId)}`).then((b) => b.asset);
   }
   /** The active schema, or undefined when none has been activated yet. */
   async getSchema(): Promise<ActiveSchema | undefined> {

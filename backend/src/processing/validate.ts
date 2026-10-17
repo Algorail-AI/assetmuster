@@ -1,0 +1,157 @@
+/**
+ * Bounded validators at the pipeline's boundaries (ADR-0017 section 1). Nothing read from storage
+ * is used before it passes: a decision before it deletes a to-do or continues after a lost
+ * response, and a stored observation before it is resolved or folded. A failure is counted,
+ * alarmed, and leaves the work item for an operator; it is never "fixed up".
+ */
+import { canonicalJson, type CompiledSchema, type NormalizedObservation } from '@muster/shared';
+import { isUlid } from '../ids.js';
+import type { OccurrenceId } from './keys.js';
+import { DECISION_FORMAT, MAX_LISTED_CANDIDATES, type Decision, type Occurrence } from './model.js';
+
+export class ValidationFailure extends Error {}
+
+const MAX_DECISION_BYTES = 40 * 1024;
+const MAX_OBSERVATION_BYTES = 320 * 1024;
+const HEX64 = /^[0-9a-f]{64}$/;
+const REVISION = /^[1-9][0-9]{0,8}$/;
+/** The shared normalizer's fixed-width UTC timestamp: nine fraction digits. */
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/;
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+const str = (v: unknown, max: number) => typeof v === 'string' && v.length > 0 && v.length <= max;
+const fail = (m: string): never => {
+  throw new ValidationFailure(m);
+};
+
+const COMMON = [
+  'kind',
+  'sourceId',
+  'observationId',
+  'instance',
+  'receivedAt',
+  'observedAt',
+  'evidenceDigest',
+  'schemaRevision',
+  'decidedAt',
+  'decisionFormat',
+  'resolverVersion',
+  'hotUntil',
+  'rule',
+  'reasons',
+];
+const ALLOWED: Record<Decision['kind'], Set<string>> = {
+  assigned: new Set([...COMMON, 'assetId', 'created']),
+  parked: new Set([...COMMON, 'parked']),
+};
+
+/** Check a decision read from DynamoDB or S3 before using it for anything. */
+export function validateDecision(value: unknown, expected: OccurrenceId): Decision {
+  if (!isObject(value)) fail('decision is not an object');
+  const d = value as Record<string, unknown>;
+  let canonical: string;
+  try {
+    canonical = canonicalJson(d);
+  } catch (err) {
+    return fail(`decision is not canonical JSON: ${(err as Error).message}`);
+  }
+  if (Buffer.byteLength(canonical, 'utf8') > MAX_DECISION_BYTES) fail('decision exceeds 40 KB');
+  if (d.kind !== 'assigned' && d.kind !== 'parked') fail('decision kind is unknown');
+  const allowed = ALLOWED[d.kind as Decision['kind']];
+  for (const k of Object.keys(d)) if (!allowed.has(k)) fail(`decision has unexpected field ${k}`);
+  if (d.sourceId !== expected.sourceId || d.observationId !== expected.observationId)
+    fail('decision names a different observation than its key');
+  if (d.instance !== expected.instance) fail('decision names a different occurrence than its key');
+  if (d.decisionFormat !== DECISION_FORMAT) fail('decision format is unknown');
+  if (typeof d.schemaRevision !== 'string' || !REVISION.test(d.schemaRevision))
+    fail('decision schemaRevision is malformed');
+  if (typeof d.evidenceDigest !== 'string' || !HEX64.test(d.evidenceDigest))
+    fail('decision evidenceDigest is missing or malformed');
+  if (!Number.isSafeInteger(d.hotUntil)) fail('decision hotUntil is missing');
+  if (!str(d.receivedAt, 30) || !str(d.observedAt, 40) || !str(d.decidedAt, 40))
+    fail('decision times are malformed');
+  if (!str(d.rule, 200) || !str(d.resolverVersion, 64)) fail('decision rule is malformed');
+  if (!Array.isArray(d.reasons) || d.reasons.length > 20 || !d.reasons.every((r) => str(r, 200)))
+    fail('decision reasons are malformed');
+  if (d.kind === 'assigned') {
+    if (typeof d.assetId !== 'string' || !isUlid(d.assetId))
+      fail('decision assetId is not an asset id');
+    if (typeof d.created !== 'boolean') fail('decision created flag is missing');
+  } else {
+    const p = d.parked;
+    if (!isObject(p)) fail('parked decision has no summary');
+    const c = (p as Record<string, unknown>).candidates;
+    if (
+      !Array.isArray(c) ||
+      c.length > MAX_LISTED_CANDIDATES ||
+      !c.every((a) => typeof a === 'string' && isUlid(a))
+    )
+      fail('parked decision candidates are malformed');
+  }
+  return d as unknown as Decision;
+}
+
+/**
+ * Check a stored observation against its occurrence and its frozen schema revision: shape,
+ * identity, size, and that its asset type and identifier types exist there with the strength
+ * it records. Full re-validation of attribute values arrives with archive-only reads (ADR-0018);
+ * hot items were fully validated by ingestion, which wrote them.
+ */
+export function validateStoredObservation(
+  item: { observation?: unknown; receivedAt?: unknown; instance?: unknown; hotUntil?: unknown },
+  expected: OccurrenceId,
+  schema: CompiledSchema,
+  revision: string,
+): Occurrence {
+  const o = item.observation;
+  if (!isObject(o)) fail('stored observation has no observation map');
+  const obs = o as Record<string, unknown>;
+  let size: number;
+  try {
+    size = Buffer.byteLength(canonicalJson(obs), 'utf8');
+  } catch (err) {
+    return fail(`stored observation is not canonical JSON: ${(err as Error).message}`);
+  }
+  if (size > MAX_OBSERVATION_BYTES) fail('stored observation exceeds 320 KB');
+  if (item.instance !== expected.instance) fail('stored observation is a different occurrence');
+  if (!Number.isSafeInteger(item.hotUntil)) fail('stored observation has no hotUntil');
+  if (obs.sourceId !== expected.sourceId || obs.observationId !== expected.observationId)
+    fail('stored observation names a different observation');
+  if (typeof item.receivedAt !== 'string' || obs.receivedAt !== item.receivedAt)
+    fail('stored observation receivedAt does not match its item');
+  if (!TIMESTAMP.test(String(obs.receivedAt)) || !TIMESTAMP.test(String(obs.observedAt)))
+    fail('stored observation timestamps are not canonical');
+  if (obs.schemaRevision !== revision) fail('stored observation names another schema revision');
+  if (obs.observationMode !== 'snapshot' && obs.observationMode !== 'patch')
+    fail('stored observation mode is unknown');
+  if (typeof obs.assetType !== 'string' || !schema.assetTypes.has(obs.assetType))
+    fail('stored observation asset type is not in its schema revision');
+  if (!Array.isArray(obs.scope) || !obs.scope.every((s) => typeof s === 'string'))
+    fail('stored observation scope is malformed');
+  if (!isObject(obs.attributes)) fail('stored observation attributes are malformed');
+  if (!Array.isArray(obs.artifacts ?? [])) fail('stored observation artifacts are malformed');
+  const ids = obs.identifiers;
+  if (!Array.isArray(ids) || ids.length > 24) fail('stored observation identifiers are malformed');
+  const seen = new Set<string>();
+  for (const i of ids as unknown[]) {
+    if (!isObject(i)) fail('stored identifier is not an object');
+    const id = i as Record<string, unknown>;
+    const type = schema.identifierTypes.get(String(id.type));
+    if (!type) fail(`identifier type ${String(id.type)} is not in its schema revision`);
+    if (id.strength !== type!.strength)
+      fail(`identifier ${String(id.type)} has the wrong strength`);
+    if (!str(id.value, 1024) || !str(id.normalized, 1024) || typeof id.namespace !== 'string')
+      fail(`identifier ${String(id.type)} is malformed`);
+    if (seen.has(String(id.type))) fail(`identifier type ${String(id.type)} appears twice`);
+    seen.add(String(id.type));
+  }
+  return {
+    sourceId: expected.sourceId,
+    observationId: expected.observationId,
+    instance: expected.instance,
+    receivedAt: item.receivedAt as string,
+    hotUntil: item.hotUntil as number,
+    observation: obs as unknown as NormalizedObservation,
+  };
+}

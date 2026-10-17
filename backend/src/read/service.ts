@@ -1,0 +1,168 @@
+/**
+ * The inventory read API (ADR-0015; data-model access patterns A1 and A2): list assets of a type
+ * with an opaque cursor, and read one asset with provenance.
+ *
+ * Masking: until ADR-0012 is accepted, fields marked `confidential` or `restricted` come back as
+ * `{"masked": true}` for every role, administrators included (maintainer decision, 2026-10-17).
+ * A field the active schema does not define is masked too, so an unknown field fails closed.
+ */
+import type { CompiledSchema } from '@muster/shared';
+import { isUlid } from '../ids.js';
+
+export interface ReadStore {
+  /** Asset ids of a type in key order, after `startAfter`, at most `limit`; `more` when another page exists. */
+  listType(
+    assetType: string,
+    startAfter: string | undefined,
+    limit: number,
+  ): Promise<{ assetIds: string[]; more: boolean }>;
+  /** Current records by asset id; absent ids are missing from the map. */
+  getCurrent(assetIds: string[]): Promise<Map<string, Record<string, unknown>>>;
+  getActiveSchema(): Promise<CompiledSchema | undefined>;
+}
+
+export interface ReadResult {
+  statusCode: number;
+  body: unknown;
+}
+
+export const DEFAULT_PAGE = 25;
+export const MAX_PAGE = 100;
+/** The list returns at most this many display fields per asset: enough for the table's columns. */
+export const LIST_FIELDS = 8;
+
+const MASKED = { masked: true } as const;
+
+function maskedFields(schema: CompiledSchema): (field: string) => boolean {
+  return (field) => {
+    const def = schema.fields.get(field);
+    return !def || def.sensitivity === 'confidential' || def.sensitivity === 'restricted';
+  };
+}
+
+/** The asset as the API presents it: every attribute, masked where its sensitivity requires. */
+export function presentAsset(record: Record<string, unknown>, schema: CompiledSchema) {
+  const isMasked = maskedFields(schema);
+  const attributes = (record.attributes ?? {}) as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(attributes))
+    out[name] = isMasked(name) ? MASKED : value;
+  const rest: Record<string, unknown> = { ...record };
+  delete rest.pk;
+  delete rest.sk;
+  return { ...rest, attributes: out };
+}
+
+function encodeCursor(assetType: string, assetId: string): string {
+  return Buffer.from(JSON.stringify({ v: 1, t: assetType, a: assetId })).toString('base64url');
+}
+
+/** A cursor names a position only; tampering can move the position, never widen access. */
+function decodeCursor(cursor: string, assetType: string): string | undefined {
+  try {
+    const c = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    if (c.v !== 1 || c.t !== assetType || typeof c.a !== 'string' || !isUlid(c.a)) return undefined;
+    return c.a;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function listAssets(
+  store: ReadStore,
+  query: { type?: string; cursor?: string; limit?: string },
+): Promise<ReadResult> {
+  const schema = await store.getActiveSchema();
+  if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
+  const assetType = query.type;
+  if (!assetType)
+    return {
+      statusCode: 400,
+      body: {
+        error: 'type is required',
+        problems: [{ path: 'type', message: 'name an asset type' }],
+      },
+    };
+  if (!schema.assetTypes.has(assetType))
+    return {
+      statusCode: 400,
+      body: {
+        error: `unknown asset type '${assetType}'`,
+        problems: [{ path: 'type', message: 'not an asset type in the active schema' }],
+      },
+    };
+  let limit = DEFAULT_PAGE;
+  if (query.limit !== undefined) {
+    const n = Number(query.limit);
+    if (!Number.isInteger(n) || n < 1 || n > MAX_PAGE)
+      return {
+        statusCode: 400,
+        body: {
+          error: 'invalid limit',
+          problems: [{ path: 'limit', message: `1 to ${MAX_PAGE}` }],
+        },
+      };
+    limit = n;
+  }
+  let startAfter: string | undefined;
+  if (query.cursor !== undefined) {
+    startAfter = decodeCursor(query.cursor, assetType);
+    if (!startAfter)
+      return {
+        statusCode: 400,
+        body: {
+          error: 'invalid cursor',
+          problems: [{ path: 'cursor', message: 'not a cursor for this list' }],
+        },
+      };
+  }
+
+  const page = await store.listType(assetType, startAfter, limit);
+  const records = await store.getCurrent(page.assetIds);
+  const isMasked = maskedFields(schema);
+  const columns = (schema.fieldsByAssetType.get(assetType) ?? [])
+    .filter((f) => f.display)
+    .slice(0, LIST_FIELDS)
+    .map((f) => f.name);
+  const assets = page.assetIds.map((assetId) => {
+    const r = records.get(assetId);
+    // Listed but not merged yet (the decision committed; projection is moments behind).
+    if (!r) return { assetId, assetType, pending: true };
+    const attributes = (r.attributes ?? {}) as Record<string, { value?: unknown }>;
+    const summary: Record<string, unknown> = {};
+    for (const c of columns) {
+      if (!(c in attributes)) continue;
+      summary[c] = isMasked(c) ? MASKED : { value: attributes[c]?.value };
+    }
+    return {
+      assetId,
+      assetType,
+      ...(r.blocked ? { blocked: true } : {}),
+      ...(typeof r.lastObservedAt === 'string' ? { lastObservedAt: r.lastObservedAt } : {}),
+      ...(typeof r.updatedAt === 'string' ? { updatedAt: r.updatedAt } : {}),
+      sourceCount: Array.isArray(r.sources) ? r.sources.length : 0,
+      attributes: summary,
+    };
+  });
+  const last = page.assetIds.at(-1);
+  return {
+    statusCode: 200,
+    body: {
+      assets,
+      columns,
+      ...(page.more && last ? { nextCursor: encodeCursor(assetType, last) } : {}),
+    },
+  };
+}
+
+export async function getAsset(store: ReadStore, assetId: string): Promise<ReadResult> {
+  if (!isUlid(assetId)) return { statusCode: 404, body: { error: `asset '${assetId}' not found` } };
+  const schema = await store.getActiveSchema();
+  if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
+  const record = (await store.getCurrent([assetId])).get(assetId);
+  if (!record) return { statusCode: 404, body: { error: `asset '${assetId}' not found` } };
+  return { statusCode: 200, body: { asset: presentAsset(record, schema) } };
+}

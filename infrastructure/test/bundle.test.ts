@@ -39,8 +39,8 @@ describe('function bundles', () => {
     const assetPaths = readdirSync(assembly.directory).filter(
       (d) => d.startsWith('asset.') && existsSync(join(assembly.directory, d, 'index.mjs')),
     );
-    // ingest, admin, authorizer, archiver.
-    expect(assetPaths).toHaveLength(4);
+    // ingest, admin, read, authorizer, archiver.
+    expect(assetPaths).toHaveLength(5);
     for (const assetPath of assetPaths) {
       const file = join(assembly.directory, assetPath, 'index.mjs');
       // A real Node process, not the test runner's module loader (which quietly provides

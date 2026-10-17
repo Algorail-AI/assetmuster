@@ -47,6 +47,12 @@ export const ADMIN_ROUTES = [
   ['/v1/schema', ['GET', 'PUT']],
 ] as const;
 
+/** Inventory read routes (ADR-0015), served by the read function with the same authorizers. */
+export const READ_ROUTES = [
+  ['/v1/assets', ['GET']],
+  ['/v1/assets/{assetId}', ['GET']],
+] as const;
+
 /**
  * The API (ADR-0004, ADR-0007, ADR-0010, ADR-0016): a Cognito user pool that issues machine
  * credentials to collectors, a separate user pool for people, and an HTTP API. Observation
@@ -59,6 +65,7 @@ export class IngestionStack extends Stack {
   readonly ingestFunction: NodejsFunction;
   readonly adminFunction: NodejsFunction;
   readonly authorizerFunction: NodejsFunction;
+  readonly readFunction: NodejsFunction;
   readonly people: People;
   /** Where collectors get tokens (the collector pool's token endpoint). */
   readonly collectorTokenUrl: string;
@@ -141,6 +148,41 @@ export class IngestionStack extends Stack {
         ),
       },
     });
+    // Inventory reads (ADR-0015): read-only access to asset records and the schema, nothing else.
+    this.readFunction = fn('Read', 'read/handler.ts', {
+      reservedConcurrentExecutions: 5,
+      environment: {
+        ...commonEnv,
+        MUSTER_INVENTORY_TABLE: storage.inventoryTable.tableName,
+        MUSTER_PEOPLE_ISSUER: this.people.issuer,
+        MUSTER_PEOPLE_CLIENT_IDS: Fn.join(
+          ',',
+          this.people.clients.map((c) => c.userPoolClientId),
+        ),
+      },
+    });
+    this.readFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadAssets',
+        actions: ['dynamodb:GetItem', 'dynamodb:BatchGetItem', 'dynamodb:Query'],
+        resources: [storage.inventoryTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['ASSET#*', 'TYPE#*'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+        },
+      }),
+    );
+    this.readFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadSchema',
+        actions: ['dynamodb:GetItem'],
+        resources: [storage.controlTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SCHEMA'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+        },
+      }),
+    );
     // The authorizer only verifies tokens; it gets no data-store access at all.
     this.authorizerFunction = fn('Authorizer', 'auth/authorizer.ts', {
       memorySize: 256,
@@ -247,6 +289,12 @@ export class IngestionStack extends Stack {
       );
       this.adminFunction.addToRolePolicy(
         new iam.PolicyStatement({ actions: kmsActions, resources: [storage.key.keyArn] }),
+      );
+      this.readFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ['kms:Decrypt', 'kms:DescribeKey'],
+          resources: [storage.key.keyArn],
+        }),
       );
     }
 
@@ -367,22 +415,34 @@ export class IngestionStack extends Stack {
     });
     const iamAuth = new HttpIamAuthorizer();
     const adminIntegration = new HttpLambdaIntegration('AdminIntegration', this.adminFunction);
+    const readIntegration = new HttpLambdaIntegration('ReadIntegration', this.readFunction);
     const adminRouteKeys: string[] = [];
     const prefixes: [string, apigwv2.IHttpRouteAuthorizer][] = [['', peopleAuth]];
     if (config.adminApi.iamRoutes) prefixes.push(['/iam', iamAuth]);
+    const routeTable: [
+      readonly [string, readonly ('GET' | 'PUT' | 'POST' | 'DELETE')[]][],
+      HttpLambdaIntegration,
+    ][] = [
+      [
+        ADMIN_ROUTES as unknown as [string, ('GET' | 'PUT' | 'POST' | 'DELETE')[]][],
+        adminIntegration,
+      ],
+      [READ_ROUTES as unknown as [string, 'GET'[]][], readIntegration],
+    ];
     for (const [prefix, authorizer] of prefixes) {
-      for (const [path, methods] of ADMIN_ROUTES) {
-        const routes = this.api.addRoutes({
-          path: `${prefix}${path}`,
-          methods: methods.map((m) => apigwv2.HttpMethod[m]),
-          integration: adminIntegration,
-          authorizer,
-        });
-        // The stage's per-route settings below name these routes by key, and API Gateway rejects
-        // a stage that names a route which does not exist yet, so the routes must exist first.
-        for (const route of routes) stage.node.addDependency(route);
-        for (const m of methods) adminRouteKeys.push(`${m} ${prefix}${path}`);
-      }
+      for (const [table, integration] of routeTable)
+        for (const [path, methods] of table) {
+          const routes = this.api.addRoutes({
+            path: `${prefix}${path}`,
+            methods: methods.map((m) => apigwv2.HttpMethod[m]),
+            integration,
+            authorizer,
+          });
+          // The stage's per-route settings below name these routes by key, and API Gateway rejects
+          // a stage that names a route which does not exist yet, so the routes must exist first.
+          for (const route of routes) stage.node.addDependency(route);
+          for (const m of methods) adminRouteKeys.push(`${m} ${prefix}${path}`);
+        }
     }
 
     // Administration routes get their own throttle bucket, so a noisy or compromised collector

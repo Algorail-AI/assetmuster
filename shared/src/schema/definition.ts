@@ -263,7 +263,11 @@ export const correlationSchema = z
 
 export const inventorySchemaDocument = z
   .object({
-    schemaVersion: z.string().regex(/^\d+\.\d+(\.\d+)?$/, 'schemaVersion looks like 1.0 or 1.0.2'),
+    // At most 64 bytes: it is copied into every source-view origin (ADR-0017 section 6).
+    schemaVersion: z
+      .string()
+      .max(64)
+      .regex(/^\d+\.\d+(\.\d+)?$/, 'schemaVersion looks like 1.0 or 1.0.2'),
     name: z.string().min(1).max(120).optional(),
     description: z.string().max(2000).optional(),
     assetTypes: z.array(assetTypeSchema).min(1).max(200),

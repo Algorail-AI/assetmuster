@@ -31,6 +31,13 @@
 # Admin:
 #   allowed: an ordinary control-table write.
 #   denied:  writes to MERGEENGINE, SWEEP# and REBUILD#, alone or mixed into a transaction.
+# Processing worker (ADR-0017 section 11), when the processing stack is deployed:
+#   allowed: a decision put and to-do delete in one transaction; transactional head and review
+#            puts; the decision housekeeping update; a write-once decision archive.
+#   denied:  the same writes outside a transaction; any write to an observation (SRC#); steward
+#            decisions, manual values and sweep checkpoints; a housekeeping update touching other
+#            attributes; a transaction asking for the old item; index queries; S3 writes outside
+#            decisions/auto/ or without If-None-Match; listing the bucket.
 # The allowed update runs first and must succeed before any denial counts, so a policy that has
 # not propagated yet cannot pass as "denied".
 #
@@ -91,6 +98,8 @@ output() {
 }
 ARCHIVER_ROLE=$(output archive ArchiverRoleName) || die "cannot read stack $PREFIX-$ENVIRONMENT-archive"
 INGEST_ROLE=$(output ingestion IngestRoleName) || die "cannot read stack $PREFIX-$ENVIRONMENT-ingestion"
+WORKER_ROLE=$(output processing WorkerRoleName 2>/dev/null) || WORKER_ROLE=""
+[[ "$WORKER_ROLE" == None ]] && WORKER_ROLE=""
 ADMIN_ROLE=$(output ingestion AdminRoleName) || die "cannot read AdminRoleName"
 TABLE=$(output storage ObservationsTableName) || die "cannot read stack $PREFIX-$ENVIRONMENT-storage"
 CONTROL=$(output storage ControlTableName) || die "cannot read ControlTableName"
@@ -113,6 +122,14 @@ INGEST_TODO_KEY=$(key "TODO#$RUN#ingest" "$INSTANCE")
 INGEST_BATCH_KEY=$(key "BATCH#$RUN" "ingest")
 STRAY_KEYS=("$(key "SRC#$RUN" "OBS#standalone")" "$(key "DECAUTO#$RUN" "probe")" "$(key "TODO#$RUN#x" "x")")
 ADMIN_OK_KEY=$(key "IAMPROBE#$RUN" "probe")
+INVENTORY=$(output storage InventoryTableName 2>/dev/null) || INVENTORY=""
+WORKER_DEC_KEY=$(key "DECAUTO#$RUN#probe" "$INSTANCE")
+WORKER_HEAD_KEY=$(key "ASSET#IAMPROBE-$RUN" "HEAD")
+WORKER_REVIEW_KEY=$(key "REVIEW#IAMPROBE-$RUN" "probe")
+# Keys a worker write must never reach; removed by cleanup if one is wrongly allowed.
+WORKER_STRAY_OBS=("$(key "DECSTEWARD#$RUN" probe)")
+WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" "STANDALONE")")
+WORKER_STRAY_CTL=("$(key "SWEEP#$RUN" worker)" "$(key "REVIEW#IAMPROBE-$RUN" "standalone")")
 # Keys an admin write must never reach. If one is wrongly allowed, cleanup removes it; none of
 # them collides with a real item (MERGEENGINE's real sort key is ACTIVE).
 ADMIN_DENIED_KEYS=("$(key MERGEENGINE "PROBE-$RUN")" "$(key "SWEEP#$RUN" probe)" "$(key "REBUILD#$RUN" probe)")
@@ -128,11 +145,19 @@ cleanup() {
       "$INGEST_OBS_KEY" "$INGEST_TODO_KEY" "$INGEST_BATCH_KEY" "${STRAY_KEYS[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
     done
-    for k in "$ADMIN_OK_KEY" "${ADMIN_DENIED_KEYS[@]}"; do
+    for k in "$ADMIN_OK_KEY" "${ADMIN_DENIED_KEYS[@]}" "$WORKER_REVIEW_KEY" "${WORKER_STRAY_CTL[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$CONTROL" --key "$k" || ok=1
     done
+    for k in "$WORKER_DEC_KEY" "${WORKER_STRAY_OBS[@]}"; do
+      aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
+    done
+    if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
+      for k in "$WORKER_HEAD_KEY" "${WORKER_STRAY_INV[@]}"; do
+        aws dynamodb delete-item --region "$REGION" --table-name "$INVENTORY" --key "$k" || ok=1
+      done
+    fi
     local listing obj vid
-    for k in "observations/$RUN/" "raw/$RUN/"; do
+    for k in "observations/$RUN/" "raw/$RUN/" "decisions/auto/$RUN/"; do
       # A failed listing is a failed cleanup, not an empty one.
       if ! listing=$(aws s3api list-object-versions --region "$REGION" --bucket "$BUCKET" --prefix "$k" --output json); then
         ok=1
@@ -351,6 +376,57 @@ probe "admin: write to REBUILD#" denied admin_put "$(item "REBUILD#$RUN" probe)"
 probe "admin: a transaction mixing an allowed key with SWEEP#" denied \
   transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}},{"Put":{"TableName":"%s","Item":%s}}]' \
     "$CONTROL" "$(item "IAMPROBE#$RUN" probe)" "$CONTROL" "$(item "SWEEP#$RUN" probe)")"
+
+# ---- The processing worker (ADR-0017 section 11), while it is deployed.
+if [[ -n "$WORKER_ROLE" ]]; then
+  use_policies "$WORKER_ROLE"
+  put_tx() { # put_tx TABLE ITEM: a one-item transaction
+    transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$1" "$2")"
+  }
+  DECISION_TX=$(printf '[{"Put":{"TableName":"%s","Item":%s}},{"Delete":{"TableName":"%s","Key":%s}}]' \
+    "$TABLE" "$(item "DECAUTO#$RUN#probe" "$INSTANCE")" "$TABLE" "$(key "TODO#$RUN#probe" "$INSTANCE")")
+  if wait_until transact "$DECISION_TX"; then
+    result "worker: decision put and to-do delete in one transaction" ok
+  else
+    result "worker: decision put and to-do delete in one transaction" failed "not permitted"
+  fi
+  probe "worker: standalone decision put" denied \
+    as_role dynamodb put-item --region "$REGION" --table-name "$TABLE" --item "$(item "DECAUTO#$RUN#probe" x)"
+  probe "worker: standalone to-do delete" denied \
+    as_role dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$(key "TODO#$RUN#probe" "$INSTANCE")"
+  probe "worker: transactional write to an observation (SRC#)" denied put_tx "$TABLE" "$(item "SRC#$RUN" "OBS#worker")"
+  probe "worker: update of an observation (SRC#)" denied \
+    update --key "$OBS_KEY" --update-expression 'SET note = :n' --expression-attribute-values '{":n":{"S":"x"}}'
+  probe "worker: a steward decision (DECSTEWARD#)" denied put_tx "$TABLE" "$(item "DECSTEWARD#$RUN" probe)"
+  probe "worker: decision housekeeping update" allowed \
+    update --key "$WORKER_DEC_KEY" --update-expression 'SET archivedAt = :n, #t = :e REMOVE archivePending' \
+    --expression-attribute-names '{"#t":"ttl"}' --expression-attribute-values '{":n":{"S":"x"},":e":{"N":"1"}}'
+  probe "worker: housekeeping update touching the decision payload" denied \
+    update --key "$WORKER_DEC_KEY" --update-expression 'SET decision = :d' --expression-attribute-values '{":d":{"M":{}}}'
+  probe "worker: a transaction asking for the old item" denied \
+    transact "$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}}]' \
+      "$TABLE" "$(item "DECAUTO#$RUN#probe" "$INSTANCE")")"
+  probe "worker: query of the pending index" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$TABLE" --index-name byArchivePending \
+    --key-condition-expression 'archivePending = :s' --expression-attribute-values '{":s":{"S":"T00"}}' --max-items 1
+  if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
+    probe "worker: transactional head put" allowed put_tx "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
+    probe "worker: standalone head put" denied \
+      as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
+    probe "worker: a manual value (MANUAL#)" denied put_tx "$INVENTORY" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
+  fi
+  probe "worker: transactional review put" allowed put_tx "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" probe)"
+  probe "worker: standalone review put" denied \
+    as_role dynamodb put-item --region "$REGION" --table-name "$CONTROL" --item "$(item "REVIEW#IAMPROBE-$RUN" standalone)"
+  probe "worker: a sweep checkpoint (SWEEP#)" denied put_tx "$CONTROL" "$(item "SWEEP#$RUN" worker)"
+  probe "worker: decision archive write with If-None-Match" allowed put --key "decisions/auto/$RUN/probe.json" --if-none-match '*'
+  probe "worker: decision archive write without If-None-Match" denied put --key "decisions/auto/$RUN/probe2.json"
+  probe "worker: S3 write outside decisions/auto/" denied put --key "observations/$RUN/worker.json" --if-none-match '*'
+  probe "worker: listing the evidence bucket" denied \
+    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --max-items 1
+else
+  echo "verify-archiver-iam: processing stack not deployed; worker probes skipped"
+fi
 
 echo "verify-archiver-iam: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

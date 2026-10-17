@@ -467,3 +467,34 @@ describe('schema compile (final review round two)', () => {
     }
   });
 });
+
+describe('ADR-0017 schema rules', () => {
+  const doc = (over: Record<string, unknown>) => ({
+    schemaVersion: '1.0',
+    assetTypes: [{ name: 't', label: 't' }],
+    identifierTypes: [{ name: 'k', label: 'k', strength: 'strong', namespace: { kind: 'global' } }],
+    fields: [],
+    ...over,
+  });
+
+  it('refuses a correlation rule below the confidence threshold: every rule matches automatically', () => {
+    const problems = validateSchema(
+      doc({
+        correlation: {
+          threshold: 0.9,
+          rules: [{ name: 'r', identifiers: ['k'], confidence: 0.5 }],
+        },
+      }),
+    );
+    expect(problems).toContainEqual({
+      path: 'correlation.rules[0].confidence',
+      message: expect.stringMatching(/must meet the threshold/),
+    });
+  });
+
+  it('caps schemaVersion at 64 bytes', () => {
+    expect(
+      validateSchema(doc({ schemaVersion: `1.${'0'.repeat(70)}` })).map((p) => p.path),
+    ).toContain('schemaVersion');
+  });
+});

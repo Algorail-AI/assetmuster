@@ -24,7 +24,7 @@ Before changing anything here, read:
 | `src/api.ts` | The API client: bearer token, the API's error shape, retry once on 401 |
 | `src/router.ts` | Screen addresses in the URL fragment (`#/collectors`) |
 | `src/App.tsx` | Shell: sign-in screen, menu by role, theme, session-expiry banner |
-| `src/pages/` | One file per screen |
+| `src/pages/` | One file per screen: inventory, asset, sources, collectors, schema |
 | `src/schemaDoc.ts` | Picks names and labels out of a schema document for display |
 | `src/ui/parts.tsx` | Chips, times, page states, the data-loading hook |
 

@@ -739,3 +739,38 @@ code,
     overflow-x: auto;
   }
 }
+
+/* ----- inventory ----- */
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  border-bottom: 1px solid var(--border);
+}
+.tabs a {
+  padding: 8px 12px;
+  font-size: 12px;
+  text-decoration: none;
+  color: var(--ink);
+  border-bottom: 2px solid transparent;
+}
+.tabs a[aria-current='page'] {
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+.pager {
+  align-items: center;
+}
+.value-json {
+  font-size: 11px;
+  word-break: break-all;
+}
+.pad {
+  padding: 12px 16px;
+  margin: 0;
+}
+.artifact-list {
+  margin: 0;
+  padding: 10px 16px 12px 32px;
+  font-size: 12px;
+}

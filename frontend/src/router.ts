@@ -6,6 +6,8 @@
 import { useEffect, useState } from 'react';
 
 export type Route =
+  | { screen: 'inventory'; assetType?: string }
+  | { screen: 'asset'; assetId: string }
   | { screen: 'sources' }
   | { screen: 'source'; sourceId: string }
   | { screen: 'source-new' }
@@ -18,6 +20,15 @@ export type Route =
 export function parseRoute(hash: string): Route {
   const path = hash.replace(/^#/, '') || '/';
   if (path === '/' || path === '') return { screen: 'home' };
+  if (path === '/inventory') return { screen: 'inventory' };
+  const inv = /^\/inventory\/([^/]+)$/.exec(path);
+  const asset = /^\/assets\/([^/]+)$/.exec(path);
+  try {
+    if (inv) return { screen: 'inventory', assetType: decodeURIComponent(inv[1]!) };
+    if (asset) return { screen: 'asset', assetId: decodeURIComponent(asset[1]!) };
+  } catch {
+    return { screen: 'unknown', path };
+  }
   if (path === '/sources') return { screen: 'sources' };
   // Not under /sources/: "new" is a valid source id.
   if (path === '/add-source') return { screen: 'source-new' };
@@ -37,6 +48,10 @@ export function parseRoute(hash: string): Route {
 
 export function href(route: Route): string {
   switch (route.screen) {
+    case 'inventory':
+      return route.assetType ? `#/inventory/${encodeURIComponent(route.assetType)}` : '#/inventory';
+    case 'asset':
+      return `#/assets/${encodeURIComponent(route.assetId)}`;
     case 'source':
       return `#/sources/${encodeURIComponent(route.sourceId)}`;
     case 'source-new':
