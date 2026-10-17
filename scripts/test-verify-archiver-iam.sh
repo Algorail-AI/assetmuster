@@ -20,13 +20,23 @@ case "$*" in
   *"iam get-role --role-name r "*) echo "arn:aws:iam::123456789012:role/r" ;;
   *"iam get-role"*) [[ -n "${STUB_ROLE_EXISTS:-}" ]] && echo '{}' || exit 254 ;;
   *ControlTableName*) echo "muster-dev-control" ;;
+  *list-attached-role-policies*) echo "" ;;
+  *"sts assume-role"*) echo '{"AccessKeyId":"AK","SecretAccessKey":"SK","SessionToken":"ST"}' ;;
+  *"dynamodb get-item"*) echo '{"Item":{"pk":{"S":"x"}}}' ;;
+  *transact-write-items*)
+    # STUB_TX_REPEAT: the first transaction commits; every later one is cancelled this way.
+    n=$(($(cat "$TX_COUNT" 2>/dev/null || echo 0) + 1)); echo "$n" > "$TX_COUNT"
+    if [[ $n -gt 1 && -n "${STUB_TX_REPEAT:-}" ]]; then
+      echo "An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [$STUB_TX_REPEAT]" >&2
+      exit 254
+    fi ;;
   *IngestRoleName*) echo "muster-dev-ingestrole" ;;
   *AdminRoleName*) echo "muster-dev-adminrole" ;;
   *) exit 0 ;;
 esac
 EOF
 chmod +x "$TMPD/bin/aws"
-export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log"
+export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" TX_COUNT="$TMPD/tx.count"
 cfg() { printf '{"namePrefix":"muster","environment":"%s","region":"example-region-1","account":"123456789012"}\n' "$1" > "$TMPD/cfg.json"; }
 
 bash -n "$SCRIPT" && ok "parses" || bad "syntax error"
@@ -62,5 +72,20 @@ grep -q "delete-role\|create-role\|put-item\|delete-item\|delete-object" "$AWS_L
 out=$(STUB_ARN=arn:aws:sts::123456789012:federated-user/x bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
 [[ $rc -eq 2 && "$out" == *"IAM user or an assumed role"* ]] && ! grep -q "create-role" "$AWS_LOG" &&
   ok "an unsupported caller identity is refused" || bad "federated caller (rc=$rc)"
+
+# The repeated ingest transaction must be refused by its own condition. A cancellation for any
+# other reason (throttling, a conflict) proves nothing about IAM and must fail the check.
+for reason in "ThrottlingError, None" "TransactionConflict, None"; do
+  : > "$AWS_LOG"; rm -f "$TX_COUNT"
+  out=$(STUB_TX_REPEAT="$reason" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+  grep -q "^FAIL ingest: the repeat is refused by its condition, not by IAM" <<<"$out" &&
+    ok "a repeat cancelled by '$reason' fails the transaction check" ||
+    bad "a repeat cancelled by '$reason' was accepted"
+done
+: > "$AWS_LOG"; rm -f "$TX_COUNT"
+out=$(STUB_TX_REPEAT="ConditionalCheckFailed, None" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^ok   ingest: the repeat is refused by its condition, not by IAM" <<<"$out" &&
+  ok "a repeat cancelled by its condition passes the transaction check" ||
+  bad "a conditional cancellation was not accepted"
 
 [[ $fails -eq 0 ]] && echo "PASS verify-archiver-iam" || { echo "FAIL verify-archiver-iam ($fails)"; exit 1; }
