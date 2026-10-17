@@ -89,6 +89,11 @@ export const MAX_OBSERVATION_BYTES = 300 * 1024;
 export const MAX_NAMESPACE_BYTES = 512;
 /** DynamoDB's limit on a sort key value. */
 export const MAX_KEY_BYTES = 1024;
+/**
+ * Most identifiers one observation may carry (ADR-0017 section 4): it bounds the identity work,
+ * and the items, of one decision transaction.
+ */
+export const MAX_IDENTIFIERS_PER_OBSERVATION = 24;
 
 /**
  * The canonical identifier key (data-model.md 6.3), built exactly as storage will
@@ -261,6 +266,12 @@ export function validateObservation(
   // order (global and source first, field-namespaced second), independent of the order
   // the collector wrote them in.
   const pending = new Map<string, NormalizedIdentifier>();
+  const identifierCount = Object.keys(env.identifiers).length;
+  if (identifierCount > MAX_IDENTIFIERS_PER_OBSERVATION)
+    bad(
+      'identifiers',
+      `${identifierCount} identifiers; an observation may carry at most ${MAX_IDENTIFIERS_PER_OBSERVATION}`,
+    );
   for (const [typeName, value] of Object.entries(env.identifiers)) {
     const type = schema.identifierTypes.get(typeName);
     const at = `identifiers.${typeName}`;

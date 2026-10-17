@@ -229,7 +229,12 @@ describe('ingestion stack', () => {
         p.Properties as {
           PolicyName: string;
           PolicyDocument: {
-            Statement: { Action: string | string[]; Resource: unknown; Condition?: unknown }[];
+            Statement: {
+              Sid?: string;
+              Action: string | string[];
+              Resource: unknown;
+              Condition?: unknown;
+            }[];
           };
         },
     );
@@ -237,13 +242,34 @@ describe('ingestion stack', () => {
     const statements = ingestPolicy.PolicyDocument.Statement;
     const acts = (st: { Action: string | string[] }) =>
       Array.isArray(st.Action) ? st.Action : [st.Action];
-    // INV-D1: every statement that touches the observations table grants exactly PutItem.
+    // INV-D1, ADR-0017 section 11: observations and to-dos are written only inside a
+    // transaction; receipts standalone; reads of observations only. Nothing updates or deletes.
     const onObservations = statements.filter((st) =>
       JSON.stringify(st.Resource).includes('Observations'),
-    );
-    expect(onObservations.length).toBeGreaterThan(0);
-    for (const st of onObservations)
-      expect([...acts(st)].sort()).toEqual(['dynamodb:GetItem', 'dynamodb:PutItem']);
+    ) as { Sid?: string; Action: string | string[]; Condition?: unknown }[];
+    expect(onObservations.map((st) => st.Sid).sort()).toEqual([
+      'BatchReceipts',
+      'ObservationAndTodoInTransaction',
+      'ReadObservations',
+    ]);
+    const bySid = (sid: string) => onObservations.find((st) => st.Sid === sid)!;
+    expect(acts(bySid('ObservationAndTodoInTransaction'))).toEqual(['dynamodb:PutItem']);
+    expect(bySid('ObservationAndTodoInTransaction').Condition).toEqual({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*', 'TODO#*'] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+      StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
+      StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+    });
+    expect(acts(bySid('BatchReceipts'))).toEqual(['dynamodb:PutItem']);
+    expect(bySid('BatchReceipts').Condition).toEqual({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['BATCH#*'] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+    });
+    expect(acts(bySid('ReadObservations'))).toEqual(['dynamodb:GetItem']);
+    expect(bySid('ReadObservations').Condition).toEqual({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+    });
     // Control table: reads limited to registration keys, writes limited to HEALTH#.
     const onControl = statements.filter((st) => JSON.stringify(st.Resource).includes('Control'));
     const update = onControl.find((st) => acts(st).includes('dynamodb:UpdateItem'))!;
@@ -271,6 +297,28 @@ describe('ingestion stack', () => {
           a.startsWith('cognito-idp:'),
       ),
     ).toBe(false);
+  });
+
+  it('denies the admin function writes to merge-engine, sweep and rebuild bookkeeping (ADR-0017 section 11)', () => {
+    const policy = Object.values(template.findResources('AWS::IAM::Policy')).find((p) =>
+      String(p.Properties.PolicyName).startsWith('AdminRoleDefaultPolicy'),
+    )!;
+    const deny = (
+      policy.Properties.PolicyDocument.Statement as {
+        Sid?: string;
+        Effect: string;
+        Action: string[];
+        Condition: unknown;
+      }[]
+    ).find((st) => st.Sid === 'DenyPipelineBookkeeping')!;
+    expect(deny.Effect).toBe('Deny');
+    expect(deny.Action).toEqual(
+      expect.arrayContaining(['dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem']),
+    );
+    // ForAnyValue: one denied key anywhere in a transaction denies the whole request.
+    expect(deny.Condition).toEqual({
+      'ForAnyValue:StringLike': { 'dynamodb:LeadingKeys': ['MERGEENGINE', 'SWEEP#*', 'REBUILD#*'] },
+    });
   });
 
   it('isolates administration routes in their own throttle bucket and exposes collector revocation routes', () => {

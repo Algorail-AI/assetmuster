@@ -16,6 +16,11 @@ export const observationKeys = {
     pk: `OBS#${enc(sourceId)}#${enc(observationId)}`,
     sk: `ASSIGN#${assignedAt}`,
   }),
+  /** The processing work token for one occurrence (ADR-0017 section 2). */
+  todo: (sourceId: string, observationId: string, instance: string) => ({
+    pk: `TODO#${enc(sourceId)}#${enc(observationId)}`,
+    sk: instance,
+  }),
   batchReceipt: (sourceId: string, receivedAt: string, requestId: string) => ({
     pk: `BATCH#${enc(sourceId)}`,
     sk: `${receivedAt}#${enc(requestId)}`,
@@ -63,8 +68,10 @@ export const evidenceKeys = {
     const d = receivedAt.slice(0, 10).split('-');
     return `raw/${enc(sourceId)}/${d[0]}/${d[1]}/${d[2]}/${component(requestId)}.json`;
   },
-  observation: (sourceId: string, receivedAt: string, observationId: string) => {
-    const d = receivedAt.slice(0, 10).split('-');
-    return `observations/${enc(sourceId)}/${d[0]}/${d[1]}/${d[2]}/${component(observationId)}.json`;
-  },
+  /**
+   * One occurrence's version-2 archive object (ADR-0017 section 1):
+   * `observations/<received date>/<sourceId>/<observationId>/<instance>.json`.
+   */
+  occurrence: (sourceId: string, receivedAt: string, observationId: string, instance: string) =>
+    `observations/${receivedAt.slice(0, 10)}/${component(sourceId)}/${component(observationId)}/${component(instance)}.json`,
 };

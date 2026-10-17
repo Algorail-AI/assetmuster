@@ -239,7 +239,7 @@ confirmed. It runs from the observations table's stream and from an hourly sweep
 
 | Alarm | Fires when |
 |---|---|
-| `<prefix>-<env>-archive-content-mismatch` | An archive differs from its item. That item will not expire until a human resolves it. |
+| `<prefix>-<env>-archive-content-mismatch` | An archive differs from its item, or an item predates ADR-0017 (no `hotUntil`). That item will not expire until a human resolves it. |
 | `<prefix>-<env>-archive-backlog-age` | The oldest unconfirmed observation is over 24 hours old. |
 | `<prefix>-<env>-archive-heartbeat` | The sweep has not finished a run in two of the last three clock hours. It fires at the top of the second empty clock hour, so between about 2 and 3 hours after the last run. Measured in dev on 2026-10-02: last run 20:33 UTC, schedule stopped 21:01, alarm 23:00 (2 h 27 min after the last run). |
 | `<prefix>-<env>-archive-incomplete-pass` | A sweep run finished fewer than all 16 shards. |
@@ -248,8 +248,12 @@ On a brand-new deployment the heartbeat alarm starts in ALARM, because it has no
 clears once the sweep has reported in two of the last three clock hours, about two hours after the
 first deploy. The alarms have no notification target yet; wire them to your paging or email topic. The sweep's
 interval and budgets are in the optional `archive` section of the deployment configuration (see
-`config/dev.example.json`). Upgrading a deployment that already holds observations needs a
-one-time conversion: `docs/operations/archive-legacy-conversion.md`.
+`config/dev.example.json`).
+
+**Upgrades.** A deployment created before ADR-0017 (the processing pipeline) cannot be upgraded:
+destroy it and deploy fresh. Its observations lack the occurrence fields, the processing to-dos,
+and the version-2 archive objects the pipeline needs. ADR-0011's one-time conversion was removed
+for that reason. From ADR-0017 on, every change ships a real upgrade path.
 
 ## Partition notes
 

@@ -1,5 +1,5 @@
 {
-  "$comment": "Copy to dev.json (gitignored) and fill in your account. Every value here is deployment configuration; nothing in the CDK code assumes an account, region, partition, or organization. collectorAuthDomainPrefix is optional; set it if the default <namePrefix>-<environment>-auth hosted-domain prefix is already taken in your region. archive is optional (these are the defaults); legacyConversion is turned on only for the one-time upgrade described in docs/operations/archive-legacy-conversion.md. web lists the web interface's origins and sign-in return URLs (empty means no browser access); the interface returns to its site root, so list the root URL. web.hosting creates the S3 + CloudFront site for the interface (not in GovCloud); after the first deploy add its WebUrl output to the three lists and deploy again. adminApi.iamRoutes keeps the IAM-signed /iam/v1 administration routes (recommended off for a new production installation); adminApi.testSignIn creates the smoke test's sign-in client and is allowed only for environment dev or test with removalPolicy destroy. peopleAuthDomainPrefix is optional, like collectorAuthDomainPrefix.",
+  "$comment": "Copy to dev.json (gitignored) and fill in your account. Every value here is deployment configuration; nothing in the CDK code assumes an account, region, partition, or organization. collectorAuthDomainPrefix is optional; set it if the default <namePrefix>-<environment>-auth hosted-domain prefix is already taken in your region. archive is optional (these are the defaults). web lists the web interface's origins and sign-in return URLs (empty means no browser access); the interface returns to its site root, so list the root URL. web.hosting creates the S3 + CloudFront site for the interface (not in GovCloud); after the first deploy add its WebUrl output to the three lists and deploy again. adminApi.iamRoutes keeps the IAM-signed /iam/v1 administration routes (recommended off for a new production installation); adminApi.testSignIn creates the smoke test's sign-in client and is allowed only for environment dev or test with removalPolicy destroy. peopleAuthDomainPrefix is optional, like collectorAuthDomainPrefix.",
   "environment": "dev",
   "namePrefix": "muster",
   "account": "123456789012",
@@ -26,8 +26,7 @@
   "archive": {
     "sweepIntervalMinutes": 60,
     "sweepMaxItems": 5000,
-    "sweepTimeBudgetMinutes": 10,
-    "legacyConversion": false
+    "sweepTimeBudgetMinutes": 10
   },
   "peopleAuthDomainPrefix": "example-org-muster-dev-signin",
   "web": {

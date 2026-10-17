@@ -1,5 +1,5 @@
 import { PutObjectCommand, type S3Client } from '@aws-sdk/client-s3';
-import type { NormalizedObservation } from '@muster/shared';
+import { canonicalJson, type NormalizedObservation } from '@muster/shared';
 import { describe, expect, it } from 'vitest';
 import { S3EvidenceStore } from '../src/store/evidence.js';
 
@@ -27,6 +27,12 @@ const observation = {
   observationId: 'a/../b',
   receivedAt: '2026-10-01T14:28:32.839Z',
 } as unknown as NormalizedObservation;
+const occurrence = {
+  observation,
+  instance: '01JABCDEFGHJKMNPQRSTVWXYZ0',
+  receivedAt: '2026-10-01T14:28:32.839Z',
+  hotUntil: 1_794_061_712,
+};
 
 describe('S3EvidenceStore', () => {
   it('writes raw request bytes write-once under a dated key', async () => {
@@ -55,29 +61,35 @@ describe('S3EvidenceStore', () => {
     ).rejects.toThrow(/pre-conditions/);
   });
 
-  it('archives an observation write-once, with "/" in the id unable to add path segments', async () => {
+  it('archives an occurrence write-once as a canonical version-2 object, "/" unable to add path segments', async () => {
     const { s3, sent } = stubS3();
-    await new S3EvidenceStore(s3, 'b').putObservation(observation);
-    expect(sent[0]!.input.Key).toBe('observations/example-cmdb/2026/10/01/a%2F..%2Fb.json');
+    await new S3EvidenceStore(s3, 'b').putOccurrence(occurrence);
+    expect(sent[0]!.input.Key).toBe(
+      'observations/2026-10-01/example-cmdb/a%2F..%2Fb/01JABCDEFGHJKMNPQRSTVWXYZ0.json',
+    );
     expect(sent[0]!.input.IfNoneMatch).toBe('*');
-    expect(JSON.parse(sent[0]!.input.Body as string)).toEqual(observation);
+    const body = sent[0]!.input.Body as string;
+    expect(JSON.parse(body)).toEqual({ format: 2, ...occurrence });
+    // Canonical: members sorted, no whitespace, so equal content is equal bytes.
+    expect(body).toBe(canonicalJson({ format: 2, ...occurrence }));
+    expect(body.startsWith('{"format":2,"hotUntil":1794061712,"instance":')).toBe(true);
   });
 
   it('treats an existing archive copy as success (by error name or by HTTP 412)', async () => {
     await expect(
-      new S3EvidenceStore(stubS3(preconditionFailed).s3, 'b').putObservation(observation),
+      new S3EvidenceStore(stubS3(preconditionFailed).s3, 'b').putOccurrence(occurrence),
     ).resolves.toBeUndefined();
     const bare412 = () =>
       Object.assign(new Error('precondition'), { $metadata: { httpStatusCode: 412 } });
     await expect(
-      new S3EvidenceStore(stubS3(bare412).s3, 'b').putObservation(observation),
+      new S3EvidenceStore(stubS3(bare412).s3, 'b').putOccurrence(occurrence),
     ).resolves.toBeUndefined();
   });
 
   it('surfaces any other archive failure', async () => {
     const denied = () => Object.assign(new Error('Access Denied'), { name: 'AccessDenied' });
     await expect(
-      new S3EvidenceStore(stubS3(denied).s3, 'b').putObservation(observation),
+      new S3EvidenceStore(stubS3(denied).s3, 'b').putOccurrence(occurrence),
     ).rejects.toThrow('Access Denied');
   });
 });

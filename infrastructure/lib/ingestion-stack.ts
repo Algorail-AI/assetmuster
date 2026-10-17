@@ -153,12 +153,44 @@ export class IngestionStack extends Stack {
       },
     });
 
-    // Least privilege (INV-D1: the ingest role can create observations, never change or delete them).
-    // Create, and read back a committed observation to repair a missing archive. Never update or delete (INV-D1).
+    // Least privilege (ADR-0017 section 11; INV-D1: the ingest role can create observations, never
+    // change or delete them). Observations and their to-dos only inside the one transaction that
+    // writes both, and without reading anything back on a failed condition.
     this.ingestFunction.addToRolePolicy(
       new iam.PolicyStatement({
-        actions: ['dynamodb:PutItem', 'dynamodb:GetItem'],
+        sid: 'ObservationAndTodoInTransaction',
+        actions: ['dynamodb:PutItem'],
         resources: [storage.observationsTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*', 'TODO#*'] },
+          // Fail closed if a request ever reaches IAM without a leading key.
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+          StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
+          StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+        },
+      }),
+    );
+    this.ingestFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'BatchReceipts',
+        actions: ['dynamodb:PutItem'],
+        resources: [storage.observationsTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['BATCH#*'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+        },
+      }),
+    );
+    // Read back a committed observation to repair a missing archive.
+    this.ingestFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadObservations',
+        actions: ['dynamodb:GetItem'],
+        resources: [storage.observationsTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+        },
       }),
     );
     // Reads of registrations and the schema only; writes only to source health (its own
@@ -225,6 +257,28 @@ export class IngestionStack extends Stack {
           storage.controlTable.tableArn,
           `${storage.controlTable.tableArn}/index/byStatus`,
         ],
+      }),
+    );
+    // An administrator cannot fake merge-engine activation, sweep progress or rebuild state
+    // (ADR-0017 section 11). ForAnyValue, so a transaction mixing allowed and denied keys is
+    // denied too. Narrowing this role to exact prefixes is a follow-up.
+    this.adminFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyPipelineBookkeeping',
+        effect: iam.Effect.DENY,
+        actions: [
+          'dynamodb:PutItem',
+          'dynamodb:UpdateItem',
+          'dynamodb:DeleteItem',
+          'dynamodb:BatchWriteItem',
+          'dynamodb:ConditionCheckItem',
+        ],
+        resources: [storage.controlTable.tableArn],
+        conditions: {
+          'ForAnyValue:StringLike': {
+            'dynamodb:LeadingKeys': ['MERGEENGINE', 'SWEEP#*', 'REBUILD#*'],
+          },
+        },
       }),
     );
     this.adminFunction.addToRolePolicy(
@@ -366,6 +420,9 @@ export class IngestionStack extends Stack {
       value: this.people.domain.baseUrl({ fips: config.fipsEndpoints }),
     });
     new CfnOutput(this, 'IamRoutes', { value: String(config.adminApi.iamRoutes) });
+    // For scripts/verify-archiver-iam.sh, which copies these roles' policies to probe them live.
+    new CfnOutput(this, 'IngestRoleName', { value: this.ingestFunction.role!.roleName });
+    new CfnOutput(this, 'AdminRoleName', { value: this.adminFunction.role!.roleName });
     if (this.people.testClient)
       new CfnOutput(this, 'PeopleTestClientId', {
         value: this.people.testClient.userPoolClientId,

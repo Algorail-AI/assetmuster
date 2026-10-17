@@ -3,6 +3,8 @@
  * each step, so every failure point in ADR-0011's verification list can be exercised.
  */
 import type { NormalizedObservation } from '@muster/shared';
+import { evidenceKeys } from '../src/keys.js';
+import { occurrenceArchiveBody } from '../src/occurrence.js';
 import type {
   ArchiveEvidence,
   ArchiveItem,
@@ -19,6 +21,7 @@ export interface TableItem {
   receivedAt: string;
   observation: NormalizedObservation;
   instance?: string;
+  hotUntil?: number;
   archivePending?: string;
   archivedAt?: string;
   ttl?: number;
@@ -44,6 +47,18 @@ export function observation(n: number, receivedAt = '2026-09-01T00:00:00.000Z') 
   };
   return o;
 }
+
+/** The version-2 archive object (key and canonical body) for an occurrence of `o`. */
+export function archiveObject(o: NormalizedObservation, instance: string, hotUntil: number) {
+  return {
+    key: evidenceKeys.occurrence(o.sourceId, o.receivedAt, o.observationId, instance),
+    body: occurrenceArchiveBody({ observation: o, instance, receivedAt: o.receivedAt, hotUntil }),
+  };
+}
+
+/** Frozen hot window used by the archive tests: 400 days after receipt. */
+export const hotUntilFor = (o: NormalizedObservation) =>
+  Date.parse(o.receivedAt) / 1000 + 400 * 86_400;
 
 export const keyOf = (o: NormalizedObservation): ItemKey => ({
   pk: `SRC#${o.sourceId}`,
@@ -82,6 +97,7 @@ export class FakeArchiveTable implements ArchiveObservationStore {
           receivedAt: it.receivedAt,
           observation: structuredClone(it.observation),
           ...(it.instance ? { instance: it.instance } : {}),
+          ...(it.hotUntil !== undefined ? { hotUntil: it.hotUntil } : {}),
           ...(it.archivedAt ? { archivedAt: it.archivedAt } : {}),
         }
       : undefined;

@@ -47,7 +47,7 @@ describe('storage stack (AWS-managed keys)', () => {
 
   it('creates exactly three tables with generic pk/sk keys', () => {
     template.resourceCountIs('AWS::DynamoDB::Table', 3);
-    for (const suffix of ['observations', 'inventory', 'control']) {
+    for (const suffix of ['observations', 'inventory-g1', 'control']) {
       template.hasResourceProperties('AWS::DynamoDB::Table', {
         TableName: `muster-test-${suffix}`,
         KeySchema: [

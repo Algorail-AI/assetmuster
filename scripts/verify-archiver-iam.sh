@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Prove, against the real AWS services, that the deployed archiver role can make the one
-# housekeeping update ADR-0011 allows and nothing else.
+# Prove, against the real AWS services, that the deployed archiver, ingest and admin roles can do
+# what ADR-0011 and ADR-0017 allow and nothing else.
 #
 # NETWORK: yes. Uses IAM, STS, DynamoDB, S3, and CloudFormation with the AWS credentials in
 # your environment, which need permission to create and delete an IAM role.
@@ -8,20 +8,29 @@
 #   scripts/verify-archiver-iam.sh                                # infrastructure/config/dev.json
 #   scripts/verify-archiver-iam.sh path/to/config.json
 #
-# How: a Lambda execution role cannot be assumed from a shell, so this copies the deployed
-# archiver role's own policies, unchanged, onto a temporary role your credentials can assume,
-# then runs each probe as that role:
-#   allowed: the housekeeping update on an observation item; a write-once archive write.
+# How: a Lambda execution role cannot be assumed from a shell, so this copies each deployed
+# role's own policies, unchanged, onto a temporary role your credentials can assume, then runs
+# each probe as that role.
+# Archiver:
+#   allowed: the housekeeping update on an observation item; a write-once archive write; a query
+#            of an observation (P) shard of the pending index.
 #   denied:  an evidence-attribute update; a ReturnValues read-back; updates on assignment (OBS#)
 #            and receipt (BATCH#) partitions; an S3 write without If-None-Match; an S3 write
-#            outside observations/.
+#            outside observations/; queries of to-do (T) and decision (D) shards.
 #   and:     reading a missing archive returns 404, not 403; reads of OBS# items and of
 #            control-table keys other than the sweep checkpoint are refused.
 #   known gap (expected allowed, reported so it stays visible): an update on a key that does not
 #            exist creates an item; IAM cannot tell create from update (see INV-D1).
-# If the legacy conversion is deployed, its temporary role is probed the same way: a projected
-# scan allowed, whole-item scans and item reads refused, the conversion update allowed only on
-# SRC# items and only on housekeeping attributes.
+# Ingest (ADR-0017 section 11):
+#   allowed: the observation-plus-to-do transaction; a batch receipt; a read of an observation.
+#   denied:  a standalone observation put; a transaction outside SRC#/TODO#; a transaction asking
+#            for the old item on a failed condition; any update or delete of an observation; a
+#            read of a to-do.
+#   known gap (expected allowed, reported): a transactional Put without a condition can overwrite
+#            an observation; IAM cannot require a condition expression (see INV-D1).
+# Admin:
+#   allowed: an ordinary control-table write.
+#   denied:  writes to MERGEENGINE, SWEEP# and REBUILD#, alone or mixed into a transaction.
 # The allowed update runs first and must succeed before any denial counts, so a policy that has
 # not propagated yet cannot pass as "denied".
 #
@@ -81,22 +90,32 @@ output() {
     --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
 }
 ARCHIVER_ROLE=$(output archive ArchiverRoleName) || die "cannot read stack $PREFIX-$ENVIRONMENT-archive"
-CONVERSION_ROLE=$(output archive ConversionRoleName) || CONVERSION_ROLE=""
-[[ "$CONVERSION_ROLE" == None ]] && CONVERSION_ROLE=""
+INGEST_ROLE=$(output ingestion IngestRoleName) || die "cannot read stack $PREFIX-$ENVIRONMENT-ingestion"
+ADMIN_ROLE=$(output ingestion AdminRoleName) || die "cannot read AdminRoleName"
 TABLE=$(output storage ObservationsTableName) || die "cannot read stack $PREFIX-$ENVIRONMENT-storage"
 CONTROL=$(output storage ControlTableName) || die "cannot read ControlTableName"
 BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
 [[ -n "$ARCHIVER_ROLE" && "$ARCHIVER_ROLE" != None ]] || die "the archive stack has no ArchiverRoleName output"
+[[ -n "$INGEST_ROLE" && "$INGEST_ROLE" != None && -n "$ADMIN_ROLE" && "$ADMIN_ROLE" != None ]] ||
+  die "the ingestion stack has no IngestRoleName or AdminRoleName output"
 
 RUN="iam-check-$(date -u +%Y%m%d%H%M%S)-$(printf '%04x' $((RANDOM % 65536)))"
 TEMP_ROLE="$PREFIX-$ENVIRONMENT-archiver-iam-check"
 TMP=$(mktemp -d)
 key() { printf '{"pk":{"S":"%s"},"sk":{"S":"%s"}}' "$1" "$2"; }
 OBS_KEY=$(key "SRC#$RUN" "OBS#probe")
-LEGACY_KEY=$(key "SRC#$RUN" "OBS#legacy")
 UPSERT_KEY=$(key "SRC#$RUN" "OBS#never-written")
 ASSIGN_KEY=$(key "OBS#$RUN#probe" "ASSIGN#2026-01-01T00:00:00.000Z")
 BATCH_KEY=$(key "BATCH#$RUN" "2026-01-01T00:00:00.000Z#probe")
+INSTANCE=01J0000000000000000000000Z
+INGEST_OBS_KEY=$(key "SRC#$RUN" "OBS#ingest")
+INGEST_TODO_KEY=$(key "TODO#$RUN#ingest" "$INSTANCE")
+INGEST_BATCH_KEY=$(key "BATCH#$RUN" "ingest")
+STRAY_KEYS=("$(key "SRC#$RUN" "OBS#standalone")" "$(key "DECAUTO#$RUN" "probe")" "$(key "TODO#$RUN#x" "x")")
+ADMIN_OK_KEY=$(key "IAMPROBE#$RUN" "probe")
+# Keys an admin write must never reach. If one is wrongly allowed, cleanup removes it; none of
+# them collides with a real item (MERGEENGINE's real sort key is ACTIVE).
+ADMIN_DENIED_KEYS=("$(key MERGEENGINE "PROBE-$RUN")" "$(key "SWEEP#$RUN" probe)" "$(key "REBUILD#$RUN" probe)")
 S3_KEY="observations/$RUN/probe.json"
 ROLE_CREATED=0 # cleanup removes only what this run created
 SEEDED=0
@@ -105,8 +124,12 @@ T_AK="" T_SK="" T_ST="" # the temporary role's keys, passed per command, never e
 cleanup() {
   local ok=0 k v
   if [[ $SEEDED -eq 1 ]]; then
-    for k in "$OBS_KEY" "$LEGACY_KEY" "$UPSERT_KEY" "$ASSIGN_KEY" "$BATCH_KEY"; do
+    for k in "$OBS_KEY" "$UPSERT_KEY" "$ASSIGN_KEY" "$BATCH_KEY" \
+      "$INGEST_OBS_KEY" "$INGEST_TODO_KEY" "$INGEST_BATCH_KEY" "${STRAY_KEYS[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
+    done
+    for k in "$ADMIN_OK_KEY" "${ADMIN_DENIED_KEYS[@]}"; do
+      aws dynamodb delete-item --region "$REGION" --table-name "$CONTROL" --key "$k" || ok=1
     done
     local listing obj vid
     for k in "observations/$RUN/" "raw/$RUN/"; do
@@ -182,11 +205,10 @@ use_policies() {
 as_role() { AWS_ACCESS_KEY_ID=$T_AK AWS_SECRET_ACCESS_KEY=$T_SK AWS_SESSION_TOKEN=$T_ST aws "$@"; }
 
 # Synthetic items, written with the caller's credentials. The observation is already archived, so
-# the deployed archiver leaves it alone; the legacy one has no instance, so it does too.
+# the deployed archiver leaves it alone.
 SEEDED=1
 seed() { aws dynamodb put-item --region "$REGION" --table-name "$TABLE" --item "$1" || die "cannot seed items"; }
 seed "{\"pk\":{\"S\":\"SRC#$RUN\"},\"sk\":{\"S\":\"OBS#probe\"},\"instance\":{\"S\":\"01J00000000000000000000000\"},\"archivedAt\":{\"S\":\"2026-01-01T00:00:00.000Z\"},\"receivedAt\":{\"S\":\"2026-01-01T00:00:00.000Z\"},\"observation\":{\"M\":{\"note\":{\"S\":\"synthetic IAM probe\"}}}}"
-seed "{\"pk\":{\"S\":\"SRC#$RUN\"},\"sk\":{\"S\":\"OBS#legacy\"},\"observationId\":{\"S\":\"legacy\"},\"ttl\":{\"N\":\"1830000000\"},\"receivedAt\":{\"S\":\"2026-01-01T00:00:00.000Z\"},\"observation\":{\"M\":{\"note\":{\"S\":\"synthetic IAM probe\"}}}}"
 seed "{\"pk\":{\"S\":\"OBS#$RUN#probe\"},\"sk\":{\"S\":\"ASSIGN#2026-01-01T00:00:00.000Z\"},\"note\":{\"S\":\"synthetic IAM probe\"}}"
 seed "{\"pk\":{\"S\":\"BATCH#$RUN\"},\"sk\":{\"S\":\"2026-01-01T00:00:00.000Z#probe\"},\"note\":{\"S\":\"synthetic IAM probe\"}}"
 echo '{"synthetic":"IAM probe"}' > "$TMP/body.json"
@@ -250,35 +272,85 @@ probe "S3 write outside observations/" denied put --key "raw/$RUN/probe.json" --
 probe "S3 read of a missing archive is not-found, not denied" NoSuchKey \
   as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
 
-# ---- The legacy conversion role, while it is deployed.
-if [[ -n "$CONVERSION_ROLE" ]]; then
-  use_policies "$CONVERSION_ROLE"
-  projected_scan() {
-    as_role dynamodb scan --region "$REGION" --table-name "$TABLE" --select SPECIFIC_ATTRIBUTES \
-      --projection-expression 'pk, sk, #t, observationId' --expression-attribute-names '{"#t":"ttl"}' --max-items 1
-  }
-  wait_until projected_scan
-  probe "conversion: projected scan" allowed projected_scan
-  probe "conversion: whole-item scan" denied \
-    as_role dynamodb scan --region "$REGION" --table-name "$TABLE" --max-items 1
-  probe "conversion: item read (it has none)" denied \
-    get --table-name "$TABLE" --key "$LEGACY_KEY" --projection-expression 'pk, #i' --expression-attribute-names '{"#i":"instance"}'
-  probe "conversion: the conversion update" allowed \
-    update --key "$LEGACY_KEY" --update-expression 'SET #i = :i, archivePending = :s REMOVE #t' \
-    --condition-expression 'attribute_exists(pk) AND attribute_not_exists(#i)' \
-    --expression-attribute-names '{"#i":"instance","#t":"ttl"}' \
-    --expression-attribute-values '{":i":{"S":"01J00000000000000000000001"},":s":{"S":"P00"}}'
-  probe "conversion: the gone-or-converted probe" allowed \
-    update --key "$LEGACY_KEY" --update-expression 'SET #i = if_not_exists(#i, :n)' \
-    --condition-expression 'attribute_exists(pk) AND attribute_exists(#i)' \
-    --expression-attribute-names '{"#i":"instance"}' --expression-attribute-values '{":n":{"S":""}}'
-  probe "conversion: update of the evidence map" denied \
-    update --key "$LEGACY_KEY" --update-expression 'SET observation = :o' --expression-attribute-values '{":o":{"M":{}}}'
-  probe "conversion: update on an assignment (OBS# partition)" denied \
-    update --key "$ASSIGN_KEY" --update-expression 'SET #t = :e' \
-    --expression-attribute-names '{"#t":"ttl"}' --expression-attribute-values '{":e":{"N":"1"}}'
-  probe "conversion: S3 write" denied put --key "$S3_KEY.2" --if-none-match '*'
+query_shard() {
+  as_role dynamodb query --region "$REGION" --table-name "$TABLE" --index-name byArchivePending \
+    --key-condition-expression 'archivePending = :s' --expression-attribute-values "{\":s\":{\"S\":\"$1\"}}" --max-items 1
+}
+probe "query of an observation shard (P00) of the pending index" allowed query_shard P00
+probe "query of a to-do shard (T00) of the pending index" denied query_shard T00
+probe "query of a decision shard (D00) of the pending index" denied query_shard D00
+
+# ---- The ingest role (ADR-0017 section 11).
+use_policies "$INGEST_ROLE"
+transact() { as_role dynamodb transact-write-items --region "$REGION" --transact-items "$1" "${@:2}"; }
+item() { # item PK SK: a minimal observation-shaped item for TransactItems
+  printf '{"pk":{"S":"%s"},"sk":{"S":"%s"},"note":{"S":"synthetic IAM probe"}}' "$1" "$2"
+}
+# The probe observation carries archivedAt, so the deployed archiver's stream handler leaves it
+# alone instead of logging a missing instance.
+PROBE_OBS=$(printf '{"pk":{"S":"SRC#%s"},"sk":{"S":"OBS#ingest"},"archivedAt":{"S":"2026-01-01T00:00:00.000Z"},"note":{"S":"synthetic IAM probe"}}' "$RUN")
+INGEST_TX=$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)"}},{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)"}}]' \
+  "$TABLE" "$PROBE_OBS" "$TABLE" "$(item "TODO#$RUN#ingest" "$INSTANCE")")
+# result NAME ok|failed [DETAIL]: record a check that is not a single allowed/denied command.
+result() {
+  if [[ $2 == ok ]]; then
+    PASS=$((PASS + 1))
+    printf 'ok   %-62s ok\n' "$1"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL %-62s %s\n' "$1" "${3:-failed}"
+  fi
+}
+# exists KEY: whether an observations-table item exists, read with the caller's own credentials.
+exists() {
+  aws dynamodb get-item --region "$REGION" --table-name "$TABLE" --consistent-read --key "$1" \
+    --output json 2>/dev/null | jq -e '.Item' >/dev/null
+}
+if wait_until transact "$INGEST_TX" && exists "$INGEST_OBS_KEY" && exists "$INGEST_TODO_KEY"; then
+  result "ingest: observation and to-do committed in one transaction" ok
+else
+  result "ingest: observation and to-do committed in one transaction" failed "not permitted, or not both committed"
 fi
+# The repeat must get past IAM and fail exactly its observation condition.
+out=$(transact "$INGEST_TX" 2>&1)
+if [[ "$out" == *TransactionCanceledException* && "$out" == *"[ConditionalCheckFailed"* && "$out" != *AccessDenied* ]]; then
+  result "ingest: the repeat is refused by its condition, not by IAM" ok
+else
+  result "ingest: the repeat is refused by its condition, not by IAM" failed "${out:0:200}"
+fi
+probe "ingest: standalone observation put" denied \
+  as_role dynamodb put-item --region "$REGION" --table-name "$TABLE" --item "$(item "SRC#$RUN" "OBS#standalone")"
+probe "ingest: transaction writing outside SRC#/TODO# (DECAUTO#)" denied \
+  transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$TABLE" "$(item "DECAUTO#$RUN" probe)")"
+probe "ingest: transaction asking for the old item on a failed condition" denied \
+  transact "$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}}]' \
+    "$TABLE" "$(item "SRC#$RUN" "OBS#ingest")")"
+probe "ingest: batch receipt" allowed \
+  as_role dynamodb put-item --region "$REGION" --table-name "$TABLE" --item "$(item "BATCH#$RUN" ingest)"
+probe "ingest: update of an observation" denied \
+  update --key "$INGEST_OBS_KEY" --update-expression 'SET note = :n' --expression-attribute-values '{":n":{"S":"x"}}'
+probe "ingest: delete of an observation" denied \
+  as_role dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$INGEST_OBS_KEY"
+probe "ingest: delete of a to-do" denied \
+  as_role dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$INGEST_TODO_KEY"
+probe "ingest: read of an observation" allowed get --table-name "$TABLE" --key "$INGEST_OBS_KEY"
+# IAM cannot require a condition expression, so a transaction may overwrite an observation with an
+# unconditional Put. The code always conditions it; reported so the gap stays visible (INV-D1).
+probe "known gap: an unconditional transactional Put over an observation" allowed \
+  transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$TABLE" "$PROBE_OBS")"
+probe "ingest: read of a to-do" denied get --table-name "$TABLE" --key "$INGEST_TODO_KEY"
+
+# ---- The admin role: no writes to pipeline bookkeeping (ADR-0017 section 11).
+use_policies "$ADMIN_ROLE"
+admin_put() { as_role dynamodb put-item --region "$REGION" --table-name "$CONTROL" --item "$1"; }
+wait_until admin_put "$(item "IAMPROBE#$RUN" probe)"
+probe "admin: an ordinary control-table write" allowed admin_put "$(item "IAMPROBE#$RUN" probe)"
+probe "admin: write to MERGEENGINE" denied admin_put "$(item MERGEENGINE "PROBE-$RUN")"
+probe "admin: write to SWEEP#" denied admin_put "$(item "SWEEP#$RUN" probe)"
+probe "admin: write to REBUILD#" denied admin_put "$(item "REBUILD#$RUN" probe)"
+probe "admin: a transaction mixing an allowed key with SWEEP#" denied \
+  transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}},{"Put":{"TableName":"%s","Item":%s}}]' \
+    "$CONTROL" "$(item "IAMPROBE#$RUN" probe)" "$CONTROL" "$(item "SWEEP#$RUN" probe)")"
 
 echo "verify-archiver-iam: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

@@ -1,21 +1,20 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { confirmArchive, sameContent, type ConfirmDeps } from '../src/archive/confirm.js';
-import { evidenceKeys } from '../src/keys.js';
+import { confirmArchive, type ConfirmDeps } from '../src/archive/confirm.js';
 import type { ItemKey } from '../src/store/types.js';
-import { FakeArchiveS3, FakeArchiveTable, observation } from './archive-fakes.js';
+import { archiveObject, FakeArchiveS3, FakeArchiveTable, observation } from './archive-fakes.js';
 import { silentLog } from './fakes.js';
 
 const RECEIVED = '2026-09-01T00:00:00.000Z';
 const INSTANCE = '01J0000000000000000000000A';
-const HOT_DAYS = 400;
-const EXPIRY = Date.parse(RECEIVED) / 1000 + HOT_DAYS * 86_400;
+// Frozen at ingestion; deliberately not "receivedAt + today's setting", to prove it is used as is.
+const EXPIRY = Date.parse(RECEIVED) / 1000 + 123 * 86_400;
 
 let table: FakeArchiveTable;
 let s3: FakeArchiveS3;
 let deps: ConfirmDeps;
 let key: ItemKey;
 const obs = observation(1, RECEIVED);
-const objectKey = evidenceKeys.observation(obs.sourceId, obs.receivedAt, obs.observationId);
+const { key: objectKey, body: archiveBody } = archiveObject(obs, INSTANCE, EXPIRY);
 
 beforeEach(() => {
   table = new FakeArchiveTable();
@@ -23,16 +22,15 @@ beforeEach(() => {
   deps = {
     observations: table,
     evidence: s3,
-    observationHotDays: HOT_DAYS,
-    // A late confirmation, months after receipt: expiry must still count from receipt.
+    // A late confirmation, months after receipt: expiry is still the frozen hotUntil.
     now: () => new Date('2027-03-01T00:00:00.000Z'),
     log: silentLog,
     sleep: async () => undefined,
   };
-  key = table.put(obs, { instance: INSTANCE, archivePending: 'P03' });
+  key = table.put(obs, { instance: INSTANCE, archivePending: 'P03', hotUntil: EXPIRY });
 });
 
-const archived = () => s3.objects.set(objectKey, JSON.stringify(obs));
+const archived = () => s3.objects.set(objectKey, archiveBody);
 
 function expectConfirmed() {
   const it = table.get(key)!;
@@ -58,21 +56,34 @@ describe('confirmArchive: normal paths', () => {
 
   it('writes a missing archive from the item, once, then confirms', async () => {
     expect(await confirmArchive(deps, key)).toBe('confirmed');
-    expect(JSON.parse(s3.objects.get(objectKey)!)).toEqual(obs);
+    expect(s3.objects.get(objectKey)).toBe(archiveBody);
+    expect(JSON.parse(archiveBody)).toEqual({
+      format: 2,
+      instance: INSTANCE,
+      receivedAt: RECEIVED,
+      hotUntil: EXPIRY,
+      observation: obs,
+    });
     expect(s3.writes).toBe(1);
     expectConfirmed();
   });
 
-  it('counts expiry from receipt, so a late confirmation never extends retention', async () => {
+  it('sets ttl to the hotUntil frozen at ingestion, however late the confirmation', async () => {
     archived();
     await confirmArchive(deps, key);
     expect(table.get(key)!.ttl).toBe(EXPIRY);
   });
 
-  it('accepts an archive whose JSON keys are in a different order', async () => {
-    const reordered = Object.fromEntries(Object.entries(obs).reverse());
-    s3.objects.set(objectKey, JSON.stringify(reordered));
-    expect(await confirmArchive(deps, key)).toBe('confirmed');
+  it('compares bytes: the same content in a non-canonical encoding is a mismatch', async () => {
+    s3.objects.set(objectKey, JSON.stringify(JSON.parse(archiveBody), null, 1));
+    expect(await confirmArchive(deps, key)).toBe('mismatch');
+    expectUntouched();
+  });
+
+  it('an item without hotUntil predates ADR-0017 and is left alone', async () => {
+    const old = table.put(observation(3), { instance: INSTANCE, archivePending: 'P01' });
+    expect(await confirmArchive(deps, old)).toBe('legacy');
+    expect(s3.writes).toBe(0);
   });
 
   it('does nothing for a missing item, a confirmed item, or a legacy item', async () => {
@@ -134,7 +145,11 @@ describe('confirmArchive: concurrency', () => {
     table.beforeMark = (k) => {
       // The original expired and a new occurrence arrived at the same key in the meantime.
       table.items.delete(`${k.pk}|${k.sk}`);
-      table.put(obs, { instance: '01J0000000000000000000000B', archivePending: 'P03' });
+      table.put(obs, {
+        instance: '01J0000000000000000000000B',
+        archivePending: 'P03',
+        hotUntil: EXPIRY,
+      });
     };
     expect(await confirmArchive(deps, key)).toBe('replaced');
     const it = table.get(key)!;
@@ -159,7 +174,11 @@ describe('confirmArchive: concurrency', () => {
   });
 
   it('an S3 write race (412) with different content is a mismatch: never overwritten, never expires', async () => {
-    const other = JSON.stringify({ ...obs, attributes: { hostname: 'other.example.com' } });
+    const other = archiveObject(
+      { ...obs, attributes: { hostname: 'other.example.com' } },
+      INSTANCE,
+      EXPIRY,
+    ).body;
     s3.writeScript.push((k) => {
       s3.objects.set(k, other);
       return 'exists';
@@ -186,7 +205,11 @@ describe('confirmArchive: concurrency', () => {
 
 describe('confirmArchive: archive content and S3 failures', () => {
   it('an existing archive that differs is a mismatch, and is not overwritten', async () => {
-    const other = JSON.stringify({ ...obs, observedAt: '2026-01-01T00:00:00.000Z' });
+    const other = archiveObject(
+      { ...obs, observedAt: '2026-01-01T00:00:00.000Z' },
+      INSTANCE,
+      EXPIRY,
+    ).body;
     s3.objects.set(objectKey, other);
     expect(await confirmArchive(deps, key)).toBe('mismatch');
     expect(s3.writes).toBe(0);
@@ -196,12 +219,19 @@ describe('confirmArchive: archive content and S3 failures', () => {
 
   it('an archive that names an inherited key (__proto__) is a mismatch, and no expiry is set', async () => {
     // Same number of attribute keys as the stored copy, but `__proto__` in place of `hostname`.
-    const forged = JSON.stringify(obs).replace(
+    const forged = archiveBody.replace(
       /"attributes":\{[^}]*\}/,
       '"attributes":{"__proto__":{},"cpu_count":2}',
     );
     expect(forged).toContain('"__proto__"');
     s3.objects.set(objectKey, forged);
+    expect(await confirmArchive(deps, key)).toBe('mismatch');
+    expect(table.marks).toBe(0);
+    expectUntouched();
+  });
+
+  it('an archive that is not valid UTF-8 is a mismatch, even if it would decode to the same text', async () => {
+    s3.readScript.push({ kind: 'found', body: archiveBody, malformed: true });
     expect(await confirmArchive(deps, key)).toBe('mismatch');
     expect(table.marks).toBe(0);
     expectUntouched();
@@ -252,17 +282,5 @@ describe('confirmArchive: archive content and S3 failures', () => {
     s3.writeScript.push('conflict', 'conflict', 'conflict', 'conflict');
     expect(await confirmArchive(deps, key)).toBe('failed');
     expectUntouched();
-  });
-});
-
-describe('sameContent', () => {
-  it('compares JSON values deeply, ignoring key order and undefined members', () => {
-    expect(sameContent({ a: 1, b: [1, { c: 2 }] }, { b: [1, { c: 2 }], a: 1 })).toBe(true);
-    expect(sameContent({ a: 1, u: undefined }, { a: 1 })).toBe(true);
-    expect(sameContent({ a: 1 }, { a: '1' })).toBe(false);
-    expect(sameContent([1, 2], [2, 1])).toBe(false);
-    expect(sameContent([1], { 0: 1 })).toBe(false);
-    expect(sameContent({ a: 1 }, { b: 1 })).toBe(false);
-    expect(sameContent(null, {})).toBe(false);
   });
 });

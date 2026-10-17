@@ -82,10 +82,14 @@ describe('http helpers', () => {
     });
     expect(controlKeys.schemaVersion(7).sk).toBe('V#000007');
     expect(evidenceKeys.raw('s', '2026-09-09T12:00:00.000Z', 'r')).toBe('raw/s/2026/09/09/r.json');
-    // An observation id is one path component: slashes and dot segments cannot escape the prefix.
-    expect(evidenceKeys.observation('s', '2026-09-09T12:00:00.000Z', 'a/../../x')).toBe(
-      'observations/s/2026/09/09/a%2F..%2F..%2Fx.json',
+    // Each data element is one path component: slashes and dot segments cannot escape the prefix.
+    expect(evidenceKeys.occurrence('s/x', '2026-09-09T12:00:00.000Z', 'a/../../x', '01J/..')).toBe(
+      'observations/2026-09-09/s%2Fx/a%2F..%2F..%2Fx/01J%2F...json',
     );
+    expect(observationKeys.todo('src#1', 'o%2', '01J0')).toEqual({
+      pk: 'TODO#src%231#o%252',
+      sk: '01J0',
+    });
   });
 
   it('redacts secrets in logs at any depth', () => {
@@ -114,6 +118,7 @@ describe('ingest handler', () => {
       observations: new FakeObservationStore(),
       evidence: new FakeEvidenceStore(),
       maxBatchSize: 10,
+      observationHotDays: 400,
       now: () => new Date('2026-09-09T12:00:00Z'),
       requiredScope: SCOPE,
     });

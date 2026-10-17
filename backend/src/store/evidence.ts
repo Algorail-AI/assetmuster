@@ -1,8 +1,14 @@
-/** S3-backed EvidenceStore: raw request bytes and normalized observations, write-once. */
+/** S3-backed EvidenceStore: raw request bytes and version-2 occurrence objects, write-once. */
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
-import type { NormalizedObservation } from '@muster/shared';
 import { evidenceKeys } from '../keys.js';
-import type { ArchiveEvidence, ArchiveRead, ArchiveWrite, EvidenceStore } from './types.js';
+import { occurrenceArchiveBody } from '../occurrence.js';
+import type {
+  ArchiveEvidence,
+  ArchiveRead,
+  ArchiveWrite,
+  EvidenceStore,
+  Occurrence,
+} from './types.js';
 
 export class S3EvidenceStore implements EvidenceStore {
   constructor(
@@ -29,17 +35,19 @@ export class S3EvidenceStore implements EvidenceStore {
     );
   }
 
-  async putObservation(observation: NormalizedObservation): Promise<void> {
+  async putOccurrence(occurrence: Occurrence): Promise<void> {
+    const { observation, instance, receivedAt } = occurrence;
     await this.s3
       .send(
         new PutObjectCommand({
           Bucket: this.bucket,
-          Key: evidenceKeys.observation(
+          Key: evidenceKeys.occurrence(
             observation.sourceId,
-            observation.receivedAt,
+            receivedAt,
             observation.observationId,
+            instance,
           ),
-          Body: JSON.stringify(observation),
+          Body: occurrenceArchiveBody(occurrence),
           ContentType: 'application/json',
           IfNoneMatch: '*',
         }),
@@ -74,7 +82,18 @@ export class S3ArchiveEvidence implements ArchiveEvidence {
   async readObservation(objectKey: string): Promise<ArchiveRead> {
     try {
       const r = await this.s3.send(new GetObjectCommand({ Bucket: this.bucket, Key: objectKey }));
-      return { kind: 'found', body: (await r.Body?.transformToString('utf-8')) ?? '' };
+      const bytes = (await r.Body?.transformToByteArray()) ?? new Uint8Array();
+      // Strict decoding, so the string comparison the archiver makes is a byte comparison:
+      // malformed UTF-8 is refused instead of being replaced with U+FFFD, and a byte-order mark
+      // is kept rather than silently dropped.
+      try {
+        return {
+          kind: 'found',
+          body: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes),
+        };
+      } catch {
+        return { kind: 'found', body: '', malformed: true };
+      }
     } catch (err) {
       const { name, status } = statusOf(err);
       if (name === 'NoSuchKey' || name === 'NotFound' || status === 404) return { kind: 'missing' };
