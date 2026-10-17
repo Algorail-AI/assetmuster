@@ -27,6 +27,21 @@ Exactly three points stop for a human decision on the happy path.
    change to a deployable surface, the branch deployed to dev with `make smoke` passing: the agent
    asks "ready to merge?" and waits. No auto-merge.
 
+## Review
+
+Every pull request gets bounded review, so review cannot stall visible progress (agreed with the
+maintainer on 2026-10-17):
+
+- **Security review** by the `security-reviewer` agent for anything touching sign-in,
+  permissions, or AWS resources.
+- **One full code review** of the diff by an independent model (Codex).
+- **At most two follow-up rounds**, each limited to the findings list: every finding is marked
+  closed, partly closed (saying what remains), or open. No fresh open-ended reviews.
+- After that, anything still open goes to the maintainer as a decision with a recommendation,
+  never into another round.
+
+The pull request records who reviewed, how many rounds ran, and what was left open.
+
 ## The two flags
 
 Raise these the moment they appear in a plan, not at deploy time:

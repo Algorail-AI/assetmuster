@@ -248,8 +248,12 @@ On a brand-new deployment the heartbeat alarm starts in ALARM, because it has no
 clears once the sweep has reported in two of the last three clock hours, about two hours after the
 first deploy. The alarms have no notification target yet; wire them to your paging or email topic. The sweep's
 interval and budgets are in the optional `archive` section of the deployment configuration (see
-`config/dev.example.json`). Upgrading a deployment that already holds observations needs a
-one-time conversion: `docs/operations/archive-legacy-conversion.md`.
+`config/dev.example.json`).
+
+**Upgrades.** A deployment created before ADR-0017 (the processing pipeline) cannot be upgraded:
+destroy it and deploy fresh. Its observations lack the occurrence fields, the processing to-dos,
+and the version-2 archive objects the pipeline needs. ADR-0011's one-time conversion was removed
+for that reason. From ADR-0017 on, every change ships a real upgrade path.
 
 ## Partition notes
 

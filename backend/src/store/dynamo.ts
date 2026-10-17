@@ -6,11 +6,11 @@ import {
   GetCommand,
   PutCommand,
   QueryCommand,
-  ScanCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { compileSchema, type NormalizedObservation } from '@muster/shared';
 import { newRecordId, newRecordIdAfter } from '../ids.js';
+import { todoShard } from '../archive/shard.js';
 import { controlKeys, observationKeys } from '../keys.js';
 import {
   CollectorExistsError,
@@ -20,8 +20,6 @@ import {
   type ArchiveItem,
   type ArchiveObservationStore,
   type ItemKey,
-  type LegacyConversionStore,
-  type LegacyEntry,
   type PendingPage,
   type SweepCheckpoint,
   type SweepCheckpointStore,
@@ -30,6 +28,7 @@ import {
   type ControlStore,
   type ObservationStore,
   type PutObservationResult,
+  type StoredObservation,
   type SourceRecord,
 } from './types.js';
 
@@ -398,28 +397,54 @@ export class DynamoObservationStore implements ObservationStore {
     observation: NormalizedObservation,
     housekeeping: ArchiveHousekeeping,
   ): Promise<PutObservationResult> {
+    const { sourceId, observationId, receivedAt } = observation;
     try {
       await this.doc.send(
-        new PutCommand({
-          TableName: this.table,
-          Item: {
-            ...observationKeys.observation(observation.sourceId, observation.observationId),
-            sourceId: observation.sourceId,
-            observationId: observation.observationId,
-            observedAt: observation.observedAt,
-            receivedAt: observation.receivedAt,
-            assetType: observation.assetType,
-            // Housekeeping, not evidence. No `ttl`: only confirmed archival sets it (ADR-0011).
-            instance: housekeeping.instance,
-            archivePending: housekeeping.archivePending,
-            observation,
-          },
-          ConditionExpression: 'attribute_not_exists(pk)',
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Put: {
+                TableName: this.table,
+                Item: {
+                  ...observationKeys.observation(sourceId, observationId),
+                  sourceId,
+                  observationId,
+                  observedAt: observation.observedAt,
+                  receivedAt,
+                  assetType: observation.assetType,
+                  // Housekeeping, not evidence. No `ttl`: only confirmed archival sets it (ADR-0011).
+                  instance: housekeeping.instance,
+                  archivePending: housekeeping.archivePending,
+                  hotUntil: housekeeping.hotUntil,
+                  observation,
+                },
+                ConditionExpression: 'attribute_not_exists(pk)',
+              },
+            },
+            {
+              // The work token (ADR-0017 section 2), under a T shard the archiver cannot read.
+              Put: {
+                TableName: this.table,
+                Item: {
+                  ...observationKeys.todo(sourceId, observationId, housekeeping.instance),
+                  receivedAt,
+                  archivePending: todoShard(sourceId, observationId, housekeeping.instance),
+                },
+                ConditionExpression: 'attribute_not_exists(pk)',
+              },
+            },
+          ],
         }),
       );
       return 'created';
     } catch (err) {
-      if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return 'duplicate';
+      const e = err as { name?: string; CancellationReasons?: { Code?: string }[] };
+      // The observation's own condition failing is the duplicate outcome; anything else is not.
+      if (
+        e.name === 'TransactionCanceledException' &&
+        e.CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed'
+      )
+        return 'duplicate';
       throw err;
     }
   }
@@ -427,7 +452,7 @@ export class DynamoObservationStore implements ObservationStore {
   async getObservation(
     sourceId: string,
     observationId: string,
-  ): Promise<NormalizedObservation | undefined> {
+  ): Promise<StoredObservation | undefined> {
     // Strongly consistent: this read follows a conditional-put collision and must see the committed item.
     const r = await this.doc.send(
       new GetCommand({
@@ -436,7 +461,21 @@ export class DynamoObservationStore implements ObservationStore {
         ConsistentRead: true,
       }),
     );
-    return (r.Item as { observation?: NormalizedObservation } | undefined)?.observation;
+    const item = r.Item as
+      | {
+          observation?: NormalizedObservation;
+          receivedAt?: string;
+          instance?: string;
+          hotUntil?: number;
+        }
+      | undefined;
+    if (!item?.observation || typeof item.receivedAt !== 'string') return undefined;
+    return {
+      observation: item.observation,
+      receivedAt: item.receivedAt,
+      ...(typeof item.instance === 'string' ? { instance: item.instance } : {}),
+      ...(typeof item.hotUntil === 'number' ? { hotUntil: item.hotUntil } : {}),
+    };
   }
 
   async putBatchReceipt(receipt: BatchReceipt): Promise<void> {
@@ -482,6 +521,7 @@ export class DynamoArchiveStore implements ArchiveObservationStore {
           receivedAt: string;
           observation: NormalizedObservation;
           instance?: string;
+          hotUntil?: number;
           archivedAt?: string;
         }
       | undefined;
@@ -491,6 +531,7 @@ export class DynamoArchiveStore implements ArchiveObservationStore {
       receivedAt: item.receivedAt,
       observation: item.observation,
       ...(item.instance ? { instance: item.instance } : {}),
+      ...(typeof item.hotUntil === 'number' ? { hotUntil: item.hotUntil } : {}),
       ...(item.archivedAt ? { archivedAt: item.archivedAt } : {}),
     };
   }
@@ -646,111 +687,5 @@ export class DynamoSweepCheckpoints implements SweepCheckpointStore {
         Item: { pk: SWEEP_PARTITION, sk: `SHARD#${shard}`, checkpoint },
       }),
     );
-  }
-}
-
-/** The legacy conversion's access: a projected scan and conditional housekeeping updates, no reads. */
-export class DynamoLegacyConversionStore implements LegacyConversionStore {
-  constructor(
-    private readonly doc: DynamoDBDocumentClient,
-    private readonly table: string,
-  ) {}
-
-  async scanLegacy(
-    limit: number,
-    startKey?: Record<string, unknown>,
-  ): Promise<{ entries: LegacyEntry[]; next?: Record<string, unknown> }> {
-    const r = await this.doc.send(
-      new ScanCommand({
-        TableName: this.table,
-        // Strongly consistent, so a resumed run never re-meets an item it already converted.
-        ConsistentRead: true,
-        Select: 'SPECIFIC_ATTRIBUTES',
-        ProjectionExpression: '#pk, #sk, #ttl, #observationId',
-        FilterExpression:
-          'begins_with(#pk, :src) AND begins_with(#sk, :obs) AND attribute_not_exists(#instance)',
-        ExpressionAttributeNames: {
-          '#pk': 'pk',
-          '#sk': 'sk',
-          '#ttl': 'ttl',
-          '#observationId': 'observationId',
-          '#instance': 'instance',
-        },
-        ExpressionAttributeValues: { ':src': 'SRC#', ':obs': 'OBS#' },
-        Limit: limit,
-        ...(startKey ? { ExclusiveStartKey: startKey } : {}),
-      }),
-    );
-    const entries = (r.Items ?? []).map((i) => ({
-      key: { pk: String(i.pk), sk: String(i.sk) },
-      observationId: String(i.observationId),
-      ...(typeof i.ttl === 'number' ? { ttl: i.ttl } : {}),
-    }));
-    return { entries, ...(r.LastEvaluatedKey ? { next: r.LastEvaluatedKey } : {}) };
-  }
-
-  async convert(
-    key: ItemKey,
-    housekeeping: ArchiveHousekeeping,
-  ): Promise<'converted' | 'conditionFailed'> {
-    try {
-      await this.doc.send(
-        new UpdateCommand({
-          TableName: this.table,
-          Key: key,
-          UpdateExpression: 'SET #instance = :instance, #pending = :shard REMOVE #ttl',
-          ConditionExpression: 'attribute_exists(#pk) AND attribute_not_exists(#instance)',
-          ExpressionAttributeNames: {
-            '#instance': 'instance',
-            '#pending': 'archivePending',
-            '#ttl': 'ttl',
-            '#pk': 'pk',
-          },
-          ExpressionAttributeValues: {
-            ':instance': housekeeping.instance,
-            ':shard': housekeeping.archivePending,
-          },
-          ReturnValues: 'NONE',
-        }),
-      );
-      return 'converted';
-    } catch (err) {
-      if (isConditionFailure(err)) return 'conditionFailed';
-      throw err;
-    }
-  }
-
-  /**
-   * Gone, or converted by someone else? Answered without a read (the conversion role has none):
-   * an update that keeps `instance` as it is, conditioned on the item existing. On a converted
-   * item it changes nothing; on a missing one the condition fails. It never creates an item.
-   */
-  async probe(key: ItemKey, ourInstance: string): Promise<'ours' | 'converted' | 'missing'> {
-    if (await this.noOpIf(key, 'attribute_exists(#pk) AND #instance = :ours', ourInstance))
-      return 'ours';
-    return (await this.noOpIf(key, 'attribute_exists(#pk) AND attribute_exists(#instance)'))
-      ? 'converted'
-      : 'missing';
-  }
-
-  /** An update that changes nothing, used only for its condition. Never creates an item. */
-  private async noOpIf(key: ItemKey, condition: string, ours?: string): Promise<boolean> {
-    try {
-      await this.doc.send(
-        new UpdateCommand({
-          TableName: this.table,
-          Key: key,
-          UpdateExpression: 'SET #instance = if_not_exists(#instance, :none)',
-          ConditionExpression: condition,
-          ExpressionAttributeNames: { '#instance': 'instance', '#pk': 'pk' },
-          ExpressionAttributeValues: { ':none': '', ...(ours ? { ':ours': ours } : {}) },
-          ReturnValues: 'NONE',
-        }),
-      );
-      return true;
-    } catch (err) {
-      if (isConditionFailure(err)) return false;
-      throw err;
-    }
   }
 }

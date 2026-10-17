@@ -64,12 +64,22 @@ describe('deployment config', () => {
     expect(() => parseConfig({ ...valid, account: '12345' })).toThrow(/account/);
   });
 
+  it('defaults the inventory table generation to 1 and validates it', () => {
+    expect(parseConfig(valid).inventory).toEqual({ tableGeneration: 1 });
+    expect(
+      parseConfig({ ...valid, inventory: { tableGeneration: 7 } }).inventory.tableGeneration,
+    ).toBe(7);
+    for (const bad of [0, -1, 1.5, 'two', 1_000_000])
+      expect(() => parseConfig({ ...valid, inventory: { tableGeneration: bad } })).toThrow(
+        /inventory.tableGeneration/,
+      );
+  });
+
   it('defaults the archive settings and validates them', () => {
     expect(parseConfig(valid).archive).toEqual({
       sweepIntervalMinutes: 60,
       sweepMaxItems: 5000,
       sweepTimeBudgetMinutes: 10,
-      legacyConversion: false,
     });
     expect(() => parseConfig({ ...valid, archive: { sweepIntervalMinutes: 90 } })).toThrow(
       /sweepIntervalMinutes must be an integer from 5 to 60/,
@@ -77,9 +87,13 @@ describe('deployment config', () => {
     expect(() => parseConfig({ ...valid, archive: { sweepTimeBudgetMinutes: 13 } })).toThrow(
       /sweepTimeBudgetMinutes/,
     );
-    expect(() => parseConfig({ ...valid, archive: { legacyConversion: 'yes' } })).toThrow(
-      /legacyConversion/,
+    // The ADR-0011 conversion was removed: asking for it fails loudly; false is harmless.
+    expect(() => parseConfig({ ...valid, archive: { legacyConversion: true } })).toThrow(
+      /legacyConversion was removed/,
     );
+    expect(
+      parseConfig({ ...valid, archive: { legacyConversion: false } }).archive,
+    ).not.toHaveProperty('legacyConversion');
     // A run (budget plus measurement) must fit inside the interval.
     expect(() =>
       parseConfig({ ...valid, archive: { sweepIntervalMinutes: 5, sweepTimeBudgetMinutes: 4 } }),

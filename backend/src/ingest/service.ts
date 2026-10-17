@@ -2,10 +2,10 @@
  * Ingestion: turn an authenticated request into durable observations.
  *
  * Order of operations per request (data-model.md 3.4): raw bytes to S3 first, then
- * for each valid observation the DynamoDB item (conditional, so a resubmit is a
- * duplicate, never an overwrite), then the S3 archive copy written FROM THE
- * COMMITTED ITEM so both copies always hold the same content; on a duplicate the
- * archive is re-attempted from the stored item, which repairs an interrupted earlier
+ * for each valid observation the DynamoDB item and its processing to-do in one transaction
+ * (conditional, so a resubmit is a duplicate, never an overwrite; ADR-0017 section 2), then
+ * the occurrence's version-2 S3 archive object written from the same values; on a duplicate
+ * the archive is re-attempted from the stored item, which repairs an interrupted earlier
  * request. Processing is driven by the observations table's change stream, so there
  * is no separate publish step that could fail after the item exists. Nothing is ever
  * updated or deleted here (INV-D1). No expiry is stamped either: the item carries an
@@ -20,6 +20,7 @@ import {
 } from '@muster/shared';
 import { archiveShard } from '../archive/shard.js';
 import { newRecordId } from '../ids.js';
+import { hotUntilOf } from '../occurrence.js';
 import type { Logger } from '../logging.js';
 import type {
   CollectorRecord,
@@ -35,6 +36,8 @@ export interface IngestDeps {
   evidence: EvidenceStore;
   log: Logger;
   maxBatchSize: number;
+  /** Days an observation stays in DynamoDB; frozen into each one as `hotUntil` (ADR-0017 section 1). */
+  observationHotDays: number;
   now: () => Date;
   /** Fresh `instance` per created item; injectable for tests. */
   newInstance?: () => string;
@@ -237,10 +240,20 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
       continue;
     }
     seenInRequest.add(obs.observationId);
-    // No expiry here: the archiver sets it once the S3 copy is confirmed (ADR-0011).
-    const put = await deps.observations.putObservation(obs, {
+    // No expiry here: the archiver sets it once the S3 copy is confirmed (ADR-0011). The hot
+    // window is frozen now, so a later retention change applies only to later observations.
+    // The stored, fixed-width `receivedAt`, exactly as the item holds it: the archiver rebuilds
+    // the archive object from the item and compares bytes.
+    const occurrence = {
+      observation: obs,
       instance: (deps.newInstance ?? newRecordId)(),
+      receivedAt: obs.receivedAt,
+      hotUntil: hotUntilOf(receivedAt, deps.observationHotDays),
+    };
+    const put = await deps.observations.putObservation(obs, {
+      instance: occurrence.instance,
       archivePending: archiveShard(obs.observationId),
+      hotUntil: occurrence.hotUntil,
     });
     if (put === 'duplicate') {
       // Repair path: archive whatever was committed earlier (write-once, so a no-op when present).
@@ -249,7 +262,7 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
       results.push({ index, observationId: obs.observationId, status: 'duplicate' });
       continue;
     }
-    await deps.evidence.putObservation(obs);
+    await deps.evidence.putOccurrence(occurrence);
     accepted++;
     results.push({ index, observationId: obs.observationId, status: 'accepted' });
   }
@@ -304,7 +317,18 @@ async function repairArchive(
       `observation ${sourceId}/${observationId} reported duplicate but could not be read back`,
     );
   }
-  await deps.evidence.putObservation(committed);
+  // Fresh deployments only (ADR-0017 section 0): every committed item carries both.
+  if (committed.instance === undefined || committed.hotUntil === undefined) {
+    throw new Error(
+      `observation ${sourceId}/${observationId} has no instance or hotUntil; it predates ADR-0017`,
+    );
+  }
+  await deps.evidence.putOccurrence({
+    observation: committed.observation,
+    instance: committed.instance,
+    receivedAt: committed.receivedAt,
+    hotUntil: committed.hotUntil,
+  });
 }
 
 /**

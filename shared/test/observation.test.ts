@@ -351,6 +351,35 @@ describe('validateObservation (review round)', () => {
     expect(r2.problems[0]?.message).toMatch(/after normalization|not a valid hostname/);
   });
 
+  it('refuses more than 24 identifiers on one observation', () => {
+    const types = Array.from({ length: 25 }, (_, i) => ({
+      name: `id-${i}`,
+      label: `id ${i}`,
+      strength: 'weak',
+      namespace: { kind: 'global' },
+    }));
+    const s = compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'cloud-resource', label: 'c' }],
+      identifierTypes: types,
+      fields: [],
+    });
+    const obs = (n: number) => ({
+      sourceId: 'example-cmdb',
+      observationId: 'o',
+      observedAt: '2026-09-07T00:00:00Z',
+      assetType: 'cloud-resource',
+      identifiers: Object.fromEntries(types.slice(0, n).map((t, i) => [t.name, `v${i}`])),
+    });
+    expect(v(s, cmdb, obs(24)).problems).toEqual([]);
+    const r = v(s, cmdb, obs(25));
+    expect(r.ok).toBe(false);
+    expect(r.problems).toContainEqual({
+      path: 'identifiers',
+      message: '25 identifiers; an observation may carry at most 24',
+    });
+  });
+
   it('refuses deep nesting and cycles without throwing', () => {
     let deep: unknown = 'leaf';
     for (let i = 0; i < 50; i++) deep = { a: deep };

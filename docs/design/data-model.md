@@ -335,7 +335,7 @@ conditions.
 | Prefix | Content | Lifecycle |
 |---|---|---|
 | `raw/<sourceId>/<yyyy>/<mm>/<dd>/<requestId>.json` | Exact request bytes | Cold tier after 90 days, retained |
-| `observations/<sourceId>/<yyyy>/<mm>/<dd>/<observationId>.json` (the id percent-encoded as one path component, so `/` in an id cannot add segments) | Normalized observation with frozen interpretation, written at ingestion | Retained; cold tier for objects of 128 KB or more |
+| `observations/<received date>/<sourceId>/<observationId>/<instance>.json` (each element percent-encoded as one path component, so `/` in an id cannot add segments) | One occurrence's version-2 archive object (ADR-0017 section 1): canonical JSON (RFC 8785) of `{format: 2, instance, receivedAt, hotUntil, observation}`, written at ingestion | Retained; cold tier for objects of 128 KB or more |
 | `assignments/<sourceId>/<observationId>/<assignedAt>.json` | Assignment record, written when created or superseded | Retained |
 | `manual/<assetId>/<field>/<ts>.json` | Manual override event | Retained |
 | `artifacts/<assetId>/<sha256>` | Large evidence referenced from DynamoDB | Retained; deduplicated by hash |
@@ -355,14 +355,17 @@ with `#` as the separator, each value is percent-encoded first (`%` becomes `%25
 
 | Item | pk | sk | Notes |
 |---|---|---|---|
-| Observation | `SRC#<sourceId>` | `OBS#<observationId>` | Immutable. No `assetId`. The key is the canonical `(sourceId, observationId)` identity, so a conditional put is exact idempotency regardless of timestamps. Carries `instance` and `archivePending` until the archiver confirms the S3 copy and sets `ttl` (ADR-0011). |
+| Observation | `SRC#<sourceId>` | `OBS#<observationId>` | Immutable. No `assetId`. The key is the canonical `(sourceId, observationId)` identity, so a conditional put is exact idempotency regardless of timestamps. Carries `instance`, `hotUntil` (the hot window frozen at ingestion, ADR-0017 section 1) and `archivePending` until the archiver confirms the S3 copy and sets `ttl = hotUntil` (ADR-0011). |
+| To-do | `TODO#<sourceId>#<observationId>` | `<instance>` | The processing work token (ADR-0017 section 2), written in the same transaction as the observation and deleted with its decision. Carries `receivedAt` and `archivePending = T00`..`T15`, so it sits in `byArchivePending` under shards the archiver cannot read. |
 | Assignment | `OBS#<sourceId>#<observationId>` | `ASSIGN#<assignedAt>` | Current one has no `supersededAt`. GSI `byAsset` (`assetId`, `observedAt`) lists an asset's observations in time order. |
 | Batch receipt | `BATCH#<sourceId>` | `<receivedAt>#<requestId>` | Per-request outcome for partial-success reporting and replay protection. |
 
 GSI `bySourceTime` (`sourceId`, `observedAt`) gives a source's observations in time order (A6);
 GSI `byAsset` on assignment items gives an asset's history (A5, A8). Sparse GSI `byArchivePending`
 (`archivePending`, `receivedAt`; keys plus `instance`) lists observations whose archive is not yet
-confirmed, so the archiver's sweep costs follow the backlog, not the table (ADR-0011).
+confirmed, so the archiver's sweep costs follow the backlog, not the table (ADR-0011). Its shard
+letter says whose entry it is: `P` observations (the archiver), `T` to-dos (the processing to-do
+sweep), `D` decisions awaiting archive (ADR-0017); IAM limits each role to its own letter.
 
 **inventory**
 

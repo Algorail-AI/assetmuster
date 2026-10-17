@@ -6,6 +6,8 @@ import type { Logger } from '../src/logging.js';
 import type {
   ActiveSchema,
   ArchiveHousekeeping,
+  Occurrence,
+  StoredObservation,
   BatchReceipt,
   CollectorCredentials,
   CollectorIdentity,
@@ -114,8 +116,15 @@ export class FakeControlStore implements ControlStore {
 export class FakeObservationStore implements ObservationStore {
   items = new Map<
     string,
-    { observation: NormalizedObservation; instance: string; archivePending: string }
+    {
+      observation: NormalizedObservation;
+      instance: string;
+      archivePending: string;
+      hotUntil: number;
+    }
   >();
+  /** To-dos written with each observation, in one "transaction" (ADR-0017 section 2). */
+  todos: { sourceId: string; observationId: string; instance: string; receivedAt: string }[] = [];
   receipts: BatchReceipt[] = [];
   failNext = false;
   async putObservation(
@@ -129,10 +138,27 @@ export class FakeObservationStore implements ObservationStore {
     const key = `${observation.sourceId} ${observation.observationId}`;
     if (this.items.has(key)) return 'duplicate';
     this.items.set(key, { observation, ...housekeeping });
+    this.todos.push({
+      sourceId: observation.sourceId,
+      observationId: observation.observationId,
+      instance: housekeeping.instance,
+      receivedAt: observation.receivedAt,
+    });
     return 'created';
   }
-  async getObservation(sourceId: string, observationId: string) {
-    return this.items.get(`${sourceId} ${observationId}`)?.observation;
+  async getObservation(
+    sourceId: string,
+    observationId: string,
+  ): Promise<StoredObservation | undefined> {
+    const item = this.items.get(`${sourceId} ${observationId}`);
+    return item
+      ? {
+          observation: item.observation,
+          receivedAt: item.observation.receivedAt,
+          instance: item.instance,
+          hotUntil: item.hotUntil,
+        }
+      : undefined;
   }
   async putBatchReceipt(receipt: BatchReceipt) {
     this.receipts.push(receipt);
@@ -141,24 +167,26 @@ export class FakeObservationStore implements ObservationStore {
 
 export class FakeEvidenceStore implements EvidenceStore {
   raw: { sourceId: string; requestId: string; bytes: number }[] = [];
-  observations: NormalizedObservation[] = [];
+  occurrences: Occurrence[] = [];
   failArchiveNext = false;
+  /** The archived observations, for tests that only care about content. */
+  get observations(): NormalizedObservation[] {
+    return this.occurrences.map((o) => o.observation);
+  }
   async putRaw(sourceId: string, _receivedAt: string, requestId: string, body: Buffer) {
     this.raw.push({ sourceId, requestId, bytes: body.byteLength });
   }
-  async putObservation(o: NormalizedObservation) {
+  async putOccurrence(o: Occurrence) {
     if (this.failArchiveNext) {
       this.failArchiveNext = false;
       throw new Error('simulated S3 failure');
     }
-    // Write-once: keep the first copy, like IfNoneMatch on S3.
-    if (
-      !this.observations.some(
-        (x) => x.sourceId === o.sourceId && x.observationId === o.observationId,
-      )
-    ) {
-      this.observations.push(o);
-    }
+    // Write-once per occurrence key, like IfNoneMatch on S3.
+    const same = (x: Occurrence) =>
+      x.observation.sourceId === o.observation.sourceId &&
+      x.observation.observationId === o.observation.observationId &&
+      x.instance === o.instance;
+    if (!this.occurrences.some(same)) this.occurrences.push(o);
   }
 }
 

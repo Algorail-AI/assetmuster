@@ -3,6 +3,7 @@ import { parseConfigText } from '@muster/shared';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { archiveShard } from '../src/archive/shard.js';
 import { ingest, type IngestDeps } from '../src/ingest/service.js';
+import { occurrenceArchiveBody } from '../src/occurrence.js';
 import type { CollectorRecord, SourceRecord } from '../src/store/types.js';
 import { FakeControlStore, FakeEvidenceStore, FakeObservationStore, silentLog } from './fakes.js';
 
@@ -55,6 +56,7 @@ beforeEach(async () => {
     evidence,
     log: silentLog,
     maxBatchSize: 3,
+    observationHotDays: 400,
     newInstance: () => '01J00000000000000000000000',
     now: () => new Date('2026-09-09T12:00:00Z'),
   };
@@ -105,6 +107,55 @@ describe('ingest', () => {
     ]);
   });
 
+  it('writes a to-do with the observation, freezes hotUntil, and archives the version-2 occurrence', async () => {
+    await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
+    const stored = [...observations.items.values()][0]!;
+    // receivedAt 2026-09-09T12:00:00Z plus 400 days.
+    expect(stored.hotUntil).toBe(Date.parse('2026-09-09T12:00:00Z') / 1000 + 400 * 86_400);
+    expect(observations.todos).toEqual([
+      {
+        sourceId: 'example-cmdb',
+        observationId: 'cmdb-vm-000123-20260907T153120Z',
+        instance: '01J00000000000000000000000',
+        receivedAt: stored.observation.receivedAt,
+      },
+    ]);
+    expect(evidence.occurrences).toEqual([
+      {
+        observation: stored.observation,
+        instance: stored.instance,
+        receivedAt: stored.observation.receivedAt,
+        hotUntil: stored.hotUntil,
+      },
+    ]);
+  });
+
+  it('archives exactly the bytes the archiver rebuilds from the stored item', async () => {
+    await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
+    const stored = [...observations.items.values()][0]!;
+    // The archiver (confirm.ts) builds the object from the item: its observation, instance,
+    // hotUntil, and the receivedAt attribute, which the store copies from the observation.
+    const rebuilt = occurrenceArchiveBody({
+      observation: stored.observation,
+      instance: stored.instance,
+      receivedAt: stored.observation.receivedAt,
+      hotUntil: stored.hotUntil,
+    });
+    expect(occurrenceArchiveBody(evidence.occurrences[0]!)).toBe(rebuilt);
+  });
+
+  it('applies a hot-window change only to observations received after it', async () => {
+    await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
+    const first = [...observations.items.values()][0]!.hotUntil;
+    deps.observationHotDays = 30;
+    deps.newInstance = () => '01J00000000000000000000001';
+    const other = { ...OBS('valid/virtual-system-snapshot.json'), observationId: 'second-one' };
+    await ingest(deps, req(other));
+    const [a, b] = [...observations.items.values()];
+    expect(a!.hotUntil).toBe(first);
+    expect(b!.hotUntil).toBe(Date.parse('2026-09-09T12:00:00Z') / 1000 + 30 * 86_400);
+  });
+
   it('is idempotent: a resubmitted observation is a duplicate, never an overwrite', async () => {
     await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
     const again = {
@@ -115,6 +166,8 @@ describe('ingest', () => {
     expect(r.statusCode).toBe(202);
     expect(r.body.duplicate).toBe(1);
     expect(observations.items.size).toBe(1);
+    // No second to-do: the duplicate's transaction never committed.
+    expect(observations.todos).toHaveLength(1);
     expect([...observations.items.values()][0]!.observation.observedAt).toBe(
       '2026-09-07T15:31:20.000000000Z',
     );
@@ -217,6 +270,18 @@ describe('ingest', () => {
     expect(evidence.observations).toHaveLength(1);
     expect(evidence.observations[0]!.observedAt).toBe('2026-09-07T15:31:20.000000000Z');
     expect(evidence.observations[0]!).toEqual([...observations.items.values()][0]!.observation);
+    // The repair archives the committed occurrence, under its own instance and hotUntil.
+    expect(evidence.occurrences[0]!.instance).toBe([...observations.items.values()][0]!.instance);
+    expect(evidence.occurrences[0]!.hotUntil).toBe([...observations.items.values()][0]!.hotUntil);
+  });
+
+  it('refuses to repair the archive of an item that predates ADR-0017 (no hotUntil)', async () => {
+    await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
+    const item = [...observations.items.values()][0]!;
+    delete (item as { hotUntil?: number }).hotUntil;
+    await expect(ingest(deps, req(OBS('valid/virtual-system-snapshot.json')))).rejects.toThrow(
+      /predates ADR-0017/,
+    );
   });
 
   it('stamps the authenticated collector and rejects a forged one', async () => {
@@ -280,5 +345,17 @@ describe('ingest', () => {
     expect(r.body.duplicate).toBe(1);
     expect(evidence.observations).toHaveLength(1);
     expect(evidence.observations[0]!).toEqual([...observations.items.values()][0]!.observation);
+    // The repair archives the committed occurrence, under its own instance and hotUntil.
+    expect(evidence.occurrences[0]!.instance).toBe([...observations.items.values()][0]!.instance);
+    expect(evidence.occurrences[0]!.hotUntil).toBe([...observations.items.values()][0]!.hotUntil);
+  });
+
+  it('refuses to repair the archive of an item that predates ADR-0017 (no hotUntil)', async () => {
+    await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
+    const item = [...observations.items.values()][0]!;
+    delete (item as { hotUntil?: number }).hotUntil;
+    await expect(ingest(deps, req(OBS('valid/virtual-system-snapshot.json')))).rejects.toThrow(
+      /predates ADR-0017/,
+    );
   });
 });

@@ -20,7 +20,8 @@ case "$*" in
   *"iam get-role --role-name r "*) echo "arn:aws:iam::123456789012:role/r" ;;
   *"iam get-role"*) [[ -n "${STUB_ROLE_EXISTS:-}" ]] && echo '{}' || exit 254 ;;
   *ControlTableName*) echo "muster-dev-control" ;;
-  *ConversionRoleName*) echo "None" ;;
+  *IngestRoleName*) echo "muster-dev-ingestrole" ;;
+  *AdminRoleName*) echo "muster-dev-adminrole" ;;
   *) exit 0 ;;
 esac
 EOF
@@ -30,7 +31,7 @@ cfg() { printf '{"namePrefix":"muster","environment":"%s","region":"example-regi
 
 bash -n "$SCRIPT" && ok "parses" || bad "syntax error"
 out=$(bash "$SCRIPT" --help); rc=$?
-[[ $rc -eq 0 && "$out" == *"deployed archiver role"* ]] && ok "--help prints usage" || bad "--help (rc=$rc)"
+[[ $rc -eq 0 && "$out" == *"deployed archiver, ingest and admin roles"* ]] && ok "--help prints usage" || bad "--help (rc=$rc)"
 
 bash "$SCRIPT" "$TMPD/missing.json" >/dev/null 2>&1; rc=$?
 [[ $rc -eq 2 ]] && ok "missing config exits 2" || bad "missing config exited $rc"

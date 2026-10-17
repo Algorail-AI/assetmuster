@@ -4,6 +4,7 @@ import {
   PutCommand,
   QueryCommand,
   ScanCommand,
+  TransactWriteCommand,
   UpdateCommand,
   type DynamoDBDocumentClient,
 } from '@aws-sdk/lib-dynamodb';
@@ -11,11 +12,11 @@ import { describe, expect, it } from 'vitest';
 import {
   ARCHIVE_PENDING_INDEX,
   DynamoArchiveStore,
-  DynamoLegacyConversionStore,
   DynamoObservationStore,
   DynamoSweepCheckpoints,
   SWEEP_PARTITION,
 } from '../src/store/dynamo.js';
+import { todoShard } from '../src/archive/shard.js';
 import { S3ArchiveEvidence } from '../src/store/evidence.js';
 import { observation } from './archive-fakes.js';
 
@@ -47,17 +48,90 @@ const namesIn = (cmd: UpdateCommand) =>
 const KEY = { pk: 'SRC#example-cmdb', sk: 'OBS#obs-0001' };
 const HOUSEKEEPING = ['archivePending', 'archivedAt', 'instance', 'pk', 'sk', 'ttl'];
 
-describe('DynamoObservationStore (ADR-0011 ingest shape)', () => {
-  it('writes instance and archivePending, and no ttl', async () => {
+describe('DynamoObservationStore (ADR-0017 ingest shape)', () => {
+  const housekeeping = {
+    instance: '01J0000000000000000000000A',
+    archivePending: 'P07',
+    hotUntil: 1_800_000_000,
+  };
+
+  it('writes the observation and its to-do in one transaction, both conditional, no ttl', async () => {
     const { doc, sent } = stubDoc();
-    await new DynamoObservationStore(doc, 'obs').putObservation(observation(1), {
+    const o = observation(1);
+    expect(await new DynamoObservationStore(doc, 'obs').putObservation(o, housekeeping)).toBe(
+      'created',
+    );
+    expect(sent).toHaveLength(1);
+    const items = (sent[0] as unknown as TransactWriteCommand).input.TransactItems!;
+    expect(items).toHaveLength(2);
+    const obsPut = items[0]!.Put!;
+    expect(obsPut.TableName).toBe('obs');
+    expect(obsPut.ConditionExpression).toBe('attribute_not_exists(pk)');
+    expect(obsPut.Item).not.toHaveProperty('ttl');
+    expect(obsPut.Item).toMatchObject({
+      pk: 'SRC#example-cmdb',
+      sk: 'OBS#obs-0001',
       instance: '01J0000000000000000000000A',
       archivePending: 'P07',
+      hotUntil: 1_800_000_000,
+      observation: o,
     });
-    const item = (sent[0] as PutCommand).input.Item!;
-    expect(item).not.toHaveProperty('ttl');
-    expect(item).toMatchObject({ instance: '01J0000000000000000000000A', archivePending: 'P07' });
-    expect((sent[0] as PutCommand).input.ConditionExpression).toBe('attribute_not_exists(pk)');
+    const todo = items[1]!.Put!;
+    expect(todo.ConditionExpression).toBe('attribute_not_exists(pk)');
+    expect(todo.Item).toEqual({
+      pk: 'TODO#example-cmdb#obs-0001',
+      sk: '01J0000000000000000000000A',
+      receivedAt: o.receivedAt,
+      archivePending: todoShard('example-cmdb', 'obs-0001', '01J0000000000000000000000A'),
+    });
+    expect(String(todo.Item!.archivePending)).toMatch(/^T\d\d$/);
+  });
+
+  it("reports a duplicate only when the observation's own condition failed", async () => {
+    const cancelled = (codes: string[]) =>
+      Object.assign(new Error('Transaction cancelled'), {
+        name: 'TransactionCanceledException',
+        CancellationReasons: codes.map((Code) => ({ Code })),
+      });
+    const store = (err: Error) => new DynamoObservationStore(stubDoc(() => err).doc, 'obs');
+    expect(
+      await store(cancelled(['ConditionalCheckFailed', 'None'])).putObservation(
+        observation(1),
+        housekeeping,
+      ),
+    ).toBe('duplicate');
+    await expect(
+      store(cancelled(['None', 'ConditionalCheckFailed'])).putObservation(
+        observation(1),
+        housekeeping,
+      ),
+    ).rejects.toThrow('cancelled');
+    await expect(
+      store(cancelled(['ThrottlingError', 'None'])).putObservation(observation(1), housekeeping),
+    ).rejects.toThrow('cancelled');
+    await expect(
+      store(new Error('boom')).putObservation(observation(1), housekeeping),
+    ).rejects.toThrow('boom');
+  });
+
+  it('reads back the stored occurrence strongly, with instance and hotUntil', async () => {
+    const o = observation(1);
+    const { doc, sent } = stubDoc(() => ({
+      Item: { observation: o, receivedAt: o.receivedAt, ...housekeeping },
+    }));
+    expect(
+      await new DynamoObservationStore(doc, 'obs').getObservation('example-cmdb', 'obs-0001'),
+    ).toEqual({
+      observation: o,
+      receivedAt: o.receivedAt,
+      instance: housekeeping.instance,
+      hotUntil: housekeeping.hotUntil,
+    });
+    expect((sent[0] as GetCommand).input.ConsistentRead).toBe(true);
+    const missing = stubDoc(() => ({}));
+    expect(
+      await new DynamoObservationStore(missing.doc, 'obs').getObservation('s', 'o'),
+    ).toBeUndefined();
   });
 });
 
@@ -215,85 +289,6 @@ describe('DynamoSweepCheckpoints', () => {
       'c',
     );
     expect(await junk.getStartShard()).toBe(0);
-  });
-});
-
-describe('DynamoLegacyConversionStore', () => {
-  it('scans only unconverted observations, projecting the few attributes it needs', async () => {
-    const { doc, sent } = stubDoc(() => ({
-      Items: [
-        { ...KEY, observationId: 'obs-0001', ttl: 9 },
-        { ...KEY, observationId: 'o2' },
-      ],
-      LastEvaluatedKey: { pk: 'n' },
-    }));
-    const r = await new DynamoLegacyConversionStore(doc, 'obs').scanLegacy(10, { pk: 's' });
-    expect(r).toEqual({
-      entries: [
-        { key: KEY, observationId: 'obs-0001', ttl: 9 },
-        { key: KEY, observationId: 'o2' },
-      ],
-      next: { pk: 'n' },
-    });
-    const s = (sent[0] as ScanCommand).input;
-    expect(s.ConsistentRead).toBe(true);
-    expect(s.Select).toBe('SPECIFIC_ATTRIBUTES');
-    expect(s.FilterExpression).toContain('attribute_not_exists(#instance)');
-    expect(s.ExclusiveStartKey).toEqual({ pk: 's' });
-    expect(
-      await new DynamoLegacyConversionStore(stubDoc(() => ({})).doc, 'obs').scanLegacy(10),
-    ).toEqual({ entries: [] });
-  });
-
-  it('converts with the conditional housekeeping update and classifies a failed condition', async () => {
-    const { doc, sent } = stubDoc();
-    const store = new DynamoLegacyConversionStore(doc, 'obs');
-    expect(await store.convert(KEY, { instance: 'I', archivePending: 'P00' })).toBe('converted');
-    const u = sent[0] as UpdateCommand;
-    expect(u.input.UpdateExpression).toBe(
-      'SET #instance = :instance, #pending = :shard REMOVE #ttl',
-    );
-    expect(u.input.ConditionExpression).toBe(
-      'attribute_exists(#pk) AND attribute_not_exists(#instance)',
-    );
-    expect(u.input.ReturnValues).toBe('NONE');
-    expect(namesIn(u).every((n) => HOUSEKEEPING.includes(n))).toBe(true);
-
-    const failing = new DynamoLegacyConversionStore(stubDoc(() => conditionFailed()).doc, 'obs');
-    expect(await failing.convert(KEY, { instance: 'I', archivePending: 'P00' })).toBe(
-      'conditionFailed',
-    );
-    const broken = new DynamoLegacyConversionStore(stubDoc(() => new Error('x')).doc, 'obs');
-    await expect(broken.convert(KEY, { instance: 'I', archivePending: 'P00' })).rejects.toThrow();
-
-    // Ours: the first no-op (instance = ours) succeeds.
-    const ours = stubDoc();
-    expect(await new DynamoLegacyConversionStore(ours.doc, 'obs').probe(KEY, 'MINE')).toBe('ours');
-    const first = ours.sent[0] as UpdateCommand;
-    // A no-op that changes nothing and never creates an item, used only for its condition.
-    expect(first.input.UpdateExpression).toBe('SET #instance = if_not_exists(#instance, :none)');
-    expect(first.input.ConditionExpression).toBe('attribute_exists(#pk) AND #instance = :ours');
-    expect(first.input.ExpressionAttributeValues).toMatchObject({ ':ours': 'MINE' });
-    expect(namesIn(first).every((n) => HOUSEKEEPING.includes(n))).toBe(true);
-
-    // Someone else's: the first condition fails, the second (any instance) succeeds.
-    const theirs = stubDoc((_c, n) => (n === 0 ? conditionFailed() : {}));
-    expect(await new DynamoLegacyConversionStore(theirs.doc, 'obs').probe(KEY, 'MINE')).toBe(
-      'converted',
-    );
-    expect((theirs.sent[1] as UpdateCommand).input.ConditionExpression).toBe(
-      'attribute_exists(#pk) AND attribute_exists(#instance)',
-    );
-    // Gone: both conditions fail.
-    expect(
-      await new DynamoLegacyConversionStore(stubDoc(() => conditionFailed()).doc, 'obs').probe(
-        KEY,
-        'MINE',
-      ),
-    ).toBe('missing');
-    await expect(
-      new DynamoLegacyConversionStore(stubDoc(() => new Error('x')).doc, 'obs').probe(KEY, 'M'),
-    ).rejects.toThrow('x');
   });
 });
 

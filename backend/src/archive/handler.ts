@@ -26,7 +26,6 @@ export interface ArchiverDeps {
   evidence: ArchiveEvidence;
   checkpoints: SweepCheckpointStore;
   metrics: MetricsWriter;
-  observationHotDays: number;
   budget: SweepBudget;
   now: () => Date;
   log?: Logger;
@@ -45,7 +44,6 @@ export function createHandler(deps: ArchiverDeps) {
       {
         observations: deps.observations,
         evidence: deps.evidence,
-        observationHotDays: deps.observationHotDays,
         now: deps.now,
         log,
       },
@@ -78,7 +76,6 @@ function fromEnvironment() {
     evidence: new S3ArchiveEvidence(new S3Client({}), config.evidenceBucket),
     checkpoints: new DynamoSweepCheckpoints(doc, config.controlTable),
     metrics: emfWriter(config.environment),
-    observationHotDays: config.observationHotDays,
     budget: config.sweep,
     now: () => new Date(),
   });

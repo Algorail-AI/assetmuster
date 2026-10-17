@@ -128,25 +128,51 @@ export interface ArchiveHousekeeping {
   instance: string;
   /** Shard label (`P00` to `P15`) in the sparse `byArchivePending` index, until archival is confirmed. */
   archivePending: string;
+  /**
+   * Epoch seconds until which the observation stays in DynamoDB: `receivedAt` plus the hot window
+   * configured at ingestion, frozen there (ADR-0017 section 1). The archiver sets `ttl` to it.
+   */
+  hotUntil: number;
+}
+
+/**
+ * One occurrence of an observation, `(sourceId, observationId, instance)`, with everything its
+ * version-2 archive object holds (ADR-0017 section 1).
+ */
+export interface Occurrence {
+  observation: NormalizedObservation;
+  instance: string;
+  receivedAt: string;
+  hotUntil: number;
+}
+
+/** What is stored at an observation key. `instance` and `hotUntil` are absent only on items written before ADR-0017. */
+export interface StoredObservation {
+  observation: NormalizedObservation;
+  receivedAt: string;
+  instance?: string;
+  hotUntil?: number;
 }
 
 export interface ObservationStore {
-  /** Conditional put on (sourceId, observationId). No expiry is stamped: confirmed archival sets it (ADR-0011). */
+  /**
+   * The observation and its to-do in one transaction, both conditional on the observation key
+   * being free: a resubmission is `duplicate`, and the observation never exists without its to-do
+   * (ADR-0017 section 2). No `ttl`: confirmed archival sets it (ADR-0011).
+   */
   putObservation(
     observation: NormalizedObservation,
     housekeeping: ArchiveHousekeeping,
   ): Promise<PutObservationResult>;
   /** The committed observation, if any (used to repair a missing archive after a duplicate). */
-  getObservation(
-    sourceId: string,
-    observationId: string,
-  ): Promise<NormalizedObservation | undefined>;
+  getObservation(sourceId: string, observationId: string): Promise<StoredObservation | undefined>;
   putBatchReceipt(receipt: BatchReceipt): Promise<void>;
 }
 
 export interface EvidenceStore {
   putRaw(sourceId: string, receivedAt: string, requestId: string, body: Buffer): Promise<void>;
-  putObservation(observation: NormalizedObservation): Promise<void>;
+  /** The occurrence's version-2 archive object, write-once (a second write is a no-op). */
+  putOccurrence(occurrence: Occurrence): Promise<void>;
 }
 
 export interface CollectorCredentials {
@@ -174,6 +200,7 @@ export interface ArchiveItem {
   receivedAt: string;
   observation: NormalizedObservation;
   instance?: string;
+  hotUntil?: number;
   archivedAt?: string;
 }
 
@@ -252,33 +279,4 @@ export interface SweepCheckpointStore {
   /** Index of the shard the next run starts with (0 when never set). */
   getStartShard(): Promise<number>;
   putStartShard(index: number): Promise<void>;
-}
-
-/** One item the legacy conversion found: an observation written before ADR-0011. */
-export interface LegacyEntry {
-  key: ItemKey;
-  observationId: string;
-  ttl?: number;
-}
-
-export interface LegacyConversionStore {
-  /** Observations without `instance`, one scan page at a time (scans have no order). */
-  scanLegacy(
-    limit: number,
-    startKey?: Record<string, unknown>,
-  ): Promise<{
-    entries: LegacyEntry[];
-    next?: Record<string, unknown>;
-  }>;
-  /** `SET instance, archivePending REMOVE ttl` if the item exists and has no `instance` yet. */
-  convert(
-    key: ItemKey,
-    housekeeping: ArchiveHousekeeping,
-  ): Promise<'converted' | 'conditionFailed'>;
-  /**
-   * After a failed condition: did *this* conversion land (the item carries `ourInstance`, for
-   * example after the SDK retried a write that had already committed), was it converted by
-   * someone else, or is it gone?
-   */
-  probe(key: ItemKey, ourInstance: string): Promise<'ours' | 'converted' | 'missing'>;
 }

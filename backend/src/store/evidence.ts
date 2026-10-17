@@ -1,8 +1,14 @@
-/** S3-backed EvidenceStore: raw request bytes and normalized observations, write-once. */
+/** S3-backed EvidenceStore: raw request bytes and version-2 occurrence objects, write-once. */
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
-import type { NormalizedObservation } from '@muster/shared';
 import { evidenceKeys } from '../keys.js';
-import type { ArchiveEvidence, ArchiveRead, ArchiveWrite, EvidenceStore } from './types.js';
+import { occurrenceArchiveBody } from '../occurrence.js';
+import type {
+  ArchiveEvidence,
+  ArchiveRead,
+  ArchiveWrite,
+  EvidenceStore,
+  Occurrence,
+} from './types.js';
 
 export class S3EvidenceStore implements EvidenceStore {
   constructor(
@@ -29,17 +35,19 @@ export class S3EvidenceStore implements EvidenceStore {
     );
   }
 
-  async putObservation(observation: NormalizedObservation): Promise<void> {
+  async putOccurrence(occurrence: Occurrence): Promise<void> {
+    const { observation, instance, receivedAt } = occurrence;
     await this.s3
       .send(
         new PutObjectCommand({
           Bucket: this.bucket,
-          Key: evidenceKeys.observation(
+          Key: evidenceKeys.occurrence(
             observation.sourceId,
-            observation.receivedAt,
+            receivedAt,
             observation.observationId,
+            instance,
           ),
-          Body: JSON.stringify(observation),
+          Body: occurrenceArchiveBody(occurrence),
           ContentType: 'application/json',
           IfNoneMatch: '*',
         }),

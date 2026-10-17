@@ -93,6 +93,10 @@ describe('archive stack', () => {
     const query = sid('QueryPendingIndex');
     expect(acts(query)).toEqual(['dynamodb:Query']);
     expect(JSON.stringify(query.Resource)).toContain('/index/byArchivePending');
+    // Observation shards only: to-dos (T) and decision archives (D) are not the archiver's.
+    expect(query.Condition).toEqual({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['P*'] },
+    });
     const all = statements.flatMap(acts);
     expect(all).not.toContain('dynamodb:Scan');
     expect(all.some((a) => a === 'dynamodb:*' || a === 's3:*' || a === 's3:DeleteObject')).toBe(
@@ -201,7 +205,7 @@ describe('archive stack', () => {
     });
   });
 
-  it('has no legacy conversion function unless configured', () => {
+  it('has no legacy conversion function (removed with ADR-0017)', () => {
     expect(json).not.toContain('archiveconvert');
     expect(statements.flatMap(acts).some((a) => a.startsWith('kms:'))).toBe(false);
   });
@@ -213,17 +217,13 @@ describe('archive stack', () => {
   });
 });
 
-describe('archive stack with the legacy conversion and a customer-managed key', () => {
+describe('archive stack with a customer-managed key', () => {
   let template: Template;
   let findings: string[];
 
   beforeAll(() => {
     const { archive, nag } = buildApp(
-      parseConfig({
-        ...base,
-        encryption: { customerManagedKey: true },
-        archive: { legacyConversion: true },
-      }),
+      parseConfig({ ...base, encryption: { customerManagedKey: true } }),
     );
     template = Template.fromStack(archive);
     findings = nagFindings(nag, archive);
@@ -233,40 +233,15 @@ describe('archive stack with the legacy conversion and a customer-managed key', 
     expect(findings).toEqual([]);
   });
 
-  it('gives the conversion its own role: a projected scan and the conditional conversion update only', () => {
-    const st = policyStatements(template, 'ArchiveConvertRoleDefaultPolicy');
-    const byId = (s: string) => st.find((x) => x.Sid === s)!;
-    expect(acts(byId('ScanForLegacy'))).toEqual(['dynamodb:Scan']);
-    // Whole-item reads are refused: Select must be present and SPECIFIC_ATTRIBUTES.
-    expect(byId('ScanForLegacy').Condition).toMatchObject({
-      StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
-    });
-    expect(st.flatMap(acts)).not.toContain('dynamodb:GetItem'); // no item reads at all
-    const update = byId('Convert');
-    expect(acts(update)).toEqual(['dynamodb:UpdateItem']);
-    expect(update.Condition).toEqual({
-      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
-      'ForAllValues:StringEquals': {
-        'dynamodb:Attributes': ['pk', 'sk', 'ttl', 'instance', 'archivePending'],
-      },
-      StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
-    });
-    expect(st.flatMap(acts).some((a) => a.startsWith('s3:'))).toBe(false);
-    template.hasResourceProperties('AWS::Lambda::Function', {
-      FunctionName: 'muster-test-archiveconvert',
-      ReservedConcurrentExecutions: 1,
-    });
-  });
-
-  it('lets both functions use the data key', () => {
-    for (const prefix of ['ArchiverRoleDefaultPolicy', 'ArchiveConvertRoleDefaultPolicy']) {
-      const key = policyStatements(template, prefix).find((s) => s.Sid === 'DataKey')!;
-      expect(acts(key).sort()).toEqual([
-        'kms:Decrypt',
-        'kms:DescribeKey',
-        'kms:Encrypt',
-        'kms:GenerateDataKey',
-      ]);
-    }
+  it('lets the archiver use the data key', () => {
+    const key = policyStatements(template, 'ArchiverRoleDefaultPolicy').find(
+      (s) => s.Sid === 'DataKey',
+    )!;
+    expect(acts(key).sort()).toEqual([
+      'kms:Decrypt',
+      'kms:DescribeKey',
+      'kms:Encrypt',
+      'kms:GenerateDataKey',
+    ]);
   });
 });

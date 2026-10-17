@@ -96,8 +96,11 @@ export class StorageStack extends Stack {
       nonKeyAttributes: ['instance'],
     });
 
-    // Projections plus manual values: current records, identifiers, source views, indexes.
-    this.inventoryTable = table('Inventory', 'inventory');
+    // Projections plus manual values: current records, identifiers, source views, indexes. The
+    // generation selects which table is live; a rebuild fills the next one and switches over
+    // (ADR-0017 section 13). Keeping the previous generation during a rebuild arrives with it.
+    const generation = config.inventory.tableGeneration;
+    this.inventoryTable = table(`InventoryG${generation}`, `inventory-g${generation}`);
     gsi(this.inventoryTable, 'byFreshness', 'freshnessStatus', 'lastObservedAt');
     gsi(this.inventoryTable, 'byCuration', 'curationState', 'updatedAt');
 

@@ -33,12 +33,10 @@ export const HOUSEKEEPING_ATTRIBUTES = [
 /**
  * The archiver (ADR-0011): confirms each observation's S3 copy, then makes the single permitted
  * housekeeping update that lets it expire. One function with the narrowest role that can do
- * that, two triggers (the observations stream and an hourly sweep), and four alarms. Optionally,
- * the one-time legacy conversion function under its own temporary role.
+ * that, two triggers (the observations stream and an hourly sweep), and four alarms.
  */
 export class ArchiveStack extends Stack {
   readonly archiverFunction: NodejsFunction;
-  readonly conversionFunction?: NodejsFunction;
   readonly deadLetterQueue: sqs.Queue;
   readonly alarms: Record<
     'mismatch' | 'backlogAge' | 'heartbeat' | 'incompletePass',
@@ -91,6 +89,9 @@ export class ArchiveStack extends Stack {
         sid: 'QueryPendingIndex',
         actions: ['dynamodb:Query'],
         resources: [`${table.tableArn}/index/byArchivePending`],
+        // Observation shards only (P00 to P15). To-dos (T) and decision archives (D) share the
+        // index but are not the archiver's to read (ADR-0017 section 11).
+        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['P*'] } },
       }),
     );
     fn.addToRolePolicy(
@@ -293,65 +294,6 @@ export class ArchiveStack extends Stack {
     (this.alarms.heartbeat.node.defaultChild as cloudwatch.CfnAlarm).evaluationWindow = {
       wallClockWindow: { timezone: 'UTC' },
     };
-
-    // ----- One-time legacy conversion (ADR-0011 decision 5) ---------------------------------
-    if (archive.legacyConversion) {
-      this.conversionFunction = musterFunction(
-        this,
-        'ArchiveConvert',
-        'archive/convert-handler.ts',
-        config,
-        {
-          MUSTER_OBSERVATIONS_TABLE: table.tableName,
-          NODE_OPTIONS: '--enable-source-maps',
-          ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
-        },
-        { timeout: Duration.minutes(15), reservedConcurrentExecutions: 1 },
-      );
-      const conv = this.conversionFunction;
-      const legacyAttributes = ['pk', 'sk', 'ttl', 'observationId', 'instance', 'archivePending'];
-      // The scan must name its attributes: without a projection a request carries no
-      // dynamodb:Attributes, and ForAllValues would pass it. Requiring Select (not ...IfExists)
-      // refuses whole-item scans. The role has no item reads at all: GetItem does not carry
-      // dynamodb:Select, so it could not be limited the same way (found by the live probe).
-      conv.addToRolePolicy(
-        new iam.PolicyStatement({
-          sid: 'ScanForLegacy',
-          actions: ['dynamodb:Scan'],
-          resources: [table.tableArn],
-          conditions: {
-            'ForAllValues:StringEquals': { 'dynamodb:Attributes': legacyAttributes },
-            StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
-          },
-        }),
-      );
-      // IAM cannot tell SET from REMOVE, so this also permits setting ttl; the code only removes it.
-      conv.addToRolePolicy(
-        new iam.PolicyStatement({
-          sid: 'Convert',
-          actions: ['dynamodb:UpdateItem'],
-          resources: [table.tableArn],
-          conditions: {
-            'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
-            'ForAllValues:StringEquals': {
-              'dynamodb:Attributes': ['pk', 'sk', 'ttl', 'instance', 'archivePending'],
-            },
-            StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
-          },
-        }),
-      );
-      if (storage.key) {
-        conv.addToRolePolicy(
-          new iam.PolicyStatement({
-            sid: 'DataKey',
-            actions: ['kms:Encrypt', 'kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey'],
-            resources: [storage.key.keyArn],
-          }),
-        );
-      }
-      new CfnOutput(this, 'ConversionFunctionName', { value: conv.functionName });
-      new CfnOutput(this, 'ConversionRoleName', { value: conv.role!.roleName });
-    }
 
     new CfnOutput(this, 'ArchiverFunctionName', { value: fn.functionName });
     new CfnOutput(this, 'ArchiverRoleName', { value: fn.role!.roleName });

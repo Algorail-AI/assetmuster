@@ -29,6 +29,8 @@
 #   - A handful of observations under those sources. Observations are immutable evidence
 #     (INV-D1) and age out of DynamoDB retention.observationHotDays after receipt, once the
 #     archiver has confirmed their S3 copy (ADR-0011).
+#   - One processing to-do per accepted observation (ADR-0017). Until the processing worker is
+#     deployed, nothing consumes them, so they stay; they are a few bytes each.
 # The run's collector is deleted on success, failure, and Ctrl-C. If cleanup cannot finish, the
 # run fails and says what to delete by hand.
 #
@@ -589,14 +591,30 @@ aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-
   --key "{\"pk\":{\"S\":\"SRC#$SRC_A\"},\"sk\":{\"S\":\"OBS#$OID\"}}" --query 'Item.sk.S' --output text 2>/dev/null |
   grep -qx "OBS#$OID"
 expect "observation item is in DynamoDB"
+# ADR-0017: the item carries its occurrence (instance) and the hot window frozen at ingestion,
+# and a to-do for processing was written in the same transaction, under a T shard.
+aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
+  --key "{\"pk\":{\"S\":\"SRC#$SRC_A\"},\"sk\":{\"S\":\"OBS#$OID\"}}" \
+  --projection-expression 'instance, hotUntil' --output json > "$TMP/item.json" 2>/dev/null
+INSTANCE=$(jq -r '.Item.instance.S // empty' "$TMP/item.json")
+HOT_UNTIL=$(jq -r '.Item.hotUntil.N // empty' "$TMP/item.json")
+[[ -n "$INSTANCE" && -n "$HOT_UNTIL" ]]
+expect "observation carries instance and hotUntil" "$(jq -c .Item "$TMP/item.json" 2>/dev/null)"
+aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
+  --key "{\"pk\":{\"S\":\"TODO#$SRC_A#$OID\"},\"sk\":{\"S\":\"$INSTANCE\"}}" \
+  --output json 2>/dev/null | jq -e '.Item.archivePending.S | test("^T[0-9]{2}$")' >/dev/null
+expect "a processing to-do was written with the observation (T shard)"
 DAY_PATH=${RECEIVED_AT:0:10}
 DAY_PATH=${DAY_PATH//-//}
 aws s3api head-object --region "$REGION" --bucket "$BUCKET" \
   --key "raw/$SRC_A/$DAY_PATH/$REQUEST_ID.json" >/dev/null 2>&1
 expect "raw request bytes are in S3"
-aws s3api head-object --region "$REGION" --bucket "$BUCKET" \
-  --key "observations/$SRC_A/$DAY_PATH/$OID.json" >/dev/null 2>&1
-expect "archived observation is in S3 (written by the first request)"
+aws s3api get-object --region "$REGION" --bucket "$BUCKET" \
+  --key "observations/${RECEIVED_AT:0:10}/$SRC_A/$OID/$INSTANCE.json" "$TMP/archive.json" >/dev/null 2>&1 &&
+  jq -e --arg i "$INSTANCE" --argjson h "${HOT_UNTIL:-0}" --arg o "$OID" \
+    '.format == 2 and .instance == $i and .hotUntil == $h and .observation.observationId == $o' \
+    "$TMP/archive.json" >/dev/null
+expect "version-2 occurrence archive is in S3 (written by the first request)"
 
 # The archiver (ADR-0011) confirms the S3 copy from the table's stream, then sets the expiry,
 # counted from receipt. Normally seconds; the stream path batches for up to 5 seconds.
@@ -617,8 +635,8 @@ while :; do
 done
 [[ -n "$GOT_TTL" ]]
 expect "archiver confirmed the observation ($((SECONDS - ARCHIVE_START))s): archivedAt set, no longer pending"
-[[ "$GOT_TTL" == "$WANT_TTL" ]]
-expect "expiry counts from receipt ($HOT_DAYS days)" "ttl $GOT_TTL, want $WANT_TTL"
+[[ "$GOT_TTL" == "$WANT_TTL" && "$GOT_TTL" == "$HOT_UNTIL" ]]
+expect "expiry is the hotUntil frozen at ingestion ($HOT_DAYS days)" "ttl $GOT_TTL, hotUntil $HOT_UNTIL, want $WANT_TTL"
 
 check "same observation again is a duplicate (202)" 202 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
 jq -e '.duplicate == 1 and .accepted == 0' "$TMP/body" >/dev/null
@@ -629,6 +647,13 @@ check "invalid observation is rejected (400)" 400 "$(ingest /v1/observations "$T
 jq -e '[.results[0].problems[].path] | (index("attributes.cpuCount") != null and index("attributes.environment") != null)' \
   "$TMP/body" >/dev/null
 expect "rejection names both bad fields"
+
+observation "$SRC_A" "smoke-$RUN-many" \
+  '.identifiers = ([range(25)] | map({key: "smoke-ident-\(.)", value: "v"}) | from_entries)' > "$TMP/many.json"
+check "observation with 25 identifiers is rejected (400)" 400 "$(ingest /v1/observations "$TMP/many.json" "$TOKEN")" "$(body)"
+jq -e '[.results[0].problems[] | select(.path == "identifiers" and (.message | test("at most 24")))] | length == 1' \
+  "$TMP/body" >/dev/null
+expect "rejection says at most 24 identifiers"
 
 jq -cs . <(observation "$SRC_A" "smoke-$RUN-b1") <(observation "$SRC_A" "smoke-$RUN-b2" '.attributes.cpuCount = 0') > "$TMP/batch.json"
 check "mixed batch is partly accepted (200)" 200 "$(ingest /v1/observations/batch "$TMP/batch.json" "$TOKEN")" "$(body)"

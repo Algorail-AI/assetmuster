@@ -2,9 +2,15 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { confirmArchive, type ConfirmOutcome } from '../src/archive/confirm.js';
 import type { MetricsWriter } from '../src/archive/metrics.js';
 import { DEFAULT_SWEEP_BUDGET, mapLimit, runSweep, type SweepDeps } from '../src/archive/sweep.js';
-import { evidenceKeys } from '../src/keys.js';
 import type { ItemKey } from '../src/store/types.js';
-import { FakeArchiveS3, FakeArchiveTable, FakeCheckpoints, observation } from './archive-fakes.js';
+import {
+  archiveObject,
+  FakeArchiveS3,
+  FakeArchiveTable,
+  FakeCheckpoints,
+  hotUntilFor,
+  observation,
+} from './archive-fakes.js';
 import { silentLog } from './fakes.js';
 
 let clock: number;
@@ -31,14 +37,17 @@ beforeEach(() => {
 /** Add a pending observation received `ageMin` minutes ago, archived by ingestion as usual. */
 function arrive(ageMin: number, shard = 'P00'): ItemKey {
   const o = observation(++n, iso(clock - ageMin * MIN));
-  s3.objects.set(
-    evidenceKeys.observation(o.sourceId, o.receivedAt, o.observationId),
-    JSON.stringify(o),
-  );
-  return table.put(o, {
-    instance: `01J000000000000000000${String(n).padStart(5, '0')}`,
-    archivePending: shard,
-  });
+  const instance = `01J000000000000000000${String(n).padStart(5, '0')}`;
+  const archive = archiveObject(o, instance, hotUntilFor(o));
+  s3.objects.set(archive.key, archive.body);
+  return table.put(o, { instance, archivePending: shard, hotUntil: hotUntilFor(o) });
+}
+
+/** Replace an item's archive with different content: a permanent mismatch. */
+function mismatchArchive(k: ItemKey) {
+  const it = table.get(k)!;
+  const bad = archiveObject({ ...it.observation, assetType: 'other' }, it.instance!, it.hotUntil!);
+  s3.objects.set(bad.key, bad.body);
 }
 
 function deps(over: Partial<SweepDeps['budget']> = {}, shards = ['P00', 'P01']): SweepDeps {
@@ -51,7 +60,6 @@ function deps(over: Partial<SweepDeps['budget']> = {}, shards = ['P00', 'P01']):
         {
           observations: table,
           evidence: s3,
-          observationHotDays: 400,
           now: () => new Date(clock),
           log: silentLog,
         },
@@ -184,11 +192,7 @@ describe('runSweep', () => {
 
   it('counts a mismatch and leaves that item pending', async () => {
     const k = arrive(30);
-    const o = table.get(k)!.observation;
-    s3.objects.set(
-      evidenceKeys.observation(o.sourceId, o.receivedAt, o.observationId),
-      JSON.stringify({ ...o, assetType: 'other' }),
-    );
+    mismatchArchive(k);
     const r = await runSweep(deps({}, ['P00']));
     expect(r.mismatches).toBe(1);
     expect(r.pendingCount).toBe(1);
@@ -198,11 +202,7 @@ describe('runSweep', () => {
     // Shard P00 holds more persistent mismatches than one run's whole budget; P01 holds one item.
     for (let i = 0; i < 6; i++) {
       const k = arrive(60, 'P00');
-      const o = table.get(k)!.observation;
-      s3.objects.set(
-        evidenceKeys.observation(o.sourceId, o.receivedAt, o.observationId),
-        JSON.stringify({ ...o, assetType: 'other' }),
-      );
+      mismatchArchive(k);
     }
     const lonely = arrive(30, 'P01');
     await runSweep(deps({ maxItems: 4 }));
@@ -303,11 +303,7 @@ describe('runSweep', () => {
     const stuck: ItemKey[] = [];
     for (let i = 0; i < 3; i++) {
       const k = arrive(60 - i);
-      const o = table.get(k)!.observation;
-      s3.objects.set(
-        evidenceKeys.observation(o.sourceId, o.receivedAt, o.observationId),
-        JSON.stringify({ ...o, assetType: 'other' }), // a permanent mismatch
-      );
+      mismatchArchive(k); // a permanent mismatch
       stuck.push(k);
     }
     const behind = arrive(40);

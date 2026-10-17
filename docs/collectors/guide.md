@@ -39,7 +39,7 @@ the fields that matter most:
 | `observedAt` | When you actually saw the data, RFC 3339 with a time zone. |
 | `assetType` | One of the schema's asset types. |
 | `observationMode` | `snapshot` (fields you did not send are no longer reported by you) or `patch` (unsent fields are unchanged). Omit to use the source's default. See the schema guide. |
-| `identifiers` | What you know that helps tell this asset from others: hostname, serial, cloud id. Use the schema's identifier types. |
+| `identifiers` | What you know that helps tell this asset from others: hostname, serial, cloud id. Use the schema's identifier types. At most 24 per observation. |
 | `attributes` | The inventory fields, by the schema's field names. Send `null` to say "this is empty." |
 
 Validate locally before you ship:

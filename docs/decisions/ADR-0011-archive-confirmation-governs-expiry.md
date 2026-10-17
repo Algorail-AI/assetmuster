@@ -1,6 +1,8 @@
 # ADR-0011: Confirmed archival governs observation expiry
 
-**Status:** Accepted
+**Status:** Accepted; amended by ADR-0017 (version-2 occurrence archive objects, `hotUntil`
+frozen at ingestion and used as `ttl`, the pending-index query narrowed to `P` shards, and the
+one-time legacy conversion of decision 5 removed, since ADR-0017 requires a fresh deployment)
 **Date:** 2026-10-02
 
 ## Context

@@ -86,6 +86,13 @@ export interface DeploymentConfig {
   logging: {
     retentionDays: number;
   };
+  inventory: {
+    /**
+     * Which inventory table is live: `<prefix>-<env>-inventory-g<generation>`. A rebuild fills a
+     * fresh generation and switches to it (ADR-0017 section 13). Starts at 1.
+     */
+    tableGeneration: number;
+  };
   /** The archiver (ADR-0011): confirms each observation's S3 copy before it may expire. */
   archive: {
     /** Minutes between sweep runs, 5 to 60. The heartbeat alarm assumes at least one an hour. */
@@ -94,11 +101,6 @@ export interface DeploymentConfig {
     sweepMaxItems: number;
     /** Minutes one sweep run may spend confirming, 1 to 12 (inside Lambda's 15-minute limit). */
     sweepTimeBudgetMinutes: number;
-    /**
-     * Deploy the one-time legacy conversion function and its temporary role. Turn on for the
-     * upgrade, run scripts/convert-legacy-observations.sh, then turn off and redeploy.
-     */
-    legacyConversion: boolean;
   };
 }
 
@@ -237,6 +239,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   const log = (r.logging ?? {}) as Record<string, unknown>;
   const arc = (r.archive ?? {}) as Record<string, unknown>;
   const web = (r.web ?? {}) as Record<string, unknown>;
+  const inv = (r.inventory ?? {}) as Record<string, unknown>;
   const api = (r.adminApi ?? {}) as Record<string, unknown>;
   const devOrTest = ['dev', 'test'].includes(r.environment);
   const opt = <T>(v: unknown, fallback: T, check: (v: unknown) => T): T =>
@@ -269,6 +272,11 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       pointInTimeRecovery: requireBoolean(bak.pointInTimeRecovery, 'backups.pointInTimeRecovery'),
     },
     logging: { retentionDays: requireNumber(log.retentionDays, 'logging.retentionDays', 1) },
+    inventory: {
+      tableGeneration: opt(inv.tableGeneration, 1, (v) =>
+        requireRange(v, 'inventory.tableGeneration', 1, 999_999),
+      ),
+    },
     archive: {
       sweepIntervalMinutes: opt(arc.sweepIntervalMinutes, 60, (v) =>
         requireRange(v, 'archive.sweepIntervalMinutes', 5, 60),
@@ -278,9 +286,6 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       ),
       sweepTimeBudgetMinutes: opt(arc.sweepTimeBudgetMinutes, 10, (v) =>
         requireRange(v, 'archive.sweepTimeBudgetMinutes', 1, 12),
-      ),
-      legacyConversion: opt(arc.legacyConversion, false, (v) =>
-        requireBoolean(v, 'archive.legacyConversion'),
       ),
     },
     web: {
@@ -298,6 +303,12 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   if (config.adminApi.testSignIn && !(devOrTest && config.removalPolicy === 'destroy')) {
     fail(
       "adminApi.testSignIn may be true only when environment is 'dev' or 'test' and removalPolicy is 'destroy'",
+    );
+  }
+  // ADR-0011's one-time conversion was removed with ADR-0017, which requires a fresh deployment.
+  if (arc.legacyConversion === true) {
+    fail(
+      'archive.legacyConversion was removed: ADR-0017 requires a fresh deployment, so there is nothing to convert',
     );
   }
   // The two region checks below need to see the region, so hosting requires it to be named here
