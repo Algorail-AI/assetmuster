@@ -39,9 +39,13 @@ describe('web stack', () => {
   let json: string;
 
   beforeAll(() => {
-    const built = buildApp(parseConfig({ ...base, web: { hosting: true } }), undefined, {
-      webAssetsPath: assets,
-    });
+    const built = buildApp(
+      parseConfig({ ...base, region: 'us-east-1', web: { hosting: true } }),
+      undefined,
+      {
+        webAssetsPath: assets,
+      },
+    );
     template = Template.fromStack(built.web!);
     findings = nagFindings(built.nag, built.web!);
     json = JSON.stringify(template.toJSON());
@@ -66,9 +70,13 @@ describe('web stack', () => {
   });
 
   it('acknowledges the old-runtime rule for the deployment helper only', () => {
-    const built = buildApp(parseConfig({ ...base, web: { hosting: true } }), undefined, {
-      webAssetsPath: assets,
-    });
+    const built = buildApp(
+      parseConfig({ ...base, region: 'us-east-1', web: { hosting: true } }),
+      undefined,
+      {
+        webAssetsPath: assets,
+      },
+    );
     new lambda.Function(built.web!, 'Extra', {
       runtime: lambda.Runtime.NODEJS_18_X,
       handler: 'index.handler',
@@ -83,7 +91,7 @@ describe('web stack', () => {
 
   it('refuses to synthesize without a built interface', () => {
     expect(() =>
-      buildApp(parseConfig({ ...base, web: { hosting: true } }), undefined, {
+      buildApp(parseConfig({ ...base, region: 'us-east-1', web: { hosting: true } }), undefined, {
         webAssetsPath: '/nonexistent',
       }),
     ).toThrow(/no index.html/);
@@ -223,6 +231,10 @@ describe('web.hosting configuration', () => {
     expect(parseConfig({ ...base, region: 'eu-west-1', web: { hosting: true } }).web.hosting).toBe(
       true,
     );
+  });
+
+  it('requires the region to be named, so the region checks cannot be bypassed', () => {
+    expect(() => parseConfig({ ...base, web: { hosting: true } })).toThrow(/requires region/);
   });
 
   it('must be a boolean', () => {

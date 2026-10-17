@@ -300,6 +300,11 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       "adminApi.testSignIn may be true only when environment is 'dev' or 'test' and removalPolicy is 'destroy'",
     );
   }
+  // The two region checks below need to see the region, so hosting requires it to be named here
+  // rather than taken from the CLI's profile at deploy time.
+  if (config.web.hosting && r.region === undefined) {
+    fail('web.hosting requires region to be set in the configuration');
+  }
   // CloudFront is a commercial-partition service. A region is optional (the CLI's region is used
   // otherwise), so this catches the configured case; the deployment would fail anyway.
   if (config.web.hosting && r.region !== undefined && /-gov-|^cn-|-iso/.test(String(r.region))) {

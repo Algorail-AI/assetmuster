@@ -16,7 +16,7 @@ The inventory screens come with the processing pipeline. The screen-by-screen co
 
 ## Hosting it in your account
 
-Set `web.hosting: true` in the deployment configuration. The deployment then adds a fourth stack,
+Set `web.hosting: true` in the deployment configuration, with `region` set explicitly. The deployment then adds a fourth stack,
 `<prefix>-<env>-web`:
 
 - **A private S3 bucket** that only the distribution can read. Direct requests to the bucket
