@@ -23,10 +23,13 @@ export interface MusterApp {
  * Shared by the CDK entry point and the tests so both synthesize the same thing.
  */
 /** Feature flags the stacks rely on. cdk.json carries the same set for the CLI; tests build a bare App. */
-const REQUIRED_CONTEXT: Record<string, boolean> = {
+const REQUIRED_CONTEXT: Record<string, boolean | string> = {
   '@aws-cdk/aws-s3:serverAccessLogsUseBucketPolicy': true,
   '@aws-cdk/aws-iam:minimizePolicies': true,
   '@aws-cdk/core:enablePartitionLiterals': false,
+  // The web stack reads the API and sign-in addresses from the ingestion stack. Strong references
+  // (CloudFormation exports) stop the ingestion stack dropping them while the web stack uses them.
+  '@aws-cdk/core:defaultCrossStackReferences': 'strong',
 };
 
 export interface BuildOptions {

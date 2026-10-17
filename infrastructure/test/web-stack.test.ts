@@ -50,6 +50,20 @@ describe('web stack', () => {
     expect(findings).toEqual([]);
   });
 
+  it('still passes cdk-nag when the account and region are known (as in a real deployment)', () => {
+    const built = buildApp(
+      parseConfig({
+        ...base,
+        account: '123456789012',
+        region: 'us-east-1',
+        web: { hosting: true },
+      }),
+      undefined,
+      { webAssetsPath: assets },
+    );
+    expect(nagFindings(built.nag, built.web!)).toEqual([]);
+  });
+
   it('is absent unless web.hosting is on', () => {
     expect(buildApp(parseConfig(base)).web).toBeUndefined();
   });

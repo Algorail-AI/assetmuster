@@ -6,6 +6,7 @@ import {
   RemovalPolicy,
   Stack,
   Validations,
+  Token,
   type StackProps,
 } from 'aws-cdk-lib';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
@@ -215,8 +216,11 @@ export class WebStack extends Stack {
       id: 'AwsSolutions-IAM5[Resource::<SiteE53D7754.Arn>/*]',
       reason: 'Object-level access to this site bucket, which holds only the public static files.',
     });
+    // cdk-nag prints the asset bucket with the real account and region when the stack has them.
+    const account = Token.isUnresolved(this.account) ? '<AWS::AccountId>' : this.account;
+    const region = Token.isUnresolved(this.region) ? '<AWS::Region>' : this.region;
     helper.acknowledge({
-      id: 'AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:s3:::cdk-hnb659fds-assets-<AWS::AccountId>-<AWS::Region>/*]',
+      id: `AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:s3:::cdk-hnb659fds-assets-${account}-${region}/*]`,
       reason: 'Reads the uploaded build from the CDK bootstrap asset bucket.',
     });
     helper.acknowledge({
