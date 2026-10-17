@@ -14,6 +14,28 @@ import { Chip, ErrorBox, FormError, Loading, Time, useLoad } from '../ui/parts.j
 /** Same rule as the API (backend/src/admin/service.ts): lowercase kebab-case, at most 64. */
 export const ID_PATTERN = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
 
+/** What is wrong with an id, in plain words, or undefined when it is fine or still empty. */
+export function idProblem(id: string): string | undefined {
+  if (id === '') return undefined;
+  if (id.length > 64) return 'The ID is longer than 64 characters.';
+  if (/[A-Z]/.test(id)) return 'Use lowercase letters only.';
+  if (/\s/.test(id)) return 'Use hyphens instead of spaces.';
+  if (!/^[a-z]/.test(id)) return 'Start the ID with a letter.';
+  if (/[^a-z0-9-]/.test(id)) return 'Use only lowercase letters, digits and hyphens.';
+  if (!ID_PATTERN.test(id)) return 'Hyphens must sit between letters or digits, one at a time.';
+  return undefined;
+}
+
+/** Says why a submit button is disabled, so a grey button never needs guessing. */
+export function StillNeeded({ items }: { items: string[] }) {
+  if (items.length === 0) return null;
+  return (
+    <div className="caption still-needed" role="status">
+      To continue: {items.join('; ')}.
+    </div>
+  );
+}
+
 export function SourceEditPage({ sourceId }: { sourceId?: string }) {
   const { api } = useApp();
   const fail = useFailure();
@@ -151,8 +173,14 @@ function SourceForm({ source, schema }: { source?: SourceRecord; schema?: Schema
             required
             maxLength={64}
             aria-invalid={id !== '' && !idOk}
+            aria-describedby="source-id-problem"
             disabled={disabled}
           />
+          {idProblem(id) && (
+            <span id="source-id-problem" className="field-error">
+              {idProblem(id)}
+            </span>
+          )}
         </Field>
       )}
       <Field label="Display name">
@@ -294,6 +322,14 @@ function SourceForm({ source, schema }: { source?: SourceRecord; schema?: Schema
             <span role="status" className="caption">
               Saved.
             </span>
+          )}
+          {!saving && (
+            <StillNeeded
+              items={[
+                ...(!source && !idOk ? ['enter a valid source ID'] : []),
+                ...(!form.displayName.trim() ? ['enter a display name'] : []),
+              ]}
+            />
           )}
         </div>
       )}

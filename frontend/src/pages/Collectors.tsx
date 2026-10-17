@@ -10,7 +10,7 @@ import type { CollectorCredentials, CollectorRecord, SourceRecord } from '../api
 import { isAdministrator } from '../auth/roles.js';
 import { href } from '../router.js';
 import { Chip, Empty, ErrorBox, FormError, Icon, Loading, Time, useLoad } from '../ui/parts.js';
-import { Choices, Field, ID_PATTERN } from './SourceEdit.js';
+import { Choices, Field, ID_PATTERN, idProblem, StillNeeded } from './SourceEdit.js';
 
 export function CollectorsPage() {
   const { api, identity } = useApp();
@@ -452,8 +452,14 @@ function RegisterForm({
               maxLength={64}
               required
               aria-invalid={collectorId !== '' && !idOk}
+              aria-describedby="collector-id-problem"
               disabled={busy}
             />
+            {idProblem(collectorId) && (
+              <span id="collector-id-problem" className="field-error">
+                {idProblem(collectorId)}
+              </span>
+            )}
           </Field>
           <Field label="Display name">
             <input
@@ -482,6 +488,15 @@ function RegisterForm({
           <button type="submit" className="btn btn-primary btn-wide" disabled={busy || !ready}>
             {busy ? 'Registering…' : 'Register collector'}
           </button>
+          {!busy && (
+            <StillNeeded
+              items={[
+                ...(!idOk ? ['enter a valid collector ID'] : []),
+                ...(displayName.trim() === '' ? ['enter a display name'] : []),
+                ...(sourceIds.length === 0 ? ['tick at least one source'] : []),
+              ]}
+            />
+          )}
         </>
       )}
     </form>

@@ -345,6 +345,35 @@ describe('collectors', () => {
     expect(screen.queryByText('example-secret-not-real')).toBeNull();
   });
 
+  it('says why Register collector is disabled, and what is wrong with the ID', async () => {
+    await start(['muster-administrator'], '#/collectors');
+    const id = await screen.findByLabelText(/Collector ID/);
+    expect(
+      screen.getByText(
+        /To continue: enter a valid collector ID; enter a display name; tick at least one source/,
+      ),
+    ).toBeTruthy();
+    fireEvent.change(id, { target: { value: 'Test Collector' } });
+    expect(screen.getByText('Use lowercase letters only.')).toBeTruthy();
+    fireEvent.change(id, { target: { value: 'test collector' } });
+    expect(screen.getByText('Use hyphens instead of spaces.')).toBeTruthy();
+    fireEvent.change(id, { target: { value: 'test_collector' } });
+    expect(screen.getByText(/only lowercase letters, digits and hyphens/)).toBeTruthy();
+    fireEvent.change(id, { target: { value: 'test--x' } });
+    expect(screen.getByText(/one at a time/)).toBeTruthy();
+    fireEvent.change(id, { target: { value: '1test' } });
+    expect(screen.getByText('Start the ID with a letter.')).toBeTruthy();
+    fireEvent.change(id, { target: { value: 'test-collector-1' } });
+    fireEvent.change(screen.getAllByLabelText('Display name')[0]!, { target: { value: 'Test' } });
+    expect(screen.getByText(/To continue: tick at least one source\./)).toBeTruthy();
+    const group = screen.getByRole('group', { name: 'Sources it may submit for' });
+    fireEvent.click(within(group).getByLabelText(/Example CMDB/));
+    expect(screen.queryByText(/To continue/)).toBeNull();
+    expect(
+      (screen.getByRole('button', { name: 'Register collector' }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
   it('enables a disabled collector', async () => {
     const t = await start(['muster-administrator'], '#/collectors');
     fireEvent.click(await screen.findByRole('button', { name: 'Enable' }));
