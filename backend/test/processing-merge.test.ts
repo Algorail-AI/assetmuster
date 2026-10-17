@@ -26,7 +26,8 @@ function occ(
     receivedAt: t(n),
     assetType: 'thing',
     observationMode: 'patch',
-    scope: [],
+    // As ingestion freezes it: a patch without an explicit scope is scoped to what it carries.
+    scope: Object.keys(attributes),
     identifiers: [],
     attributes,
     artifacts: [],
@@ -435,7 +436,10 @@ describe('round-2 validator closures (1b-06, 1b-07)', () => {
   it('refuses an attribute outside a snapshot scope, and a scope the source may not retract', () => {
     expect(() =>
       check({ observationMode: 'snapshot', scope: ['plain'], attributes: { fresh: 'x' } }),
-    ).toThrow(/outside the snapshot/);
+    ).toThrow(/outside the observation's scope/);
+    expect(() =>
+      check({ observationMode: 'patch', scope: ['plain'], attributes: { fresh: 'x' } }),
+    ).toThrow(/outside the observation's scope/);
     expect(() =>
       check(
         { observationMode: 'snapshot', scope: ['plain', 'fresh'], attributes: { plain: 'x' } },
@@ -464,6 +468,12 @@ describe('round-2 validator closures (1b-06, 1b-07)', () => {
     expect(() => check({ identifiers: [id({ value: 'x'.repeat(300) })] as never })).toThrow(
       /malformed/,
     );
+    expect(() => check({ identifiers: [id({ normalized: 'x'.repeat(300) })] as never })).toThrow(
+      /malformed/,
+    );
+    expect(() =>
+      check({ identifiers: [id({ namespace: `src:${'s'.repeat(600)}` })] as never }),
+    ).toThrow(/malformed/);
   });
 
   it('refuses negative counts, non-boolean flags, and a summary mixing both forms', () => {

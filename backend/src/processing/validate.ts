@@ -10,6 +10,7 @@ import {
   identifierKey,
   LIMITS,
   MAX_KEY_BYTES,
+  MAX_NAMESPACE_BYTES,
   valueProblem,
   type CompiledSchema,
   type NormalizedObservation,
@@ -219,12 +220,10 @@ export function validateStoredObservation(
     if (!field || !schema.fieldApplies(field, assetType))
       fail(`scope names ${name}, which is not a field of ${assetType} in its schema revision`);
   }
-  // A snapshot reports exactly its scope: an attribute outside it was never accepted that way.
-  if (obs.observationMode === 'snapshot') {
-    const scope = new Set(obs.scope as string[]);
-    for (const name of Object.keys(obs.attributes as Record<string, unknown>))
-      if (!scope.has(name)) fail(`attribute ${name} is outside the snapshot's scope`);
-  }
+  // Ingestion makes every reported attribute part of the scope, in either mode.
+  const scopeSet = new Set(obs.scope as string[]);
+  for (const name of Object.keys(obs.attributes as Record<string, unknown>))
+    if (!scopeSet.has(name)) fail(`attribute ${name} is outside the observation's scope`);
   if (obs.artifacts !== undefined) {
     if (!Array.isArray(obs.artifacts) || obs.artifacts.length > 100)
       fail('stored observation artifacts are malformed');
@@ -260,8 +259,11 @@ export function validateStoredObservation(
       typeof id.value !== 'string' ||
       id.value === '' ||
       Buffer.byteLength(id.value, 'utf8') > LIMITS.maxIdentifierBytes ||
-      !str(id.normalized, 1024) ||
-      typeof id.namespace !== 'string'
+      typeof id.normalized !== 'string' ||
+      id.normalized === '' ||
+      Buffer.byteLength(id.normalized, 'utf8') > LIMITS.maxIdentifierBytes ||
+      typeof id.namespace !== 'string' ||
+      Buffer.byteLength(id.namespace, 'utf8') > MAX_NAMESPACE_BYTES
     )
       fail(`identifier ${String(id.type)} is malformed`);
     // The namespace is the kind the frozen type declares; a source namespace is this
