@@ -96,6 +96,7 @@ describe('archive stack', () => {
     // Observation shards only: to-dos (T) and decision archives (D) are not the archiver's.
     expect(query.Condition).toEqual({
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['P*'] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
     });
     const all = statements.flatMap(acts);
     expect(all).not.toContain('dynamodb:Scan');

@@ -82,7 +82,18 @@ export class S3ArchiveEvidence implements ArchiveEvidence {
   async readObservation(objectKey: string): Promise<ArchiveRead> {
     try {
       const r = await this.s3.send(new GetObjectCommand({ Bucket: this.bucket, Key: objectKey }));
-      return { kind: 'found', body: (await r.Body?.transformToString('utf-8')) ?? '' };
+      const bytes = (await r.Body?.transformToByteArray()) ?? new Uint8Array();
+      // Strict decoding, so the string comparison the archiver makes is a byte comparison:
+      // malformed UTF-8 is refused instead of being replaced with U+FFFD, and a byte-order mark
+      // is kept rather than silently dropped.
+      try {
+        return {
+          kind: 'found',
+          body: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes),
+        };
+      } catch {
+        return { kind: 'found', body: '', malformed: true };
+      }
     } catch (err) {
       const { name, status } = statusOf(err);
       if (name === 'NoSuchKey' || name === 'NotFound' || status === 404) return { kind: 'missing' };

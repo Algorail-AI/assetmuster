@@ -139,7 +139,8 @@ export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
     shardsCompleted: reports.filter((r) => r.completed).length,
     shards: reports,
     confirmations: sum('confirmed'),
-    mismatches: sum('mismatch'),
+    // Pre-ADR-0017 items are alarmed with mismatches: neither can expire without a human.
+    mismatches: sum('mismatch') + sum('legacy'),
     failures: sum('failed') + sum('error'),
     pendingCount,
     pendingCountComplete,

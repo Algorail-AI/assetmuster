@@ -28,7 +28,10 @@ export type ConfirmOutcome =
   | 'missing'
   /** The key now holds a different occurrence (another `instance`); not ours to touch. */
   | 'replaced'
-  /** Written before ADR-0017 (no `instance` or `hotUntil`). Fresh deployments only: never expires; alarmed. */
+  /**
+   * Written before ADR-0017 (no `instance` or `hotUntil`). Fresh deployments only: it never
+   * expires, and it counts toward the content-mismatch alarm, since both need a human.
+   */
   | 'legacy'
   /** The archive differs from the item. Left unconfirmed, so it never expires; alarmed. */
   | 'mismatch'
@@ -97,7 +100,7 @@ async function ensureArchive(
   log: Logger,
 ): Promise<ArchiveCheck> {
   const read = await deps.evidence.readObservation(objectKey);
-  if (read.kind === 'found') return compare(read.body, body, log);
+  if (read.kind === 'found') return compare(read.malformed ? undefined : read.body, body, log);
   // Missing, or refused. A refusal is not proof of absence, but the write-once PUT is safe
   // either way: it cannot overwrite, and a 412 sends us back to read and compare.
   const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
@@ -112,7 +115,8 @@ async function ensureArchive(
     }
     if (write === 'exists') {
       const again = await deps.evidence.readObservation(objectKey);
-      if (again.kind === 'found') return compare(again.body, body, log);
+      if (again.kind === 'found')
+        return compare(again.malformed ? undefined : again.body, body, log);
       log.error('archive exists but cannot be read back; observation stays unconfirmed', {
         readResult: again.kind,
       });
@@ -128,7 +132,7 @@ async function ensureArchive(
 }
 
 /** Byte comparison of canonical encodings (ADR-0017 section 0): equal content is equal bytes. */
-function compare(stored: string, expected: string, log: Logger): ArchiveCheck {
+function compare(stored: string | undefined, expected: string, log: Logger): ArchiveCheck {
   if (stored === expected) return 'match';
   // Never log either copy: attribute values may be sensitive. The keys identify the pair.
   log.error('archive content differs from the stored observation; it will not expire', {

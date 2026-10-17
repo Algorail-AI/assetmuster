@@ -54,6 +54,8 @@ describe('canonicalJson (RFC 8785)', () => {
     ['\ud800', /lone surrogate/],
     [{ ['\udc00']: 1 }, /lone surrogate/],
     [[1, undefined], /undefined/],
+    [[1, , 2], /missing/],
+    [new Array(2), /missing/],
     [new Date(0), /plain object/],
     [10n, /not JSON/],
     [() => 1, /not JSON/],

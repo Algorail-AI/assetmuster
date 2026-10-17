@@ -26,6 +26,8 @@
 #   denied:  a standalone observation put; a transaction outside SRC#/TODO#; a transaction asking
 #            for the old item on a failed condition; any update or delete of an observation; a
 #            read of a to-do.
+#   known gap (expected allowed, reported): a transactional Put without a condition can overwrite
+#            an observation; IAM cannot require a condition expression (see INV-D1).
 # Admin:
 #   allowed: an ordinary control-table write.
 #   denied:  writes to MERGEENGINE, SWEEP# and REBUILD#, alone or mixed into a transaction.
@@ -284,12 +286,38 @@ transact() { as_role dynamodb transact-write-items --region "$REGION" --transact
 item() { # item PK SK: a minimal observation-shaped item for TransactItems
   printf '{"pk":{"S":"%s"},"sk":{"S":"%s"},"note":{"S":"synthetic IAM probe"}}' "$1" "$2"
 }
+# The probe observation carries archivedAt, so the deployed archiver's stream handler leaves it
+# alone instead of logging a missing instance.
+PROBE_OBS=$(printf '{"pk":{"S":"SRC#%s"},"sk":{"S":"OBS#ingest"},"archivedAt":{"S":"2026-01-01T00:00:00.000Z"},"note":{"S":"synthetic IAM probe"}}' "$RUN")
 INGEST_TX=$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)"}},{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)"}}]' \
-  "$TABLE" "$(item "SRC#$RUN" "OBS#ingest")" "$TABLE" "$(item "TODO#$RUN#ingest" "$INSTANCE")")
-wait_until transact "$INGEST_TX"
-# The first, successful run happened in wait_until; a second run gets past IAM and fails its
-# condition, which proves the transaction is permitted.
-probe "ingest: observation and to-do in one transaction (repeat fails its condition)" TransactionCanceledException transact "$INGEST_TX"
+  "$TABLE" "$PROBE_OBS" "$TABLE" "$(item "TODO#$RUN#ingest" "$INSTANCE")")
+# result NAME ok|failed [DETAIL]: record a check that is not a single allowed/denied command.
+result() {
+  if [[ $2 == ok ]]; then
+    PASS=$((PASS + 1))
+    printf 'ok   %-62s ok\n' "$1"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL %-62s %s\n' "$1" "${3:-failed}"
+  fi
+}
+# exists KEY: whether an observations-table item exists, read with the caller's own credentials.
+exists() {
+  aws dynamodb get-item --region "$REGION" --table-name "$TABLE" --consistent-read --key "$1" \
+    --output json 2>/dev/null | jq -e '.Item' >/dev/null
+}
+if wait_until transact "$INGEST_TX" && exists "$INGEST_OBS_KEY" && exists "$INGEST_TODO_KEY"; then
+  result "ingest: observation and to-do committed in one transaction" ok
+else
+  result "ingest: observation and to-do committed in one transaction" failed "not permitted, or not both committed"
+fi
+# The repeat must get past IAM and fail exactly its observation condition.
+out=$(transact "$INGEST_TX" 2>&1)
+if [[ "$out" == *TransactionCanceledException* && "$out" == *"[ConditionalCheckFailed"* && "$out" != *AccessDenied* ]]; then
+  result "ingest: the repeat is refused by its condition, not by IAM" ok
+else
+  result "ingest: the repeat is refused by its condition, not by IAM" failed "${out:0:200}"
+fi
 probe "ingest: standalone observation put" denied \
   as_role dynamodb put-item --region "$REGION" --table-name "$TABLE" --item "$(item "SRC#$RUN" "OBS#standalone")"
 probe "ingest: transaction writing outside SRC#/TODO# (DECAUTO#)" denied \
@@ -306,6 +334,10 @@ probe "ingest: delete of an observation" denied \
 probe "ingest: delete of a to-do" denied \
   as_role dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$INGEST_TODO_KEY"
 probe "ingest: read of an observation" allowed get --table-name "$TABLE" --key "$INGEST_OBS_KEY"
+# IAM cannot require a condition expression, so a transaction may overwrite an observation with an
+# unconditional Put. The code always conditions it; reported so the gap stays visible (INV-D1).
+probe "known gap: an unconditional transactional Put over an observation" allowed \
+  transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$TABLE" "$PROBE_OBS")"
 probe "ingest: read of a to-do" denied get --table-name "$TABLE" --key "$INGEST_TODO_KEY"
 
 # ---- The admin role: no writes to pipeline bookkeeping (ADR-0017 section 11).

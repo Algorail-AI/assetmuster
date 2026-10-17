@@ -91,7 +91,11 @@ export class ArchiveStack extends Stack {
         resources: [`${table.tableArn}/index/byArchivePending`],
         // Observation shards only (P00 to P15). To-dos (T) and decision archives (D) share the
         // index but are not the archiver's to read (ADR-0017 section 11).
-        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['P*'] } },
+        // Null: false makes the condition fail closed when the key is absent from the request.
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['P*'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+        },
       }),
     );
     fn.addToRolePolicy(

@@ -256,16 +256,19 @@ describe('ingestion stack', () => {
     expect(acts(bySid('ObservationAndTodoInTransaction'))).toEqual(['dynamodb:PutItem']);
     expect(bySid('ObservationAndTodoInTransaction').Condition).toEqual({
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*', 'TODO#*'] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
       StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
       StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
     });
     expect(acts(bySid('BatchReceipts'))).toEqual(['dynamodb:PutItem']);
     expect(bySid('BatchReceipts').Condition).toEqual({
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['BATCH#*'] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
     });
     expect(acts(bySid('ReadObservations'))).toEqual(['dynamodb:GetItem']);
     expect(bySid('ReadObservations').Condition).toEqual({
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
     });
     // Control table: reads limited to registration keys, writes limited to HEALTH#.
     const onControl = statements.filter((st) => JSON.stringify(st.Resource).includes('Control'));

@@ -309,7 +309,13 @@ describe('S3ArchiveEvidence', () => {
   }
 
   it('reads an archive, and tells a missing object from a refused read', async () => {
-    const found = stubS3(() => ({ Body: { transformToString: async () => '{"a":1}' } }));
+    const bytes = (b: number[] | string) => ({
+      Body: {
+        transformToByteArray: async () =>
+          typeof b === 'string' ? new TextEncoder().encode(b) : Uint8Array.from(b),
+      },
+    });
+    const found = stubS3(() => bytes('{"a":1}'));
     expect(await new S3ArchiveEvidence(found.s3, 'b').readObservation('k')).toEqual({
       kind: 'found',
       body: '{"a":1}',
@@ -321,6 +327,19 @@ describe('S3ArchiveEvidence', () => {
     expect(await read(err('NoSuchKey', 404))).toEqual({ kind: 'missing' });
     expect(await read(err('AccessDenied', 403))).toEqual({ kind: 'forbidden' });
     await expect(read(err('InternalError', 500))).rejects.toThrow('InternalError');
+  });
+
+  it('decodes strictly: malformed UTF-8 is flagged, and a byte-order mark is kept', async () => {
+    const read = (b: number[]) =>
+      new S3ArchiveEvidence(
+        stubS3(() => ({ Body: { transformToByteArray: async () => Uint8Array.from(b) } })).s3,
+        'b',
+      ).readObservation('k');
+    // 0xFF is never valid UTF-8; a lenient decoder would turn it into U+FFFD.
+    expect(await read([0x22, 0xff, 0x22])).toEqual({ kind: 'found', body: '', malformed: true });
+    expect(await read([0xef, 0xbb, 0xbf, 0x7b, 0x7d])).toEqual({ kind: 'found', body: '\ufeff{}' });
+    // An overlong encoding of "/" is refused too.
+    expect((await read([0xc0, 0xaf])) as { malformed?: true }).toMatchObject({ malformed: true });
   });
 
   it('writes only with If-None-Match, and reports 412, 409, and 403 instead of hiding them', async () => {

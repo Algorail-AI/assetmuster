@@ -163,6 +163,8 @@ export class IngestionStack extends Stack {
         resources: [storage.observationsTable.tableArn],
         conditions: {
           'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*', 'TODO#*'] },
+          // Fail closed if a request ever reaches IAM without a leading key.
+          Null: { 'dynamodb:LeadingKeys': 'false' },
           StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
           StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
         },
@@ -173,7 +175,10 @@ export class IngestionStack extends Stack {
         sid: 'BatchReceipts',
         actions: ['dynamodb:PutItem'],
         resources: [storage.observationsTable.tableArn],
-        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['BATCH#*'] } },
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['BATCH#*'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+        },
       }),
     );
     // Read back a committed observation to repair a missing archive.
@@ -182,7 +187,10 @@ export class IngestionStack extends Stack {
         sid: 'ReadObservations',
         actions: ['dynamodb:GetItem'],
         resources: [storage.observationsTable.tableArn],
-        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] } },
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+        },
       }),
     );
     // Reads of registrations and the schema only; writes only to source health (its own

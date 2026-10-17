@@ -102,11 +102,12 @@ describe('stream path', () => {
     ]);
     // Legacy and missing are logged, not retried.
     expect(warnings).toEqual([
-      'observation inserted without an instance; is an old ingestion running?',
+      'observation inserted without instance or hotUntil; is an old ingestion running?',
       'inserted observation no longer exists',
     ]);
     expect(result.batchItemFailures).toEqual([{ itemIdentifier: '4' }, { itemIdentifier: '5' }]);
-    expect(metrics).toEqual([{ Confirmations: 1, ContentMismatches: 1, Failures: 2 }]);
+    // The legacy item counts toward the mismatch alarm: neither can expire without a human.
+    expect(metrics).toEqual([{ Confirmations: 1, ContentMismatches: 2, Failures: 2 }]);
   });
 });
 

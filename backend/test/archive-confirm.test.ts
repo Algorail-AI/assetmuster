@@ -230,6 +230,13 @@ describe('confirmArchive: archive content and S3 failures', () => {
     expectUntouched();
   });
 
+  it('an archive that is not valid UTF-8 is a mismatch, even if it would decode to the same text', async () => {
+    s3.readScript.push({ kind: 'found', body: archiveBody, malformed: true });
+    expect(await confirmArchive(deps, key)).toBe('mismatch');
+    expect(table.marks).toBe(0);
+    expectUntouched();
+  });
+
   it('an archive that is not JSON is a mismatch', async () => {
     s3.objects.set(objectKey, 'not json');
     expect(await confirmArchive(deps, key)).toBe('mismatch');

@@ -250,7 +250,8 @@ export interface ArchiveObservationStore {
 }
 
 export type ArchiveRead =
-  | { kind: 'found'; body: string }
+  /** `malformed` when the object is not valid UTF-8; it can never match an expected body. */
+  | { kind: 'found'; body: string; malformed?: true }
   | { kind: 'missing' }
   /** The read was refused: not proof the object is missing (ADR-0011 decision 2). */
   | { kind: 'forbidden' };

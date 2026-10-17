@@ -34,12 +34,14 @@ function encode(value: unknown, path: string): string {
       return encodeString(value, path);
     case 'object': {
       if (Array.isArray(value)) {
-        return `[${value
-          .map((v, i) => {
-            if (v === undefined) throw new CanonicalJsonError(`${path}[${i}]: undefined`);
-            return encode(v, `${path}[${i}]`);
-          })
-          .join(',')}]`;
+        // Every index, so a hole in a sparse array is refused, not skipped.
+        const parts: string[] = [];
+        for (let i = 0; i < value.length; i++) {
+          if (!(i in value) || value[i] === undefined)
+            throw new CanonicalJsonError(`${path}[${i}]: missing or undefined`);
+          parts.push(encode(value[i], `${path}[${i}]`));
+        }
+        return `[${parts.join(',')}]`;
       }
       const proto = Object.getPrototypeOf(value) as unknown;
       if (proto !== Object.prototype && proto !== null)
