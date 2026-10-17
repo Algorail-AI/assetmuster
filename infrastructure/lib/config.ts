@@ -307,6 +307,20 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       'web.hosting needs CloudFront, which is not available in GovCloud, China or isolated regions',
     );
   }
+  // CloudFront's standard logging (legacy) cannot deliver to a bucket in an opt-in region, and the
+  // web stack's log bucket lives in the deployment region. Opt-in regions are the ones launched
+  // since 2019; the pattern names their families (AWS "Regions" documentation).
+  if (
+    config.web.hosting &&
+    r.region !== undefined &&
+    /^(af-south|ap-east|ap-south-2|ap-southeast-[3-9]|ca-west|eu-south|eu-central-2|il-central|me-south|me-central|mx-central)/.test(
+      String(r.region),
+    )
+  ) {
+    fail(
+      'web.hosting writes CloudFront logs to a bucket in the deployment region, which CloudFront cannot do in an opt-in region; deploy in a region enabled by default',
+    );
+  }
   // A run is its confirmation budget plus up to two minutes measuring the backlog, plus slack.
   // Runs should not overlap. Overlap is safe (every step is idempotent) but wastes work.
   if (config.archive.sweepTimeBudgetMinutes + 3 > config.archive.sweepIntervalMinutes) {

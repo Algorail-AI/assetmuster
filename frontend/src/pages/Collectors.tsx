@@ -143,7 +143,13 @@ function CollectorTable({
           if (!c) return null;
           const close = () => setEditing(undefined);
           return editing.mode === 'sources' ? (
-            <ChangeSources collector={c} sources={sources} onClose={close} onChanged={onChanged} />
+            <ChangeSources
+              key={c.collectorId}
+              collector={c}
+              sources={sources}
+              onClose={close}
+              onChanged={onChanged}
+            />
           ) : (
             <DeleteCollector
               collector={c}

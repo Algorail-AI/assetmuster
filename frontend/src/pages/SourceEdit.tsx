@@ -96,6 +96,17 @@ function SourceForm({ source, schema }: { source?: SourceRecord; schema?: Schema
       for (const k of ['description', 'owner', 'expectedAssetCoverage'] as const) {
         if (!body[k]?.trim()) delete body[k];
       }
+      // PUT creates or replaces. From "Add a source", refuse an id that already exists rather
+      // than silently replacing its configuration. (Two administrators adding the same id at
+      // the same moment can still race; the API has no create-only call yet.)
+      if (!source && (await api.sourceExists(id))) {
+        setError(
+          new Error(
+            `A source with the ID ${id} already exists. Open it from the list to change it.`,
+          ),
+        );
+        return;
+      }
       await api.putSource(id, body);
       setSaved(true);
       if (!source) navigate({ screen: 'source', sourceId: id });
@@ -182,7 +193,7 @@ function SourceForm({ source, schema }: { source?: SourceRecord; schema?: Schema
         <Field label="Expected update frequency (hours)">
           <input
             type="number"
-            min={0.1}
+            min={0}
             step="any"
             value={form.expectedUpdateFrequencyHours ?? ''}
             onChange={(e) => {
@@ -253,7 +264,7 @@ function SourceForm({ source, schema }: { source?: SourceRecord; schema?: Schema
           />
           <Choices
             legend="Authoritative for"
-            hint="This source's value wins for these fields, whatever the priority."
+            hint="Fields this source is authoritative for. How that counts depends on each field's merge strategy: with authoritative_only, only authoritative sources may supply the field."
             options={schema.fields.map((f) => ({ value: f.name, label: f.label }))}
             selected={form.authoritativeFields}
             onChange={(v) => set('authoritativeFields', v)}

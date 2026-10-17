@@ -73,7 +73,7 @@ describe('completeSignIn', () => {
       state: string;
     };
     const state = new URL(navigations[0]!).searchParams.get('state');
-    expect(await session.completeSignIn(`?code=c0de&state=${state}`)).toBe(true);
+    expect(await session.completeSignIn(`?code=c0de&state=${state}`)).toBe('');
     expect(f.calls).toHaveLength(1);
     expect(f.calls[0]!.url).toBe(`${config.signInUrl}/oauth2/token`);
     const body = new URLSearchParams(String(f.calls[0]!.init!.body));
@@ -119,9 +119,34 @@ describe('completeSignIn', () => {
     const { session, storage } = makeSession();
     await session.signIn();
     await expect(
-      session.completeSignIn('?error=access_denied&error_description=User+cancelled'),
-    ).rejects.toThrow('User cancelled');
+      session.completeSignIn('?error=access_denied&error_description=Call+555-0100+now'),
+    ).rejects.toThrow('Sign-in was cancelled or refused');
     expect(storage.map.size).toBe(0);
+  });
+
+  it('never shows text from the address bar, even for an unknown error code', async () => {
+    const { session } = makeSession();
+    const err = (await session
+      .completeSignIn('?error=<b>x</b>&error_description=Your+account+is+locked')
+      .catch((e: unknown) => e)) as Error;
+    expect(err.message).toBe('Sign-in did not complete. Try again.');
+  });
+
+  it('returns to the screen sign-in started from, and only to a screen address', async () => {
+    const f = fakeFetch(() =>
+      jsonResponse(200, { access_token: 'a', refresh_token: 'r', expires_in: 900 }),
+    );
+    for (const [from, back] of [
+      ['#/sources/example-cmdb', '#/sources/example-cmdb'],
+      ['https://evil.example.com/', ''],
+      ['#/x"><script>', ''],
+      ['', ''],
+    ] as const) {
+      const { session, navigations } = makeSession({ fetch: f.fn });
+      await session.signIn(from);
+      const state = new URL(navigations[0]!).searchParams.get('state');
+      expect(await session.completeSignIn(`?code=c&state=${state}`)).toBe(back);
+    }
   });
 
   it('reports a refused code exchange', async () => {
@@ -134,8 +159,8 @@ describe('completeSignIn', () => {
 
   it('startSession turns a failure into a message', async () => {
     const { session } = makeSession();
-    expect(await startSession(session, '')).toBeUndefined();
-    expect(await startSession(session, '?code=c&state=s')).toMatch(/not started/);
+    expect(await startSession(session, '')).toEqual({});
+    expect((await startSession(session, '?code=c&state=s')).error).toMatch(/not started/);
   });
 });
 
@@ -177,6 +202,40 @@ describe('refresh and sign-out', () => {
     );
     s.advance(900_000);
     expect(await s.session.accessToken()).toBeUndefined();
+    expect(s.session.signedIn).toBe(false);
+  });
+
+  it('a refresh in flight cannot revive a session that was forgotten', async () => {
+    let release: (r: Response) => void = () => undefined;
+    const s = await signedInSession(['muster-reader'], (_u, init) =>
+      new URLSearchParams(String(init?.body)).get('grant_type') === 'refresh_token'
+        ? new Promise<Response>((r) => (release = r))
+        : jsonResponse(200, { access_token: 'a1', refresh_token: 'r1', expires_in: 900 }),
+    );
+    const pending = s.session.refresh();
+    await Promise.resolve();
+    s.session.forget();
+    release(jsonResponse(200, { access_token: 'a2', refresh_token: 'r2', expires_in: 900 }));
+    expect(await pending).toBe(false);
+    expect(s.session.signedIn).toBe(false);
+    expect(await s.session.accessToken()).toBeUndefined();
+  });
+
+  it('sign-out during a refresh revokes the newest refresh token and stays signed out', async () => {
+    let release: (r: Response) => void = () => undefined;
+    const s = await signedInSession(['muster-reader'], (url, init) => {
+      if (url.endsWith('/revoke')) return new Response(null, { status: 200 });
+      return new URLSearchParams(String(init?.body)).get('grant_type') === 'refresh_token'
+        ? new Promise<Response>((r) => (release = r))
+        : jsonResponse(200, { access_token: 'a1', refresh_token: 'r1', expires_in: 900 });
+    });
+    void s.session.refresh();
+    await Promise.resolve();
+    const out = s.session.signOut();
+    release(jsonResponse(200, { access_token: 'a2', refresh_token: 'r2', expires_in: 900 }));
+    await out;
+    const revoke = s.fetch.calls.find((c) => c.url.endsWith('/revoke'))!;
+    expect(new URLSearchParams(String(revoke.init!.body)).get('token')).toBe('r2');
     expect(s.session.signedIn).toBe(false);
   });
 

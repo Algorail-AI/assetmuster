@@ -237,7 +237,7 @@ describe('sources', () => {
   });
 
   it('adds a source with fields offered from the schema', async () => {
-    const t = await start(['muster-administrator'], '#/sources/new');
+    const t = await start(['muster-administrator'], '#/add-source');
     const id = await screen.findByLabelText(/Source ID/);
     fireEvent.change(id, { target: { value: 'hv-inventory' } });
     fireEvent.change(screen.getByLabelText('Display name'), {
@@ -261,8 +261,27 @@ describe('sources', () => {
     });
   });
 
+  it('refuses to overwrite an existing source from "Add a source"', async () => {
+    const t = await start(['muster-administrator'], '#/add-source');
+    fireEvent.change(await screen.findByLabelText(/Source ID/), {
+      target: { value: 'example-cmdb' },
+    });
+    fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'Imposter' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add source' }));
+    expect(await screen.findByText(/already exists/)).toBeTruthy();
+    expect(t.requests.some((r) => r.method === 'PUT')).toBe(false);
+  });
+
+  it('accepts a sub-0.1-hour frequency the API allows', async () => {
+    const b = newBackend();
+    b.sources[0]!.expectedUpdateFrequencyHours = 0.05;
+    const t = await start(['muster-administrator'], '#/sources/example-cmdb', b);
+    fireEvent.click(await screen.findByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(t.requests.some((r) => r.method === 'PUT')).toBe(true));
+  });
+
   it('will not submit an invalid source id', async () => {
-    const t = await start(['muster-administrator'], '#/sources/new');
+    const t = await start(['muster-administrator'], '#/add-source');
     fireEvent.change(await screen.findByLabelText(/Source ID/), { target: { value: 'Bad ID' } });
     fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'x' } });
     expect((screen.getByRole('button', { name: 'Add source' }) as HTMLButtonElement).disabled).toBe(
@@ -348,6 +367,28 @@ describe('collectors', () => {
         sourceIds: ['example-cmdb', 'scanner'],
       }),
     );
+  });
+
+  it("switching Change sources between collectors does not carry the first one's choices", async () => {
+    const b = newBackend();
+    b.sources.push({ ...b.sources[0]!, sourceId: 'scanner', displayName: 'Network scanner' });
+    b.collectors.push({ ...b.collectors[0]!, collectorId: 'col-scan', sourceIds: ['scanner'] });
+    const t = await start(['muster-administrator'], '#/collectors', b);
+    const buttons = await screen.findAllByRole('button', { name: 'Change sources' });
+    fireEvent.click(buttons[0]!);
+    fireEvent.click(
+      within(screen.getByRole('form', { name: /may submit for/ })).getByLabelText(
+        /Network scanner/,
+      ),
+    );
+    fireEvent.click(buttons[1]!);
+    const form = screen.getByRole('form', { name: /col-scan/ });
+    fireEvent.click(within(form).getByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      const put = t.requests.find((r) => r.method === 'PUT')!;
+      expect(put.path).toBe('/v1/collectors/col-scan');
+      expect(put.body).toEqual({ sourceIds: ['scanner'] });
+    });
   });
 
   it('deletes only after the exact collector id is typed', async () => {

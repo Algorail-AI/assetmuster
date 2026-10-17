@@ -680,8 +680,8 @@ else
   expect "HSTS is two years" "$(hdr strict-transport-security)"
   [[ "$(hdr x-frame-options)" == DENY && "$(hdr x-content-type-options)" == nosniff ]]
   expect "the page cannot be framed or sniffed"
-  [[ "$(hdr cache-control)" != *max-age=[1-9]* ]]
-  expect "index.html is not cached for long" "$(hdr cache-control)"
+  [[ "$(hdr cache-control)" == no-cache ]]
+  expect "browsers revalidate index.html on every load" "$(hdr cache-control)"
   check "plain http redirects to https" "301" \
     "$(curl -sS -o /dev/null -w '%{http_code}' "http://${WEB#https://}/")"
   code=$(curl -sS -o "$TMP/web-config.json" -w '%{http_code}' "$WEB/config.json")

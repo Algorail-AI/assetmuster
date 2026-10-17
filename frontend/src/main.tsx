@@ -20,9 +20,11 @@ loadConfig().then(
     const api = new Api(config.apiUrl, session);
     // Finish a sign-in callback once, before rendering, then drop ?code=…&state=… from the
     // address bar and history, keeping the screen in the fragment.
-    const signInError = await startSession(session, window.location.search);
-    if (window.location.search) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.hash);
+    const started = await startSession(session, window.location.search);
+    const signInError = started.error;
+    if (window.location.search || started.returnTo) {
+      const hash = started.returnTo ?? window.location.hash;
+      window.history.replaceState(null, '', window.location.pathname + hash);
     }
     root.render(
       <StrictMode>

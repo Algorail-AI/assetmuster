@@ -104,8 +104,9 @@ export function SourcesPage() {
               </tbody>
             </table>
             <div className="card-foot caption">
-              Higher priority wins when sources disagree. A field a source is authoritative for wins
-              regardless of priority. Both are configuration, not code.
+              Higher priority wins when sources disagree, for fields merged by priority. What
+              authoritative means depends on each field&apos;s merge strategy in the schema. Both
+              are configuration, not code.
             </div>
           </div>
         )}

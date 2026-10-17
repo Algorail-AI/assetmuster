@@ -111,11 +111,12 @@ describe('router', () => {
     ['', { screen: 'home' }],
     ['#/', { screen: 'home' }],
     ['#/sources', { screen: 'sources' }],
-    ['#/sources/new', { screen: 'source-new' }],
+    ['#/add-source', { screen: 'source-new' }],
     ['#/sources/example-cmdb', { screen: 'source', sourceId: 'example-cmdb' }],
     ['#/collectors', { screen: 'collectors' }],
     ['#/schema', { screen: 'schema' }],
     ['#/schema/activate', { screen: 'schema-activate' }],
+    ['#/sources/new', { screen: 'source', sourceId: 'new' }],
     ['#/nope', { screen: 'unknown', path: '/nope' }],
     ['#/sources/%E0%A4%A', { screen: 'unknown', path: '/sources/%E0%A4%A' }],
   ])('%s', (hash, route) => {
@@ -319,6 +320,21 @@ describe('schema summary', () => {
       changed: ['Field hostname', 'Correlation rules'],
     });
     expect(diffSchemas(undefined, schemaV1).added).toHaveLength(9);
+  });
+
+  it('shows changes confined to global settings', () => {
+    const before = {
+      ...schemaV1,
+      defaults: { merge: 'precedence' },
+      freshness: { defaultHours: 24 },
+    };
+    const after = {
+      ...schemaV1,
+      defaults: { merge: 'freshest' },
+      freshness: { defaultHours: 12 },
+      extra: 1,
+    };
+    expect(diffSchemas(before, after).changed).toEqual(['Defaults', 'Setting extra', 'Freshness']);
   });
 });
 

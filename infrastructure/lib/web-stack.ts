@@ -98,35 +98,50 @@ export class WebStack extends Stack {
       "frame-ancestors 'none'",
       "object-src 'none'",
     ].join('; ');
-    const headers = new cloudfront.ResponseHeadersPolicy(this, 'SecurityHeaders', {
-      responseHeadersPolicyName: `${config.namePrefix}-${config.environment}-web-security`,
-      comment: 'Muster web interface security headers',
-      securityHeadersBehavior: {
-        contentSecurityPolicy: { contentSecurityPolicy: csp, override: true },
-        strictTransportSecurity: {
-          accessControlMaxAge: Duration.days(730),
-          includeSubdomains: true,
-          override: true,
-        },
-        contentTypeOptions: { override: true },
-        frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
-        referrerPolicy: {
-          referrerPolicy: cloudfront.HeadersReferrerPolicy.NO_REFERRER,
-          override: true,
-        },
-      },
-      customHeadersBehavior: {
-        customHeaders: [
-          {
-            header: 'Permissions-Policy',
-            value: 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+    const securityHeaders = (
+      id: string,
+      suffix: string,
+      extra: cloudfront.ResponseCustomHeader[],
+    ) =>
+      new cloudfront.ResponseHeadersPolicy(this, id, {
+        responseHeadersPolicyName: `${config.namePrefix}-${config.environment}-web-${suffix}`,
+        comment: 'Muster web interface security headers',
+        securityHeadersBehavior: {
+          contentSecurityPolicy: { contentSecurityPolicy: csp, override: true },
+          strictTransportSecurity: {
+            accessControlMaxAge: Duration.days(730),
+            includeSubdomains: true,
             override: true,
           },
-          { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
-        ],
-      },
-      removeHeaders: ['Server'],
-    });
+          contentTypeOptions: { override: true },
+          frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
+          referrerPolicy: {
+            referrerPolicy: cloudfront.HeadersReferrerPolicy.NO_REFERRER,
+            override: true,
+          },
+        },
+        customHeadersBehavior: {
+          customHeaders: [
+            {
+              header: 'Permissions-Policy',
+              value: 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+              override: true,
+            },
+            { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
+            ...extra,
+          ],
+        },
+        removeHeaders: ['Server'],
+      });
+    // index.html and config.json: browsers must check for a new copy every time, or an old page
+    // could ask for script files the last deployment removed.
+    const headers = securityHeaders('SecurityHeaders', 'security', [
+      { header: 'Cache-Control', value: 'no-cache', override: true },
+    ]);
+    // Hashed script and style files never change under the same name.
+    const assetHeaders = securityHeaders('AssetSecurityHeaders', 'assets', [
+      { header: 'Cache-Control', value: 'public, max-age=31536000, immutable', override: true },
+    ]);
 
     // ----- Distribution ------------------------------------------------------------------
     const origin = origins.S3BucketOrigin.withOriginAccessControl(this.bucket);
@@ -149,7 +164,7 @@ export class WebStack extends Stack {
           viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
           allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
           cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
-          responseHeadersPolicy: headers,
+          responseHeadersPolicy: assetHeaders,
           compress: true,
         },
       },
@@ -221,14 +236,21 @@ export class WebStack extends Stack {
     const region = Token.isUnresolved(this.region) ? '<AWS::Region>' : this.region;
     helper.acknowledge({
       id: `AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:s3:::cdk-hnb659fds-assets-${account}-${region}/*]`,
-      reason: 'Reads the uploaded build from the CDK bootstrap asset bucket.',
+      reason:
+        'Reads the uploaded build from the CDK bootstrap asset bucket; the grant covers the whole bucket (every CDK asset in this account and region). Only CloudFormation invokes the helper.',
     });
     helper.acknowledge({
       id: 'AwsSolutions-IAM5[Resource::*]',
       reason:
         "CDK's BucketDeployment helper grants cloudfront:CreateInvalidation and GetInvalidation on all resources; it invalidates only this distribution.",
     });
-    Validations.of(this).acknowledge({
+    // The helper function is a stack-level singleton named Custom::CDKBucketDeployment<uuid>.
+    // Acknowledge L1 on it alone, so any other function in this stack is still checked.
+    const helperFn = this.node.children.find((c) =>
+      c.node.id.startsWith('Custom::CDKBucketDeployment'),
+    );
+    if (!helperFn) throw new Error('BucketDeployment helper function not found');
+    Validations.of(helperFn).acknowledge({
       id: 'AwsSolutions-L1',
       reason: "CDK's BucketDeployment helper pins its own runtime; it runs only during deployment.",
     });

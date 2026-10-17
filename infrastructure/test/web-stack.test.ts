@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { Match, Template } from 'aws-cdk-lib/assertions';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
 import type { Stack } from 'aws-cdk-lib';
 import type { AwsSolutionsChecks } from 'cdk-nag';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -64,6 +65,18 @@ describe('web stack', () => {
     expect(nagFindings(built.nag, built.web!)).toEqual([]);
   });
 
+  it('acknowledges the old-runtime rule for the deployment helper only', () => {
+    const built = buildApp(parseConfig({ ...base, web: { hosting: true } }), undefined, {
+      webAssetsPath: assets,
+    });
+    new lambda.Function(built.web!, 'Extra', {
+      runtime: lambda.Runtime.NODEJS_18_X,
+      handler: 'index.handler',
+      code: lambda.Code.fromInline('exports.handler = async () => {};'),
+    });
+    expect(nagFindings(built.nag, built.web!).some((f) => f.includes('L1'))).toBe(true);
+  });
+
   it('is absent unless web.hosting is on', () => {
     expect(buildApp(parseConfig(base)).web).toBeUndefined();
   });
@@ -125,6 +138,20 @@ describe('web stack', () => {
     });
   });
 
+  it('tells browsers to revalidate the page and config, and to keep hashed assets', () => {
+    const policies = Object.values(
+      template.findResources('AWS::CloudFront::ResponseHeadersPolicy'),
+    );
+    const cacheOf = (name: string) =>
+      policies
+        .map((p) => p.Properties.ResponseHeadersPolicyConfig)
+        .find((c) => c.Name === name)
+        .CustomHeadersConfig.Items.find((h: { Header: string }) => h.Header === 'Cache-Control')
+        .Value;
+    expect(cacheOf('muster-test-web-security')).toBe('no-cache');
+    expect(cacheOf('muster-test-web-assets')).toContain('immutable');
+  });
+
   it('sends a strict content security policy and the other security headers', () => {
     const policies = template.findResources('AWS::CloudFront::ResponseHeadersPolicy');
     const config = Object.values(policies)[0]!.Properties.ResponseHeadersPolicyConfig;
@@ -153,7 +180,7 @@ describe('web stack', () => {
     expect(sec.ReferrerPolicy.ReferrerPolicy).toBe('no-referrer');
     expect(sec.ContentTypeOptions).toMatchObject({ Override: true });
     const custom = config.CustomHeadersConfig.Items.map((h: { Header: string }) => h.Header);
-    expect(custom).toEqual(['Permissions-Policy', 'Cross-Origin-Opener-Policy']);
+    expect(custom).toEqual(['Permissions-Policy', 'Cross-Origin-Opener-Policy', 'Cache-Control']);
   });
 
   it('writes config.json from the deployment, with no secret in it', () => {
@@ -188,6 +215,14 @@ describe('web.hosting configuration', () => {
   it('is refused where CloudFront does not exist', () => {
     for (const region of ['us-gov-west-1', 'cn-north-1', 'us-iso-east-1'])
       expect(() => parseConfig({ ...base, region, web: { hosting: true } })).toThrow(/CloudFront/);
+  });
+
+  it('is refused in opt-in regions, where CloudFront cannot write its logs', () => {
+    for (const region of ['eu-south-1', 'ap-southeast-3', 'me-central-1', 'af-south-1'])
+      expect(() => parseConfig({ ...base, region, web: { hosting: true } })).toThrow(/opt-in/);
+    expect(parseConfig({ ...base, region: 'eu-west-1', web: { hosting: true } }).web.hosting).toBe(
+      true,
+    );
   });
 
   it('must be a boolean', () => {

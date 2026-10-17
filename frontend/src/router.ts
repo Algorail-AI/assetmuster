@@ -19,7 +19,8 @@ export function parseRoute(hash: string): Route {
   const path = hash.replace(/^#/, '') || '/';
   if (path === '/' || path === '') return { screen: 'home' };
   if (path === '/sources') return { screen: 'sources' };
-  if (path === '/sources/new') return { screen: 'source-new' };
+  // Not under /sources/: "new" is a valid source id.
+  if (path === '/add-source') return { screen: 'source-new' };
   const source = /^\/sources\/([^/]+)$/.exec(path);
   if (source) {
     try {
@@ -39,7 +40,7 @@ export function href(route: Route): string {
     case 'source':
       return `#/sources/${encodeURIComponent(route.sourceId)}`;
     case 'source-new':
-      return '#/sources/new';
+      return '#/add-source';
     case 'schema-activate':
       return '#/schema/activate';
     case 'home':

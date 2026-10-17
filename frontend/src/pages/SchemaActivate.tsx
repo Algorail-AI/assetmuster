@@ -4,7 +4,7 @@
  * schema, and its problems are shown against their paths. There is no separate dry run in the
  * API yet, so "Activate" is the validation step: an invalid file changes nothing.
  */
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { parse as parseYaml } from 'yaml';
 import { useApp, useFailure } from '../App.js';
 import { isAdministrator } from '../auth/roles.js';
@@ -31,6 +31,8 @@ export function SchemaActivatePage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
   const [activated, setActivated] = useState<number>();
+  // Each file choice gets a number; a read that finishes after a newer choice is ignored.
+  const choice = useRef(0);
 
   if (!isAdministrator(identity)) {
     return (
@@ -44,6 +46,7 @@ export function SchemaActivatePage() {
   }
 
   async function choose(f: File | undefined) {
+    const mine = ++choice.current;
     setFile(undefined);
     setReadError(undefined);
     setError(undefined);
@@ -54,13 +57,16 @@ export function SchemaActivatePage() {
       return;
     }
     try {
-      const document = parseSchemaFile(f.name, await f.text());
+      const text = await f.text();
+      if (mine !== choice.current) return;
+      const document = parseSchemaFile(f.name, text);
       if (typeof document !== 'object' || document === null || Array.isArray(document)) {
         setReadError(`${f.name} does not contain a schema object.`);
         return;
       }
       setFile({ name: f.name, size: f.size, document });
     } catch (err) {
+      if (mine !== choice.current) return;
       setReadError(`${f.name} could not be read: ${(err as Error).message}`);
     }
   }

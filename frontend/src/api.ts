@@ -89,6 +89,16 @@ export class Api {
       (b) => b.source,
     );
   }
+  /** True when the source exists; false on 404. */
+  async sourceExists(sourceId: string): Promise<boolean> {
+    try {
+      await this.getSource(sourceId);
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return false;
+      throw err;
+    }
+  }
   putSource(sourceId: string, input: SourceInput) {
     return this.call<{ source: SourceRecord }>('PUT', `/v1/sources/${enc(sourceId)}`, input).then(
       (b) => b.source,

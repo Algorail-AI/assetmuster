@@ -154,8 +154,18 @@ export function diffSchemas(before: unknown, after: unknown): SchemaDiff {
     }
     for (const name of old.keys()) if (name && !neu.has(name)) out.removed.push(`${label} ${name}`);
   }
-  const oldRules = JSON.stringify((b.correlation as Record<string, unknown> | undefined) ?? null);
-  const newRules = JSON.stringify((a.correlation as Record<string, unknown> | undefined) ?? null);
-  if (oldRules !== newRules) out.changed.push('Correlation rules');
+  // Every other top-level setting (correlation rules, defaults, freshness, and anything added
+  // later) is compared whole, so no change is invisible.
+  const labels: Record<string, string> = {
+    correlation: 'Correlation rules',
+    defaults: 'Defaults',
+    freshness: 'Freshness',
+  };
+  const named = new Set(sections.map(([key]) => key));
+  const keys = [...new Set([...Object.keys(b), ...Object.keys(a)])].filter((k) => !named.has(k));
+  for (const key of keys.sort()) {
+    if (JSON.stringify(b[key] ?? null) !== JSON.stringify(a[key] ?? null))
+      out.changed.push(labels[key] ?? `Setting ${key}`);
+  }
   return out;
 }

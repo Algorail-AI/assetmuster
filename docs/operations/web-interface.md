@@ -32,7 +32,9 @@ Set `web.hosting: true` in the deployment configuration. The deployment then add
 - **A log bucket** for CloudFront and bucket access logs, kept for `logging.retentionDays`.
 
 CloudFront is not offered in GovCloud or the China regions, so the configuration refuses
-`web.hosting` there. In those partitions, serve `frontend/dist` from a web server of your own.
+`web.hosting` there. It is also refused in AWS's opt-in regions (those launched since 2019, such
+as `eu-south-1`). CloudFront's standard logging cannot write to a bucket in those regions, and the
+log bucket lives in the deployment region. In those partitions, serve `frontend/dist` from a web server of your own.
 Write a `config.json` beside `index.html` with the same keys this stack writes: `apiUrl`,
 `signInUrl`, `clientId`, and optionally `collectorTokenUrl` and `ingestScope`. Send the same
 headers.
@@ -85,10 +87,22 @@ least $5 a month, and the files contain no data.
 3. They land on the first screen their role allows. The menu shows only what their role can
    use. That is a courtesy: the API refuses anything else.
 
-The session is kept in the browser tab's memory only. Reloading the page or opening a new tab
-goes back to the sign-in screen. Choosing **Sign in** again usually returns without a prompt,
-because the sign-in service remembers the session for up to 12 hours. **Sign out** revokes the
-session and ends it at the sign-in service too.
+The session is kept in the browser tab's memory only. Two different clocks apply:
+
+- **In an open tab**, the interface renews its access quietly for up to 12 hours (the refresh
+  token's life). After that it shows "Your session has ended" and asks you to sign in again.
+- **After a reload or in a new tab**, the interface has no tokens, so it shows the sign-in
+  screen. Within an hour of your last sign-in, choosing **Sign in** usually returns without a
+  prompt, because Cognito's sign-in page keeps its own cookie for one hour. After that you sign
+  in again, with your authenticator code.
+
+You come back to the screen you were on. **Sign out** revokes the session and ends it at the
+sign-in service too.
+
+CloudFront's logs record each sign-in return address, which includes a one-time sign-in code.
+The code is useless to anyone else: it works once, within minutes, and only with a secret that
+never leaves the browser tab. Still, treat the log bucket as sensitive and keep read access to it
+narrow.
 
 ## Running it locally
 

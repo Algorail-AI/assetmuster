@@ -29,6 +29,18 @@ export interface AuthDeps {
 export class SignInError extends Error {}
 
 const PENDING_KEY = 'muster.signin.pending';
+/** A screen address this app produces: `#/` then letters, digits and URL-safe punctuation. */
+const SCREEN_FRAGMENT = /^#\/[A-Za-z0-9/%._~-]{0,200}$/;
+/** OAuth error codes managed login may return, in plain words. */
+const SIGN_IN_ERRORS: Record<string, string> = {
+  access_denied: 'Sign-in was cancelled or refused. Try again, or ask an administrator.',
+  invalid_request: 'Sign-in failed because the request was not accepted. Try again.',
+  unauthorized_client:
+    'This site is not allowed to sign in. Ask an administrator to check its address.',
+  invalid_scope: 'Sign-in failed because of a configuration problem. Ask an administrator.',
+  server_error: 'The sign-in service had a problem. Try again shortly.',
+  temporarily_unavailable: 'The sign-in service is busy. Try again shortly.',
+};
 /** Refresh this long before the access token expires, so a request never races the expiry. */
 const EARLY_REFRESH_MS = 60_000;
 
@@ -56,6 +68,8 @@ export function redirectUri(origin: string): string {
 export class Session {
   private tokens: Tokens | undefined;
   private refreshing: Promise<boolean> | undefined;
+  /** Bumped whenever the session ends, so a refresh already in flight cannot revive it. */
+  private generation = 0;
 
   constructor(
     private readonly config: WebConfig,
@@ -67,11 +81,16 @@ export class Session {
     return this.tokens !== undefined;
   }
 
-  /** Begin sign-in: remember a fresh verifier and state, then go to managed login. */
-  async signIn(): Promise<void> {
+  /**
+   * Begin sign-in: remember a fresh verifier and state, and the screen to come back to, then go
+   * to managed login. `returnTo` is a screen fragment such as `#/sources/a`; anything else is
+   * dropped.
+   */
+  async signIn(returnTo = ''): Promise<void> {
     const verifier = randomString(this.deps.crypto);
     const state = randomString(this.deps.crypto, 16);
-    this.deps.storage.setItem(PENDING_KEY, JSON.stringify({ verifier, state }));
+    const back = SCREEN_FRAGMENT.test(returnTo) ? returnTo : '';
+    this.deps.storage.setItem(PENDING_KEY, JSON.stringify({ verifier, state, returnTo: back }));
     const q = new URLSearchParams({
       response_type: 'code',
       client_id: this.config.clientId,
@@ -89,7 +108,7 @@ export class Session {
    * Returns false when there is no callback to handle. Throws SignInError when the callback is
    * an error, has the wrong state, or the code exchange fails.
    */
-  async completeSignIn(search: string): Promise<boolean> {
+  async completeSignIn(search: string): Promise<string | false> {
     const q = new URLSearchParams(search);
     const code = q.get('code');
     const error = q.get('error');
@@ -98,9 +117,11 @@ export class Session {
     // One use only, whatever happens next.
     this.deps.storage.removeItem(PENDING_KEY);
     if (error) {
-      throw new SignInError(`Sign-in did not complete: ${q.get('error_description') ?? error}`);
+      // Only fixed wording: the address bar is attacker-controlled, so error_description is
+      // never shown (it could put any text under Muster's name).
+      throw new SignInError(SIGN_IN_ERRORS[error] ?? 'Sign-in did not complete. Try again.');
     }
-    let pending: { verifier?: unknown; state?: unknown } = {};
+    let pending: { verifier?: unknown; state?: unknown; returnTo?: unknown } = {};
     try {
       pending = pendingText ? (JSON.parse(pendingText) as typeof pending) : {};
     } catch {
@@ -124,7 +145,8 @@ export class Session {
     });
     if (!tokens.refresh_token) throw new SignInError('Sign-in returned no refresh token.');
     this.store(tokens, tokens.refresh_token);
-    return true;
+    const back = typeof pending.returnTo === 'string' ? pending.returnTo : '';
+    return SCREEN_FRAGMENT.test(back) ? back : '';
   }
 
   /**
@@ -150,25 +172,30 @@ export class Session {
   private async doRefresh(): Promise<boolean> {
     const current = this.tokens;
     if (!current) return false;
+    const generation = this.generation;
     try {
       const tokens = await this.tokenRequest({
         grant_type: 'refresh_token',
         client_id: this.config.clientId,
         refresh_token: current.refreshToken,
       });
+      // Signed out (or forgotten) while the request was in flight: discard the new tokens.
+      if (generation !== this.generation) return false;
       // Rotation is on: every refresh returns a new refresh token and retires the old one.
       this.store(tokens, tokens.refresh_token ?? current.refreshToken);
       return true;
     } catch {
-      this.tokens = undefined;
+      if (generation === this.generation) this.tokens = undefined;
       return false;
     }
   }
 
   /** Revoke the refresh token, forget every token, and end the managed-login session. */
   async signOut(): Promise<void> {
+    // Revoke the newest refresh token, including one a refresh in flight is about to deliver.
+    if (this.refreshing) await this.refreshing.catch(() => false);
     const current = this.tokens;
-    this.tokens = undefined;
+    this.end();
     if (current) {
       // Best effort: the tokens are already gone from this tab whatever the answer.
       await this.deps
@@ -191,7 +218,12 @@ export class Session {
 
   /** Forget the tokens without leaving the page (the session expired, or the API refused it). */
   forget(): void {
+    this.end();
+  }
+
+  private end(): void {
     this.tokens = undefined;
+    this.generation += 1;
   }
 
   private store(t: TokenResponse, refreshToken: string): void {
@@ -231,12 +263,18 @@ interface TokenResponse {
   expires_in: number;
 }
 
-/** Complete a pending sign-in callback, if any. Returns the message to show when it failed. */
-export async function startSession(session: Session, search: string): Promise<string | undefined> {
+/**
+ * Complete a pending sign-in callback, if any. Returns the screen to return to after a
+ * successful sign-in, or the message to show when it failed.
+ */
+export async function startSession(
+  session: Session,
+  search: string,
+): Promise<{ error?: string; returnTo?: string }> {
   try {
-    await session.completeSignIn(search);
-    return undefined;
+    const back = await session.completeSignIn(search);
+    return back ? { returnTo: back } : {};
   } catch (err) {
-    return err instanceof SignInError ? err.message : 'Sign-in failed.';
+    return { error: err instanceof SignInError ? err.message : 'Sign-in failed.' };
   }
 }

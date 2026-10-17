@@ -88,7 +88,9 @@ export function App({ services, signInError }: { services: AppServices; signInEr
     );
   }
   if (phase.kind === 'signed-out') {
-    return <SignIn message={phase.message} onSignIn={() => void session.signIn()} />;
+    return (
+      <SignIn message={phase.message} onSignIn={() => void session.signIn(window.location.hash)} />
+    );
   }
   return (
     <AppContext.Provider value={{ ...services, identity: phase.identity, expired }}>
@@ -185,7 +187,11 @@ function Shell({ expired }: { expired: boolean }) {
         {expired && (
           <div className="banner" role="alert">
             <strong>Your session has ended.</strong> Sign in again to keep working.
-            <button type="button" className="btn btn-small" onClick={() => void session.signIn()}>
+            <button
+              type="button"
+              className="btn btn-small"
+              onClick={() => void session.signIn(window.location.hash)}
+            >
               Sign in again
             </button>
           </div>
