@@ -93,8 +93,10 @@ export class DynamoProcessingStore implements ProcessingStore {
   ) {}
 
   private async get(table: string, key: { pk: string; sk: string }) {
+    // Only the key attributes: callers may pass a richer key object (the review key carries its
+    // reviewId), and DynamoDB refuses a Key with anything else in it.
     const r = await this.doc.send(
-      new GetCommand({ TableName: table, Key: key, ConsistentRead: true }),
+      new GetCommand({ TableName: table, Key: { pk: key.pk, sk: key.sk }, ConsistentRead: true }),
     );
     return r.Item as Record<string, unknown> | undefined;
   }

@@ -239,6 +239,10 @@ export class FakeProcessingStore implements ProcessingStore {
     };
   }
   async reviewExists(key: { pk: string; sk: string }) {
+    // Like DynamoDB, refuse a key carrying anything but its key attributes: callers must not rely
+    // on the store stripping them.
+    if (Object.keys(key).some((k) => k !== 'pk' && k !== 'sk'))
+      throw new Error('The provided key element does not match the schema');
     return this.reviews.has(`${key.pk}|${key.sk}`);
   }
   async deleteTodoGivenDecision(o: OccurrenceId) {

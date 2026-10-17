@@ -77,7 +77,10 @@ export async function processTodo(deps: DecideDeps, occ: OccurrenceId): Promise<
       return 'stopped';
     }
     count(deps.metrics, ProcessingMetric.failures);
-    log.error('processing failed; will retry', { error: (err as Error).message });
+    log.error('processing failed; will retry', {
+      error: (err as Error).message,
+      errorName: (err as Error).name,
+    });
     return 'retry';
   }
 }
@@ -97,7 +100,7 @@ async function decideOrRecover(
     // Not committed. Before any resolution, a review without its decision is checked for: it can
     // only be corruption or an outside write, unless another worker committed both just now.
     const occurrence = await loadOccurrence(deps, occ);
-    if (await store.reviewExists(reviewKey({ ...occ, receivedAt: occurrence.receivedAt }))) {
+    if (await store.reviewExists(reviewKeyOnly({ ...occ, receivedAt: occurrence.receivedAt }))) {
       const again = await store.snapshot(occ);
       if (again.decision !== undefined) return acceptExisting(deps, occ, again, log);
       throw new CorruptionError('a review exists for this occurrence but its decision does not');
@@ -165,6 +168,12 @@ async function acceptExisting(
     await deps.store.deleteTodoGivenDecision(occ);
   }
   return decision;
+}
+
+/** The review's DynamoDB key, without its reviewId. */
+function reviewKeyOnly(o: OccurrenceId & { receivedAt: string }) {
+  const { pk, sk } = reviewKey(o);
+  return { pk, sk };
 }
 
 /** The hot observation for this occurrence, validated (see load.ts). */

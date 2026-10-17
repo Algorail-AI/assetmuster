@@ -411,6 +411,10 @@ describe('DynamoProcessingStore: reads and recovery paths', () => {
     expect(await stub(() => ({ Item: { pk: 'r' } })).store.reviewExists({ pk: 'R', sk: 's' })).toBe(
       true,
     );
+    // The deterministic review key carries reviewId too; only pk and sk may reach DynamoDB.
+    const exact = stub(() => ({}));
+    await exact.store.reviewExists({ pk: 'REVIEW#2026-10', sk: 't#R1', reviewId: 'R1' } as never);
+    expect(exact.sent[0]!.input.Key).toEqual({ pk: 'REVIEW#2026-10', sk: 't#R1' });
     expect(await stub(() => ({})).store.reviewExists({ pk: 'R', sk: 's' })).toBe(false);
     const del = stub();
     expect(await del.store.deleteTodoGivenDecision(occ)).toBe('deleted');
