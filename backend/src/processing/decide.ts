@@ -28,9 +28,10 @@ import {
   type Occurrence,
 } from './model.js';
 import type { AssignedPlan, DecisionCommit, ParkedPlan, ProcessingStore } from './ports.js';
+import { loadOccurrence as loadValidated } from './load.js';
 import { project } from './project.js';
 import { mergeRaws, resolve, type Resolution } from './resolve.js';
-import { validateDecision, validateStoredObservation, ValidationFailure } from './validate.js';
+import { validateDecision, ValidationFailure } from './validate.js';
 
 export interface DecideDeps {
   store: ProcessingStore;
@@ -90,26 +91,24 @@ async function decideOrRecover(
   const { store } = deps;
   for (let attempt = 0; attempt <= MAX_RESOLVE_ATTEMPTS; attempt++) {
     const snap = await store.snapshot(occ);
-    if (snap.decision !== undefined) {
-      const decision = validateDecision(snap.decision, occ);
-      if (snap.todo) {
-        // Both present: something deleted nothing, or wrote the decision outside a transaction.
-        count(deps.metrics, ProcessingMetric.corruption);
-        log.error('decision and to-do both present; deleting the to-do behind a decision check');
-        await store.deleteTodoGivenDecision(occ);
-      }
-      return decision;
-    }
+    if (snap.decision !== undefined) return acceptExisting(deps, occ, snap, log);
     if (!snap.todo) throw new CorruptionError('neither a decision nor a to-do exists');
-    if (attempt > 0) {
-      // Not committed. A review without its decision can only be corruption or an outside write.
-      const occurrence = await loadOccurrence(deps, occ);
-      if (await store.reviewExists(reviewKey({ ...occ, receivedAt: occurrence.receivedAt })))
-        throw new CorruptionError('a review exists for this occurrence but its decision does not');
-      if (attempt === MAX_RESOLVE_ATTEMPTS) return 'retry';
-      count(deps.metrics, ProcessingMetric.retries);
-    }
+
+    // Not committed. Before any resolution, a review without its decision is checked for: it can
+    // only be corruption or an outside write, unless another worker committed both just now.
     const occurrence = await loadOccurrence(deps, occ);
+    if (await store.reviewExists(reviewKey({ ...occ, receivedAt: occurrence.receivedAt }))) {
+      const again = await store.snapshot(occ);
+      if (again.decision !== undefined) return acceptExisting(deps, occ, again, log);
+      throw new CorruptionError('a review exists for this occurrence but its decision does not');
+    }
+    if (attempt === MAX_RESOLVE_ATTEMPTS) {
+      // Cancelled every time without a competing commit to show for it: alarmed, not just counted.
+      count(deps.metrics, ProcessingMetric.failures);
+      log.error('decision kept being cancelled; left for a retry');
+      return 'retry';
+    }
+    if (attempt > 0) count(deps.metrics, ProcessingMetric.retries);
     const commit = await buildCommit(deps, occurrence);
     const result = await store.commitDecision(commit);
     if (result === 'committed') {
@@ -137,21 +136,40 @@ async function decideOrRecover(
   return 'retry';
 }
 
-/** The hot observation for this occurrence, validated against its frozen schema revision. */
-async function loadOccurrence(deps: DecideDeps, occ: OccurrenceId): Promise<Occurrence> {
-  const item = await deps.store.getObservationItem(occ);
-  if (!item || item.instance !== occ.instance) {
-    // Archive-only occurrences need the S3 read path, which arrives with ADR-0018.
+/**
+ * A decision already exists: validate it fully, confirm its schema revision exists and, while
+ * the hot occurrence is still there, that its evidence digest matches it (section 1). Only then
+ * may it delete a stray to-do, be archived, or drive projection.
+ */
+async function acceptExisting(
+  deps: DecideDeps,
+  occ: OccurrenceId,
+  snap: { decision?: unknown; todo: boolean },
+  log: Logger,
+): Promise<Decision> {
+  const decision = validateDecision(snap.decision, occ);
+  if (!(await deps.store.getSchemaRevision(decision.schemaRevision)))
     throw new ValidationFailure(
-      'the occurrence is not in the hot table (archive-only reads are not supported yet)',
+      `decision names schema revision ${decision.schemaRevision}, which does not exist`,
     );
+  const item = await deps.store.getObservationItem(occ);
+  if (item && item.instance === occ.instance) {
+    const occurrence = await loadOccurrence(deps, occ);
+    if (evidenceDigestOf(occurrence) !== decision.evidenceDigest)
+      throw new CorruptionError("the decision's evidence digest does not match its occurrence");
   }
-  const revision = String(
-    (item.observation as { schemaRevision?: unknown } | undefined)?.schemaRevision,
-  );
-  const schema = await deps.store.getSchemaRevision(revision);
-  if (!schema) throw new Error(`schema revision ${revision} is missing`);
-  return validateStoredObservation(item, occ, schema.compiled, revision);
+  if (snap.todo) {
+    // Both present: something deleted nothing, or wrote the decision outside a transaction.
+    count(deps.metrics, ProcessingMetric.corruption);
+    log.error('decision and to-do both present; deleting the to-do behind a decision check');
+    await deps.store.deleteTodoGivenDecision(occ);
+  }
+  return decision;
+}
+
+/** The hot observation for this occurrence, validated (see load.ts). */
+function loadOccurrence(deps: DecideDeps, occ: OccurrenceId): Promise<Occurrence> {
+  return loadValidated(deps.store, occ);
 }
 
 /** SHA-256 of the canonical occurrence object: what the decision was decided from (section 1). */
@@ -202,7 +220,15 @@ async function buildCommit(deps: DecideDeps, occ: Occurrence): Promise<DecisionC
   const created = resolution.kind === 'new';
   const assetId = created ? (deps.newAssetId ?? newAssetId)() : resolution.assetId;
   const head = resolution.kind === 'match' ? resolution.head : undefined;
-  const plan = assignedPlan(resolution, occ, assetId, head?.assignGen ?? 0, head?.sources ?? []);
+  const plan = await assignedPlan(
+    deps.store,
+    resolution,
+    occ,
+    assetId,
+    created,
+    head?.assignGen ?? 0,
+    head?.sources ?? [],
+  );
   return {
     occurrence,
     archiveShard,
@@ -234,13 +260,15 @@ function parkedPlan(
   };
 }
 
-function assignedPlan(
+async function assignedPlan(
+  store: ProcessingStore,
   r: Extract<Resolution, { kind: 'new' | 'match' }>,
   occ: Occurrence,
   assetId: string,
+  created: boolean,
   readAssignGen: number,
   sources: string[],
-): Omit<AssignedPlan, 'assetType' | 'newAsset'> {
+): Promise<Omit<AssignedPlan, 'assetType' | 'newAsset'>> {
   const claims: AssignedPlan['claims'] = [];
   const lookups: AssignedPlan['lookups'] = [];
   for (const read of r.reads) {
@@ -262,7 +290,10 @@ function assignedPlan(
         ...(merged.rawOverflow ? { rawOverflow: true as const } : {}),
       });
     } else {
-      const holder = read.holders?.find((h) => h.assetId === assetId);
+      // The probe lists at most 25 holders. When it was cut short, absence from the list proves
+      // nothing, so read this asset's exact lookup (a new asset has none yet).
+      let holder = read.holders?.find((h) => h.assetId === assetId);
+      if (!holder && read.truncated && !created) holder = await store.getLookup(read.idPk, assetId);
       const merged = mergeRaws(holder, raw, MAX_RAW_SPELLINGS);
       const action = !holder ? 'put' : merged.changed ? 'update' : 'none';
       lookups.push({

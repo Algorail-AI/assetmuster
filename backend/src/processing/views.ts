@@ -83,8 +83,10 @@ export function applyOccurrence(view: SourceView, occ: Occurrence): ChangedParts
   }
   for (const [field, reg] of touched) if (wins(view.values[field]?.i)) view.values[field] = reg;
 
+  // Snapshot always touches the list (absent means empty); patch only when it carries the
+  // `artifacts` member, so an explicit empty list clears it and an omitted one leaves it.
   const artifacts = obs.artifacts ?? [];
-  const touchesArtifacts = obs.observationMode === 'snapshot' || artifacts.length > 0;
+  const touchesArtifacts = obs.observationMode === 'snapshot' || obs.artifacts !== undefined;
   if (touchesArtifacts && wins(view.artifacts?.i))
     view.artifacts = { i: occ.instance, list: artifacts };
   if (wins(view.latest)) view.latest = occ.instance;

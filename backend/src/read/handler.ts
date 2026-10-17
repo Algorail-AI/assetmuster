@@ -4,22 +4,52 @@
  * table as the administration routes (ADR-0016). This function has read-only access to the
  * inventory table and the schema, nothing else.
  */
-import { BatchGetCommand, QueryCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
+import {
+  BatchGetCommand,
+  GetCommand,
+  QueryCommand,
+  type DynamoDBDocumentClient,
+} from '@aws-sdk/lib-dynamodb';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { encodeKeyComponent } from '@muster/shared';
+import { compileSchema, encodeKeyComponent, type CompiledSchema } from '@muster/shared';
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { checkAccess, type AccessConfig } from '../admin/access.js';
 import { loadConfig } from '../config.js';
 import { json, problem, requestIdFrom, toResult } from '../http.js';
 import { createLogger, type Logger } from '../logging.js';
-import { DynamoControlStore, documentClient } from '../store/dynamo.js';
+import { controlKeys } from '../keys.js';
+import { documentClient } from '../store/dynamo.js';
 import { getAsset, listAssets, type ReadStore } from './service.js';
 
+/** Attributes of a current record: the only ones the read role may fetch (section 11 spirit). */
+export const CURRENT_ATTRIBUTES = [
+  'pk',
+  'sk',
+  'assetId',
+  'assetType',
+  'curationState',
+  'lastObservedAt',
+  'updatedAt',
+  'attributes',
+  'artifacts',
+  'sources',
+  'blocked',
+  'sizes',
+  'schemaRevision',
+  'schemaVersion',
+  'registryVersion',
+  'mergeEngineVersion',
+];
+
 export class DynamoReadStore implements ReadStore {
+  private readonly schemas = new Map<number, CompiledSchema>();
+
   constructor(
     private readonly doc: DynamoDBDocumentClient,
     private readonly inventory: string,
-    private readonly control: DynamoControlStore,
+    private readonly control: string,
+    private readonly sleep: (ms: number) => Promise<void> = (ms) =>
+      new Promise((r) => setTimeout(r, ms)),
   ) {}
 
   async listType(assetType: string, startAfter: string | undefined, limit: number) {
@@ -29,6 +59,7 @@ export class DynamoReadStore implements ReadStore {
         TableName: this.inventory,
         KeyConditionExpression: 'pk = :pk AND begins_with(sk, :a)',
         ExpressionAttributeValues: { ':pk': pk, ':a': 'ASSET#' },
+        ProjectionExpression: 'pk, sk, assetId',
         // One extra item says whether another page exists without a second request.
         Limit: limit + 1,
         ...(startAfter ? { ExclusiveStartKey: { pk, sk: `ASSET#${startAfter}` } } : {}),
@@ -40,14 +71,28 @@ export class DynamoReadStore implements ReadStore {
 
   async getCurrent(assetIds: string[]) {
     const out = new Map<string, Record<string, unknown>>();
+    const names = Object.fromEntries(CURRENT_ATTRIBUTES.map((a, i) => [`#a${i}`, a]));
     for (let i = 0; i < assetIds.length; i += 100) {
       let keys: Record<string, unknown>[] = assetIds
         .slice(i, i + 100)
         .map((id) => ({ pk: `ASSET#${id}`, sk: 'CURRENT' }));
-      // Retry unprocessed keys a few times; BatchGetItem may return part of a batch.
-      for (let attempt = 0; keys.length && attempt < 5; attempt++) {
+      // BatchGetItem may return part of a batch when throttled: back off and retry the rest, and
+      // fail rather than report a record that exists as missing.
+      for (let attempt = 0; keys.length; attempt++) {
+        if (attempt > 0) {
+          if (attempt > 5) throw new Error('current records could not all be read; retry');
+          await this.sleep(50 * 2 ** attempt);
+        }
         const r = await this.doc.send(
-          new BatchGetCommand({ RequestItems: { [this.inventory]: { Keys: keys } } }),
+          new BatchGetCommand({
+            RequestItems: {
+              [this.inventory]: {
+                Keys: keys,
+                ProjectionExpression: Object.keys(names).join(', '),
+                ExpressionAttributeNames: names,
+              },
+            },
+          }),
         );
         for (const item of r.Responses?.[this.inventory] ?? [])
           out.set(String(item.assetId), item as Record<string, unknown>);
@@ -57,8 +102,30 @@ export class DynamoReadStore implements ReadStore {
     return out;
   }
 
+  /** Strongly consistent, so a sensitivity raised a moment ago is already applied to masking. */
   async getActiveSchema() {
-    return (await this.control.getActiveSchema())?.compiled;
+    const active = await this.doc.send(
+      new GetCommand({
+        TableName: this.control,
+        Key: controlKeys.schemaActive(),
+        ConsistentRead: true,
+      }),
+    );
+    const version = Number(active.Item?.version);
+    if (!Number.isSafeInteger(version) || version < 1) return undefined;
+    const cached = this.schemas.get(version);
+    if (cached) return cached;
+    const item = await this.doc.send(
+      new GetCommand({
+        TableName: this.control,
+        Key: controlKeys.schemaVersion(version),
+        ConsistentRead: true,
+      }),
+    );
+    if (!item.Item) return undefined;
+    const compiled = compileSchema(item.Item.document);
+    this.schemas.set(version, compiled);
+    return compiled;
   }
 }
 
@@ -120,7 +187,7 @@ function fromEnvironment() {
   if (!config.peopleIssuer) throw new Error('missing environment variable MUSTER_PEOPLE_ISSUER');
   const doc = documentClient(new DynamoDBClient({}));
   return createHandler({
-    store: new DynamoReadStore(doc, inventory, new DynamoControlStore(doc, config.controlTable)),
+    store: new DynamoReadStore(doc, inventory, config.controlTable),
     access: { issuer: config.peopleIssuer, clientIds: config.peopleClientIds },
   });
 }

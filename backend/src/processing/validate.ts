@@ -4,7 +4,13 @@
  * response, and a stored observation before it is resolved or folded. A failure is counted,
  * alarmed, and leaves the work item for an operator; it is never "fixed up".
  */
-import { canonicalJson, type CompiledSchema, type NormalizedObservation } from '@muster/shared';
+import {
+  artifactReferenceSchema,
+  canonicalJson,
+  valueProblem,
+  type CompiledSchema,
+  type NormalizedObservation,
+} from '@muster/shared';
 import { isUlid } from '../ids.js';
 import type { OccurrenceId } from './keys.js';
 import { DECISION_FORMAT, MAX_LISTED_CANDIDATES, type Decision, type Occurrence } from './model.js';
@@ -79,17 +85,71 @@ export function validateDecision(value: unknown, expected: OccurrenceId): Decisi
       fail('decision assetId is not an asset id');
     if (typeof d.created !== 'boolean') fail('decision created flag is missing');
   } else {
-    const p = d.parked;
-    if (!isObject(p)) fail('parked decision has no summary');
-    const c = (p as Record<string, unknown>).candidates;
-    if (
-      !Array.isArray(c) ||
-      c.length > MAX_LISTED_CANDIDATES ||
-      !c.every((a) => typeof a === 'string' && isUlid(a))
-    )
-      fail('parked decision candidates are malformed');
+    validateParked(d.parked);
   }
   return d as unknown as Decision;
+}
+
+const PARKED_REASONS = new Set([
+  'ambiguous',
+  'other-asset-type',
+  'holder-overflow',
+  'ambiguous-raw',
+  'source-limit',
+  'retired-asset-type',
+]);
+
+/** The complete parked summary: reason, candidates, per-rule counts, and the completeness proof. */
+function validateParked(value: unknown): void {
+  if (!isObject(value)) fail('parked decision has no summary');
+  const p = value as Record<string, unknown>;
+  const allowed = new Set([
+    'reason',
+    'candidates',
+    'rules',
+    'total',
+    'candidatesHash',
+    'truncated',
+    'countAtLeast',
+  ]);
+  for (const k of Object.keys(p))
+    if (!allowed.has(k)) fail(`parked summary has unexpected field ${k}`);
+  if (typeof p.reason !== 'string' || !PARKED_REASONS.has(p.reason))
+    fail('parked reason is unknown');
+  const c = p.candidates;
+  if (
+    !Array.isArray(c) ||
+    c.length > MAX_LISTED_CANDIDATES ||
+    !c.every((a) => typeof a === 'string' && isUlid(a))
+  )
+    fail('parked decision candidates are malformed');
+  const rules = p.rules;
+  if (
+    !Array.isArray(rules) ||
+    rules.length > 100 ||
+    !rules.every(
+      (r) =>
+        isObject(r) &&
+        str(r.rule, 64) &&
+        Number.isSafeInteger(r.count) &&
+        Object.keys(r).every((k) => ['rule', 'count', 'truncated', 'ambiguousRaw'].includes(k)),
+    )
+  )
+    fail('parked decision rules are malformed');
+  const complete =
+    Number.isSafeInteger(p.total) &&
+    typeof p.candidatesHash === 'string' &&
+    HEX64.test(p.candidatesHash);
+  const truncated = p.truncated === true && Number.isSafeInteger(p.countAtLeast);
+  if (complete === truncated)
+    fail('parked decision must be either complete (total and hash) or truncated');
+}
+
+/** What the stored-observation validator needs of the source's registration at its frozen version. */
+export interface FrozenRegistration {
+  enabled: boolean;
+  allowedAssetTypes?: string[];
+  allowedFields?: string[];
 }
 
 /**
@@ -103,6 +163,7 @@ export function validateStoredObservation(
   expected: OccurrenceId,
   schema: CompiledSchema,
   revision: string,
+  registration?: FrozenRegistration,
 ): Occurrence {
   const o = item.observation;
   if (!isObject(o)) fail('stored observation has no observation map');
@@ -130,7 +191,37 @@ export function validateStoredObservation(
   if (!Array.isArray(obs.scope) || !obs.scope.every((s) => typeof s === 'string'))
     fail('stored observation scope is malformed');
   if (!isObject(obs.attributes)) fail('stored observation attributes are malformed');
-  if (!Array.isArray(obs.artifacts ?? [])) fail('stored observation artifacts are malformed');
+  const assetType = obs.assetType as string;
+  // Each stored value under its frozen field definition, without re-normalizing it.
+  for (const [name, value] of Object.entries(obs.attributes as Record<string, unknown>)) {
+    const field = schema.fields.get(name);
+    if (!field || !schema.fieldApplies(field, assetType))
+      fail(`attribute ${name} is not a field of ${assetType} in its schema revision`);
+    if (value !== null) {
+      const problem = valueProblem(field!, value);
+      if (problem) fail(`attribute ${name}: ${problem}`);
+    }
+  }
+  for (const name of obs.scope as string[])
+    if (!schema.fields.has(name))
+      fail(`scope names ${name}, which is not a field in its schema revision`);
+  if (obs.artifacts !== undefined) {
+    if (!Array.isArray(obs.artifacts) || obs.artifacts.length > 100)
+      fail('stored observation artifacts are malformed');
+    for (const a of obs.artifacts as unknown[])
+      if (!artifactReferenceSchema.safeParse(a).success)
+        fail('stored artifact reference is malformed');
+  }
+  // The source, at its frozen registry version, was allowed to report this (section 1).
+  if (registration) {
+    if (!registration.enabled) fail('the source was disabled at its frozen registry version');
+    const types = registration.allowedAssetTypes ?? [];
+    if (types.length && !types.includes(assetType)) fail(`the source may not report ${assetType}`);
+    const fields = registration.allowedFields ?? [];
+    if (fields.length)
+      for (const name of Object.keys(obs.attributes as Record<string, unknown>))
+        if (!fields.includes(name)) fail(`the source may not report field ${name}`);
+  }
   const ids = obs.identifiers;
   if (!Array.isArray(ids) || ids.length > 24) fail('stored observation identifiers are malformed');
   const seen = new Set<string>();

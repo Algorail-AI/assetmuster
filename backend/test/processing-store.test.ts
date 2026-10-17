@@ -221,19 +221,22 @@ describe('DynamoProcessingStore: the decision transaction', () => {
 });
 
 describe('DynamoProcessingStore: projection and archive', () => {
-  it('writes view items on their read versions and bumps viewsVersion under the folded generation', async () => {
+  it('writes the whole view, every item on its read version, and bumps viewsVersion under the folded generation', async () => {
     const { store, sent } = stub();
     const view = emptyView('cmdb');
     view.versions.VALUES = 3;
-    expect(await store.writeView('A', view, ['VALUES', 'ORIGINS'], 5)).toBe('ok');
+    expect(await store.writeView('A', view, 5)).toBe('ok');
     const items = sent[0]!.input.TransactItems as Record<string, any>[];
+    // All three items, even unchanged ones: a concurrent folder that touched any of them wins.
+    expect(items).toHaveLength(4);
     expect(items[0]!.Put).toMatchObject({
       Item: { pk: 'ASSET#A', sk: 'SRC#cmdb#VALUES', version: 4 },
       ConditionExpression: 'version = :v',
       ExpressionAttributeValues: { ':v': 3 },
     });
     expect(items[1]!.Put.ConditionExpression).toBe('attribute_not_exists(pk)');
-    expect(items[2]!.Update).toMatchObject({
+    expect(items[2]!.Put.Item.sk).toBe('SRC#cmdb#ARTIFACTS');
+    expect(items[3]!.Update).toMatchObject({
       UpdateExpression: 'ADD viewsVersion :one',
       ConditionExpression: 'foldedGen = :f',
       ExpressionAttributeValues: { ':f': 5 },
@@ -491,20 +494,20 @@ describe('DynamoProcessingStore: reads and recovery paths', () => {
       artifacts: { i: 'x' },
     });
     expect(views.find((v) => v.sourceId === 'b')!.versions.VALUES).toBe(1);
+    // One atomic read of the three items.
     const one = stub((cmd) => ({
-      Item: items.find((i) => cmd.input.Key.sk.endsWith(i.part) && i.sourceId === 'a'),
+      Responses: (cmd.input.TransactItems as any[]).map((t) => ({
+        Item: items.find((i) => t.Get.Key.sk.endsWith(i.part) && i.sourceId === 'a'),
+      })),
     }));
     expect((await one.store.getView('A', 'a')).values).toEqual({ f: { i: 'x', v: 1 } });
+    expect(one.sent[0]!.constructor.name).toBe('TransactGetCommand');
   });
 
   it('reports lost compare-and-swaps as conflicts and rethrows anything else', async () => {
     const view = emptyView('s');
-    expect(await stub(() => cancelled()).store.writeView('A', view, ['VALUES'], 1)).toBe(
-      'conflict',
-    );
-    await expect(
-      stub(() => new Error('x')).store.writeView('A', view, ['VALUES'], 1),
-    ).rejects.toThrow('x');
+    expect(await stub(() => cancelled()).store.writeView('A', view, 1)).toBe('conflict');
+    await expect(stub(() => new Error('x')).store.writeView('A', view, 1)).rejects.toThrow('x');
     const merge = {
       assetId: 'A',
       read: { mergeGen: 0, viewsVersion: 0, assignGen: 1 },

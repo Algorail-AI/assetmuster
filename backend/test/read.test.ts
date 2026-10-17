@@ -213,11 +213,10 @@ describe('DynamoReadStore', () => {
       },
     };
   }
-  const control = { getActiveSchema: async () => ({ compiled: schema }) } as never;
 
   it('lists a type with one extra item to tell whether another page exists', async () => {
     const d = doc(() => ({ Items: [{ assetId: id(1) }, { assetId: id(2) }, { assetId: id(3) }] }));
-    const store = new DynamoReadStore(d.client as never, 'inv', control);
+    const store = new DynamoReadStore(d.client as never, 'inv', 'ctl', async () => undefined);
     expect(await store.listType('server', id(0), 2)).toEqual({
       assetIds: [id(1), id(2)],
       more: true,
@@ -230,10 +229,10 @@ describe('DynamoReadStore', () => {
     const last = new DynamoReadStore(
       doc(() => ({ Items: [{ assetId: id(1) }] })).client as never,
       'inv',
-      control,
+      'ctl',
+      async () => undefined,
     );
     expect(await last.listType('server', undefined, 2)).toEqual({ assetIds: [id(1)], more: false });
-    expect(await store.getActiveSchema()).toBe(schema);
   });
 
   it('batch-reads current records and retries unprocessed keys', async () => {
@@ -245,7 +244,7 @@ describe('DynamoReadStore', () => {
           }
         : { Responses: { inv: [{ assetId: id(2), sk: 'CURRENT' }] } },
     );
-    const store = new DynamoReadStore(d.client as never, 'inv', control);
+    const store = new DynamoReadStore(d.client as never, 'inv', 'ctl', async () => undefined);
     const got = await store.getCurrent([id(1), id(2)]);
     expect([...got.keys()]).toEqual([id(1), id(2)]);
     expect(d.sent).toHaveLength(2);
@@ -295,5 +294,73 @@ describe('read handler errors', () => {
       ev('GET /v1/assets/{assetId}', { pathParameters: { assetId: '%E0%A4%A' } }),
     )) as { statusCode: number };
     expect(bad.statusCode).toBe(404);
+  });
+});
+
+describe('DynamoReadStore hardening (1b-02, 1b-10, S3)', () => {
+  const doc = (answer: (cmd: any, n: number) => unknown) => {
+    const sent: any[] = [];
+    return {
+      sent,
+      client: {
+        async send(cmd: any) {
+          sent.push(cmd);
+          return answer(cmd, sent.length - 1);
+        },
+      },
+    };
+  };
+
+  it('reads the masking schema strongly and caches each immutable revision', async () => {
+    const schemaDoc = {
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 's', label: 's' }],
+      identifierTypes: [
+        { name: 'k', label: 'k', strength: 'strong', namespace: { kind: 'global' } },
+      ],
+      fields: [],
+    };
+    const d = doc((cmd) =>
+      cmd.input.Key.sk === 'ACTIVE' ? { Item: { version: 2 } } : { Item: { document: schemaDoc } },
+    );
+    const store = new DynamoReadStore(d.client as never, 'inv', 'ctl');
+    expect((await store.getActiveSchema())!.assetTypes.has('s')).toBe(true);
+    await store.getActiveSchema();
+    expect(d.sent.every((c) => c.input.ConsistentRead === true)).toBe(true);
+    expect(d.sent).toHaveLength(3); // pointer, revision, pointer again
+    const none = new DynamoReadStore(doc(() => ({})).client as never, 'inv', 'ctl');
+    expect(await none.getActiveSchema()).toBeUndefined();
+  });
+
+  it('projects only current-record attributes and fails rather than report unread records missing', async () => {
+    const d = doc(() => ({
+      UnprocessedKeys: { inv: { Keys: [{ pk: `ASSET#${id(1)}`, sk: 'CURRENT' }] } },
+    }));
+    const store = new DynamoReadStore(d.client as never, 'inv', 'ctl', async () => undefined);
+    await expect(store.getCurrent([id(1)])).rejects.toThrow(/could not all be read/);
+    const req = d.sent[0].input.RequestItems.inv;
+    expect(Object.values(req.ExpressionAttributeNames)).not.toContain('values');
+    expect(Object.values(req.ExpressionAttributeNames)).toContain('attributes');
+    expect(d.sent[0].input.RequestItems.inv.ProjectionExpression).toMatch(/^#a0/);
+    const q = doc(() => ({ Items: [] }));
+    await new DynamoReadStore(q.client as never, 'inv', 'ctl').listType('server', undefined, 5);
+    expect(q.sent[0].input.ProjectionExpression).toBe('pk, sk, assetId');
+  });
+
+  it('presents a blocked envelope with empty sources and artifacts', async () => {
+    const store = {
+      ...fakeStore(1),
+      getCurrent: async () =>
+        new Map([
+          [id(1), { assetId: id(1), assetType: 'server', blocked: true, sizes: { record: 999 } }],
+        ]),
+    };
+    const r = await getAsset(store, id(1));
+    expect((r.body as { asset: Record<string, unknown> }).asset).toMatchObject({
+      blocked: true,
+      sources: [],
+      artifacts: [],
+      attributes: {},
+    });
   });
 });

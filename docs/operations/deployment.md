@@ -287,8 +287,19 @@ Alarms (`<prefix>-<env>-processing-*`), each meaning a person should look:
 | `archive-mismatches` | A decision's S3 copy differs from it; the decision will not expire. |
 | `failures` | A to-do failed and waits for a retry (stream retries, then the to-do sweep when built). |
 
-Not built yet, so expect these gaps in dev: a to-do whose stream record is lost waits until the
-to-do sweep ships; there is no change history on assets; there is no rebuild command.
+Not built yet, so expect these gaps in dev:
+
+- **Undecided work:** a to-do whose stream record is lost, or whose retries run out, waits for the
+  to-do sweep.
+- **Decided but unfinished work:** if archiving a decision or projecting its asset fails after the
+  decision committed, the stream retries it; once those retries run out, it waits for the
+  decision-archive sweep and the projection sweep. Until they ship, the next observation of the
+  same asset projects it again, but an unarchived decision stays in DynamoDB.
+- No change history on assets, and no rebuild command.
+
+**Turning it off.** Setting `processing.enabled` to false stops deploying the processing stack,
+but CDK does not delete a stack that is already deployed. Delete it explicitly:
+`MUSTER_CONFIG=config/dev.json pnpm -s cdk destroy <prefix>-<env>-processing`.
 
 ## Partition notes
 

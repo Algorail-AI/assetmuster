@@ -362,3 +362,54 @@ describe('validators', () => {
     ).toThrow(/receivedAt/);
   });
 });
+
+describe('parked decision validation (1b-07)', () => {
+  const occId = { sourceId: 's', observationId: 'o', instance: '01JI0000000000000000000001' };
+  const parked = (summary: Record<string, unknown>) => ({
+    kind: 'parked',
+    ...occId,
+    receivedAt: t(1),
+    observedAt: t(1),
+    evidenceDigest: 'a'.repeat(64),
+    schemaRevision: '1',
+    decidedAt: 'now',
+    decisionFormat: 1,
+    resolverVersion: 'resolver-1',
+    hotUntil: 1,
+    rule: 'parked:ambiguous',
+    reasons: ['ambiguous'],
+    parked: summary,
+  });
+  const good = {
+    reason: 'ambiguous',
+    candidates: [],
+    rules: [{ rule: 'r', count: 2 }],
+    total: 2,
+    candidatesHash: 'c'.repeat(64),
+  };
+
+  it('accepts a complete or a truncated summary, and nothing in between', () => {
+    expect(() => validateDecision(parked(good), occId)).not.toThrow();
+    expect(() =>
+      validateDecision(
+        parked({
+          reason: 'holder-overflow',
+          candidates: [],
+          rules: [],
+          truncated: true,
+          countAtLeast: 26,
+        }),
+        occId,
+      ),
+    ).not.toThrow();
+    for (const bad of [
+      { candidates: [] },
+      { ...good, reason: 'whim' },
+      { ...good, total: undefined },
+      { ...good, truncated: true, countAtLeast: 26 },
+      { ...good, rules: [{ rule: 'r' }] },
+      { ...good, extra: 1 },
+    ])
+      expect(() => validateDecision(parked(bad), occId)).toThrow(ValidationFailure);
+  });
+});

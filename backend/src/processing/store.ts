@@ -112,8 +112,8 @@ export class DynamoProcessingStore implements ProcessingStore {
   }
 
   async probeHolders(idPk: string, limit: number) {
-    // One page: `limit` lookups of at most ~3.2 KB each fit in 1 MB, so a page either reaches
-    // the limit or is the complete set (section 0).
+    // One page. A lookup holds at most eight raw spellings of up to 1 KB each, so 26 lookups are
+    // well under the 1 MB page; a page that still ends early is treated as truncated (section 0).
     const r = await this.doc.send(
       new QueryCommand({
         TableName: this.t.inventory,
@@ -123,7 +123,16 @@ export class DynamoProcessingStore implements ProcessingStore {
         ConsistentRead: true,
       }),
     );
-    return (r.Items ?? []).map((i) => toHolder(i as Record<string, unknown>));
+    const holders = (r.Items ?? []).map((i) => toHolder(i as Record<string, unknown>));
+    // A page cut short by size, not by the limit, is still incomplete: pad it to look truncated.
+    if (r.LastEvaluatedKey && holders.length < limit)
+      while (holders.length < limit) holders.push({ assetId: '', raws: [] });
+    return holders;
+  }
+
+  async getLookup(idPk: string, assetId: string) {
+    const item = await this.get(this.t.inventory, processingKeys.lookup(idPk, assetId));
+    return item ? toHolder(item) : undefined;
   }
 
   async getHead(assetId: string) {
@@ -592,16 +601,24 @@ export class DynamoProcessingStore implements ProcessingStore {
   }
 
   async getView(assetId: string, sourceId: string): Promise<SourceView> {
-    const items: Record<string, unknown>[] = [];
-    for (const part of VIEW_PARTS) {
-      const it = await this.get(this.t.inventory, processingKeys.view(assetId, sourceId, part));
-      if (it) items.push(it);
-    }
+    // One atomic read of the three items, so a fold never mixes items from two different writes.
+    const r = await this.doc.send(
+      new TransactGetCommand({
+        TransactItems: VIEW_PARTS.map((part) => ({
+          Get: { TableName: this.t.inventory, Key: processingKeys.view(assetId, sourceId, part) },
+        })),
+      }),
+    );
+    const items = (r.Responses ?? [])
+      .map((x) => x?.Item as Record<string, unknown> | undefined)
+      .filter((x): x is Record<string, unknown> => !!x);
     return this.viewFromItems(sourceId, items);
   }
 
-  async writeView(assetId: string, view: SourceView, parts: ViewPart[], folded: number) {
-    const items: TransactItem[] = parts.map((part) => {
+  async writeView(assetId: string, view: SourceView, folded: number) {
+    // All three items, each on the version read, so the view is replaced as a whole or not at all:
+    // a concurrent folder that changed any item makes this write lose, never half-apply.
+    const items: TransactItem[] = VIEW_PARTS.map((part) => {
       const read = view.versions[part];
       const body =
         part === 'VALUES'

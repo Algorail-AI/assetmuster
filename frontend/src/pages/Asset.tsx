@@ -45,7 +45,14 @@ export function AssetPage({ assetId }: { assetId: string }) {
   );
 }
 
-function AssetBody({ asset, schemaDoc }: { asset: Asset; schemaDoc: unknown }) {
+function AssetBody({ asset: raw, schemaDoc }: { asset: Asset; schemaDoc: unknown }) {
+  // A blocked envelope may arrive without these; never let that break the page.
+  const asset = {
+    ...raw,
+    sources: raw.sources ?? [],
+    artifacts: raw.artifacts ?? [],
+    attributes: raw.attributes ?? {},
+  };
   const schema = summarize(schemaDoc);
   const typeLabel =
     schema.assetTypes.find((t) => t.name === asset.assetType)?.label ?? asset.assetType;

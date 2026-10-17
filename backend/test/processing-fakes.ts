@@ -297,7 +297,12 @@ export class FakeProcessingStore implements ProcessingStore {
     return view;
   }
   viewWrites = 0;
-  async writeView(assetId: string, view: SourceView, parts: ViewPart[], folded: number) {
+  async getLookup(idPk: string, assetId: string) {
+    const h = this.lookups.get(idPk)?.get(assetId);
+    return h ? structuredClone(h) : undefined;
+  }
+  async writeView(assetId: string, view: SourceView, folded: number) {
+    const parts: ViewPart[] = ['VALUES', 'ORIGINS', 'ARTIFACTS'];
     const head = this.heads.get(assetId);
     const byAsset = this.views.get(assetId) ?? new Map();
     const stored =

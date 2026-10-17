@@ -6,8 +6,8 @@
  */
 import type { CompiledSchema } from '@muster/shared';
 import type { SourceRecord } from '../store/types.js';
-import type { OccurrenceId, ViewPart } from './keys.js';
-import type { Decision, MergeState, PendingMarker, SourceView } from './model.js';
+import type { OccurrenceId } from './keys.js';
+import type { Decision, HolderRecord, MergeState, PendingMarker, SourceView } from './model.js';
 import type { ResolveReads } from './resolve.js';
 
 export interface RawObservationItem {
@@ -112,17 +112,15 @@ export interface ProcessingStore extends ResolveReads {
 
   // ----- Fold (section 6)
   queryPending(assetId: string, fromGen: number, toGen: number): Promise<PendingMarker[]>;
+  /** Atomic read of a source view's three items. */
   getView(assetId: string, sourceId: string): Promise<SourceView>;
   /**
-   * The changed view items, each on its read version (or absent), plus `ADD viewsVersion 1` on
-   * the head, conditioned on `foldedGen = :folded`.
+   * All three view items, each on its read version (or absent), plus `ADD viewsVersion 1` on the
+   * head, conditioned on `foldedGen = :folded`: the whole view or nothing.
    */
-  writeView(
-    assetId: string,
-    view: SourceView,
-    parts: ViewPart[],
-    folded: number,
-  ): Promise<'ok' | 'conflict'>;
+  writeView(assetId: string, view: SourceView, folded: number): Promise<'ok' | 'conflict'>;
+  /** Strong `GetItem` of one weak lookup, `ID#…` / `ASSET#<assetId>`. */
+  getLookup(idPk: string, assetId: string): Promise<HolderRecord | undefined>;
   advanceFolded(assetId: string, from: number, to: number): Promise<'ok' | 'conflict'>;
   /** Delete markers, in a transaction that checks `head.foldedGen >= max(gens)`. */
   deleteMarkers(assetId: string, gens: number[]): Promise<void>;

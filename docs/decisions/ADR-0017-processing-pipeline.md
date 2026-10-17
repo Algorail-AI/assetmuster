@@ -94,8 +94,9 @@ Facts that constrain the design:
   exceptions:
   - **The weak-holder probe** (section 4): a strong base-table `Query` with
     `begins_with(sk, "ASSET#")`, so the guard is never counted, and `Limit 26`. A lookup
-    item is at most about 3.2 KB (a key under 1 KB plus eight 256-byte raw spellings), so 26 of
-    them fit in one 1 MB page. One page either returns 26 items (overflow), or returns fewer
+    item is at most about 10 KB (a key under 1 KB plus eight raw spellings of up to 1 KB each;
+    corrected in implementation, 2026-10-17), so 26 of them fit in one 1 MB page. A page that ends
+    early anyway is treated as truncated. One page either returns 26 items (overflow), or returns fewer
     with no `LastEvaluatedKey` (the complete set).
   - **The source-registration read** (section 6): a strong `Query` with `Limit 1`, newest first,
     for the latest history item at or before a registry version.

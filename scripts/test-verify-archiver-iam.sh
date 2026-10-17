@@ -32,6 +32,8 @@ case "$*" in
     fi ;;
   *IngestRoleName*) echo "muster-dev-ingestrole" ;;
   *AdminRoleName*) echo "muster-dev-adminrole" ;;
+  *ReadRoleName*) echo "None" ;;
+  *WorkerRoleName*) echo "None" ;;
   *) exit 0 ;;
 esac
 EOF

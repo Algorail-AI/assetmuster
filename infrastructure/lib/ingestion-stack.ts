@@ -47,6 +47,26 @@ export const ADMIN_ROUTES = [
   ['/v1/schema', ['GET', 'PUT']],
 ] as const;
 
+/** A current record's attributes; must match CURRENT_ATTRIBUTES in backend/src/read/handler.ts. */
+export const CURRENT_RECORD_ATTRIBUTES = [
+  'pk',
+  'sk',
+  'assetId',
+  'assetType',
+  'curationState',
+  'lastObservedAt',
+  'updatedAt',
+  'attributes',
+  'artifacts',
+  'sources',
+  'blocked',
+  'sizes',
+  'schemaRevision',
+  'schemaVersion',
+  'registryVersion',
+  'mergeEngineVersion',
+];
+
 /** Inventory read routes (ADR-0015), served by the read function with the same authorizers. */
 export const READ_ROUTES = [
   ['/v1/assets', ['GET']],
@@ -161,14 +181,33 @@ export class IngestionStack extends Stack {
         ),
       },
     });
+    // Only the type listings' asset ids, and only a current record's own attributes: the role
+    // cannot fetch source views or ledger entries, which hold unmasked values. Select must be
+    // SPECIFIC_ATTRIBUTES, so a request without a projection (which would return everything) is
+    // refused.
     this.readFunction.addToRolePolicy(
       new iam.PolicyStatement({
-        sid: 'ReadAssets',
-        actions: ['dynamodb:GetItem', 'dynamodb:BatchGetItem', 'dynamodb:Query'],
+        sid: 'ListTypes',
+        actions: ['dynamodb:Query'],
         resources: [storage.inventoryTable.tableArn],
         conditions: {
-          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['ASSET#*', 'TYPE#*'] },
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['TYPE#*'] },
           Null: { 'dynamodb:LeadingKeys': 'false' },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'sk', 'assetId'] },
+          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+        },
+      }),
+    );
+    this.readFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadCurrentRecords',
+        actions: ['dynamodb:BatchGetItem'],
+        resources: [storage.inventoryTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['ASSET#*'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': CURRENT_RECORD_ATTRIBUTES },
+          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
         },
       }),
     );
@@ -483,6 +522,7 @@ export class IngestionStack extends Stack {
     // For scripts/verify-archiver-iam.sh, which copies these roles' policies to probe them live.
     new CfnOutput(this, 'IngestRoleName', { value: this.ingestFunction.role!.roleName });
     new CfnOutput(this, 'AdminRoleName', { value: this.adminFunction.role!.roleName });
+    new CfnOutput(this, 'ReadRoleName', { value: this.readFunction.role!.roleName });
     if (this.people.testClient)
       new CfnOutput(this, 'PeopleTestClientId', {
         value: this.people.testClient.userPoolClientId,

@@ -6,12 +6,12 @@
  */
 import { estimateItemBytes } from '../store/item-size.js';
 import type { Logger } from '../logging.js';
-import { VIEW_PARTS, type ViewPart } from './keys.js';
+import type { ViewPart } from './keys.js';
 import { count, ProcessingMetric, type ProcessingMetrics } from './metrics.js';
 import { FOLD_CHUNK, MAX_CURRENT_RECORD_BYTES, type SourceView } from './model.js';
 import { blockedEnvelope, mergeRecord, targetKeyOf } from './merge.js';
 import type { ProcessingStore } from './ports.js';
-import { validateStoredObservation } from './validate.js';
+import { loadOccurrence } from './load.js';
 import { applyOccurrence } from './views.js';
 
 export class ProjectionError extends Error {}
@@ -68,25 +68,8 @@ export async function fold(deps: ProjectDeps, assetId: string): Promise<void> {
         views.set(m.sourceId, view);
         changed.set(m.sourceId, new Set());
       }
-      const item = await store.getObservationItem(m.occurrence);
-      // An archive-only occurrence (its hot item expired or replaced) needs the S3 read path,
-      // which arrives with ADR-0018. Refused and alarmed, never skipped.
-      if (!item || item.instance !== m.occurrence.instance) {
-        count(deps.metrics, ProcessingMetric.validationFailures);
-        throw new ProjectionError(
-          `occurrence ${m.occurrence.sourceId}/${m.occurrence.observationId}/${m.occurrence.instance} is not in the hot table`,
-        );
-      }
-      const revision = String((item.observation as { schemaRevision?: unknown })?.schemaRevision);
-      const schema = await store.getSchemaRevision(revision);
-      if (!schema) throw new ProjectionError(`schema revision ${revision} is missing`);
-      let occ;
-      try {
-        occ = validateStoredObservation(item, m.occurrence, schema.compiled, revision);
-      } catch (err) {
-        count(deps.metrics, ProcessingMetric.validationFailures);
-        throw err;
-      }
+      // A validation failure propagates to the caller, which counts and alarms it once.
+      const occ = await loadOccurrence(store, m.occurrence);
       for (const part of applyOccurrence(view, occ)) changed.get(m.sourceId)!.add(part);
     }
 
@@ -95,12 +78,7 @@ export async function fold(deps: ProjectDeps, assetId: string): Promise<void> {
     for (const [sourceId, parts] of changed) {
       if (parts.size === 0) continue;
       const view = views.get(sourceId)!;
-      const result = await store.writeView(
-        assetId,
-        view,
-        VIEW_PARTS.filter((p) => parts.has(p)),
-        F,
-      );
+      const result = await store.writeView(assetId, view, F);
       if (result === 'conflict') {
         lost = true;
         break;

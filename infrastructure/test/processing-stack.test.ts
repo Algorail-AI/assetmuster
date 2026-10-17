@@ -84,6 +84,7 @@ describe('processing stack', () => {
       StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
       StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
     };
+    const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
     const keys = (p: string[]) => ({
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': p },
       Null: { 'dynamodb:LeadingKeys': 'false' },
@@ -92,7 +93,7 @@ describe('processing stack', () => {
       ObsReads: [['dynamodb:GetItem'], keys(['SRC#*', 'TODO#*', 'DECAUTO#*'])],
       ObsDecisionPut: [['dynamodb:PutItem'], { ...keys(['DECAUTO#*']), ...tx }],
       ObsTodoDelete: [['dynamodb:DeleteItem'], { ...keys(['TODO#*']), ...tx }],
-      ObsDecisionCheck: [['dynamodb:ConditionCheckItem'], keys(['DECAUTO#*'])],
+      ObsDecisionCheck: [['dynamodb:ConditionCheckItem'], { ...keys(['DECAUTO#*']), ...noReturn }],
       InvReads: [['dynamodb:GetItem', 'dynamodb:Query'], keys(['ASSET#*', 'ID#*', 'PENDING#*'])],
       InvIdentityWrites: [
         ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
@@ -103,16 +104,13 @@ describe('processing stack', () => {
         ['dynamodb:DeleteItem', 'dynamodb:PutItem'],
         { ...keys(['PENDING#*']), ...tx },
       ],
-      InvChecks: [['dynamodb:ConditionCheckItem'], keys(['ASSET#*', 'ID#*'])],
-      CtlReads: [
-        ['dynamodb:GetItem'],
-        keys(['SCHEMA', 'SOURCEREGISTRY', 'MERGEENGINE', 'REVIEW#*']),
-      ],
+      InvChecks: [['dynamodb:ConditionCheckItem'], { ...keys(['ASSET#*', 'ID#*']), ...noReturn }],
+      CtlReads: [['dynamodb:GetItem'], keys(['SCHEMA', 'SOURCEREGISTRY', 'REVIEW#*'])],
       CtlRegistrations: [['dynamodb:GetItem', 'dynamodb:Query'], keys(['SOURCE#*'])],
       CtlReviewPut: [['dynamodb:PutItem'], { ...keys(['REVIEW#*']), ...tx }],
       CtlChecks: [
         ['dynamodb:ConditionCheckItem'],
-        keys(['SCHEMA', 'SOURCEREGISTRY', 'MERGEENGINE']),
+        { ...keys(['SCHEMA', 'SOURCEREGISTRY']), ...noReturn },
       ],
     };
     for (const [id, [actions, condition]] of Object.entries(expected)) {
@@ -138,7 +136,8 @@ describe('processing stack', () => {
       const writes = acts(s).filter((a) => /Put|Update|Delete/.test(a));
       if (writes.length) expect(JSON.stringify(s.Condition)).not.toContain('SRC#');
     }
-    for (const forbidden of ['DECSTEWARD', 'MANUAL#', 'SWEEP#', 'REBUILD#'])
+    // MERGEENGINE arrives with the re-merge pass; nothing reads or checks it yet.
+    for (const forbidden of ['DECSTEWARD', 'MANUAL#', 'SWEEP#', 'REBUILD#', 'MERGEENGINE'])
       expect(json).not.toContain(forbidden);
     expect(statements.flatMap(acts)).not.toContain('dynamodb:Scan');
     expect(statements.flatMap(acts)).not.toContain('s3:ListBucket');

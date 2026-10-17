@@ -107,9 +107,15 @@ export class ProcessingStack extends Stack {
       ['TODO#*'],
       transactionOnly,
     );
-    grant('ObsDecisionCheck', ['dynamodb:ConditionCheckItem'], observations.tableArn, [
-      'DECAUTO#*',
-    ]);
+    // A failed condition check must not return the item either (section 11).
+    const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
+    grant(
+      'ObsDecisionCheck',
+      ['dynamodb:ConditionCheckItem'],
+      observations.tableArn,
+      ['DECAUTO#*'],
+      noReturn,
+    );
     grant(
       'ObsDecisionHousekeeping',
       ['dynamodb:UpdateItem'],
@@ -142,24 +148,32 @@ export class ProcessingStack extends Stack {
       ['PENDING#*'],
       transactionOnly,
     );
-    grant('InvChecks', ['dynamodb:ConditionCheckItem'], inventory.tableArn, ['ASSET#*', 'ID#*']);
+    grant(
+      'InvChecks',
+      ['dynamodb:ConditionCheckItem'],
+      inventory.tableArn,
+      ['ASSET#*', 'ID#*'],
+      noReturn,
+    );
 
-    // ----- Control table
+    // ----- Control table. MERGEENGINE is not granted yet: the merge-engine activation marker
+    // and its check arrive with the re-merge pass (ADR-0017 section 7).
     grant('CtlReads', ['dynamodb:GetItem'], control.tableArn, [
       'SCHEMA',
       'SOURCEREGISTRY',
-      'MERGEENGINE',
       'REVIEW#*',
     ]);
     grant('CtlRegistrations', ['dynamodb:GetItem', 'dynamodb:Query'], control.tableArn, [
       'SOURCE#*',
     ]);
     grant('CtlReviewPut', ['dynamodb:PutItem'], control.tableArn, ['REVIEW#*'], transactionOnly);
-    grant('CtlChecks', ['dynamodb:ConditionCheckItem'], control.tableArn, [
-      'SCHEMA',
-      'SOURCEREGISTRY',
-      'MERGEENGINE',
-    ]);
+    grant(
+      'CtlChecks',
+      ['dynamodb:ConditionCheckItem'],
+      control.tableArn,
+      ['SCHEMA', 'SOURCEREGISTRY'],
+      noReturn,
+    );
 
     // ----- Evidence bucket: decision archives only, write-once, no listing
     fn.addToRolePolicy(

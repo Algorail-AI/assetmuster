@@ -50,7 +50,13 @@ export function presentAsset(record: Record<string, unknown>, schema: CompiledSc
   const rest: Record<string, unknown> = { ...record };
   delete rest.pk;
   delete rest.sk;
-  return { ...rest, attributes: out };
+  // A blocked envelope carries no sources or artifacts; present them as empty, never absent.
+  return {
+    ...rest,
+    attributes: out,
+    sources: Array.isArray(record.sources) ? record.sources : [],
+    artifacts: Array.isArray(record.artifacts) ? record.artifacts : [],
+  };
 }
 
 function encodeCursor(assetType: string, assetId: string): string {

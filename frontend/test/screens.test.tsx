@@ -305,6 +305,19 @@ describe('inventory', () => {
     expect(screen.getByText(/text\/plain, 12 bytes, report/)).toBeTruthy();
   });
 
+  it('shows a blocked asset as a notice, not a crash', async () => {
+    const b = newBackend();
+    b.details['01JASSET000000000000000009'] = {
+      assetId: '01JASSET000000000000000009',
+      assetType: 'virtual-system',
+      blocked: true,
+      sizes: { record: 999_999 },
+    };
+    await start(['muster-reader'], '#/assets/01JASSET000000000000000009', b);
+    expect(await screen.findByText(/over its size budget/)).toBeTruthy();
+    expect(screen.getByText('No field values yet.')).toBeTruthy();
+  });
+
   it('shows not found for an unknown asset', async () => {
     await start(['muster-reader'], '#/assets/01JNOPE000000000000000000');
     expect(await screen.findByText('Not found')).toBeTruthy();

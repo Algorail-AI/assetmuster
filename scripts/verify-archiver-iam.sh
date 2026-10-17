@@ -31,6 +31,8 @@
 # Admin:
 #   allowed: an ordinary control-table write.
 #   denied:  writes to MERGEENGINE, SWEEP# and REBUILD#, alone or mixed into a transaction.
+# Read role (inventory read API): only a current record's own attributes, with a projection,
+#   and type listings' asset ids; no single-item reads, no source views, no writes.
 # Processing worker (ADR-0017 section 11), when the processing stack is deployed:
 #   allowed: a decision put and to-do delete in one transaction; transactional head and review
 #            puts; the decision housekeeping update; a write-once decision archive.
@@ -127,8 +129,13 @@ WORKER_DEC_KEY=$(key "DECAUTO#$RUN#probe" "$INSTANCE")
 WORKER_HEAD_KEY=$(key "ASSET#IAMPROBE-$RUN" "HEAD")
 WORKER_REVIEW_KEY=$(key "REVIEW#IAMPROBE-$RUN" "probe")
 # Keys a worker write must never reach; removed by cleanup if one is wrongly allowed.
-WORKER_STRAY_OBS=("$(key "DECSTEWARD#$RUN" probe)")
-WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" "STANDALONE")")
+WORKER_STRAY_OBS=("$(key "DECSTEWARD#$RUN" probe)" "$(key "DECAUTO#$RUN#probe" x)")
+WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" "STANDALONE")"
+  "$(key "ID#IAMPROBE-$RUN" CLAIM)" "$(key "ID#IAMPROBE-$RUN" STANDALONE)"
+  "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "TYPE#IAMPROBE-$RUN" STANDALONE)"
+  "$(key "PENDING#IAMPROBE-$RUN" 000000000001)" "$(key "PENDING#IAMPROBE-$RUN" STANDALONE)")
+READ_ROLE=$(output ingestion ReadRoleName 2>/dev/null) || READ_ROLE=""
+[[ "$READ_ROLE" == None ]] && READ_ROLE=""
 WORKER_STRAY_CTL=("$(key "SWEEP#$RUN" worker)" "$(key "REVIEW#IAMPROBE-$RUN" "standalone")")
 # Keys an admin write must never reach. If one is wrongly allowed, cleanup removes it; none of
 # them collides with a real item (MERGEENGINE's real sort key is ACTIVE).
@@ -392,6 +399,8 @@ if [[ -n "$WORKER_ROLE" ]]; then
   fi
   probe "worker: standalone decision put" denied \
     as_role dynamodb put-item --region "$REGION" --table-name "$TABLE" --item "$(item "DECAUTO#$RUN#probe" x)"
+  probe "worker: standalone decision delete" denied \
+    as_role dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$WORKER_DEC_KEY"
   probe "worker: standalone to-do delete" denied \
     as_role dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$(key "TODO#$RUN#probe" "$INSTANCE")"
   probe "worker: transactional write to an observation (SRC#)" denied put_tx "$TABLE" "$(item "SRC#$RUN" "OBS#worker")"
@@ -414,6 +423,12 @@ if [[ -n "$WORKER_ROLE" ]]; then
     probe "worker: standalone head put" denied \
       as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
     probe "worker: a manual value (MANUAL#)" denied put_tx "$INVENTORY" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
+    for p in "ID#IAMPROBE-$RUN CLAIM" "TYPE#IAMPROBE-$RUN ASSET#probe" "PENDING#IAMPROBE-$RUN 000000000001"; do
+      read -r ppk psk <<<"$p"
+      probe "worker: transactional ${ppk%%#*}# put" allowed put_tx "$INVENTORY" "$(item "$ppk" "$psk")"
+      probe "worker: standalone ${ppk%%#*}# put" denied \
+        as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "$ppk" STANDALONE)"
+    done
   fi
   probe "worker: transactional review put" allowed put_tx "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" probe)"
   probe "worker: standalone review put" denied \
@@ -426,6 +441,38 @@ if [[ -n "$WORKER_ROLE" ]]; then
     as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --max-items 1
 else
   echo "verify-archiver-iam: processing stack not deployed; worker probes skipped"
+fi
+
+# ---- The read role: current records' own attributes and type listings only.
+if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
+  use_policies "$READ_ROLE"
+  batch() { # batch KEY [projection]: one BatchGetItem as the read role
+    local req
+    if [[ -n "${2:-}" ]]; then
+      req=$(jq -cn --arg t "$INVENTORY" --argjson k "$1" --arg p "$2" '{($t): {Keys: [$k], ProjectionExpression: $p}}')
+    else
+      req=$(jq -cn --arg t "$INVENTORY" --argjson k "$1" '{($t): {Keys: [$k]}}')
+    fi
+    as_role dynamodb batch-get-item --region "$REGION" --request-items "$req"
+  }
+  CUR_KEY=$(key "ASSET#IAMPROBE-$RUN" CURRENT)
+  VIEW_KEY=$(key "ASSET#IAMPROBE-$RUN" "SRC#x#VALUES")
+  wait_until batch "$CUR_KEY" 'pk, sk, assetId, attributes'
+  probe "read: a current record's own attributes" allowed batch "$CUR_KEY" 'pk, sk, assetId, attributes'
+  probe "read: a request without a projection (everything)" denied batch "$CUR_KEY"
+  probe "read: a source view's unmasked values" denied batch "$VIEW_KEY" 'pk, sk, origins'
+  probe "read: a type listing's asset ids" allowed \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"TYPE#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk, assetId'
+  probe "read: a query of an asset's items" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"ASSET#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk'
+  probe "read: a single-item read" denied \
+    as_role dynamodb get-item --region "$REGION" --table-name "$INVENTORY" --key "$CUR_KEY" --projection-expression 'pk'
+  probe "read: any write" denied \
+    as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
+else
+  echo "verify-archiver-iam: read role not found; read probes skipped"
 fi
 
 echo "verify-archiver-iam: $PASS passed, $FAIL failed"

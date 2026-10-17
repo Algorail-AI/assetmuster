@@ -321,10 +321,25 @@ describe('ingestion stack', () => {
       'dynamodb:Scan',
     ])
       expect(all).not.toContain(write);
-    expect(st.find((s) => s.Sid === 'ReadAssets')!.Condition).toEqual({
-      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['ASSET#*', 'TYPE#*'] },
-      Null: { 'dynamodb:LeadingKeys': 'false' },
+    // Type listings: asset ids only. Current records: only their own attributes, never the
+    // source views or ledger entries that hold unmasked values; a projection is mandatory.
+    expect(st.find((s) => s.Sid === 'ListTypes')!).toMatchObject({
+      Action: 'dynamodb:Query',
+      Condition: {
+        'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['TYPE#*'] },
+        Null: { 'dynamodb:LeadingKeys': 'false' },
+        'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'sk', 'assetId'] },
+        StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+      },
     });
+    const current = st.find((s) => s.Sid === 'ReadCurrentRecords')!;
+    expect(current.Action).toBe('dynamodb:BatchGetItem');
+    const attrs = (current.Condition as Record<string, Record<string, string[]>>)[
+      'ForAllValues:StringEquals'
+    ]!['dynamodb:Attributes']!;
+    expect(attrs).toContain('attributes');
+    for (const hidden of ['values', 'origins', 'occurrence', 'decision'])
+      expect(attrs).not.toContain(hidden);
     expect(st.find((s) => s.Sid === 'ReadSchema')!.Condition).toEqual({
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SCHEMA'] },
       Null: { 'dynamodb:LeadingKeys': 'false' },
