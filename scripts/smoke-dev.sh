@@ -639,10 +639,18 @@ INSTANCE=$(jq -r '.Item.instance.S // empty' "$TMP/item.json")
 HOT_UNTIL=$(jq -r '.Item.hotUntil.N // empty' "$TMP/item.json")
 [[ -n "$INSTANCE" && -n "$HOT_UNTIL" ]]
 expect "observation carries instance and hotUntil" "$(jq -c .Item "$TMP/item.json" 2>/dev/null)"
-aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
-  --key "{\"pk\":{\"S\":\"TODO#$SRC_A#$OID\"},\"sk\":{\"S\":\"$INSTANCE\"}}" \
-  --output json 2>/dev/null | jq -e '.Item.archivePending.S | test("^T[0-9]{2}$")' >/dev/null
-expect "a processing to-do was written with the observation (T shard)"
+# With the worker deployed it may already have decided and deleted the to-do; then the decision,
+# which only the to-do's transaction can produce, is the proof.
+todo_or_decision() {
+  aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
+    --key "{\"pk\":{\"S\":\"TODO#$SRC_A#$OID\"},\"sk\":{\"S\":\"$INSTANCE\"}}" \
+    --output json 2>/dev/null | jq -e '.Item.archivePending.S | test("^T[0-9]{2}$")' >/dev/null && return 0
+  aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
+    --key "{\"pk\":{\"S\":\"DECAUTO#$SRC_A#$OID\"},\"sk\":{\"S\":\"$INSTANCE\"}}" \
+    --output json 2>/dev/null | jq -e '.Item.decision' >/dev/null
+}
+todo_or_decision
+expect "a processing to-do was written with the observation (T shard), or already decided"
 DAY_PATH=${RECEIVED_AT:0:10}
 DAY_PATH=${DAY_PATH//-//}
 aws s3api head-object --region "$REGION" --bucket "$BUCKET" \
