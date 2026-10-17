@@ -21,6 +21,6 @@
     "aws-jwt-verify": "^5.0.0"
   },
   "devDependencies": {
-    "@types/aws-lambda": "^8.10.150"
+    "@types/aws-lambda": "^8.10.164"
   }
 }
