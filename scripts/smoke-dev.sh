@@ -39,6 +39,11 @@
 # $0.02 each), so a run costs about 12 cents. Your credentials need the cognito-idp Admin*
 # actions on the people pool. Elsewhere (SMOKE_CONFIRM) the section is skipped and says so.
 #
+# Web interface: when the deployment has web.hosting on, the run also fetches the hosted page and
+# config.json, checks the security headers, that the site bucket refuses direct reads, and that
+# the API (CORS) and managed login accept the interface's address. Skipped, and says so, when the
+# web stack is not deployed.
+#
 # Not exercised here (unit-tested in backend/test/ingest.test.ts instead):
 #   - 404 "source not registered": unreachable live, because a collector can only be scoped
 #     to registered sources and sources cannot be deleted.
@@ -654,6 +659,50 @@ settle "delete it again is 404" 404 "" -- admin DELETE "/v1/collectors/$COLLECTO
 settle "collector is gone from the list" gone "" -- absent
 settle "Cognito refuses the deleted collector's credentials" refused "" -- token_refused
 check "deleted collector's existing token is refused" 403 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
+
+echo "--- web interface (only when web.hosting is on)"
+WEB=$(output web WebUrl 2>/dev/null || true)
+if [[ -z "$WEB" || "$WEB" == None ]]; then
+  echo "skip web interface: stack $PREFIX-$ENVIRONMENT-web is not deployed"
+else
+  SIGNIN=$(output ingestion PeopleSignInUrl) || die "cannot read PeopleSignInUrl"
+  WEB_BUCKET=$(output web WebBucket) || die "cannot read WebBucket"
+  code=$(curl -sS -o "$TMP/index.html" -D "$TMP/web-headers" -w '%{http_code}' "$WEB/")
+  check "GET $WEB/ serves the interface" 200 "$code"
+  grep -q '<div id="root">' "$TMP/index.html"
+  expect "index.html is the Muster page"
+  hdr() { tr -d '\r' < "$TMP/web-headers" | awk -v h="$1" 'index(tolower($0), tolower(h) ":") == 1 {sub(/^[^:]*: */, ""); print}'; }
+  [[ "$(hdr content-security-policy)" == *"default-src 'none'"* && "$(hdr content-security-policy)" == *"script-src 'self'"* ]]
+  expect "content security policy is strict" "$(hdr content-security-policy)"
+  [[ "$(hdr content-security-policy)" != *unsafe-* ]]
+  expect "content security policy allows no unsafe-inline or unsafe-eval"
+  [[ "$(hdr strict-transport-security)" == *max-age=63072000* ]]
+  expect "HSTS is two years" "$(hdr strict-transport-security)"
+  [[ "$(hdr x-frame-options)" == DENY && "$(hdr x-content-type-options)" == nosniff ]]
+  expect "the page cannot be framed or sniffed"
+  [[ "$(hdr cache-control)" == no-cache ]]
+  expect "browsers revalidate index.html on every load" "$(hdr cache-control)"
+  check "plain http redirects to https" "301" \
+    "$(curl -sS -o /dev/null -w '%{http_code}' "http://${WEB#https://}/")"
+  code=$(curl -sS -o "$TMP/web-config.json" -w '%{http_code}' "$WEB/config.json")
+  check "GET config.json" 200 "$code"
+  jq -e --arg api "${API%/}" --arg c "$WEB_CLIENT" --arg s "$SIGNIN" \
+    '.apiUrl == $api and .clientId == $c and .signInUrl == $s' "$TMP/web-config.json" >/dev/null
+  expect "config.json names this API, sign-in domain and web client" "$(jq -c . "$TMP/web-config.json" 2>/dev/null)"
+  ! jq -e 'tostring | test("(?i)secret")' "$TMP/web-config.json" >/dev/null
+  expect "config.json holds no secret"
+  check "the site bucket refuses direct reads" 403 \
+    "$(curl -sS -o /dev/null -w '%{http_code}' "https://$WEB_BUCKET.s3.$REGION.amazonaws.com/index.html")"
+  # Sign-in and the API accept a browser only from configured addresses (ADR-0016). These two
+  # fail until the WebUrl is added to web.allowedOrigins, callbackUrls and logoutUrls.
+  allow=$(curl -sS -o /dev/null -D - -X OPTIONS "${API%/}/v1/schema" -H "Origin: $WEB" \
+    -H 'Access-Control-Request-Method: GET' -H 'Access-Control-Request-Headers: authorization' |
+    tr -d '\r' | awk 'tolower($0) ~ /^access-control-allow-origin:/ {print $2}')
+  check "the API accepts browser calls from the interface (CORS)" "$WEB" "${allow:-none}"
+  loc=$(curl -sS -o /dev/null -w '%{redirect_url}' "$SIGNIN/oauth2/authorize?response_type=code&client_id=$WEB_CLIENT&redirect_uri=$WEB/&scope=openid&state=smoke&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256")
+  [[ -n "$loc" && "$loc" != *error=* ]]
+  expect "managed login accepts the interface's return address" "${loc:0:200}"
+fi
 
 echo
 echo "smoke: $PASS passed, $FAIL failed"

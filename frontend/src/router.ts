@@ -1,0 +1,67 @@
+/**
+ * Screen addresses live in the URL fragment (`#/collectors`), so the static host needs no
+ * rewrite rules and a copied link opens the same screen. The query string is reserved for the
+ * sign-in callback, which Cognito returns to the site root.
+ */
+import { useEffect, useState } from 'react';
+
+export type Route =
+  | { screen: 'sources' }
+  | { screen: 'source'; sourceId: string }
+  | { screen: 'source-new' }
+  | { screen: 'collectors' }
+  | { screen: 'schema' }
+  | { screen: 'schema-activate' }
+  | { screen: 'home' }
+  | { screen: 'unknown'; path: string };
+
+export function parseRoute(hash: string): Route {
+  const path = hash.replace(/^#/, '') || '/';
+  if (path === '/' || path === '') return { screen: 'home' };
+  if (path === '/sources') return { screen: 'sources' };
+  // Not under /sources/: "new" is a valid source id.
+  if (path === '/add-source') return { screen: 'source-new' };
+  const source = /^\/sources\/([^/]+)$/.exec(path);
+  if (source) {
+    try {
+      return { screen: 'source', sourceId: decodeURIComponent(source[1]!) };
+    } catch {
+      return { screen: 'unknown', path };
+    }
+  }
+  if (path === '/collectors') return { screen: 'collectors' };
+  if (path === '/schema') return { screen: 'schema' };
+  if (path === '/schema/activate') return { screen: 'schema-activate' };
+  return { screen: 'unknown', path };
+}
+
+export function href(route: Route): string {
+  switch (route.screen) {
+    case 'source':
+      return `#/sources/${encodeURIComponent(route.sourceId)}`;
+    case 'source-new':
+      return '#/add-source';
+    case 'schema-activate':
+      return '#/schema/activate';
+    case 'home':
+      return '#/';
+    case 'unknown':
+      return `#${route.path}`;
+    default:
+      return `#/${route.screen}`;
+  }
+}
+
+export function navigate(route: Route): void {
+  window.location.hash = href(route);
+}
+
+export function useRoute(): Route {
+  const [route, setRoute] = useState(() => parseRoute(window.location.hash));
+  useEffect(() => {
+    const onChange = () => setRoute(parseRoute(window.location.hash));
+    window.addEventListener('hashchange', onChange);
+    return () => window.removeEventListener('hashchange', onChange);
+  }, []);
+  return route;
+}
