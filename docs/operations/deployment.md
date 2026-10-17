@@ -285,7 +285,7 @@ Alarms (`<prefix>-<env>-processing-*`), each meaning a person should look:
 | `missing-markers` | An asset is missing a pending marker; it needs a rebuild (PR 1c). |
 | `validation-failures` | A stored observation or decision failed validation; work on it stopped. |
 | `archive-mismatches` | A decision's S3 copy differs from it; the decision will not expire. |
-| `failures` | A to-do failed and waits for a retry (stream retries, then the to-do sweep when built). |
+| `failures` | Processing failed and waits for a retry. Before the decision commits, the stream retries it, then the to-do sweep (when built). After it commits, a failed archive or projection is retried by the stream, then by the decision-archive and projection sweeps (when built). |
 
 Not built yet, so expect these gaps in dev:
 

@@ -415,6 +415,10 @@ if [[ -n "$WORKER_ROLE" ]]; then
   probe "worker: a transaction asking for the old item" denied \
     transact "$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}}]' \
       "$TABLE" "$(item "DECAUTO#$RUN#probe" "$INSTANCE")")"
+  # A failed condition check must not hand back the item it checked (1b-09).
+  probe "worker: a condition check asking for the old item" denied \
+    transact "$(printf '[{"ConditionCheck":{"TableName":"%s","Key":%s,"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}}]' \
+      "$TABLE" "$WORKER_DEC_KEY")"
   probe "worker: query of the pending index" denied \
     as_role dynamodb query --region "$REGION" --table-name "$TABLE" --index-name byArchivePending \
     --key-condition-expression 'archivePending = :s' --expression-attribute-values '{":s":{"S":"T00"}}' --max-items 1

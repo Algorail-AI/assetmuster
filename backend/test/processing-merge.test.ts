@@ -413,3 +413,89 @@ describe('parked decision validation (1b-07)', () => {
       expect(() => validateDecision(parked(bad), occId)).toThrow(ValidationFailure);
   });
 });
+
+describe('round-2 validator closures (1b-06, 1b-07)', () => {
+  const compiled = compileSchema({
+    ...schemaDoc,
+    identifierTypes: [
+      { name: 'k', label: 'k', strength: 'strong', namespace: { kind: 'global' } },
+      { name: 'native', label: 'n', strength: 'strong', namespace: { kind: 'source' } },
+    ],
+  });
+  const occId = { sourceId: 's', observationId: 'o-1', instance: '01JI0000000000000000000001' };
+  const item = (over: Partial<NormalizedObservation>) => {
+    const o = { ...occ('s', 1, {}).observation, ...over };
+    return { observation: o, receivedAt: o.receivedAt, instance: occId.instance, hotUntil: 1 };
+  };
+  const check = (
+    over: Partial<NormalizedObservation>,
+    reg?: { enabled: boolean; allowedFields?: string[] },
+  ) => validateStoredObservation(item(over), occId, compiled, '1', reg);
+
+  it('refuses an attribute outside a snapshot scope, and a scope the source may not retract', () => {
+    expect(() =>
+      check({ observationMode: 'snapshot', scope: ['plain'], attributes: { fresh: 'x' } }),
+    ).toThrow(/outside the snapshot/);
+    expect(() =>
+      check(
+        { observationMode: 'snapshot', scope: ['plain', 'fresh'], attributes: { plain: 'x' } },
+        { enabled: true, allowedFields: ['plain'] },
+      ),
+    ).toThrow(/may not retract field fresh/);
+    expect(() => check({ scope: ['nope'] })).toThrow(/scope names nope/);
+  });
+
+  it('refuses a source-scoped identifier naming another source, a wrong global namespace, and an oversized value', () => {
+    const id = (over: Record<string, unknown>) => ({
+      type: 'native',
+      strength: 'strong',
+      value: 'v',
+      normalized: 'v',
+      namespace: 'src:s',
+      ...over,
+    });
+    expect(() => check({ identifiers: [id({})] as never })).not.toThrow();
+    expect(() => check({ identifiers: [id({ namespace: 'src:other' })] as never })).toThrow(
+      /namespace/,
+    );
+    expect(() => check({ identifiers: [id({ type: 'k', namespace: 'src:s' })] as never })).toThrow(
+      /namespace/,
+    );
+    expect(() => check({ identifiers: [id({ value: 'x'.repeat(300) })] as never })).toThrow(
+      /malformed/,
+    );
+  });
+
+  it('refuses negative counts, non-boolean flags, and a summary mixing both forms', () => {
+    const occ2 = { sourceId: 's', observationId: 'o', instance: '01JI0000000000000000000001' };
+    const parked = (summary: Record<string, unknown>) => ({
+      kind: 'parked',
+      ...occ2,
+      receivedAt: t(1),
+      observedAt: t(1),
+      evidenceDigest: 'a'.repeat(64),
+      schemaRevision: '1',
+      decidedAt: 'now',
+      decisionFormat: 1,
+      resolverVersion: 'r',
+      hotUntil: 1,
+      rule: 'p',
+      reasons: [],
+      parked: summary,
+    });
+    const good = {
+      reason: 'ambiguous',
+      candidates: [],
+      rules: [{ rule: 'r', count: 2 }],
+      total: 2,
+      candidatesHash: 'c'.repeat(64),
+    };
+    for (const bad of [
+      { ...good, rules: [{ rule: 'r', count: -1 }] },
+      { ...good, rules: [{ rule: 'r', count: 1, truncated: 'yes' }] },
+      { ...good, truncated: true },
+      { ...good, total: -2 },
+    ])
+      expect(() => validateDecision(parked(bad), occ2)).toThrow(ValidationFailure);
+  });
+});

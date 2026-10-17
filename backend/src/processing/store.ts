@@ -114,8 +114,8 @@ export class DynamoProcessingStore implements ProcessingStore {
   }
 
   async probeHolders(idPk: string, limit: number) {
-    // One page. A lookup holds at most eight raw spellings of up to 1 KB each, so 26 lookups are
-    // well under the 1 MB page; a page that still ends early is treated as truncated (section 0).
+    // One page: a lookup holds at most eight raw spellings of up to 256 bytes (about 3.2 KB with
+    // its key), so 26 fit in 1 MB (section 0). A page that still ends early is treated as truncated.
     const r = await this.doc.send(
       new QueryCommand({
         TableName: this.t.inventory,

@@ -7,6 +7,9 @@
 import {
   artifactReferenceSchema,
   canonicalJson,
+  identifierKey,
+  LIMITS,
+  MAX_KEY_BYTES,
   valueProblem,
   type CompiledSchema,
   type NormalizedObservation,
@@ -123,6 +126,8 @@ function validateParked(value: unknown): void {
     !c.every((a) => typeof a === 'string' && isUlid(a))
   )
     fail('parked decision candidates are malformed');
+  const count = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
+  const flag = (v: unknown) => v === undefined || v === true;
   const rules = p.rules;
   if (
     !Array.isArray(rules) ||
@@ -131,18 +136,25 @@ function validateParked(value: unknown): void {
       (r) =>
         isObject(r) &&
         str(r.rule, 64) &&
-        Number.isSafeInteger(r.count) &&
+        count(r.count) &&
+        flag(r.truncated) &&
+        flag(r.ambiguousRaw) &&
         Object.keys(r).every((k) => ['rule', 'count', 'truncated', 'ambiguousRaw'].includes(k)),
     )
   )
     fail('parked decision rules are malformed');
-  const complete =
-    Number.isSafeInteger(p.total) &&
-    typeof p.candidatesHash === 'string' &&
-    HEX64.test(p.candidatesHash);
-  const truncated = p.truncated === true && Number.isSafeInteger(p.countAtLeast);
-  if (complete === truncated)
-    fail('parked decision must be either complete (total and hash) or truncated');
+  // Exactly one of the two forms: complete (total and hash) or truncated (countAtLeast).
+  const completeForm = p.total !== undefined || p.candidatesHash !== undefined;
+  const truncatedForm = p.truncated !== undefined || p.countAtLeast !== undefined;
+  if (completeForm === truncatedForm)
+    fail('parked decision must be either complete (total and hash) or truncated, not both');
+  if (
+    completeForm &&
+    !(count(p.total) && typeof p.candidatesHash === 'string' && HEX64.test(p.candidatesHash))
+  )
+    fail('parked decision total or hash is malformed');
+  if (truncatedForm && !(p.truncated === true && count(p.countAtLeast)))
+    fail('parked decision truncation is malformed');
 }
 
 /** What the stored-observation validator needs of the source's registration at its frozen version. */
@@ -202,9 +214,17 @@ export function validateStoredObservation(
       if (problem) fail(`attribute ${name}: ${problem}`);
     }
   }
-  for (const name of obs.scope as string[])
-    if (!schema.fields.has(name))
-      fail(`scope names ${name}, which is not a field in its schema revision`);
+  for (const name of obs.scope as string[]) {
+    const field = schema.fields.get(name);
+    if (!field || !schema.fieldApplies(field, assetType))
+      fail(`scope names ${name}, which is not a field of ${assetType} in its schema revision`);
+  }
+  // A snapshot reports exactly its scope: an attribute outside it was never accepted that way.
+  if (obs.observationMode === 'snapshot') {
+    const scope = new Set(obs.scope as string[]);
+    for (const name of Object.keys(obs.attributes as Record<string, unknown>))
+      if (!scope.has(name)) fail(`attribute ${name} is outside the snapshot's scope`);
+  }
   if (obs.artifacts !== undefined) {
     if (!Array.isArray(obs.artifacts) || obs.artifacts.length > 100)
       fail('stored observation artifacts are malformed');
@@ -218,9 +238,13 @@ export function validateStoredObservation(
     const types = registration.allowedAssetTypes ?? [];
     if (types.length && !types.includes(assetType)) fail(`the source may not report ${assetType}`);
     const fields = registration.allowedFields ?? [];
-    if (fields.length)
+    if (fields.length) {
       for (const name of Object.keys(obs.attributes as Record<string, unknown>))
         if (!fields.includes(name)) fail(`the source may not report field ${name}`);
+      // A snapshot retracts what is in its scope, so its scope needs the same permission.
+      for (const name of obs.scope as string[])
+        if (!fields.includes(name)) fail(`the source may not retract field ${name}`);
+    }
   }
   const ids = obs.identifiers;
   if (!Array.isArray(ids) || ids.length > 24) fail('stored observation identifiers are malformed');
@@ -232,8 +256,34 @@ export function validateStoredObservation(
     if (!type) fail(`identifier type ${String(id.type)} is not in its schema revision`);
     if (id.strength !== type!.strength)
       fail(`identifier ${String(id.type)} has the wrong strength`);
-    if (!str(id.value, 1024) || !str(id.normalized, 1024) || typeof id.namespace !== 'string')
+    if (
+      typeof id.value !== 'string' ||
+      id.value === '' ||
+      Buffer.byteLength(id.value, 'utf8') > LIMITS.maxIdentifierBytes ||
+      !str(id.normalized, 1024) ||
+      typeof id.namespace !== 'string'
+    )
       fail(`identifier ${String(id.type)} is malformed`);
+    // The namespace is the kind the frozen type declares; a source namespace is this
+    // observation's own source, so a source-scoped id can never speak for another source.
+    const kind = type!.namespace.kind;
+    const ns = id.namespace as string;
+    const nsOk =
+      kind === 'global'
+        ? ns === ''
+        : kind === 'source'
+          ? ns === `src:${expected.sourceId}`
+          : ns.startsWith('attr:') || ns.startsWith('id:');
+    if (!nsOk) fail(`identifier ${String(id.type)} has a namespace its type does not allow`);
+    const key = identifierKey({
+      type: String(id.type),
+      namespace: ns,
+      value: id.value as string,
+      normalized: id.normalized as string,
+      strength: type!.strength,
+    });
+    if (Buffer.byteLength(key, 'utf8') > MAX_KEY_BYTES)
+      fail(`identifier ${String(id.type)} key exceeds ${MAX_KEY_BYTES} bytes`);
     if (seen.has(String(id.type))) fail(`identifier type ${String(id.type)} appears twice`);
     seen.add(String(id.type));
   }
