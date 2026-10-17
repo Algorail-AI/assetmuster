@@ -30,22 +30,26 @@ already taken in your region. The `web` and `adminApi` settings are described un
 
 ```bash
 make ci                                                        # everything must be green first
+make web                                                       # only with web.hosting on
 cd infrastructure
 MUSTER_CONFIG=config/dev.json pnpm -s cdk diff                 # read-only preview
 MUSTER_CONFIG=config/dev.json pnpm -s cdk deploy --all         # storage first, then ingestion
 ```
 
 Stacks: `<prefix>-<env>-storage` (tables, evidence bucket), `<prefix>-<env>-ingestion`
-(collector and people user pools, API, functions) and `<prefix>-<env>-archive`. The ingestion
+(collector and people user pools, API, functions), `<prefix>-<env>-archive`, and, with
+`web.hosting` on, `<prefix>-<env>-web` (the web interface; see
+[web-interface.md](web-interface.md), including the two-pass first deployment). The ingestion
 stack prints the outputs you need: `ApiUrl`, `TokenUrl`, `UserPoolId`, `IngestScope`,
 `PeopleUserPoolId`, `PeopleWebClientId`, `PeopleSignInUrl`, `IamRoutes`, and, where test sign-in is
 on, `PeopleTestClientId`.
 
 ## First-time setup after deploy
 
-These steps use the IAM-signed administration routes under `/iam/v1/...`
-(`adminApi.iamRoutes`, on unless you turn it off). People with a role can do the same through
-`/v1/...` with a sign-in token once the web interface ships.
+With the web interface hosted, an administrator can do all of this in the browser: Schema →
+Activate a new version, Sources → Add a source, and Collectors → Register a collector. The steps
+below do the same through the IAM-signed administration routes under `/iam/v1/...`
+(`adminApi.iamRoutes`, on unless you turn it off).
 
 1. **Activate a schema.** Start from the example and edit it outside the repository.
    ```bash
@@ -100,7 +104,7 @@ holds collectors, and the collector pool never holds people.
 
 ### Managing people
 
-Until the web interface has a user screen, use the Cognito console or the AWS CLI. Creating a
+The web interface has no user screen yet, so use the Cognito console or the AWS CLI. Creating a
 user who chooses their own password at first sign-in:
 
 ```bash

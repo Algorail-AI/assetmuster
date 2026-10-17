@@ -115,6 +115,20 @@ In scope:
 - CSV export of the current view, synchronous, honouring `exportable` and
   `includeInDefaultExport`.
 
+**Built so far** (`frontend/`, hosted by the web stack: see
+[`docs/operations/web-interface.md`](../operations/web-interface.md)):
+
+- sign-in with PKCE and `state`, tokens in memory only, refresh, sign-out, and the session-expiry
+  notice;
+- the navigation shell with role-filtered items and the light/dark theme;
+- sources (list, add, edit, read-only for operators and auditors);
+- collectors (list, register, credentials shown once, enable and disable, change sources, delete
+  with typed confirmation);
+- schema (read-only view of the active version, then upload, compare and activate).
+
+The inventory list, asset detail and CSV export wait for the read API, which arrives with the
+processing pipeline.
+
 Deliberately absent in Phase 1, because the backend does not produce it yet:
 
 | Absent | Arrives |
@@ -198,6 +212,16 @@ Recorded so nobody resolves these by accident.
    `freshnessStatus`. The list shows one chip per row, so the API needs both the asset status and
    a per-field map, and the dashboard needs a stated definition of "meets its requirement" — the
    prototype assumes the asset's own type threshold, ignoring field overrides.
+7. **Source precedence direction.** The prototype's Sources screen says "lowest number wins".
+   The accepted decision (ADR-0017, recorded in PR #34) is that the **higher** priority number
+   wins. The interface says "higher wins".
+8. **Session expiry keeps the page.** The prototype's expiry notice re-authenticates in place,
+   keeping typed input. Tokens are held in memory only, and managed login is a full-page
+   redirect, so signing in again today reloads the screen. Typed input is lost. A later batch
+   can keep drafts in memory across a pop-up sign-in, if that proves to matter.
+9. **Web fonts.** The prototype loads IBM Plex from Google Fonts. The interface makes no
+   third-party requests, so it uses IBM Plex only when installed and the system font otherwise.
+   Self-hosting the font files is a later, optional change.
 
 ---
 

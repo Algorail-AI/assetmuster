@@ -2,6 +2,7 @@ packages:
   - shared
   - infrastructure
   - backend
+  - frontend
 
 # Supply-chain hygiene: refuse package versions published less than 3 days ago,
 # so a compromised release is usually pulled before we can install it.

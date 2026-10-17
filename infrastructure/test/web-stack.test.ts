@@ -1,0 +1,182 @@
+import { fileURLToPath } from 'node:url';
+import { Match, Template } from 'aws-cdk-lib/assertions';
+import type { Stack } from 'aws-cdk-lib';
+import type { AwsSolutionsChecks } from 'cdk-nag';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { buildApp } from '../lib/app.js';
+import { parseConfig } from '../lib/config.js';
+
+function nagFindings(nag: AwsSolutionsChecks, stack: Stack): string[] {
+  return nag
+    .validateScope(stack)
+    .violations.map(
+      (v) =>
+        `${v.ruleName}: ${v.violatingResources.map((r) => r.resourceLogicalId ?? r.locations.join('/')).join(', ')}`,
+    );
+}
+
+const assets = fileURLToPath(new URL('./fixtures/web', import.meta.url));
+
+const base = {
+  environment: 'test',
+  namePrefix: 'muster',
+  removalPolicy: 'destroy',
+  encryption: { customerManagedKey: false },
+  retention: {
+    observationHotDays: 400,
+    rawArchiveAfterDays: 90,
+    auditHotDays: 400,
+    exportExpiryDays: 7,
+  },
+  backups: { pointInTimeRecovery: true },
+  logging: { retentionDays: 90 },
+};
+
+describe('web stack', () => {
+  let template: Template;
+  let findings: string[];
+  let json: string;
+
+  beforeAll(() => {
+    const built = buildApp(parseConfig({ ...base, web: { hosting: true } }), undefined, {
+      webAssetsPath: assets,
+    });
+    template = Template.fromStack(built.web!);
+    findings = nagFindings(built.nag, built.web!);
+    json = JSON.stringify(template.toJSON());
+  }, 120_000);
+
+  it('passes every cdk-nag AwsSolutions rule', () => {
+    expect(findings).toEqual([]);
+  });
+
+  it('is absent unless web.hosting is on', () => {
+    expect(buildApp(parseConfig(base)).web).toBeUndefined();
+  });
+
+  it('refuses to synthesize without a built interface', () => {
+    expect(() =>
+      buildApp(parseConfig({ ...base, web: { hosting: true } }), undefined, {
+        webAssetsPath: '/nonexistent',
+      }),
+    ).toThrow(/no index.html/);
+  });
+
+  it('keeps the site bucket private, readable only through CloudFront origin access control', () => {
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      PublicAccessBlockConfiguration: {
+        BlockPublicAcls: true,
+        BlockPublicPolicy: true,
+        IgnorePublicAcls: true,
+        RestrictPublicBuckets: true,
+      },
+      LoggingConfiguration: Match.objectLike({ LogFilePrefix: 'site-bucket/' }),
+    });
+    template.resourceCountIs('AWS::CloudFront::OriginAccessControl', 1);
+    // The bucket policy grants read to the CloudFront service for this distribution only.
+    template.hasResourceProperties('AWS::S3::BucketPolicy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: 's3:GetObject',
+            Effect: 'Allow',
+            Principal: { Service: 'cloudfront.amazonaws.com' },
+            Condition: { StringEquals: { 'AWS:SourceArn': Match.anyValue() } },
+          }),
+        ]),
+      },
+    });
+  });
+
+  it('serves over HTTPS only, caches only the hashed assets, and logs', () => {
+    template.hasResourceProperties('AWS::CloudFront::Distribution', {
+      DistributionConfig: Match.objectLike({
+        DefaultRootObject: 'index.html',
+        DefaultCacheBehavior: Match.objectLike({
+          ViewerProtocolPolicy: 'redirect-to-https',
+          AllowedMethods: ['GET', 'HEAD'],
+          // CachingDisabled managed policy
+          CachePolicyId: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad',
+        }),
+        CacheBehaviors: [
+          Match.objectLike({
+            PathPattern: '/assets/*',
+            ViewerProtocolPolicy: 'redirect-to-https',
+            // CachingOptimized managed policy
+            CachePolicyId: '658327ea-f89d-4fab-a63d-7e88639e58f6',
+          }),
+        ],
+        Logging: Match.objectLike({ Prefix: 'cloudfront/' }),
+      }),
+    });
+  });
+
+  it('sends a strict content security policy and the other security headers', () => {
+    const policies = template.findResources('AWS::CloudFront::ResponseHeadersPolicy');
+    const config = Object.values(policies)[0]!.Properties.ResponseHeadersPolicyConfig;
+    const sec = config.SecurityHeadersConfig;
+    const csp = JSON.stringify(sec.ContentSecurityPolicy.ContentSecurityPolicy);
+    for (const directive of [
+      "default-src 'none'",
+      "script-src 'self'",
+      "style-src 'self'",
+      "frame-ancestors 'none'",
+      "base-uri 'none'",
+      "object-src 'none'",
+    ])
+      expect(csp).toContain(directive);
+    expect(csp).not.toContain('unsafe-inline');
+    expect(csp).not.toContain('unsafe-eval');
+    expect(csp).not.toMatch(/\*/);
+    // connect-src names the API and the people sign-in domain, from the ingestion stack.
+    expect(csp).toContain('connect-src');
+    expect(csp).toContain('Fn::ImportValue');
+    expect(sec.StrictTransportSecurity).toMatchObject({
+      AccessControlMaxAgeSec: 63072000,
+      IncludeSubdomains: true,
+    });
+    expect(sec.FrameOptions.FrameOption).toBe('DENY');
+    expect(sec.ReferrerPolicy.ReferrerPolicy).toBe('no-referrer');
+    expect(sec.ContentTypeOptions).toMatchObject({ Override: true });
+    const custom = config.CustomHeadersConfig.Items.map((h: { Header: string }) => h.Header);
+    expect(custom).toEqual(['Permissions-Policy', 'Cross-Origin-Opener-Policy']);
+  });
+
+  it('writes config.json from the deployment, with no secret in it', () => {
+    template.resourceCountIs('Custom::CDKBucketDeployment', 1);
+    template.hasResourceProperties('Custom::CDKBucketDeployment', {
+      Prune: true,
+      DistributionPaths: ['/*'],
+    });
+    // config.json is generated at deploy time from these values (the API, the sign-in domain,
+    // the web client id and the collector token URL), all imported from the ingestion stack.
+    const markers = JSON.stringify(
+      Object.values(template.findResources('Custom::CDKBucketDeployment'))[0]!.Properties
+        .SourceMarkers,
+    );
+    expect(markers).toContain('ApiEndpoint');
+    expect(markers).toContain('PeoplePoolWebClient');
+    expect(markers).toContain('PeoplePoolDomain');
+    expect(markers).toContain('CollectorPoolDomain');
+    expect(json).not.toMatch(/clientSecret|ClientSecret/);
+  });
+
+  it('outputs the address to add to the sign-in and CORS lists', () => {
+    template.hasOutput('WebUrl', Match.anyValue());
+  });
+});
+
+describe('web.hosting configuration', () => {
+  it('defaults to off', () => {
+    expect(parseConfig(base).web.hosting).toBe(false);
+  });
+
+  it('is refused where CloudFront does not exist', () => {
+    for (const region of ['us-gov-west-1', 'cn-north-1', 'us-iso-east-1'])
+      expect(() => parseConfig({ ...base, region, web: { hosting: true } })).toThrow(/CloudFront/);
+  });
+
+  it('must be a boolean', () => {
+    expect(() => parseConfig({ ...base, web: { hosting: 'yes' } })).toThrow(/web.hosting/);
+  });
+});

@@ -38,6 +38,16 @@ export interface DeploymentConfig {
     callbackUrls: string[];
     /** Where managed login may return after sign-out. */
     logoutUrls: string[];
+    /**
+     * Host the web interface in this account: a private S3 bucket behind a CloudFront
+     * distribution, with the built files and a generated config.json. Off by default. CloudFront
+     * is not offered in GovCloud or the China regions, so hosting is refused there; serve
+     * frontend/dist from your own web server instead. After the first deployment, add the
+     * distribution's address (stack output WebUrl) to allowedOrigins, callbackUrls and
+     * logoutUrls, and deploy again: sign-in and the API accept a browser only from listed
+     * addresses (ADR-0016).
+     */
+    hosting: boolean;
   };
   adminApi: {
     /**
@@ -277,6 +287,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       allowedOrigins: requireUrls(web.allowedOrigins, 'web.allowedOrigins', 'origin', devOrTest),
       callbackUrls: requireUrls(web.callbackUrls, 'web.callbackUrls', 'url', devOrTest),
       logoutUrls: requireUrls(web.logoutUrls, 'web.logoutUrls', 'url', devOrTest),
+      hosting: opt(web.hosting, false, (v) => requireBoolean(v, 'web.hosting')),
     },
     adminApi: {
       iamRoutes: opt(api.iamRoutes, true, (v) => requireBoolean(v, 'adminApi.iamRoutes')),
@@ -287,6 +298,13 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   if (config.adminApi.testSignIn && !(devOrTest && config.removalPolicy === 'destroy')) {
     fail(
       "adminApi.testSignIn may be true only when environment is 'dev' or 'test' and removalPolicy is 'destroy'",
+    );
+  }
+  // CloudFront is a commercial-partition service. A region is optional (the CLI's region is used
+  // otherwise), so this catches the configured case; the deployment would fail anyway.
+  if (config.web.hosting && r.region !== undefined && /-gov-|^cn-|-iso/.test(String(r.region))) {
+    fail(
+      'web.hosting needs CloudFront, which is not available in GovCloud, China or isolated regions',
     );
   }
   // A run is its confirmation budget plus up to two minutes measuring the backlog, plus slack.

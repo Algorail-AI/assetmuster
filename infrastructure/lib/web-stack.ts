@@ -1,0 +1,239 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  CfnOutput,
+  Duration,
+  RemovalPolicy,
+  Stack,
+  Validations,
+  type StackProps,
+} from 'aws-cdk-lib';
+import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
+import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
+import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
+import type { Construct } from 'constructs';
+import type { DeploymentConfig } from './config.js';
+import { INGEST_SCOPE, type IngestionStack } from './ingestion-stack.js';
+
+export interface WebStackProps extends StackProps {
+  config: DeploymentConfig;
+  ingestion: IngestionStack;
+  /** The built interface: frontend/dist, produced by `pnpm --filter @muster/frontend build`. */
+  assetsPath: string;
+}
+
+/**
+ * The web interface's hosting (web-ui.md §3): a private bucket that only CloudFront can read,
+ * a distribution with strict security headers, and the built files plus a generated
+ * config.json. The page holds no secrets and no business logic; everything it shows comes from
+ * the API, which authorizes every call (ADR-0016).
+ *
+ * Sign-in and the API accept a browser only from the addresses in deployment configuration, so
+ * this distribution's address must be added to web.allowedOrigins, web.callbackUrls and
+ * web.logoutUrls after it first exists (see docs/operations/web-interface.md).
+ */
+export class WebStack extends Stack {
+  readonly bucket: s3.Bucket;
+  readonly distribution: cloudfront.Distribution;
+
+  constructor(scope: Construct, id: string, props: WebStackProps) {
+    super(scope, id, props);
+    const { config, ingestion, assetsPath } = props;
+    if (!existsSync(join(assetsPath, 'index.html'))) {
+      throw new Error(
+        `web.hosting is on but ${assetsPath} has no index.html. Build the interface first: pnpm --filter @muster/frontend build`,
+      );
+    }
+    const removalPolicy =
+      config.removalPolicy === 'retain' ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
+    const destroy = config.removalPolicy === 'destroy';
+
+    // ----- Logs: CloudFront standard logs and the site bucket's access logs ------------------
+    // CloudFront's standard logging writes with an ACL, so this bucket keeps ACLs enabled for
+    // the log-delivery account; nothing else is granted.
+    const logs = new s3.Bucket(this, 'Logs', {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      objectOwnership: s3.ObjectOwnership.OBJECT_WRITER,
+      removalPolicy,
+      autoDeleteObjects: destroy,
+      lifecycleRules: [{ expiration: Duration.days(config.logging.retentionDays) }],
+    });
+    Validations.of(logs).acknowledge({
+      id: 'AwsSolutions-S1',
+      reason: 'This is the access-log bucket itself; logging it to itself would loop.',
+    });
+
+    // ----- Site bucket: private, readable only by this distribution -------------------------
+    // S3-managed encryption even with a customer-managed key elsewhere: these are public static
+    // files, and CloudFront would need decrypt rights on the key for no gain.
+    this.bucket = new s3.Bucket(this, 'Site', {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_ENFORCED,
+      serverAccessLogsBucket: logs,
+      serverAccessLogsPrefix: 'site-bucket/',
+      removalPolicy,
+      autoDeleteObjects: destroy,
+    });
+
+    // ----- Security headers on every response -----------------------------------------------
+    // The page may run only its own script and style, and talk only to the API and the sign-in
+    // service. No inline script, no eval, no third-party fonts, never framed.
+    const signInUrl = ingestion.people.domain.baseUrl({ fips: config.fipsEndpoints });
+    const csp = [
+      "default-src 'none'",
+      "script-src 'self'",
+      "style-src 'self'",
+      "img-src 'self' data:",
+      "font-src 'self'",
+      `connect-src 'self' ${ingestion.api.apiEndpoint} ${signInUrl}`,
+      "manifest-src 'self'",
+      "form-action 'self'",
+      "base-uri 'none'",
+      "frame-ancestors 'none'",
+      "object-src 'none'",
+    ].join('; ');
+    const headers = new cloudfront.ResponseHeadersPolicy(this, 'SecurityHeaders', {
+      responseHeadersPolicyName: `${config.namePrefix}-${config.environment}-web-security`,
+      comment: 'Muster web interface security headers',
+      securityHeadersBehavior: {
+        contentSecurityPolicy: { contentSecurityPolicy: csp, override: true },
+        strictTransportSecurity: {
+          accessControlMaxAge: Duration.days(730),
+          includeSubdomains: true,
+          override: true,
+        },
+        contentTypeOptions: { override: true },
+        frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
+        referrerPolicy: {
+          referrerPolicy: cloudfront.HeadersReferrerPolicy.NO_REFERRER,
+          override: true,
+        },
+      },
+      customHeadersBehavior: {
+        customHeaders: [
+          {
+            header: 'Permissions-Policy',
+            value: 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+            override: true,
+          },
+          { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
+        ],
+      },
+      removeHeaders: ['Server'],
+    });
+
+    // ----- Distribution ------------------------------------------------------------------
+    const origin = origins.S3BucketOrigin.withOriginAccessControl(this.bucket);
+    this.distribution = new cloudfront.Distribution(this, 'Distribution', {
+      comment: `Muster web interface (${config.environment})`,
+      defaultRootObject: 'index.html',
+      // index.html and config.json change on every deployment: never cached.
+      defaultBehavior: {
+        origin,
+        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+        allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+        cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+        responseHeadersPolicy: headers,
+        compress: true,
+      },
+      // Script and style files carry a content hash in their names, so they can be cached.
+      additionalBehaviors: {
+        '/assets/*': {
+          origin,
+          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+          allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+          cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+          responseHeadersPolicy: headers,
+          compress: true,
+        },
+      },
+      httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,
+      priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
+      enableLogging: true,
+      logBucket: logs,
+      logFilePrefix: 'cloudfront/',
+    });
+    Validations.of(this.distribution).acknowledge({
+      id: 'AwsSolutions-CFR1',
+      reason:
+        'No geographic restriction: who may use Muster is decided by sign-in, and the site serves only public static files.',
+    });
+    Validations.of(this.distribution).acknowledge({
+      id: 'AwsSolutions-CFR2',
+      reason:
+        'No WAF in front of static files that hold no data (a web ACL costs at least $5 a month); the API behind them authorizes every request.',
+    });
+    Validations.of(this.distribution).acknowledge({
+      id: 'AwsSolutions-CFR4',
+      reason:
+        'The default cloudfront.net certificate fixes the minimum TLS version; a custom domain with its own certificate (a later option) can raise it.',
+    });
+
+    // ----- Files: the build, plus config.json generated from this deployment ----------------
+    const deployment = new s3deploy.BucketDeployment(this, 'Files', {
+      destinationBucket: this.bucket,
+      sources: [
+        s3deploy.Source.asset(assetsPath, { exclude: ['config.json'] }),
+        s3deploy.Source.jsonData('config.json', {
+          apiUrl: ingestion.api.apiEndpoint,
+          signInUrl,
+          clientId: ingestion.people.webClient.userPoolClientId,
+          collectorTokenUrl: ingestion.collectorTokenUrl,
+          ingestScope: INGEST_SCOPE,
+        }),
+      ],
+      prune: true,
+      distribution: this.distribution,
+      distributionPaths: ['/*'],
+      memoryLimit: 512,
+    });
+    // The deployment's helper function and role come from CDK and act only while CloudFormation
+    // deploys. Each wildcard is acknowledged separately, so a new one fails synth.
+    const helper = Validations.of(deployment.handlerRole);
+    helper.acknowledge({
+      id: 'AwsSolutions-IAM4[Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]',
+      reason:
+        "CDK's BucketDeployment helper writes its own logs through the basic execution policy.",
+    });
+    for (const action of ['s3:GetBucket*', 's3:GetObject*', 's3:List*'])
+      helper.acknowledge({
+        id: `AwsSolutions-IAM5[Action::${action}]`,
+        reason:
+          "CDK's BucketDeployment helper reads the build from the CDK asset bucket and lists the site bucket to prune old files.",
+      });
+    for (const action of ['s3:Abort*', 's3:DeleteObject*'])
+      helper.acknowledge({
+        id: `AwsSolutions-IAM5[Action::${action}]`,
+        reason: "CDK's BucketDeployment helper replaces and prunes files in this site bucket only.",
+      });
+    helper.acknowledge({
+      id: 'AwsSolutions-IAM5[Resource::<SiteE53D7754.Arn>/*]',
+      reason: 'Object-level access to this site bucket, which holds only the public static files.',
+    });
+    helper.acknowledge({
+      id: 'AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:s3:::cdk-hnb659fds-assets-<AWS::AccountId>-<AWS::Region>/*]',
+      reason: 'Reads the uploaded build from the CDK bootstrap asset bucket.',
+    });
+    helper.acknowledge({
+      id: 'AwsSolutions-IAM5[Resource::*]',
+      reason:
+        "CDK's BucketDeployment helper grants cloudfront:CreateInvalidation and GetInvalidation on all resources; it invalidates only this distribution.",
+    });
+    Validations.of(this).acknowledge({
+      id: 'AwsSolutions-L1',
+      reason: "CDK's BucketDeployment helper pins its own runtime; it runs only during deployment.",
+    });
+
+    new CfnOutput(this, 'WebUrl', {
+      value: `https://${this.distribution.distributionDomainName}`,
+      description:
+        'Add this to web.allowedOrigins, and with a trailing slash to web.callbackUrls and web.logoutUrls, then deploy again.',
+    });
+    new CfnOutput(this, 'WebBucket', { value: this.bucket.bucketName });
+  }
+}

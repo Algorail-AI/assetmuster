@@ -92,7 +92,12 @@ describe('deployment config', () => {
 
   it('defaults the web and admin API settings safely', () => {
     const c = parseConfig(valid);
-    expect(c.web).toEqual({ allowedOrigins: [], callbackUrls: [], logoutUrls: [] });
+    expect(c.web).toEqual({
+      allowedOrigins: [],
+      callbackUrls: [],
+      logoutUrls: [],
+      hosting: false,
+    });
     expect(c.adminApi).toEqual({ iamRoutes: true, testSignIn: false });
     expect(c.peopleAuthDomainPrefix).toBeUndefined();
   });

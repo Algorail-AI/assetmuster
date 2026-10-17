@@ -1,4 +1,4 @@
-.PHONY: install setup lint format typecheck test synth test-hooks portability validate-config json-schema check-json-schema audit smoke ci
+.PHONY: install setup lint format typecheck test web synth test-hooks portability validate-config json-schema check-json-schema audit smoke ci
 
 install:
 	pnpm install --frozen-lockfile
@@ -17,6 +17,10 @@ typecheck:
 # Unit tests with coverage. Each package's vitest.config.ts sets coverage floors; a drop fails.
 test:
 	pnpm test
+
+# Build the web interface into frontend/dist (static files; the web stack deploys them).
+web:
+	pnpm --filter @muster/frontend build
 
 # CDK synth with cdk-nag runs inside the infrastructure tests; this target
 # produces the template for inspection.
@@ -73,4 +77,4 @@ smoke:
 	bash scripts/smoke-dev.sh
 
 # Authoritative pre-merge gate. Requires `make install` first.
-ci: lint typecheck test portability validate-config check-json-schema test-hooks audit
+ci: lint typecheck test web portability validate-config check-json-schema test-hooks audit

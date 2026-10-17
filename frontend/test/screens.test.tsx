@@ -1,0 +1,474 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { App } from '../src/App.js';
+import { Api } from '../src/api.js';
+import { config, fakeFetch, jsonResponse, makeSession, signedInSession } from './helpers.js';
+
+interface Backend {
+  sources: Record<string, unknown>[];
+  collectors: Record<string, unknown>[];
+  schema?: { version: number; activatedAt: string; document: unknown };
+  /** Force a reply for "METHOD /path". */
+  override: Record<string, () => Response>;
+}
+
+const NOW = '2026-10-17T12:00:00.000Z';
+
+function newBackend(): Backend {
+  return {
+    sources: [
+      {
+        sourceId: 'example-cmdb',
+        displayName: 'Example CMDB',
+        enabled: true,
+        defaultPriority: 100,
+        defaultObservationMode: 'snapshot',
+        allowedAssetTypes: [],
+        allowedFields: [],
+        authoritativeFields: ['hostname'],
+        expectedUpdateFrequencyHours: 6,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    collectors: [
+      {
+        collectorId: 'col-cmdb',
+        displayName: 'CMDB exporter',
+        sourceIds: ['example-cmdb'],
+        clientId: 'client-1',
+        enabled: false,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ],
+    schema: {
+      version: 3,
+      activatedAt: NOW,
+      document: {
+        name: 'Example inventory',
+        assetTypes: [{ name: 'virtual-system', label: 'Virtual system' }],
+        identifierTypes: [{ name: 'vm-id', strength: 'strong', namespace: { kind: 'global' } }],
+        fields: [
+          {
+            name: 'hostname',
+            label: 'Hostname',
+            type: 'string',
+            searchable: true,
+            merge: { strategy: 'freshest' },
+          },
+        ],
+      },
+    },
+    override: {},
+  };
+}
+
+/** A small in-memory stand-in for the administration API, enough for the screens. */
+function apiHandler(b: Backend, requests: { method: string; path: string; body?: unknown }[]) {
+  return (url: string, init?: RequestInit) => {
+    const u = new URL(url);
+    const method = init?.method ?? 'GET';
+    const body = init?.body
+      ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+      : undefined;
+    requests.push({ method, path: u.pathname, ...(body ? { body } : {}) });
+    const key = `${method} ${u.pathname}`;
+    if (b.override[key]) return b.override[key]!();
+    if (key === 'GET /v1/sources') return jsonResponse(200, { sources: b.sources });
+    if (key === 'GET /v1/collectors') return jsonResponse(200, { collectors: b.collectors });
+    if (key === 'GET /v1/schema')
+      return b.schema
+        ? jsonResponse(200, b.schema)
+        : jsonResponse(404, { error: 'no active schema' });
+    if (key === 'PUT /v1/schema') {
+      b.schema = { version: (b.schema?.version ?? 0) + 1, activatedAt: NOW, document: body };
+      return jsonResponse(201, { version: b.schema.version, activatedAt: NOW });
+    }
+    const src = /^\/v1\/sources\/(.+)$/.exec(u.pathname);
+    if (src && method === 'GET') {
+      const s = b.sources.find((x) => x.sourceId === decodeURIComponent(src[1]!));
+      return s
+        ? jsonResponse(200, { source: s })
+        : jsonResponse(404, { error: 'source not found' });
+    }
+    if (src && method === 'PUT') {
+      const record = {
+        ...body,
+        sourceId: decodeURIComponent(src[1]!),
+        createdAt: NOW,
+        updatedAt: NOW,
+      };
+      b.sources = [...b.sources.filter((x) => x.sourceId !== record.sourceId), record];
+      return jsonResponse(201, { source: record });
+    }
+    if (key === 'POST /v1/collectors') {
+      const record = {
+        ...body,
+        clientId: 'new-client-id',
+        enabled: true,
+        createdAt: NOW,
+        updatedAt: NOW,
+      };
+      b.collectors.push(record);
+      return jsonResponse(201, {
+        collector: record,
+        credentials: { clientId: 'new-client-id', clientSecret: 'example-secret-not-real' },
+      });
+    }
+    const col = /^\/v1\/collectors\/(.+)$/.exec(u.pathname);
+    if (col && method === 'PUT') {
+      const c = b.collectors.find((x) => x.collectorId === decodeURIComponent(col[1]!))!;
+      Object.assign(c, body);
+      return jsonResponse(200, { collector: c });
+    }
+    if (col && method === 'DELETE') {
+      b.collectors = b.collectors.filter((x) => x.collectorId !== decodeURIComponent(col[1]!));
+      return new Response(null, { status: 204 });
+    }
+    return jsonResponse(404, { error: `no route for ${key}` });
+  };
+}
+
+async function start(groups: string[], hash = '#/', backend = newBackend()) {
+  window.location.hash = hash;
+  const s = await signedInSession(groups);
+  const requests: { method: string; path: string; body?: unknown }[] = [];
+  const f = fakeFetch(apiHandler(backend, requests));
+  const api = new Api(config.apiUrl, s.session, f.fn);
+  render(<App services={{ config, session: s.session, api }} />);
+  await screen.findByRole('navigation', { name: 'Main' });
+  return { ...s, backend, requests, api };
+}
+
+beforeEach(() => {
+  sessionStorage.clear();
+  localStorage.clear();
+});
+afterEach(() => {
+  cleanup();
+  window.location.hash = '';
+});
+
+describe('sign-in screen', () => {
+  it('is shown when signed out, with any sign-in error, and starts managed login', async () => {
+    const s = makeSession();
+    const api = new Api(config.apiUrl, s.session);
+    render(
+      <App
+        services={{ config, session: s.session, api }}
+        signInError="Sign-in did not complete: nope"
+      />,
+    );
+    expect((await screen.findByRole('alert')).textContent).toMatch('nope');
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await waitFor(() => expect(s.navigations[0]).toContain('/oauth2/authorize?'));
+  });
+});
+
+describe('navigation by role', () => {
+  it('shows an administrator every screen and opens Sources from the root', async () => {
+    await start(['muster-administrator']);
+    const nav = screen.getByRole('navigation', { name: 'Main' });
+    expect(
+      within(nav)
+        .getAllByRole('link')
+        .map((a) => a.textContent),
+    ).toEqual(['Sources', 'Collectors', 'Schema']);
+    await waitFor(() => expect(window.location.hash).toBe('#/sources'));
+    expect(await screen.findByText('Example CMDB')).toBeTruthy();
+    expect(screen.getByText('Administrator')).toBeTruthy();
+  });
+
+  it('shows a reader only the schema, and refuses other screens by address', async () => {
+    await start(['muster-reader'], '#/collectors');
+    const nav = screen.getByRole('navigation', { name: 'Main' });
+    expect(
+      within(nav)
+        .getAllByRole('link')
+        .map((a) => a.textContent),
+    ).toEqual(['Schema']);
+    expect(screen.getByRole('alert').textContent).toMatch('You do not have permission');
+  });
+
+  it('says so when the account has no Muster role', async () => {
+    await start(['someone-else']);
+    expect(screen.getByRole('alert').textContent).toMatch('no Muster role');
+  });
+
+  it('shows not found for an unknown address', async () => {
+    await start(['muster-administrator'], '#/nowhere');
+    expect(screen.getByRole('alert').textContent).toMatch('There is no screen at this address');
+  });
+});
+
+describe('sources', () => {
+  it('lists sources and shows an operator no add button', async () => {
+    await start(['muster-operator'], '#/sources');
+    expect(await screen.findByText('Example CMDB')).toBeTruthy();
+    expect(screen.getByText('every 6 h')).toBeTruthy();
+    expect(screen.queryByText('Add a source')).toBeNull();
+  });
+
+  it('shows the empty state', async () => {
+    const b = newBackend();
+    b.sources = [];
+    await start(['muster-administrator'], '#/sources', b);
+    expect(await screen.findByText('No sources yet')).toBeTruthy();
+  });
+
+  it('shows an API failure with its request id, and retries', async () => {
+    const b = newBackend();
+    b.override['GET /v1/sources'] = () =>
+      jsonResponse(500, { requestId: 'req-42', error: 'internal error' });
+    await start(['muster-administrator'], '#/sources', b);
+    expect(await screen.findByText('req-42')).toBeTruthy();
+    delete b.override['GET /v1/sources'];
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Example CMDB')).toBeTruthy();
+  });
+
+  it('shows permission denied when the API refuses', async () => {
+    const b = newBackend();
+    b.override['GET /v1/sources'] = () =>
+      jsonResponse(403, { error: 'your roles do not permit this action' });
+    await start(['muster-administrator'], '#/sources', b);
+    expect(await screen.findByText('You do not have permission to see this')).toBeTruthy();
+  });
+
+  it('adds a source with fields offered from the schema', async () => {
+    const t = await start(['muster-administrator'], '#/sources/new');
+    const id = await screen.findByLabelText(/Source ID/);
+    fireEvent.change(id, { target: { value: 'hv-inventory' } });
+    fireEvent.change(screen.getByLabelText('Display name'), {
+      target: { value: 'Hypervisor inventory' },
+    });
+    fireEvent.change(screen.getByLabelText(/Default mode/), { target: { value: 'patch' } });
+    const types = screen.getByRole('group', { name: 'Allowed asset types' });
+    fireEvent.click(within(types).getByLabelText(/Virtual system/));
+    fireEvent.click(screen.getByRole('button', { name: 'Add source' }));
+    await waitFor(() => expect(window.location.hash).toBe('#/sources/hv-inventory'));
+    const put = t.requests.find((r) => r.method === 'PUT')!;
+    expect(put.path).toBe('/v1/sources/hv-inventory');
+    expect(put.body).toEqual({
+      displayName: 'Hypervisor inventory',
+      enabled: true,
+      defaultPriority: 100,
+      defaultObservationMode: 'patch',
+      allowedAssetTypes: ['virtual-system'],
+      allowedFields: [],
+      authoritativeFields: [],
+    });
+  });
+
+  it('will not submit an invalid source id', async () => {
+    const t = await start(['muster-administrator'], '#/sources/new');
+    fireEvent.change(await screen.findByLabelText(/Source ID/), { target: { value: 'Bad ID' } });
+    fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'x' } });
+    expect((screen.getByRole('button', { name: 'Add source' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(t.requests.some((r) => r.method === 'PUT')).toBe(false);
+  });
+
+  it('shows a source read-only to an auditor', async () => {
+    await start(['muster-auditor'], '#/sources/example-cmdb');
+    expect(await screen.findByText(/Read-only/)).toBeTruthy();
+    expect((screen.getByLabelText('Display name') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull();
+  });
+
+  it('shows the API problems when a save is refused', async () => {
+    const b = newBackend();
+    b.override['PUT /v1/sources/example-cmdb'] = () =>
+      jsonResponse(400, {
+        requestId: 'req-9',
+        error: 'source references things the active schema does not define',
+        problems: [{ path: 'authoritativeFields[0]', message: 'unknown field' }],
+      });
+    await start(['muster-administrator'], '#/sources/example-cmdb', b);
+    fireEvent.click(await screen.findByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByText('authoritativeFields[0]')).toBeTruthy();
+    expect(screen.getByText('req-9')).toBeTruthy();
+  });
+});
+
+describe('collectors', () => {
+  it('registers a collector and shows the secret once, never storing it', async () => {
+    const t = await start(['muster-administrator'], '#/collectors');
+    fireEvent.change(await screen.findByLabelText(/Collector ID/), {
+      target: { value: 'col-hv-dc2' },
+    });
+    fireEvent.change(screen.getAllByLabelText('Display name')[0]!, {
+      target: { value: 'Hypervisor agent' },
+    });
+    const group = screen.getByRole('group', { name: 'Sources it may submit for' });
+    fireEvent.click(within(group).getByLabelText(/Example CMDB/));
+    fireEvent.click(screen.getByRole('button', { name: 'Register collector' }));
+
+    expect(await screen.findByText(/this is the only time it will be shown/)).toBeTruthy();
+    expect(screen.getAllByText('example-secret-not-real').length).toBeGreaterThan(0);
+    expect(screen.getByText(/MUSTER_TOKEN_URL=https:\/\/collectors.example.com/)).toBeTruthy();
+    expect(t.requests.find((r) => r.method === 'POST')!.body).toEqual({
+      collectorId: 'col-hv-dc2',
+      displayName: 'Hypervisor agent',
+      sourceIds: ['example-cmdb'],
+    });
+    // The secret is in memory only.
+    const stored = JSON.stringify({ ...sessionStorage }) + JSON.stringify({ ...localStorage });
+    expect(stored).not.toContain('example-secret-not-real');
+
+    const done = screen.getByRole('button', { name: /Done/ });
+    expect((done as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText(/I have stored the secret/));
+    fireEvent.click(done);
+    expect(await screen.findByText('col-hv-dc2')).toBeTruthy();
+    expect(screen.queryByText('example-secret-not-real')).toBeNull();
+  });
+
+  it('enables a disabled collector', async () => {
+    const t = await start(['muster-administrator'], '#/collectors');
+    fireEvent.click(await screen.findByRole('button', { name: 'Enable' }));
+    await waitFor(() =>
+      expect(t.requests.find((r) => r.method === 'PUT')?.body).toEqual({ enabled: true }),
+    );
+    expect(await screen.findByRole('button', { name: 'Disable' })).toBeTruthy();
+  });
+
+  it('changes the sources a collector may submit for', async () => {
+    const b = newBackend();
+    b.sources.push({ ...b.sources[0]!, sourceId: 'scanner', displayName: 'Network scanner' });
+    const t = await start(['muster-administrator'], '#/collectors', b);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change sources' }));
+    const form = screen.getByRole('form', { name: /may submit for/ });
+    fireEvent.click(within(form).getByLabelText(/Network scanner/));
+    fireEvent.click(within(form).getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(t.requests.find((r) => r.method === 'PUT')?.body).toEqual({
+        sourceIds: ['example-cmdb', 'scanner'],
+      }),
+    );
+  });
+
+  it('deletes only after the exact collector id is typed', async () => {
+    const t = await start(['muster-administrator'], '#/collectors');
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete…' }));
+    const confirm = screen.getByRole('button', { name: 'Delete collector' });
+    expect((confirm as HTMLButtonElement).disabled).toBe(true);
+    const input = screen.getByLabelText('Type the collector ID to confirm');
+    fireEvent.change(input, { target: { value: 'col-cmd' } });
+    expect((confirm as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(input, { target: { value: 'col-cmdb' } });
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(
+        t.requests.some((r) => r.method === 'DELETE' && r.path === '/v1/collectors/col-cmdb'),
+      ).toBe(true),
+    );
+    expect(await screen.findByText('No collectors yet')).toBeTruthy();
+  });
+
+  it('gives an operator the list without actions or the registration form', async () => {
+    await start(['muster-operator'], '#/collectors');
+    expect(await screen.findByText('col-cmdb')).toBeTruthy();
+    expect(screen.queryByText('Register a collector')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Enable' })).toBeNull();
+  });
+});
+
+describe('schema', () => {
+  it('shows the active version, fields and identifier types', async () => {
+    await start(['muster-reader'], '#/schema');
+    expect(await screen.findByText('Version 3 · active')).toBeTruthy();
+    expect(screen.getByText('Hostname')).toBeTruthy();
+    expect(screen.getByText('vm-id')).toBeTruthy();
+    expect(screen.getByText('the most recent observation wins')).toBeTruthy();
+    expect(screen.queryByText('Activate a new version')).toBeNull();
+  });
+
+  it('says when no schema is active', async () => {
+    const b = newBackend();
+    delete b.schema;
+    await start(['muster-administrator'], '#/schema', b);
+    expect(await screen.findByText('No schema is active')).toBeTruthy();
+    expect(screen.getByText('Activate a new version')).toBeTruthy();
+  });
+
+  it('uploads a YAML file, shows what changes, and activates it', async () => {
+    const t = await start(['muster-administrator'], '#/schema/activate');
+    const yaml = [
+      'name: Example inventory',
+      'assetTypes:',
+      '  - { name: virtual-system, label: Virtual system }',
+      '  - { name: container, label: Container }',
+      'identifierTypes:',
+      '  - { name: vm-id, strength: strong, namespace: { kind: global } }',
+      'fields: []',
+    ].join('\n');
+    const input = await screen.findByLabelText(/Schema file/);
+    fireEvent.change(input, { target: { files: [new File([yaml], 'v4.yaml')] } });
+    expect(await screen.findByText('Asset type container')).toBeTruthy();
+    expect(screen.getByText('Field hostname')).toBeTruthy();
+    const activate = await screen.findByRole('button', { name: 'Validate and activate version 4' });
+    fireEvent.click(activate);
+    expect(await screen.findByText(/Version 4 is active/)).toBeTruthy();
+    const put = t.requests.find((r) => r.method === 'PUT' && r.path === '/v1/schema')!;
+    expect((put.body as { assetTypes: unknown[] }).assetTypes).toHaveLength(2);
+  });
+
+  it('lists the problems when the API refuses the schema', async () => {
+    const b = newBackend();
+    b.override['PUT /v1/schema'] = () =>
+      jsonResponse(400, {
+        error: 'schema is invalid',
+        problems: [{ path: 'fields[0].type', message: 'unknown type' }],
+      });
+    await start(['muster-administrator'], '#/schema/activate', b);
+    const input = await screen.findByLabelText(/Schema file/);
+    fireEvent.change(input, { target: { files: [new File(['{"name":"x"}'], 's.json')] } });
+    fireEvent.click(await screen.findByRole('button', { name: /Validate and activate/ }));
+    expect(await screen.findByText('fields[0].type')).toBeTruthy();
+    expect(screen.getByText('schema is invalid')).toBeTruthy();
+  });
+
+  it('refuses a file that is not a schema object', async () => {
+    await start(['muster-administrator'], '#/schema/activate');
+    const input = await screen.findByLabelText(/Schema file/);
+    fireEvent.change(input, { target: { files: [new File(['- a\n- b\n'], 's.yaml')] } });
+    expect(await screen.findByText(/does not contain a schema object/)).toBeTruthy();
+    fireEvent.change(input, { target: { files: [new File(['{bad'], 's.json')] } });
+    expect(await screen.findByText(/could not be read/)).toBeTruthy();
+  });
+
+  it('tells a non-administrator they cannot activate', async () => {
+    await start(['muster-auditor'], '#/schema/activate');
+    expect(screen.getByText('Only administrators can activate a schema')).toBeTruthy();
+  });
+});
+
+describe('session expiry', () => {
+  it('offers sign-in again when the API keeps refusing the token', async () => {
+    const b = newBackend();
+    b.override['GET /v1/sources'] = () => jsonResponse(401, { message: 'Unauthorized' });
+    await start(['muster-administrator'], '#/sources', b);
+    expect(await screen.findByText('Your session has ended.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Sign in again' })).toBeTruthy();
+  });
+
+  it('signs out through the shell', async () => {
+    const t = await start(['muster-administrator'], '#/sources');
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await waitFor(() => expect(t.navigations.at(-1)).toContain('/logout?'));
+  });
+});
+
+describe('theme', () => {
+  it('switches and remembers the theme', async () => {
+    await start(['muster-reader'], '#/schema');
+    fireEvent.change(screen.getByLabelText(/Theme/), { target: { value: 'dark' } });
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    expect(localStorage.getItem('muster.theme')).toBe('dark');
+    fireEvent.change(screen.getByLabelText(/Theme/), { target: { value: 'system' } });
+    expect(document.documentElement.hasAttribute('data-theme')).toBe(false);
+  });
+});

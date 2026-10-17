@@ -1,0 +1,184 @@
+/**
+ * The API client. Every call carries the people-pool access token in the Authorization header
+ * (never a cookie, never the ID token). Errors keep the API's shape: a message, per-field
+ * problems, and the request id to quote when reporting.
+ */
+import type { Session } from './auth/session.js';
+
+export interface Problem {
+  path: string;
+  message: string;
+}
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly problems: Problem[] = [],
+    readonly requestId?: string,
+  ) {
+    super(message);
+  }
+}
+
+/** Thrown when the session has ended and the person must sign in again. */
+export class SessionExpired extends Error {
+  constructor() {
+    super('Your session has ended. Sign in again to continue.');
+  }
+}
+
+export interface SourceRecord {
+  sourceId: string;
+  displayName: string;
+  description?: string;
+  owner?: string;
+  expectedAssetCoverage?: string;
+  expectedUpdateFrequencyHours?: number;
+  enabled: boolean;
+  defaultPriority: number;
+  defaultObservationMode: 'snapshot' | 'patch';
+  allowedAssetTypes?: string[];
+  allowedFields?: string[];
+  authoritativeFields: string[];
+  createdAt: string;
+  updatedAt: string;
+  lastSuccessAt?: string;
+  lastFailureAt?: string;
+}
+
+export type SourceInput = Omit<
+  SourceRecord,
+  'sourceId' | 'createdAt' | 'updatedAt' | 'lastSuccessAt' | 'lastFailureAt'
+>;
+
+export interface CollectorRecord {
+  collectorId: string;
+  displayName: string;
+  sourceIds: string[];
+  clientId: string;
+  enabled: boolean;
+  deleting?: true;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CollectorCredentials {
+  clientId: string;
+  clientSecret: string;
+}
+
+export interface ActiveSchema {
+  version: number;
+  activatedAt: string;
+  document: unknown;
+}
+
+export class Api {
+  constructor(
+    private readonly baseUrl: string,
+    private readonly session: Session,
+    private readonly fetchFn: typeof fetch = (...a) => fetch(...a),
+  ) {}
+
+  listSources() {
+    return this.call<{ sources: SourceRecord[] }>('GET', '/v1/sources').then((b) => b.sources);
+  }
+  getSource(sourceId: string) {
+    return this.call<{ source: SourceRecord }>('GET', `/v1/sources/${enc(sourceId)}`).then(
+      (b) => b.source,
+    );
+  }
+  putSource(sourceId: string, input: SourceInput) {
+    return this.call<{ source: SourceRecord }>('PUT', `/v1/sources/${enc(sourceId)}`, input).then(
+      (b) => b.source,
+    );
+  }
+  listCollectors() {
+    return this.call<{ collectors: CollectorRecord[] }>('GET', '/v1/collectors').then(
+      (b) => b.collectors,
+    );
+  }
+  createCollector(input: { collectorId: string; displayName: string; sourceIds: string[] }) {
+    return this.call<{ collector: CollectorRecord; credentials: CollectorCredentials }>(
+      'POST',
+      '/v1/collectors',
+      input,
+    );
+  }
+  updateCollector(
+    collectorId: string,
+    change: { displayName?: string; sourceIds?: string[]; enabled?: boolean },
+  ) {
+    return this.call<{ collector: CollectorRecord }>(
+      'PUT',
+      `/v1/collectors/${enc(collectorId)}`,
+      change,
+    ).then((b) => b.collector);
+  }
+  deleteCollector(collectorId: string) {
+    return this.call<unknown>('DELETE', `/v1/collectors/${enc(collectorId)}`).then(() => undefined);
+  }
+  /** The active schema, or undefined when none has been activated yet. */
+  async getSchema(): Promise<ActiveSchema | undefined> {
+    try {
+      return await this.call<ActiveSchema>('GET', '/v1/schema');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return undefined;
+      throw err;
+    }
+  }
+  putSchema(document: unknown) {
+    return this.call<{ version: number; activatedAt: string }>('PUT', '/v1/schema', document);
+  }
+
+  private async call<T>(method: string, path: string, body?: unknown, retried = false): Promise<T> {
+    const token = await this.session.accessToken();
+    if (!token) throw new SessionExpired();
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${this.baseUrl}${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        cache: 'no-store',
+      });
+    } catch {
+      throw new ApiError(0, 'The Muster API could not be reached. Check your connection.');
+    }
+    // The gateway refused the token (revoked, or expired early): refresh once, then give up.
+    if (res.status === 401) {
+      if (!retried && (await this.session.refresh())) return this.call(method, path, body, true);
+      this.session.forget();
+      throw new SessionExpired();
+    }
+    if (res.status === 204) return undefined as T;
+    const parsed = (await res.json().catch(() => undefined)) as Record<string, unknown> | undefined;
+    if (!res.ok) {
+      const requestId =
+        typeof parsed?.requestId === 'string'
+          ? parsed.requestId
+          : (res.headers.get('x-request-id') ?? undefined);
+      throw new ApiError(
+        res.status,
+        typeof parsed?.error === 'string'
+          ? parsed.error
+          : typeof parsed?.message === 'string'
+            ? parsed.message
+            : `The API answered HTTP ${res.status}.`,
+        Array.isArray(parsed?.problems) ? (parsed.problems as Problem[]) : [],
+        requestId,
+      );
+    }
+    if (parsed === undefined)
+      throw new ApiError(res.status, 'The API returned an unreadable reply.');
+    return parsed as T;
+  }
+}
+
+function enc(id: string): string {
+  return encodeURIComponent(id);
+}

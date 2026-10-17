@@ -60,6 +60,8 @@ export class IngestionStack extends Stack {
   readonly adminFunction: NodejsFunction;
   readonly authorizerFunction: NodejsFunction;
   readonly people: People;
+  /** Where collectors get tokens (the collector pool's token endpoint). */
+  readonly collectorTokenUrl: string;
 
   constructor(scope: Construct, id: string, props: IngestionStackProps) {
     super(scope, id, props);
@@ -354,9 +356,8 @@ export class IngestionStack extends Stack {
 
     // ----- Outputs ---------------------------------------------------------------------
     new CfnOutput(this, 'ApiUrl', { value: stage.url });
-    new CfnOutput(this, 'TokenUrl', {
-      value: `${domain.baseUrl({ fips: config.fipsEndpoints })}/oauth2/token`,
-    });
+    this.collectorTokenUrl = `${domain.baseUrl({ fips: config.fipsEndpoints })}/oauth2/token`;
+    new CfnOutput(this, 'TokenUrl', { value: this.collectorTokenUrl });
     new CfnOutput(this, 'UserPoolId', { value: this.userPool.userPoolId });
     new CfnOutput(this, 'IngestScope', { value: INGEST_SCOPE });
     new CfnOutput(this, 'PeopleUserPoolId', { value: this.people.userPool.userPoolId });
