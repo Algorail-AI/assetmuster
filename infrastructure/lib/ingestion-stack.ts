@@ -23,7 +23,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import type { Construct } from 'constructs';
-import type { DeploymentConfig } from './config.js';
+import { inventoryTableName, type DeploymentConfig } from './config.js';
 import { musterFunction, retentionFor } from './function.js';
 import { People } from './people.js';
 import type { StorageStack } from './storage-stack.js';
@@ -169,11 +169,18 @@ export class IngestionStack extends Stack {
       },
     });
     // Inventory reads (ADR-0015): read-only access to asset records and the schema, nothing else.
+    // The live table is named, not imported, so a rebuild's switch never meets a stuck export.
+    const liveInventory = inventoryTableName(config, config.inventory.tableGeneration);
+    const liveInventoryArn = this.formatArn({
+      service: 'dynamodb',
+      resource: 'table',
+      resourceName: liveInventory,
+    });
     this.readFunction = fn('Read', 'read/handler.ts', {
       reservedConcurrentExecutions: 5,
       environment: {
         ...commonEnv,
-        MUSTER_INVENTORY_TABLE: storage.inventoryTable.tableName,
+        MUSTER_INVENTORY_TABLE: liveInventory,
         MUSTER_PEOPLE_ISSUER: this.people.issuer,
         MUSTER_PEOPLE_CLIENT_IDS: Fn.join(
           ',',
@@ -189,7 +196,7 @@ export class IngestionStack extends Stack {
       new iam.PolicyStatement({
         sid: 'ListTypes',
         actions: ['dynamodb:Query'],
-        resources: [storage.inventoryTable.tableArn],
+        resources: [liveInventoryArn],
         conditions: {
           'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['TYPE#*'] },
           Null: { 'dynamodb:LeadingKeys': 'false' },
@@ -202,7 +209,7 @@ export class IngestionStack extends Stack {
       new iam.PolicyStatement({
         sid: 'ReadCurrentRecords',
         actions: ['dynamodb:BatchGetItem'],
-        resources: [storage.inventoryTable.tableArn],
+        resources: [liveInventoryArn],
         conditions: {
           'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['ASSET#*'] },
           Null: { 'dynamodb:LeadingKeys': 'false' },

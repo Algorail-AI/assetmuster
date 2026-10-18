@@ -1,11 +1,20 @@
-import { CfnOutput, Duration, Fn, Stack, type StackProps, Tags, Validations } from 'aws-cdk-lib';
+import {
+  ArnFormat,
+  CfnOutput,
+  Duration,
+  Fn,
+  Stack,
+  type StackProps,
+  Tags,
+  Validations,
+} from 'aws-cdk-lib';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { DynamoEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import type { Construct } from 'constructs';
-import type { DeploymentConfig } from './config.js';
+import { inventoryTableName, type DeploymentConfig } from './config.js';
 import { musterFunction } from './function.js';
 import type { StorageStack } from './storage-stack.js';
 
@@ -27,8 +36,13 @@ export const DECISION_HOUSEKEEPING_ATTRIBUTES = ['pk', 'sk', 'archivePending', '
  * Deployed only when `processing.enabled` is set, which configuration allows in dev alone until
  * the to-do sweep, the change log and rebuild land.
  */
+/** What the rebuild's observations scan may return (ADR-0017 section 13): keys, and decisions. */
+export const REBUILD_SCAN_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'decision'];
+
 export class ProcessingStack extends Stack {
   readonly workerFunction: NodejsFunction;
+  /** The rebuild runner; present only while rebuild.enabled is set. */
+  readonly rebuildFunction?: NodejsFunction;
 
   constructor(scope: Construct, id: string, props: ProcessingStackProps) {
     super(scope, id, props);
@@ -38,8 +52,13 @@ export class ProcessingStack extends Stack {
     Tags.of(this).add('muster:component', 'processing');
 
     const observations = storage.observationsTable;
-    const inventory = storage.inventoryTable;
     const control = storage.controlTable;
+    // Inventory tables by name, never by import: a rebuild's switch changes which one is live.
+    const tableArn = (tableName: string) =>
+      this.formatArn({ service: 'dynamodb', resource: 'table', resourceName: tableName });
+    const liveInventory = inventoryTableName(config, config.inventory.tableGeneration);
+    const inventory = { tableName: liveInventory, tableArn: tableArn(liveInventory) };
+    const paused = config.processing.paused;
     const evidenceArn = Fn.importValue(storage.evidenceBucketArnExportName);
 
     this.workerFunction = musterFunction(
@@ -57,7 +76,9 @@ export class ProcessingStack extends Stack {
         NODE_OPTIONS: '--enable-source-maps',
         ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
       },
-      { timeout: Duration.minutes(2), reservedConcurrentExecutions: 2 },
+      // Paused (ADR-0017 section 13, quiesce): no invocation can start, from the stream or
+      // anywhere else, until the pipeline is resumed.
+      { timeout: Duration.minutes(2), reservedConcurrentExecutions: paused ? 0 : 2 },
     );
     const fn = this.workerFunction;
 
@@ -210,6 +231,9 @@ export class ProcessingStack extends Stack {
     // durable work token, and a lost stream record costs latency, never correctness.
     fn.addEventSource(
       new DynamoEventSource(observations, {
+        // Disabled while paused: the mapping keeps its place in the stream, and records wait up
+        // to the stream's 24 hours. A to-do older than that waits for the to-do sweep.
+        enabled: !paused,
         startingPosition: lambda.StartingPosition.TRIM_HORIZON,
         batchSize: 10,
         maxBatchingWindow: Duration.seconds(1),
@@ -272,5 +296,154 @@ export class ProcessingStack extends Stack {
 
     new CfnOutput(this, 'WorkerFunctionName', { value: fn.functionName });
     new CfnOutput(this, 'WorkerRoleName', { value: fn.role!.roleName });
+    new CfnOutput(this, 'Paused', { value: String(paused) });
+
+    if (config.rebuild.enabled && config.rebuild.targetGeneration !== undefined)
+      this.rebuildFunction = this.rebuildRunner(props, tableArn, liveInventory, evidenceArn);
+  }
+
+  /**
+   * The repair rebuild's runner (ADR-0017 section 13): a function that exists only while
+   * rebuild.enabled is set, so deploying with it off removes the function and its role. The role
+   * trusts only the Lambda service acting for this one function, and nothing in Muster may invoke
+   * it or pass its role: only the operator's own deployment credentials can run a rebuild.
+   */
+  private rebuildRunner(
+    props: ProcessingStackProps,
+    tableArn: (name: string) => string,
+    liveInventory: string,
+    evidenceArn: string,
+  ): NodejsFunction {
+    const { config, storage } = props;
+    const functionName = `${config.namePrefix}-${config.environment}-rebuild`;
+    const target = inventoryTableName(config, config.rebuild.targetGeneration!);
+    const targetArn = tableArn(target);
+    const observations = storage.observationsTable;
+    const control = storage.controlTable;
+    const trust = new iam.ServicePrincipal('lambda.amazonaws.com').withConditions({
+      StringEquals: { 'aws:SourceAccount': this.account },
+      ArnEquals: {
+        'aws:SourceArn': this.formatArn({
+          service: 'lambda',
+          resource: 'function',
+          resourceName: functionName,
+          arnFormat: ArnFormat.COLON_RESOURCE_NAME,
+        }),
+      },
+    });
+    const fn = musterFunction(
+      this,
+      'Rebuild',
+      'rebuild/handler.ts',
+      config,
+      {
+        MUSTER_ENVIRONMENT: config.environment,
+        MUSTER_OBSERVATIONS_TABLE: observations.tableName,
+        MUSTER_CONTROL_TABLE: control.tableName,
+        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        MUSTER_REBUILD_TARGET_TABLE: target,
+        MUSTER_REBUILD_LIVE_TABLE: liveInventory,
+        NODE_OPTIONS: '--enable-source-maps',
+        ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
+      },
+      // One runner at a time; each invocation stops well inside Lambda's 15 minutes and
+      // checkpoints, and scripts/rebuild.sh invokes it again until the run is done.
+      { timeout: Duration.minutes(15), memorySize: 1024, reservedConcurrentExecutions: 1 },
+      trust,
+    );
+    const keys = (prefixes: string[]) => ({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': prefixes },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+    });
+    const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
+    const grant = (
+      sid: string,
+      actions: string[],
+      resource: string,
+      conditions: Record<string, unknown>,
+    ) =>
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({ sid, actions, resources: [resource], conditions }),
+      );
+
+    // ----- The fresh target table: the only table it writes.
+    grant(
+      'TargetReads',
+      ['dynamodb:GetItem', 'dynamodb:Query'],
+      targetArn,
+      keys(['ASSET#*', 'ID#*', 'TYPE#*']),
+    );
+    grant('TargetWrites', ['dynamodb:PutItem', 'dynamodb:UpdateItem'], targetArn, {
+      ...keys(['ASSET#*', 'ID#*', 'TYPE#*']),
+      ...noReturn,
+    });
+    grant('TargetChecks', ['dynamodb:ConditionCheckItem'], targetArn, {
+      ...keys(['ASSET#*']),
+      ...noReturn,
+    });
+
+    // ----- Observations table: read-only. The scan is the one way to enumerate decisions, so
+    // it is limited to the attributes the rebuild needs; observation bodies are read by key.
+    grant('ObsScan', ['dynamodb:Scan'], observations.tableArn, {
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': REBUILD_SCAN_ATTRIBUTES },
+      StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+    });
+    grant('ObsReads', ['dynamodb:GetItem'], observations.tableArn, keys(['SRC#*', 'DECAUTO#*']));
+
+    // ----- Control table: configuration, reviews (verified, never written), and its own run.
+    grant(
+      'CtlReads',
+      ['dynamodb:GetItem'],
+      control.tableArn,
+      keys(['SCHEMA', 'SOURCEREGISTRY', 'REVIEW#*', 'REBUILD#*']),
+    );
+    grant('CtlQueries', ['dynamodb:Query'], control.tableArn, keys(['SOURCE#*', 'REVIEW#*']));
+    grant('CtlChecks', ['dynamodb:ConditionCheckItem'], control.tableArn, {
+      ...keys(['SCHEMA', 'SOURCEREGISTRY']),
+      ...noReturn,
+    });
+    grant('CtlRunWrite', ['dynamodb:PutItem'], control.tableArn, {
+      ...keys(['REBUILD#*']),
+      ...noReturn,
+    });
+
+    // ----- Evidence bucket: read and list decisions and occurrence archives. No writes.
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'EvidenceList',
+        actions: ['s3:ListBucket'],
+        resources: [evidenceArn],
+        // Listing also makes a read of a missing object answer 404 rather than 403, so the
+        // rebuild can tell an absent archive from a refused read (verified live, as ADR-0011's).
+        conditions: { StringLike: { 's3:prefix': ['decisions/auto/*', 'observations/*'] } },
+      }),
+    );
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'EvidenceRead',
+        actions: ['s3:GetObject'],
+        resources: [`${evidenceArn}/decisions/auto/*`, `${evidenceArn}/observations/*`],
+      }),
+    );
+    for (const prefix of ['decisions/auto/*', 'observations/*'])
+      Validations.of(fn.role as unknown as Construct).acknowledge({
+        id: `AwsSolutions-IAM5[Resource::${storage.evidenceBucketArnExportName}/${prefix}]`,
+        reason:
+          'Object reads need an object-level wildcard; the rebuild reads decision archives and occurrence archives, by exact key, and writes nothing to S3.',
+      });
+    if (storage.key) {
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: 'DataKey',
+          actions: ['kms:Encrypt', 'kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey'],
+          resources: [storage.key.keyArn],
+        }),
+      );
+    }
+
+    new CfnOutput(this, 'RebuildFunctionName', { value: fn.functionName });
+    new CfnOutput(this, 'RebuildRoleName', { value: fn.role!.roleName });
+    new CfnOutput(this, 'RebuildTargetTable', { value: target });
+    return fn;
   }
 }

@@ -65,7 +65,7 @@ describe('deployment config', () => {
   });
 
   it('defaults the inventory table generation to 1 and validates it', () => {
-    expect(parseConfig(valid).inventory).toEqual({ tableGeneration: 1 });
+    expect(parseConfig(valid).inventory).toEqual({ tableGeneration: 1, retainedGenerations: [] });
     expect(
       parseConfig({ ...valid, inventory: { tableGeneration: 7 } }).inventory.tableGeneration,
     ).toBe(7);
@@ -73,6 +73,58 @@ describe('deployment config', () => {
       expect(() => parseConfig({ ...valid, inventory: { tableGeneration: bad } })).toThrow(
         /inventory.tableGeneration/,
       );
+  });
+
+  it('keeps retained generations distinct from the live one', () => {
+    const inv = (inventory: unknown) => parseConfig({ ...valid, inventory });
+    expect(
+      inv({ tableGeneration: 2, retainedGenerations: [1] }).inventory.retainedGenerations,
+    ).toEqual([1]);
+    expect(() => inv({ tableGeneration: 2, retainedGenerations: [2] })).toThrow(
+      /may not include the live/,
+    );
+    expect(() => inv({ retainedGenerations: [3, 3] })).toThrow(/twice/);
+    expect(() => inv({ retainedGenerations: 3 })).toThrow(/at most 5/);
+    expect(() => inv({ retainedGenerations: [1, 2, 3, 4, 5, 6] })).toThrow(/at most 5/);
+    expect(() => inv({ retainedGenerations: [0] })).toThrow(/retainedGenerations\[0\]/);
+  });
+
+  it('pauses processing and enables a rebuild only in the order ADR-0017 section 13 requires', () => {
+    const on = { enabled: true, paused: true };
+    const c = parseConfig({
+      ...valid,
+      processing: on,
+      rebuild: { enabled: true, targetGeneration: 2 },
+    });
+    expect(c.processing).toEqual(on);
+    expect(c.rebuild).toEqual({ enabled: true, targetGeneration: 2, confirmAboveUsd: 100 });
+    expect(parseConfig(valid).rebuild).toEqual({ enabled: false, confirmAboveUsd: 100 });
+    expect(parseConfig(valid).processing.paused).toBe(false);
+    const bad = (extra: Record<string, unknown>) => () => parseConfig({ ...valid, ...extra });
+    expect(bad({ processing: { paused: true } })).toThrow(/nothing to pause/);
+    expect(
+      bad({ processing: { enabled: true }, rebuild: { enabled: true, targetGeneration: 2 } }),
+    ).toThrow(/needs processing.enabled and processing.paused/);
+    expect(bad({ processing: on, rebuild: { enabled: true } })).toThrow(
+      /needs rebuild.targetGeneration/,
+    );
+    expect(bad({ processing: on, rebuild: { enabled: true, targetGeneration: 1 } })).toThrow(
+      /fresh generation/,
+    );
+    expect(
+      bad({
+        processing: on,
+        inventory: { retainedGenerations: [2] },
+        rebuild: { enabled: true, targetGeneration: 2 },
+      }),
+    ).toThrow(/fresh generation/);
+    expect(bad({ rebuild: { targetGeneration: 2 } })).toThrow(/rebuild.enabled is not/);
+    expect(bad({ rebuild: { enabled: 'yes' } })).toThrow(/rebuild.enabled/);
+    expect(bad({ processing: { enabled: true, paused: 1 } })).toThrow(/processing.paused/);
+    expect(bad({ rebuild: { confirmAboveUsd: -1 } })).toThrow(/confirmAboveUsd/);
+    expect(bad({ processing: on, rebuild: { enabled: true, targetGeneration: 0 } })).toThrow(
+      /targetGeneration/,
+    );
   });
 
   it('defaults the archive settings and validates them', () => {

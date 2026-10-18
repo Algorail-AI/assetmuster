@@ -1,4 +1,4 @@
-.PHONY: install setup lint format typecheck test web synth test-hooks portability validate-config json-schema check-json-schema audit smoke ci
+.PHONY: install setup lint format typecheck test web synth test-hooks portability validate-config json-schema check-json-schema audit smoke smoke-quick ci
 
 install:
 	pnpm install --frozen-lockfile
@@ -71,10 +71,18 @@ check-json-schema:
 audit:
 	pnpm audit --audit-level=high
 
-# End-to-end check of a deployed environment through its public API (network + AWS credentials).
-# Run after every deploy; not part of ci. Override the target with MUSTER_CONFIG=path/to/config.json.
-smoke:
+# End-to-end check of a deployed environment (network + AWS credentials). Run after every deploy;
+# not part of ci. Override the target with MUSTER_CONFIG=path/to/config.json.
+# smoke-quick: the public API, sign-in, processing and the web interface (a few minutes).
+# smoke: smoke-quick, then the repair rebuild's whole cycle when processing is enabled: pause,
+#   rebuild into a fresh table, compare, restore (about 30 minutes; it deploys twice).
+smoke-quick:
 	bash scripts/smoke-dev.sh
+
+smoke: smoke-quick
+	@cfg=$${MUSTER_CONFIG:-infrastructure/config/dev.json}; \
+	if [ "$$(jq -r '.processing.enabled // false' "$$cfg")" = true ]; then bash scripts/smoke-rebuild.sh "$$cfg"; \
+	else echo "smoke: processing is not enabled in $$cfg; rebuild cycle skipped"; fi
 
 # Authoritative pre-merge gate. Requires `make install` first.
 ci: lint typecheck test web portability validate-config check-json-schema test-hooks audit

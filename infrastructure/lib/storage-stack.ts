@@ -25,7 +25,10 @@ export interface StorageStackProps extends StackProps {
  */
 export class StorageStack extends Stack {
   readonly observationsTable: dynamodb.Table;
+  /** The live inventory generation. */
   readonly inventoryTable: dynamodb.Table;
+  /** The fresh generation a rebuild fills; present only while rebuild.enabled is set. */
+  readonly rebuildTargetTable?: dynamodb.Table;
   readonly controlTable: dynamodb.Table;
   readonly evidenceBucket: s3.Bucket;
   readonly key?: kms.Key;
@@ -97,12 +100,22 @@ export class StorageStack extends Stack {
     });
 
     // Projections plus manual values: current records, identifiers, source views, indexes. The
-    // generation selects which table is live; a rebuild fills the next one and switches over
-    // (ADR-0017 section 13). Keeping the previous generation during a rebuild arrives with it.
-    const generation = config.inventory.tableGeneration;
-    this.inventoryTable = table(`InventoryG${generation}`, `inventory-g${generation}`);
-    gsi(this.inventoryTable, 'byFreshness', 'freshnessStatus', 'lastObservedAt');
-    gsi(this.inventoryTable, 'byCuration', 'curationState', 'updatedAt');
+    // generation selects which table is live; a rebuild fills a fresh one and the operator
+    // switches over (ADR-0017 section 13). Retained generations stay until the operator has
+    // verified a rebuild. Construct ids follow the generation, so a table keeps its identity when
+    // it moves between target, live and retained. Other stacks find these tables by name
+    // (inventoryTableName), never through a CloudFormation export: an export cannot be removed
+    // while another stack imports it, which would block every switch.
+    const inventory = (generation: number) => {
+      const t = table(`InventoryG${generation}`, `inventory-g${generation}`);
+      gsi(t, 'byFreshness', 'freshnessStatus', 'lastObservedAt');
+      gsi(t, 'byCuration', 'curationState', 'updatedAt');
+      return t;
+    };
+    this.inventoryTable = inventory(config.inventory.tableGeneration);
+    for (const g of config.inventory.retainedGenerations) inventory(g);
+    if (config.rebuild.enabled && config.rebuild.targetGeneration !== undefined)
+      this.rebuildTargetTable = inventory(config.rebuild.targetGeneration);
 
     // Configuration and workflow state: sources, schemas, exports, review queue, audit.
     this.controlTable = table('Control', 'control', { timeToLiveAttribute: 'ttl' });

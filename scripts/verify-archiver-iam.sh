@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Prove, against the real AWS services, that the deployed archiver, ingest and admin roles can do
-# what ADR-0011 and ADR-0017 allow and nothing else.
+# Prove, against the real AWS services, that the deployed archiver, ingest, admin, read, worker and
+# rebuild roles can do what ADR-0011 and ADR-0017 allow and nothing else.
 #
 # NETWORK: yes. Uses IAM, STS, DynamoDB, S3, and CloudFormation with the AWS credentials in
 # your environment, which need permission to create and delete an IAM role.
@@ -40,6 +40,16 @@
 #            decisions, manual values and sweep checkpoints; a housekeeping update touching other
 #            attributes; a transaction asking for the old item; index queries; S3 writes outside
 #            decisions/auto/ or without If-None-Match; listing the bucket.
+# Rebuild runner (ADR-0017 section 13), while rebuild.enabled has it deployed:
+#   trust:   its role trusts only the Lambda service for this one function; your own credentials
+#            cannot assume it; the function has no resource policy, so nothing else may invoke it.
+#   allowed: reads and standalone writes of ASSET#/ID#/TYPE# in the target table; a scan of the
+#            observations table projected to keys and decisions; reads of observations, decisions,
+#            schema and reviews; its own REBUILD# checkpoint; listing decisions/ and observations/.
+#   denied:  any write to the live inventory table, to observations, reviews or schema; deletes;
+#            pending markers and manual values; a write asking for the old item; an unprojected
+#            scan, or one projecting observation bodies; S3 writes; listing other prefixes.
+#   and:     a read of a missing decision or occurrence archive returns 404, not 403.
 # The allowed update runs first and must succeed before any denial counts, so a policy that has
 # not propagated yet cannot pass as "denied".
 #
@@ -137,6 +147,15 @@ WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$
 READ_ROLE=$(output ingestion ReadRoleName 2>/dev/null) || READ_ROLE=""
 [[ "$READ_ROLE" == None ]] && READ_ROLE=""
 WORKER_STRAY_CTL=("$(key "SWEEP#$RUN" worker)" "$(key "REVIEW#IAMPROBE-$RUN" "standalone")")
+REBUILD_ROLE=$(output processing RebuildRoleName 2>/dev/null) || REBUILD_ROLE=""
+[[ "$REBUILD_ROLE" == None ]] && REBUILD_ROLE=""
+REBUILD_FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || REBUILD_FUNCTION=""
+REBUILD_TARGET=$(output processing RebuildTargetTable 2>/dev/null) || REBUILD_TARGET=""
+# Keys rebuild probes write, or must never write; cleanup removes any that exist.
+REBUILD_TARGET_KEYS=("$(key "ASSET#IAMPROBE-$RUN" HEAD)" "$(key "ID#IAMPROBE-$RUN" CLAIM)"
+  "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "PENDING#IAMPROBE-$RUN" 000000000001)"
+  "$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" OLD)")
+REBUILD_CTL_KEYS=("$(key "REBUILD#$RUN" RUN)" "$(key "REVIEW#IAMPROBE-$RUN" rebuild)" "$(key "SCHEMA" "PROBE-$RUN")")
 # Keys an admin write must never reach. If one is wrongly allowed, cleanup removes it; none of
 # them collides with a real item (MERGEENGINE's real sort key is ACTIVE).
 ADMIN_DENIED_KEYS=("$(key MERGEENGINE "PROBE-$RUN")" "$(key "SWEEP#$RUN" probe)" "$(key "REBUILD#$RUN" probe)")
@@ -159,10 +178,18 @@ cleanup() {
       aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
     done
     if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
-      for k in "$WORKER_HEAD_KEY" "${WORKER_STRAY_INV[@]}"; do
+      for k in "$WORKER_HEAD_KEY" "${WORKER_STRAY_INV[@]}" "${REBUILD_TARGET_KEYS[@]}"; do
         aws dynamodb delete-item --region "$REGION" --table-name "$INVENTORY" --key "$k" || ok=1
       done
     fi
+    if [[ -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None ]]; then
+      for k in "${REBUILD_TARGET_KEYS[@]}"; do
+        aws dynamodb delete-item --region "$REGION" --table-name "$REBUILD_TARGET" --key "$k" || ok=1
+      done
+    fi
+    for k in "${REBUILD_CTL_KEYS[@]}"; do
+      aws dynamodb delete-item --region "$REGION" --table-name "$CONTROL" --key "$k" || ok=1
+    done
     local listing obj vid
     for k in "observations/$RUN/" "raw/$RUN/" "decisions/auto/$RUN/"; do
       # A failed listing is a failed cleanup, not an empty one.
@@ -477,6 +504,73 @@ if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
     as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
 else
   echo "verify-archiver-iam: read role not found; read probes skipped"
+fi
+
+# ---- The rebuild runner (ADR-0017 section 13), while rebuild.enabled has it deployed.
+if [[ -n "$REBUILD_ROLE" && -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None ]]; then
+  trust=$(aws iam get-role --role-name "$REBUILD_ROLE" --query Role.AssumeRolePolicyDocument --output json)
+  if jq -e --arg f ":function:$PREFIX-$ENVIRONMENT-rebuild" --arg a "$ACCOUNT" '
+      (.Statement | length) == 1 and .Statement[0].Effect == "Allow"
+      and .Statement[0].Principal == {Service: "lambda.amazonaws.com"}
+      and .Statement[0].Condition.StringEquals["aws:SourceAccount"] == $a
+      and (.Statement[0].Condition.ArnEquals["aws:SourceArn"] | endswith($f))' <<<"$trust" >/dev/null; then
+    result "rebuild: its role trusts only Lambda acting for the rebuild function" ok
+  else
+    result "rebuild: its role trusts only Lambda acting for the rebuild function" failed "$(jq -c . <<<"$trust" | head -c 300)"
+  fi
+  probe "rebuild: your own credentials cannot assume its role" denied \
+    aws sts assume-role --role-arn "arn:$PARTITION:iam::$ACCOUNT:role/$REBUILD_ROLE" --role-session-name "$RUN"
+  probe "rebuild: the function has no resource policy (no other invoker)" ResourceNotFoundException \
+    aws lambda get-policy --region "$REGION" --function-name "$REBUILD_FUNCTION"
+
+  use_policies "$REBUILD_ROLE"
+  tput_() { as_role dynamodb put-item --region "$REGION" --table-name "$1" --item "$2" "${@:3}"; }
+  wait_until tput_ "$REBUILD_TARGET" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
+  probe "rebuild: standalone head put in the target" allowed tput_ "$REBUILD_TARGET" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
+  probe "rebuild: standalone claim put in the target" allowed tput_ "$REBUILD_TARGET" "$(item "ID#IAMPROBE-$RUN" CLAIM)"
+  probe "rebuild: type listing put in the target" allowed tput_ "$REBUILD_TARGET" "$(item "TYPE#IAMPROBE-$RUN" "ASSET#probe")"
+  probe "rebuild: update of a target head" allowed \
+    as_role dynamodb update-item --region "$REGION" --table-name "$REBUILD_TARGET" --key "$(key "ASSET#IAMPROBE-$RUN" HEAD)" \
+    --update-expression 'SET note = :n' --expression-attribute-values '{":n":{"S":"x"}}'
+  probe "rebuild: read of a target head" allowed get --table-name "$REBUILD_TARGET" --key "$(key "ASSET#IAMPROBE-$RUN" HEAD)"
+  probe "rebuild: a write asking for the old item" denied \
+    tput_ "$REBUILD_TARGET" "$(item "ASSET#IAMPROBE-$RUN" OLD)" --return-values ALL_OLD
+  probe "rebuild: delete in the target" denied \
+    as_role dynamodb delete-item --region "$REGION" --table-name "$REBUILD_TARGET" --key "$(key "ASSET#IAMPROBE-$RUN" HEAD)"
+  probe "rebuild: a pending marker (PENDING#)" denied tput_ "$REBUILD_TARGET" "$(item "PENDING#IAMPROBE-$RUN" 000000000001)"
+  probe "rebuild: a manual value (MANUAL#)" denied tput_ "$REBUILD_TARGET" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
+  if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
+    probe "rebuild: any write to the live inventory table" denied tput_ "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
+    probe "rebuild: a read of the live inventory table" denied get --table-name "$INVENTORY" --key "$WORKER_HEAD_KEY"
+  fi
+  scan_() { as_role dynamodb scan --region "$REGION" --table-name "$TABLE" --consistent-read --max-items 1 "$@"; }
+  probe "rebuild: observations scan projected to keys and decisions" allowed \
+    scan_ --select SPECIFIC_ATTRIBUTES --projection-expression 'pk, sk, instance, receivedAt, decision'
+  probe "rebuild: an unprojected observations scan" denied scan_
+  probe "rebuild: a scan projecting observation bodies" denied \
+    scan_ --select SPECIFIC_ATTRIBUTES --projection-expression 'pk, sk, observation'
+  probe "rebuild: read of an observation" allowed get --table-name "$TABLE" --key "$OBS_KEY"
+  probe "rebuild: read of a to-do" denied get --table-name "$TABLE" --key "$INGEST_TODO_KEY"
+  probe "rebuild: any write to an observation" denied \
+    update --key "$OBS_KEY" --update-expression 'SET note = :n' --expression-attribute-values '{":n":{"S":"x"}}'
+  probe "rebuild: read of the active schema" allowed get --table-name "$CONTROL" --key '{"pk":{"S":"SCHEMA"},"sk":{"S":"ACTIVE"}}'
+  probe "rebuild: its own checkpoint (REBUILD#)" allowed tput_ "$CONTROL" "$(item "REBUILD#$RUN" RUN)"
+  probe "rebuild: a review write" denied tput_ "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" rebuild)"
+  probe "rebuild: a schema write" denied tput_ "$CONTROL" "$(item "SCHEMA" "PROBE-$RUN")"
+  list_() { as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --max-items 1 "$@"; }
+  probe "rebuild: listing decisions/auto/" allowed list_ --prefix decisions/auto/
+  probe "rebuild: listing observations/" allowed list_ --prefix observations/
+  probe "rebuild: listing raw/" denied list_ --prefix raw/
+  probe "rebuild: listing the whole bucket" denied list_
+  probe "rebuild: S3 read of a missing decision archive is not-found" NoSuchKey \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "decisions/auto/$RUN/missing.json" "$TMP/out"
+  probe "rebuild: S3 read of a missing occurrence archive is not-found" NoSuchKey \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
+  probe "rebuild: S3 write of a decision archive" denied put --key "decisions/auto/$RUN/rebuild.json" --if-none-match '*'
+  probe "rebuild: S3 read outside decisions/ and observations/" denied \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "raw/$RUN/missing.json" "$TMP/out"
+else
+  echo "verify-archiver-iam: rebuild runner not deployed (rebuild.enabled is off); rebuild probes skipped"
 fi
 
 echo "verify-archiver-iam: $PASS passed, $FAIL failed"
