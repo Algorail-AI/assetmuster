@@ -260,7 +260,7 @@ for that reason. From ADR-0017 on, every change ships a real upgrade path.
 
 The processing pipeline (ADR-0017) turns observations into assets. It is switched on by
 `processing.enabled` and, for now, **only in environment `dev`**: the configuration refuses it
-anywhere else until the to-do sweep, the change log and rebuild are built.
+anywhere else until the to-do sweep and the change log are built.
 
 What it does, for each accepted observation:
 
@@ -282,7 +282,7 @@ Alarms (`<prefix>-<env>-processing-*`), each meaning a person should look:
 | Alarm | Meaning |
 |---|---|
 | `corruption` | A decision, to-do or review is in a state only corruption explains. Work on it stopped. |
-| `missing-markers` | An asset is missing a pending marker; it needs a rebuild (PR 1c). |
+| `missing-markers` | An asset is missing a pending marker; repair it with a rebuild (below). |
 | `validation-failures` | A stored observation or decision failed validation; work on it stopped. |
 | `archive-mismatches` | A decision's S3 copy differs from it; the decision will not expire. |
 | `failures` | Processing failed and waits for a retry. Before the decision commits, the stream retries it, then the to-do sweep (when built). After it commits, a failed archive or projection is retried by the stream, then by the decision-archive and projection sweeps (when built). |
@@ -295,11 +295,73 @@ Not built yet, so expect these gaps in dev:
   decision committed, the stream retries it; once those retries run out, it waits for the
   decision-archive sweep and the projection sweep. Until they ship, the next observation of the
   same asset projects it again, but an unarchived decision stays in DynamoDB.
-- No change history on assets, and no rebuild command.
+- No change history on assets.
+
+**Pausing it.** `"processing": {"enabled": true, "paused": true}` keeps the pipeline deployed but
+quiet: the worker's stream mapping is disabled and its reserved concurrency set to zero.
+Ingestion and the archiver keep running, and to-dos wait. Stream records are kept for 24 hours;
+a to-do paused longer than that waits for the to-do sweep (not built yet), so keep pauses short.
 
 **Turning it off.** Setting `processing.enabled` to false stops deploying the processing stack,
 but CDK does not delete a stack that is already deployed. Delete it explicitly:
 `MUSTER_CONFIG=config/dev.json pnpm -s cdk destroy <prefix>-<env>-processing`.
+
+## Rebuilding the inventory
+
+A **repair rebuild** (ADR-0017 section 13) regenerates every inventory projection (asset records,
+source views, identifier claims, type listings) into a fresh table, from the recorded decisions
+and the observations they were decided from. Use it when the alarms say an asset needs repair, or
+after a fix to how assets are assembled. The observations and control tables are never changed,
+and the live inventory table is never written: the rebuild fills a new *generation*, and you
+switch to it only after checking it. (Recovery after losing tables is a different procedure,
+ADR-0018, not built yet.)
+
+The rebuild runs as a Lambda function that exists only while `rebuild.enabled` is set. Its role
+trusts only Lambda acting for that one function, and nothing in Muster may invoke it: only your
+own deployment credentials can start a rebuild. Deploying with `rebuild.enabled` false removes
+the function and its role.
+
+1. **Pause and enable.** Deploy with the pipeline paused and a fresh target generation (one no
+   table has, live or retained):
+   ```json
+   "processing": { "enabled": true, "paused": true },
+   "rebuild":    { "enabled": true, "targetGeneration": 2 }
+   ```
+2. **Run it.** `scripts/rebuild.sh config/dev.json --run-id my-run`. It checks the pipeline is
+   quiet, waits until 15 minutes have passed since the pause (the Lambda maximum, so no worker
+   started before it can still be running), checks the target is empty, and prints a cost
+   estimate (about $3.50 per million decisions; above `rebuild.confirmAboveUsd`, default $100, it
+   needs `--confirm`). It then invokes the runner until the run is done. Re-running with the same
+   `--run-id` resumes it.
+   - A **stop** needs you: a decision that differs from its S3 copy, evidence that does not match
+     its decision, two decisions claiming one identifier, missing configuration. Nothing is ever
+     guessed. Fix the cause and start a new run into a fresh generation.
+   - A **report** does not stop the run: a review whose decision is missing or not parked, a
+     parked decision without its review, a to-do that already has a decision. Look at each.
+3. **Compare.** `pnpm --filter @muster/backend exec tsx src/rebuild/compare-cli.ts <region>
+   <prefix>-<env>-inventory-g1 <prefix>-<env>-inventory-g2` compares the two tables' content,
+   ignoring housekeeping counters. An asset last merged under older rules (an earlier schema
+   revision or registry version) is compared without those version stamps and counted.
+4. **Switch, or discard.** To switch, deploy with `inventory.tableGeneration` set to the new
+   generation, the old one in `inventory.retainedGenerations`, `rebuild.enabled` false and
+   `processing.paused` false. Remove the old generation from `retainedGenerations` once you are
+   satisfied (with `removalPolicy: destroy` that deletes its table). To discard instead, deploy
+   your original configuration: the target table and the runner are removed.
+
+`make smoke` runs this whole cycle in dev or test after the quick smoke test
+(`scripts/smoke-rebuild.sh`): it pauses, proves the rebuild role's permissions live, rebuilds into
+a fresh generation, compares, and deploys your configuration again, checking that the runner, its
+role and the target table are gone and the pipeline is running. It takes about 30 minutes and
+never edits your configuration file. `make smoke-quick` skips it.
+
+Not rebuilt yet, because they do not exist yet: steward decisions, change history, findings.
+Identifier guards (housekeeping counters) are not copied; the worker treats a missing guard as new.
+
+**Upgrading a deployment from before this version.** The ingestion and processing stacks used to
+read the inventory table's name through a CloudFormation export; they now use its name directly,
+so a switch can never be blocked by an export still in use. Deploy those two stacks first, then
+everything: `pnpm -s cdk deploy <prefix>-<env>-ingestion <prefix>-<env>-processing --exclusively`,
+then `pnpm -s cdk deploy --all`.
 
 ## Partition notes
 
