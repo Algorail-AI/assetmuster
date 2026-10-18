@@ -21,7 +21,8 @@
 #     rebuild enabled. It never edits your configuration file: the paused deployment uses a
 #     temporary copy.
 #   - The original configuration is deployed again on success, failure and Ctrl-C, so the
-#     pipeline is never left paused. If that deploy fails, it says so and how to finish by hand.
+#     pipeline is never left paused. It first waits for any interrupted deploy to finish, ignores
+#     further Ctrl-C while restoring, and retries; if it still fails, it says how to finish by hand.
 #   - The live inventory table is never written. The rebuild fills a fresh table, which the final
 #     deploy deletes (removalPolicy destroy) or leaves for you to delete (retain).
 #
@@ -88,27 +89,67 @@ deploy() { # deploy CONFIG: storage and processing only; the other stacks do not
     --require-approval never --progress events) > "$TMP/deploy.log" 2>&1
 }
 
-restore() {
-  echo "--- restore: deploy $CONFIG again"
-  if deploy "$CONFIG"; then
-    check "the original configuration is deployed again" ok
+# settle: wait until neither stack has an operation in progress (an interrupted `cdk deploy`
+# leaves CloudFormation finishing its update on its own). Up to 30 minutes.
+settle() {
+  local stack st
+  for _ in $(seq 1 180); do
+    local busy=0
+    for stack in "${STACKS[@]}"; do
+      st=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$stack" \
+        --query 'Stacks[0].StackStatus' --output text 2>/dev/null) || st=UNKNOWN
+      [[ "$st" == *_IN_PROGRESS ]] && busy=1
+    done
+    [[ $busy -eq 0 ]] && return 0
+    sleep 10
+  done
+  return 1
+}
+
+# gone NAME COMMAND...: pass when the read fails with the service's own not-found error only;
+# any other failure (denied, throttled) proves nothing.
+gone() {
+  local name=$1 out
+  shift
+  if out=$("$@" 2>&1); then
+    check "$name" failed "it still exists"
+  elif grep -qE 'ResourceNotFoundException|NoSuchEntity' <<<"$out"; then
+    check "$name" ok
   else
-    check "the original configuration is deployed again" failed "see the cdk output below"
-    tail -40 "$TMP/deploy.log"
-    echo "smoke-rebuild: PROCESSING MAY STILL BE PAUSED. Finish by hand:" >&2
-    echo "  (cd infrastructure && MUSTER_CONFIG=$CONFIG pnpm -s cdk deploy ${STACKS[*]} --exclusively)" >&2
-    return 1
+    check "$name" failed "could not tell: ${out:0:160}"
   fi
-  aws lambda get-function --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-rebuild" >/dev/null 2>&1 &&
-    check "the rebuild function is gone" failed "it still exists" || check "the rebuild function is gone" ok
-  if [[ -n "$REBUILD_ROLE" ]]; then
-    aws iam get-role --role-name "$REBUILD_ROLE" >/dev/null 2>&1 &&
-      check "the rebuild role is gone" failed "$REBUILD_ROLE still exists" || check "the rebuild role is gone" ok
-  fi
-  status=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableStatus --output text 2>/dev/null) || status=gone
+}
+
+restore() {
+  local attempt table_status state reserved worker
+  echo "--- restore: deploy $CONFIG again"
+  for attempt in 1 2 3; do
+    settle || echo "smoke-rebuild: the stacks are still busy after 30 minutes" >&2
+    if deploy "$CONFIG"; then
+      check "the original configuration is deployed again" ok
+      break
+    fi
+    if [[ $attempt -eq 3 ]]; then
+      check "the original configuration is deployed again" failed "see the cdk output below"
+      tail -40 "$TMP/deploy.log"
+      echo "smoke-rebuild: PROCESSING MAY STILL BE PAUSED. Finish by hand:" >&2
+      echo "  (cd infrastructure && MUSTER_CONFIG=$CONFIG pnpm -s cdk deploy ${STACKS[*]} --exclusively)" >&2
+      return 1
+    fi
+    echo "smoke-rebuild: the restore deploy failed (attempt $attempt); retrying once the stacks settle" >&2
+  done
+  gone "the rebuild function is gone" \
+    aws lambda get-function --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-rebuild"
+  [[ -n "$REBUILD_ROLE" ]] && gone "the rebuild role is gone" aws iam get-role --role-name "$REBUILD_ROLE"
   if [[ $(jq -r .removalPolicy "$CONFIG") == destroy ]]; then
-    [[ "$status" == gone || "$status" == DELETING ]] && check "the target table $TARGET is deleted" ok ||
-      check "the target table $TARGET is deleted" failed "it is $status"
+    if table_status=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" \
+      --query Table.TableStatus --output text 2>&1); then
+      [[ "$table_status" == DELETING ]] && check "the target table $TARGET is deleted" ok ||
+        check "the target table $TARGET is deleted" failed "it is $table_status"
+    else
+      grep -q ResourceNotFoundException <<<"$table_status" && check "the target table $TARGET is deleted" ok ||
+        check "the target table $TARGET is deleted" failed "could not tell: ${table_status:0:160}"
+    fi
   else
     echo "note: removalPolicy is retain, so $TARGET stays; delete it when you no longer need it"
   fi
@@ -121,11 +162,14 @@ restore() {
     --query ReservedConcurrentExecutions --output text 2>/dev/null)
   [[ -n "$reserved" && "$reserved" != 0 && "$reserved" != None ]] && check "the worker may run again (reserved concurrency $reserved)" ok ||
     check "the worker may run again" failed "reserved concurrency ${reserved:-unknown}"
+  return 0
 }
 
 on_exit() {
   local status=$?
-  trap - EXIT INT TERM
+  # The restore must finish: further interrupts are ignored, by this shell and by cdk.
+  trap '' INT TERM
+  trap - EXIT
   if [[ $PAUSED -eq 1 ]]; then restore || status=1; fi
   echo
   echo "smoke-rebuild: $PASS passed, $FAIL failed"

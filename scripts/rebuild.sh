@@ -17,7 +17,8 @@
 #      concurrency is zero. Waits until 15 minutes (the Lambda maximum) have passed since the
 #      mapping was disabled, then confirms no worker has run in the last 5 minutes.
 #   2. Checks the target table is empty, unless it is resuming this run id.
-#   3. Estimates the cost (about $3.50 per million decisions, section 14). Above
+#   3. Estimates the cost (about $3.50 per million decisions, section 14), from an upper bound on
+#      the archived decisions (the evidence bucket's object count). Above
 #      rebuild.confirmAboveUsd (default $100) it stops unless you pass --confirm.
 #   4. Invokes the runner until the run is done or stopped. Each invocation works for about 12
 #      minutes and checkpoints; a failed invocation is retried, and the run resumes.
@@ -49,7 +50,7 @@ CONFIRM=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h | --help) usage; exit 0 ;;
-    --run-id) RUN_ID=${2:-}; shift 2 ;;
+    --run-id) [[ $# -ge 2 ]] || die "--run-id needs a value"; RUN_ID=$2; shift 2 ;;
     --confirm) CONFIRM=1; shift ;;
     -*) die "unknown option $1 (see --help)" ;;
     *) [[ -z "$CONFIG" ]] || die "one configuration file only"; CONFIG=$1; shift ;;
@@ -80,6 +81,7 @@ FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || FUNCTION=""
 WORKER=$(output processing WorkerFunctionName) || die "cannot read WorkerFunctionName"
 TARGET=$(output processing RebuildTargetTable) || die "cannot read RebuildTargetTable"
 OBS_TABLE=$(output storage ObservationsTableName) || die "cannot read ObservationsTableName"
+BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
 CONTROL=$(output storage ControlTableName) || die "cannot read ControlTableName"
 [[ $(output processing Paused) == true ]] || die "the deployed pipeline is not paused (processing.paused)"
 TMP=$(mktemp -d)
@@ -125,9 +127,25 @@ else
   [[ "$count" == 0 ]] ||
     die "$TARGET is not empty; a new run needs a fresh table (deploy another rebuild.targetGeneration)"
 
-  # ---- 3. The estimate, from the observations table's item count (an upper bound on decisions).
+  # ---- 3. The estimate. Decisions live in S3 for ever and expire from DynamoDB, so count them
+  # from the bucket: CloudWatch's daily object count for the whole bucket is an upper bound
+  # (raw and occurrence archives are counted too). A new bucket has no metric yet; it is small,
+  # so the decision archives are listed and counted instead.
+  objects=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/S3 \
+    --metric-name NumberOfObjects --dimensions "Name=BucketName,Value=$BUCKET" "Name=StorageType,Value=AllStorageTypes" \
+    --start-time "$(date -u -d '-3 days' +%Y-%m-%dT%H:%M:%SZ)" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --period 86400 --statistics Maximum --query 'max(Datapoints[].Maximum) || `-1`' --output text) ||
+    die "cannot read the evidence bucket's object count"
+  objects=${objects%.*}
+  if [[ "$objects" == -1 ]]; then
+    objects=$(aws s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix decisions/auto/ \
+      --query 'length(Contents || `[]`)' --output text) || die "cannot count the decision archives"
+  fi
   items=$(aws dynamodb describe-table --region "$REGION" --table-name "$OBS_TABLE" \
     --query Table.ItemCount --output text) || die "cannot read $OBS_TABLE"
+  [[ "$objects" =~ ^[0-9]+$ && "$items" =~ ^[0-9]+$ ]] || die "cannot read the counts ($objects, $items)"
+  [[ $items -gt $objects ]] && objects=$items
+  items=$objects
   estimate=$(awk -v n="$items" -v p="$DOLLARS_PER_MILLION" 'BEGIN { printf "%.2f", n * p / 1000000 }')
   echo "rebuild: estimated cost \$$estimate (at most $items decisions, \$$DOLLARS_PER_MILLION per million)"
   if awk -v e="$estimate" -v l="$LIMIT" 'BEGIN { exit !(e > l) }' && [[ $CONFIRM -ne 1 ]]; then

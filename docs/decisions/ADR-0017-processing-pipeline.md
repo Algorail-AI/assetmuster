@@ -1114,6 +1114,15 @@ simpler equivalent. Each is to be revisited when its dependency lands.
   identity phase listed, not the active schema's, so an asset can never be missed if a type was
   ever removed (section 5 compatibility is not enforced at activation yet, so phase 1 cannot run
   that check either).
+- **Trust.** The role's trust policy conditions on `aws:SourceAccount` and `aws:SourceArn` (the
+  rebuild function). `make smoke` showed Lambda creating and invoking the function under it in
+  dev (2026-10-18), and `scripts/verify-archiver-iam.sh` checks the deployed trust shape.
+- **Manual values.** The rebuild is denied `MANUAL#`, and a switch can delete the previous table.
+  Before anything writes manual values or steward state into the inventory table (Phase 3), the
+  rebuild must carry them over, or they must live elsewhere.
+- **Archive reads** are bounded at 1 MiB before the body is read, so an oversized object stops
+  the run instead of exhausting the function's memory. Every occurrence loaded while folding is
+  checked against its decision's digest again, since its hot item may expire between phases.
 - **Listing** is also granted on `observations/`, so a read of a missing occurrence archive
   answers `404` rather than `403`, as ADR-0011 verified for the archiver.
 - **Quiesce** is `processing.paused`, a deployed state, rather than `processing.enabled` false:

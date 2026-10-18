@@ -106,7 +106,7 @@ export class FakeRebuildStore implements RebuildStore {
     return { keys: keys.slice(0, size), more: keys.length > size };
   }
 
-  async readObject(key: string) {
+  async readObject(key: string): ReturnType<RebuildStore['readObject']> {
     if (this.invalidObjects.has(key)) return { kind: 'invalid' as const };
     const body = this.src.decisionObjects.get(key) ?? this.objects.get(key);
     return body === undefined ? { kind: 'missing' as const } : { kind: 'found' as const, body };

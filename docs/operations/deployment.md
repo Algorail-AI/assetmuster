@@ -345,7 +345,9 @@ the function and its role.
 4. **Switch, or discard.** To switch, deploy with `inventory.tableGeneration` set to the new
    generation, the old one in `inventory.retainedGenerations`, `rebuild.enabled` false and
    `processing.paused` false. Remove the old generation from `retainedGenerations` once you are
-   satisfied (with `removalPolicy: destroy` that deletes its table). To discard instead, deploy
+   satisfied (with `removalPolicy: destroy` that deletes its table). **Do not leave the old
+   generation out of `retainedGenerations` in the switch deploy itself:** under `destroy` that
+   deletes the previous table in the same deploy, with no undo. To discard instead, deploy
    your original configuration: the target table and the runner are removed.
 
 `make smoke` runs this whole cycle in dev or test after the quick smoke test

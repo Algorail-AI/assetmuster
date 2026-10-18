@@ -416,6 +416,60 @@ describe('repair rebuild: conditions that stop the run', () => {
     );
   });
 
+  it('evidence that expires between verification and folding, replaced by an altered archive', async () => {
+    const { occ, d } = await oneAsset();
+    const archive = evidenceKeys.occurrence(
+      occ.sourceId,
+      d.receivedAt,
+      occ.observationId,
+      occ.instance,
+    );
+    // Structurally valid, but not what the worker decided on.
+    rb.objects.set(archive, rb.objects.get(archive)!.replace('"cpuCount":2', '"cpuCount":64'));
+    const realHot = rb.getObservationItem.bind(rb);
+    let folding = false;
+    const realList = rb.listTypeAssets.bind(rb);
+    rb.listTypeAssets = async (t, c) => {
+      folding = true;
+      return realList(t, c);
+    };
+    rb.getObservationItem = async (o) => (folding ? undefined : realHot(o));
+    const s = await rebuild();
+    expect(s.stopped).toEqual({
+      phase: 'views',
+      reason: expect.stringContaining("does not match its decision's digest"),
+    });
+  });
+
+  it('a decision archive rewritten after identity, onto another asset', async () => {
+    const { occ, d, key } = await oneAsset();
+    const realList = rb.listTypeAssets.bind(rb);
+    rb.listTypeAssets = async (t, c) => {
+      store.decisionObjects.set(
+        key,
+        canonicalJson({ ...d, assetId: '01JASSET999999999999999999' }),
+      );
+      return realList(t, c);
+    };
+    const s = await rebuild();
+    expect(s.stopped?.reason).toMatch(/has no decision assigning it there/);
+    expect(occ.instance).toBeTruthy();
+  });
+
+  it('an oversized archive object', async () => {
+    const { occ, d } = await oneAsset();
+    store.observations.delete(`${occ.sourceId}|${occ.observationId}`);
+    const archive = evidenceKeys.occurrence(
+      occ.sourceId,
+      d.receivedAt,
+      occ.observationId,
+      occ.instance,
+    );
+    const realRead = rb.readObject.bind(rb);
+    rb.readObject = async (k) => (k === archive ? { kind: 'oversized' as const } : realRead(k));
+    expect((await rebuild()).stopped?.reason).toMatch(/is oversized/);
+  });
+
   it('a decision archive that is not canonical, unreadable, or holds another occurrence', async () => {
     const { key } = await oneAsset();
     // Only the archive listing is affected: remove the table copy so phase 2a passes.

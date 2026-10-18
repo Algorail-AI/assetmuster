@@ -30,7 +30,8 @@ export async function loadEvidence(
   const r = await store.readObject(key);
   if (r.kind === 'missing')
     throw new ValidationFailure('the occurrence is in neither the hot table nor the archive');
-  if (r.kind !== 'found') throw new ValidationFailure(`archive object ${key} is not UTF-8`);
+  if (r.kind === 'invalid') throw new ValidationFailure(`archive object ${key} is not UTF-8`);
+  if (r.kind !== 'found') throw new ValidationFailure(`archive object ${key} is ${r.kind}`);
   let body: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(r.body);

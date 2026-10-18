@@ -19,10 +19,13 @@ case "$*" in
   *WorkerFunctionName*) echo "muster-dev-processworker" ;;
   *RebuildTargetTable*) echo "muster-dev-inventory-g2" ;;
   *ObservationsTableName*) echo "muster-dev-observations" ;;
+  *EvidenceBucketName*) echo "muster-dev-evidence" ;;
   *ControlTableName*) echo "muster-dev-control" ;;
   *"OutputKey=='Paused'"*) echo "${STUB_PAUSED:-true}" ;;
   *list-event-source-mappings*) printf '%s\t%s\n' "${STUB_STATE:-Disabled}" "${STUB_MODIFIED:-2020-01-01T00:00:00.000+00:00}" ;;
   *get-function-concurrency*) echo "${STUB_RESERVED:-0}" ;;
+  *NumberOfObjects*) echo "${STUB_OBJECTS:-10.0}" ;;
+  *"s3api list-objects-v2"*) echo "${STUB_LISTED:-7}" ;;
   *get-metric-statistics*) echo "${STUB_BUSY:-0.0}" ;;
   *"dynamodb get-item"*) [[ -n "${STUB_RUN_EXISTS:-}" ]] && echo '{"Item":{"phase":{"S":"views"}}}' || echo '{}' ;;
   *"dynamodb scan"*) echo "${STUB_TARGET_COUNT:-0}" ;;
@@ -63,6 +66,7 @@ out=$(bash "$SCRIPT" --help); [[ $? -eq 0 && "$out" == *"Run a repair rebuild"* 
 cfg dev
 run; [[ $rc -eq 2 && "$out" == *"name the deployment configuration"* ]] && ok "no configuration exits 2" || bad "no configuration ($rc)"
 run "$TMPD/cfg.json" --run-id '../x'; [[ $rc -eq 2 && "$out" == *"--run-id"* ]] && ok "a bad run id exits 2" || bad "bad run id ($rc)"
+timeout 10 bash "$SCRIPT" "$TMPD/cfg.json" --run-id >/dev/null 2>&1; [[ $? -eq 2 ]] && ok "a trailing --run-id exits 2, not a hang" || bad "trailing --run-id"
 run "$TMPD/cfg.json" --bogus; [[ $rc -eq 2 ]] && ok "an unknown option exits 2" || bad "unknown option ($rc)"
 cfg dev '.rebuild.enabled = false'
 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"rebuild.enabled"* ]] && ok "a configuration without the runner exits 2" || bad "runner off ($rc)"
@@ -78,6 +82,9 @@ STUB_MODIFIED=$(date -u +%s) run "$TMPD/cfg.json"
 STUB_TARGET_COUNT=1 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"is not empty"* && ! -f "$INVOKES" ]] && ok "a non-empty target is refused for a new run" || bad "target ($rc)"
 STUB_ITEMS=50000000 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"--confirm"* && ! -f "$INVOKES" ]] && ok "an estimate above the limit needs --confirm" || bad "estimate ($rc)"
 STUB_ITEMS=50000000 run "$TMPD/cfg.json" --confirm; [[ $rc -eq 0 ]] && ok "--confirm proceeds" || bad "--confirm ($rc)"
+STUB_OBJECTS=50000000.0 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"at most 50000000 decisions"* ]] && ok "archived decisions count toward the estimate, not just hot items" || bad "archive estimate ($rc): $out"
+STUB_OBJECTS=-1 run "$TMPD/cfg.json"; [[ "$out" == *"at most 1000 decisions"* ]] && grep -q "s3api list-objects-v2" "$AWS_LOG" && ok "a bucket without the metric is counted by listing" || bad "listing fallback: $out"
+XX
 
 run "$TMPD/cfg.json" --run-id r1
 [[ $rc -eq 0 && "$out" == *"done."* && "$out" == *"report orphaned-review: R1"* && $(cat "$INVOKES") == 2 ]] && ok "invokes until done and prints reports" || bad "done ($rc): $out"

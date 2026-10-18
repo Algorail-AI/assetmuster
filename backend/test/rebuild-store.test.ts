@@ -69,7 +69,7 @@ describe('DynamoRebuildStore', () => {
     const { store, sent } = stub((cmd) =>
       cmd.constructor.name === 'ListObjectsV2Command'
         ? { Contents: [{ Key: 'decisions/auto/a' }, {}], IsTruncated: true }
-        : body('{"a":1}'),
+        : { ContentLength: 7, ...body('{"a":1}') },
     );
     expect(await store.listDecisionKeys('decisions/auto/0', 100)).toEqual({
       keys: ['decisions/auto/a'],
@@ -86,10 +86,31 @@ describe('DynamoRebuildStore', () => {
       keys: [],
       more: false,
     });
-    expect(await stub(() => body(new Uint8Array([0xff]))).store.readObject('k')).toEqual({
-      kind: 'invalid',
+    expect(
+      await stub(() => ({ ContentLength: 1, ...body(new Uint8Array([0xff])) })).store.readObject(
+        'k',
+      ),
+    ).toEqual({ kind: 'invalid' });
+    expect(await stub(() => ({ ContentLength: 0 })).store.readObject('k')).toEqual({
+      kind: 'found',
+      body: '',
     });
-    expect(await stub(() => ({})).store.readObject('k')).toEqual({ kind: 'found', body: '' });
+    // Refused before the body is buffered, and again if the body is longer than it claimed.
+    let destroyed = false;
+    const big = {
+      ContentLength: 2 * 1024 * 1024,
+      Body: {
+        destroy: () => (destroyed = true),
+        transformToByteArray: async () => {
+          throw new Error('read');
+        },
+      },
+    };
+    expect(await stub(() => big).store.readObject('k')).toEqual({ kind: 'oversized' });
+    expect(destroyed).toBe(true);
+    expect(await stub(() => body('x')).store.readObject('k')).toEqual({ kind: 'oversized' });
+    const long = { ContentLength: 1, ...body(new Uint8Array(1024 * 1024 + 1)) };
+    expect(await stub(() => long).store.readObject('k')).toEqual({ kind: 'oversized' });
     expect(await stub(() => err('NoSuchKey')).store.readObject('k')).toEqual({ kind: 'missing' });
     expect(await stub(() => err('NotFound', 404)).store.readObject('k')).toEqual({
       kind: 'missing',
@@ -121,7 +142,7 @@ describe('DynamoRebuildStore', () => {
     expect(await store.getRun('none')).toBeUndefined();
     expect(await store.reviewExists({ pk: 'REVIEW#x', sk: 'y' })).toBe(false);
     expect(await store.decisionItemExists({ pk: 'DECAUTO#x', sk: 'y' })).toBe(false);
-    await store.putRun('r', { runId: 'r', phase: 'config' });
+    await store.putRun('r', { runId: 'r', phase: 'config', pk: 'EVIL', sk: 'X' });
     const put = sent.at(-1)!.input;
     expect(put).toMatchObject({
       TableName: 'ctl',

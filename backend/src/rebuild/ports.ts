@@ -23,6 +23,12 @@ export interface ScannedItem {
 
 export type Cursor = Record<string, unknown>;
 
+/**
+ * The largest archive object the rebuild reads. An occurrence archive holds one observation of at
+ * most 320 KB plus a few fields; a decision is far smaller. Anything bigger is not Muster's.
+ */
+export const MAX_OBJECT_BYTES = 1024 * 1024;
+
 /** An open or closed review item, as far as the rebuild reads it. */
 export interface ReviewItem {
   pk: string;
@@ -72,10 +78,13 @@ export interface RebuildStore {
     startAfter: string | undefined,
     max: number,
   ): Promise<{ keys: string[]; more: boolean }>;
-  /** An object's body, strictly decoded as UTF-8 (`invalid` when it is not). */
+  /**
+   * An object's body, strictly decoded as UTF-8: `invalid` when it is not, `oversized` when it is
+   * larger than MAX_OBJECT_BYTES (refused before it is read into memory).
+   */
   readObject(
     key: string,
-  ): Promise<{ kind: 'found'; body: string } | { kind: 'missing' | 'invalid' }>;
+  ): Promise<{ kind: 'found'; body: string } | { kind: 'missing' | 'invalid' | 'oversized' }>;
 
   // ----- Control table (read-only, except the run's checkpoint)
   getSchemaRevision(revision: string): Promise<FrozenSchema | undefined>;

@@ -556,7 +556,7 @@ const views: Runner = async (deps, s) =>
       for (const entry of page.entries) {
         gens++;
         if (entry.gen !== gens) await store.setLedgerGen(assetId, entry.sk, gens);
-        await foldEntry(deps, byView, entry);
+        await foldEntry(deps, assetId, byView, entry);
       }
       cursor = page.cursor;
       if (cursor && !budgetLeft(deps)) {
@@ -577,16 +577,22 @@ const views: Runner = async (deps, s) =>
     return true;
   });
 
-async function foldEntry(deps: RebuildDeps, byView: Map<string, SourceView>, entry: LedgerEntry) {
+/**
+ * Fold one ledger entry. Its evidence is loaded again, possibly from the archive if the hot item
+ * expired since it was verified, so it goes through the same check: its decision's archive,
+ * assigning this asset, and that decision's evidence digest.
+ */
+async function foldEntry(
+  deps: RebuildDeps,
+  assetId: string,
+  byView: Map<string, SourceView>,
+  entry: LedgerEntry,
+) {
   const o = entry.occurrence;
-  let occurrence: Occurrence;
-  try {
-    occurrence = await loadEvidence(deps.store, o, o.receivedAt);
-  } catch (err) {
-    if (err instanceof ValidationFailure)
-      throw new StopRun(`ledger entry ${entry.sk}: ${err.message}`);
-    throw err;
-  }
+  const occ = { sourceId: o.sourceId, observationId: o.observationId, instance: o.instance };
+  const { decision, occurrence } = await verifiedDecision(deps, decisionObjectKey(occ));
+  if (decision.kind !== 'assigned' || decision.assetId !== assetId)
+    throw new StopRun(`ledger entry ${entry.sk} of ${assetId} has no decision assigning it there`);
   let view = byView.get(o.sourceId);
   if (!view) {
     view = emptyView(o.sourceId);

@@ -29,6 +29,7 @@ import type {
   ReviewItem,
   ScannedItem,
 } from './ports.js';
+import { MAX_OBJECT_BYTES } from './ports.js';
 
 export interface RebuildTables {
   observations: string;
@@ -128,7 +129,13 @@ export class DynamoRebuildStore implements RebuildStore {
       const r = await this.s3.send(
         new GetObjectCommand({ Bucket: this.t.evidenceBucket, Key: key }),
       );
+      // Bounded before the body is buffered: an oversized object must not exhaust memory.
+      if (r.ContentLength === undefined || r.ContentLength > MAX_OBJECT_BYTES) {
+        (r.Body as { destroy?: () => void } | undefined)?.destroy?.();
+        return { kind: 'oversized' as const };
+      }
       const bytes = (await r.Body?.transformToByteArray()) ?? new Uint8Array();
+      if (bytes.length > MAX_OBJECT_BYTES) return { kind: 'oversized' as const };
       try {
         return {
           kind: 'found' as const,
@@ -197,7 +204,8 @@ export class DynamoRebuildStore implements RebuildStore {
     await this.doc.send(
       new PutCommand({
         TableName: this.t.control,
-        Item: measured({ ...runKey(runId), kind: 'rebuild-run', ...run }),
+        // The key last, so nothing in the checkpoint can move it.
+        Item: measured({ kind: 'rebuild-run', ...run, ...runKey(runId) }),
         ReturnValues: 'NONE',
       }),
     );
