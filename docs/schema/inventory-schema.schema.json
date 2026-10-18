@@ -4,6 +4,7 @@
   "properties": {
     "schemaVersion": {
       "type": "string",
+      "maxLength": 64,
       "pattern": "^\\d+\\.\\d+(\\.\\d+)?$"
     },
     "name": {

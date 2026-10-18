@@ -93,6 +93,14 @@ export interface DeploymentConfig {
      */
     tableGeneration: number;
   };
+  processing: {
+    /**
+     * Deploy the processing pipeline (ADR-0017): the worker that turns observations into assets.
+     * Allowed only in environment `dev` for now: the to-do sweep, the change log and rebuild are
+     * still missing, so nothing real may run on it (maintainer decision, 2026-10-17).
+     */
+    enabled: boolean;
+  };
   /** The archiver (ADR-0011): confirms each observation's S3 copy before it may expire. */
   archive: {
     /** Minutes between sweep runs, 5 to 60. The heartbeat alarm assumes at least one an hour. */
@@ -240,6 +248,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   const arc = (r.archive ?? {}) as Record<string, unknown>;
   const web = (r.web ?? {}) as Record<string, unknown>;
   const inv = (r.inventory ?? {}) as Record<string, unknown>;
+  const proc = (r.processing ?? {}) as Record<string, unknown>;
   const api = (r.adminApi ?? {}) as Record<string, unknown>;
   const devOrTest = ['dev', 'test'].includes(r.environment);
   const opt = <T>(v: unknown, fallback: T, check: (v: unknown) => T): T =>
@@ -277,6 +286,9 @@ export function parseConfig(raw: unknown): DeploymentConfig {
         requireRange(v, 'inventory.tableGeneration', 1, 999_999),
       ),
     },
+    processing: {
+      enabled: opt(proc.enabled, false, (v) => requireBoolean(v, 'processing.enabled')),
+    },
     archive: {
       sweepIntervalMinutes: opt(arc.sweepIntervalMinutes, 60, (v) =>
         requireRange(v, 'archive.sweepIntervalMinutes', 5, 60),
@@ -303,6 +315,12 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   if (config.adminApi.testSignIn && !(devOrTest && config.removalPolicy === 'destroy')) {
     fail(
       "adminApi.testSignIn may be true only when environment is 'dev' or 'test' and removalPolicy is 'destroy'",
+    );
+  }
+  // Until the to-do sweep, the change log and rebuild land, the pipeline runs in dev only.
+  if (config.processing.enabled && config.environment !== 'dev') {
+    fail(
+      "processing.enabled may be true only when environment is 'dev' until the to-do sweep, change log and rebuild are built (ADR-0017)",
     );
   }
   // ADR-0011's one-time conversion was removed with ADR-0017, which requires a fresh deployment.

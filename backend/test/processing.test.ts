@@ -1,0 +1,593 @@
+import { readFileSync } from 'node:fs';
+import {
+  parseConfigText,
+  validateObservation,
+  type CompiledSchema,
+  type InventorySchemaInput,
+  type NormalizedObservation,
+} from '@muster/shared';
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  archiveDecision,
+  evidenceDigestOf,
+  processTodo,
+  type DecideDeps,
+} from '../src/processing/decide.js';
+import { decisionObjectKey, identifierPk, reviewKey } from '../src/processing/keys.js';
+import type { Decision, Occurrence } from '../src/processing/model.js';
+import { mergeRaws } from '../src/processing/resolve.js';
+import type { SourceRecord } from '../src/store/types.js';
+import { silentLog } from './fakes.js';
+import { FakeProcessingStore } from './processing-fakes.js';
+
+const SCHEMA = parseConfigText(
+  readFileSync(new URL('../../config/example-schema.yaml', import.meta.url), 'utf8'),
+) as InventorySchemaInput;
+
+const source = (sourceId: string, over: Partial<SourceRecord> = {}): SourceRecord => ({
+  sourceId,
+  displayName: sourceId,
+  enabled: true,
+  defaultObservationMode: 'snapshot',
+  allowedAssetTypes: [],
+  allowedFields: [],
+  authoritativeFields: [],
+  defaultPriority: 100,
+  registryVersion: '01J00000000000000000000000',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:00:00.000Z',
+  ...over,
+});
+
+let store: FakeProcessingStore;
+let compiled: CompiledSchema;
+let deps: DecideDeps;
+let ids: number;
+let seq: number;
+
+beforeEach(() => {
+  store = new FakeProcessingStore();
+  compiled = store.addSchema(1, SCHEMA);
+  store.pointers = { schemaRevision: '1', registryVersion: '01J00000000000000000000000' };
+  for (const s of ['cmdb', 'hv', 'scan']) store.registrations.set(s, source(s));
+  ids = 0;
+  seq = 0;
+  deps = {
+    store,
+    log: process.env.DEBUG_PROC
+      ? ({
+          ...silentLog,
+          error: (m: string, f?: unknown) => console.log(m, JSON.stringify(f)),
+          child() {
+            return this;
+          },
+        } as never)
+      : silentLog,
+    metrics: {},
+    now: () => new Date('2026-10-17T12:00:00.000Z'),
+    observationHotDays: 400,
+    newAssetId: () => `01JASSET${String(++ids).padStart(18, '0')}`,
+    sleep: async () => undefined,
+  };
+});
+
+/** A real, validated observation from the example schema. */
+function observe(
+  sourceId: string,
+  over: Record<string, unknown> = {},
+  reg: Partial<SourceRecord> = {},
+): NormalizedObservation {
+  seq++;
+  const env = {
+    sourceId,
+    observationId: `obs-${seq}`,
+    observedAt: `2026-10-17T10:${String(seq).padStart(2, '0')}:00Z`,
+    assetType: 'virtual-system',
+    identifiers: { 'vm-id': 'vm-0001' },
+    attributes: { deviceName: 'web-01', hypervisor: 'hv-a', cpuCount: 2, environment: 'test' },
+    ...over,
+  };
+  const v = validateObservation(compiled, source(sourceId, reg), env, {
+    receivedAt: `2026-10-17T11:${String(seq).padStart(2, '0')}:00Z`,
+    schemaRevision: '1',
+  });
+  if (!v.ok) throw new Error(JSON.stringify(v.problems));
+  return v.observation!;
+}
+
+const instanceOf = (n: number) => `01JINST${String(n).padStart(19, '0')}`;
+let inst = 0;
+function ingest(obs: NormalizedObservation) {
+  return store.ingest(obs, instanceOf(++inst));
+}
+
+const decisionOf = (o: { sourceId: string; observationId: string; instance: string }) =>
+  store.decisions.get(`${o.sourceId}|${o.observationId}|${o.instance}`)?.decision as Decision;
+
+describe('resolution and the decision transaction', () => {
+  it('creates a new asset, claims its strong identifier, writes its lookups, and projects it', async () => {
+    const occ = ingest(
+      observe('cmdb', { identifiers: { 'vm-id': 'vm-0001', hostname: 'web-01' } }),
+    );
+    expect(await processTodo(deps, occ)).toBe('done');
+    const d = decisionOf(occ);
+    expect(d).toMatchObject({ kind: 'assigned', created: true, rule: 'new' });
+    const assetId = (d as { assetId: string }).assetId;
+    expect(store.todos.size).toBe(0);
+    expect([...store.claims.values()]).toEqual([{ assetId, version: 1, raws: ['vm-0001'] }]);
+    // The weak hostname got a lookup and its guard went from 0 to 1.
+    const hostPk = [...store.lookups.keys()][0]!;
+    expect(store.lookups.get(hostPk)!.get(assetId)).toEqual({ assetId, raws: ['web-01'] });
+    expect(store.guards.get(hostPk)).toBe(1);
+    expect([...store.typeListings.get('virtual-system')!]).toEqual([assetId]);
+    const head = (await store.getHead(assetId))!;
+    expect(head).toMatchObject({ assignGen: 1, foldedGen: 1, mergeGen: 1, sources: ['cmdb'] });
+    // Folded and merged: the current record has the values with provenance.
+    const cur = store.current.get(assetId)!;
+    expect(cur).toMatchObject({
+      assetId,
+      assetType: 'virtual-system',
+      curationState: 'discovered',
+    });
+    const attrs = cur.attributes as Record<
+      string,
+      { value: unknown; provenance: Record<string, unknown> }
+    >;
+    expect(attrs.deviceName!.value).toBe('web-01');
+    expect(attrs.deviceName!.provenance).toMatchObject({
+      sourceId: 'cmdb',
+      observationId: occ.observationId,
+      instance: occ.instance,
+      rule: 'manual_then_precedence:deviceName',
+      schemaRevision: '1',
+      mergeEngineVersion: 'merge-1',
+    });
+    // Markers are cleaned up once folded; the decision is archived with ttl = its hotUntil.
+    expect(store.pending.get(assetId)!.size).toBe(0);
+    const item = store.decisions.get(`cmdb|${occ.observationId}|${occ.instance}`)!;
+    expect(item.archivedAt).toBeDefined();
+    expect(item.ttl).toBe(d.hotUntil);
+    expect(JSON.parse(store.decisionObjects.get(decisionObjectKey(occ))!)).toEqual(d);
+    expect(deps.metrics).toMatchObject({ ResolvedNew: 1 });
+  });
+
+  it('matches the same vm-id from another source and merges both views', async () => {
+    const a = ingest(observe('cmdb'));
+    await processTodo(deps, a);
+    const b = ingest(
+      observe('hv', { attributes: { deviceName: 'web-01-hv', hypervisor: 'hv-a', cpuCount: 4 } }),
+    );
+    expect(await processTodo(deps, b)).toBe('done');
+    const assetId = (decisionOf(a) as { assetId: string }).assetId;
+    expect(decisionOf(b)).toMatchObject({
+      kind: 'assigned',
+      created: false,
+      assetId,
+      rule: 'hypervisor-vm',
+    });
+    const head = (await store.getHead(assetId))!;
+    expect(head).toMatchObject({ assignGen: 2, foldedGen: 2, sources: ['cmdb', 'hv'] });
+    const attrs = store.current.get(assetId)!.attributes as Record<
+      string,
+      { value: unknown; provenance: { sourceId: string } }
+    >;
+    // Equal priority: the later observation (hv's) wins under precedence's order-key tie-break.
+    expect(attrs.cpuCount!.value).toBe(4);
+    expect(attrs.cpuCount!.provenance.sourceId).toBe('hv');
+    expect(
+      (store.current.get(assetId)!.sources as { sourceId: string }[]).map((s) => s.sourceId),
+    ).toEqual(['cmdb', 'hv']);
+    expect(deps.metrics).toMatchObject({ ResolvedNew: 1, ResolvedMatched: 1 });
+  });
+
+  it('parks an observation whose strong identifiers point at two assets, with a review item', async () => {
+    const a = ingest(observe('cmdb', { identifiers: { 'vm-id': 'vm-A' } }));
+    const b = ingest(observe('cmdb', { identifiers: { 'vm-id': 'vm-B' } }));
+    await processTodo(deps, a);
+    await processTodo(deps, b);
+    const both = ingest(
+      observe('hv', { identifiers: { 'vm-id': 'vm-A', 'source-native-id': 'x' } }),
+    );
+    // Give vm-B's asset the native id too, then point a new observation at both.
+    const assetB = (decisionOf(b) as { assetId: string }).assetId;
+    const nativePk = identifierPk({
+      type: 'source-native-id',
+      namespace: 'src:hv',
+      normalized: 'x',
+    });
+    store.claims.set(nativePk, { assetId: assetB, version: 1, raws: ['x'] });
+    expect(await processTodo(deps, both)).toBe('done');
+    const d = decisionOf(both);
+    expect(d.kind).toBe('parked');
+    if (d.kind !== 'parked') throw new Error();
+    expect(d.parked.reason).toBe('ambiguous');
+    expect(d.parked.candidates).toHaveLength(2);
+    expect(d.parked.total).toBe(2);
+    expect(d.parked.candidatesHash).toMatch(/^[0-9a-f]{64}$/);
+    const review = reviewKey({ ...both, receivedAt: d.receivedAt });
+    expect(store.reviews.get(`${review.pk}|${review.sk}`)).toMatchObject({ status: 'open' });
+    // Never merged, never moved a claim: the parked observation touched no asset.
+    expect(store.heads.size).toBe(2);
+    expect(store.claims.get(nativePk)!.assetId).toBe(assetB);
+    expect(deps.metrics).toMatchObject({ ResolvedParked: 1 });
+  });
+
+  it('matches on a weak-only rule, guarded, and parks when the weak value is shared', async () => {
+    const weak = { hostname: 'shared-host', ipv4: '192.0.2.10' };
+    const first = ingest(observe('scan', { identifiers: weak }));
+    await processTodo(deps, first);
+    const assetId = (decisionOf(first) as { assetId: string }).assetId;
+    const again = ingest(observe('cmdb', { identifiers: weak }));
+    await processTodo(deps, again);
+    expect(decisionOf(again)).toMatchObject({ kind: 'assigned', assetId, rule: 'hostname-and-ip' });
+    // A second asset holding the same pair makes the pair ambiguous from then on.
+    const other = ingest(observe('scan', { identifiers: { ...weak, 'vm-id': 'vm-other' } }));
+    store.lookups.forEach((m, pk) => {
+      if (pk.includes('hostname') || pk.includes('ipv4'))
+        m.set('01JZZZZZZZZZZZZZZZZZZZZZZZ', { assetId: '01JZZZZZZZZZZZZZZZZZZZZZZZ', raws: [] });
+    });
+    store.heads.set('01JZZZZZZZZZZZZZZZZZZZZZZZ', {
+      assetId: '01JZZZZZZZZZZZZZZZZZZZZZZZ',
+      assetType: 'virtual-system',
+      headShard: 'H00',
+      sources: ['scan'],
+      assignGen: 1,
+      foldedGen: 1,
+      viewsVersion: 1,
+      mergeGen: 1,
+    });
+    await processTodo(deps, other);
+    expect(decisionOf(other)).toMatchObject({ kind: 'parked' });
+  });
+
+  it('parks unconditionally when a weak value has more than 25 holders', async () => {
+    const obs = observe('scan', { identifiers: { hostname: 'common', ipv4: '192.0.2.1' } });
+    const pk = identifierPk(obs.identifiers.find((i) => i.type === 'hostname')!);
+    const m = new Map();
+    for (let i = 0; i < 26; i++) {
+      const id = `01JH${String(i).padStart(22, '0')}`;
+      m.set(id, { assetId: id, raws: ['common'] });
+    }
+    store.lookups.set(pk, m);
+    const occ = ingest(obs);
+    await processTodo(deps, occ);
+    const d = decisionOf(occ);
+    expect(d.kind === 'parked' && d.parked).toMatchObject({
+      reason: 'holder-overflow',
+      truncated: true,
+      countAtLeast: 26,
+    });
+  });
+
+  it('parks a match whose asset is of another type, and one that would add a 21st source', async () => {
+    const a = ingest(
+      observe('cmdb', {
+        identifiers: { 'source-native-id': 'n1' },
+        assetType: 'container',
+        attributes: {},
+      }),
+    );
+    await processTodo(deps, a);
+    expect(decisionOf(a)).toMatchObject({ kind: 'assigned' });
+    const b = ingest(observe('cmdb', { identifiers: { 'source-native-id': 'n1' } }));
+    await processTodo(deps, b);
+    expect(decisionOf(b)).toMatchObject({ kind: 'parked', parked: { reason: 'other-asset-type' } });
+
+    const c = ingest(observe('cmdb', { identifiers: { 'vm-id': 'vm-full' } }));
+    await processTodo(deps, c);
+    const assetId = (decisionOf(c) as { assetId: string }).assetId;
+    store.heads.get(assetId)!.sources = Array.from({ length: 20 }, (_, i) => `s${i}`);
+    store.registrations.set('newcomer', source('newcomer'));
+    const d = ingest(observe('newcomer', { identifiers: { 'vm-id': 'vm-full' } }));
+    await processTodo(deps, d);
+    expect(decisionOf(d)).toMatchObject({ kind: 'parked', parked: { reason: 'source-limit' } });
+    expect(deps.metrics).toMatchObject({ ParkedSourceLimit: 1 });
+  });
+
+  it('keeps the byte-smallest 8 raw spellings, order-independent, and flags overflow', () => {
+    let a: { raws: string[]; rawOverflow?: true } | undefined;
+    let b: { raws: string[]; rawOverflow?: true } | undefined;
+    const spellings = Array.from({ length: 10 }, (_, i) => `H${9 - i}`);
+    for (const s of spellings) a = mergeRaws(a, s, 8);
+    for (const s of [...spellings].reverse()) b = mergeRaws(b, s, 8);
+    expect({ raws: a!.raws, rawOverflow: a!.rawOverflow }).toEqual({
+      raws: b!.raws,
+      rawOverflow: b!.rawOverflow,
+    });
+    expect(a!.raws).toEqual(['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7']);
+    expect(a!.rawOverflow).toBe(true);
+    expect(mergeRaws(a, 'H0', 8).changed).toBe(false);
+  });
+});
+
+describe('cancellations, redelivery and corruption', () => {
+  it('a redelivered to-do finds its decision and changes nothing', async () => {
+    const occ = ingest(observe('cmdb'));
+    await processTodo(deps, occ);
+    const commits = store.commits;
+    const merges = store.merges;
+    expect(await processTodo(deps, occ)).toBe('done');
+    expect(store.commits).toBe(commits);
+    expect(store.merges).toBe(merges);
+  });
+
+  it('a lost response is recovered from the atomic snapshot, never re-decided', async () => {
+    const occ = ingest(observe('cmdb'));
+    store.loseNextResponse = true;
+    expect(await processTodo(deps, occ)).toBe('retry');
+    expect(store.commits).toBe(1);
+    expect(await processTodo(deps, occ)).toBe('done');
+    expect(store.commits).toBe(1);
+    expect(store.current.size).toBe(1);
+  });
+
+  it('two workers creating the same asset: one creates it, the other re-resolves to a match', async () => {
+    const first = ingest(observe('cmdb'));
+    const second = ingest(observe('hv'));
+    let raced = false;
+    store.beforeCommit = async (c) => {
+      if (raced || c.occurrence.observationId !== second.observationId) return;
+      raced = true;
+      // The other worker commits first, between our reads and our commit.
+      store.beforeCommit = undefined;
+      await processTodo({ ...deps, metrics: {} }, first);
+    };
+    expect(await processTodo(deps, second)).toBe('done');
+    expect(store.cancellations).toBe(1);
+    const a = decisionOf(first) as { assetId: string };
+    expect(decisionOf(second)).toMatchObject({
+      kind: 'assigned',
+      created: false,
+      assetId: a.assetId,
+    });
+    expect(store.heads.size).toBe(1);
+    // Contention is retried, never parked.
+    expect(store.reviews.size).toBe(0);
+    expect(deps.metrics).toMatchObject({ Retries: 1 });
+  });
+
+  it('stops for an operator when both the decision and the to-do exist, after deleting the to-do', async () => {
+    const occ = ingest(observe('cmdb'));
+    await processTodo(deps, occ);
+    store.todos.add(`cmdb|${occ.observationId}|${occ.instance}`);
+    expect(await processTodo(deps, occ)).toBe('done');
+    expect(store.todos.size).toBe(0);
+    expect(deps.metrics).toMatchObject({ Corruption: 1 });
+  });
+
+  it('stops when neither a decision nor a to-do exists', async () => {
+    const occ = ingest(observe('cmdb'));
+    store.todos.clear();
+    expect(await processTodo(deps, occ)).toBe('stopped');
+    expect(deps.metrics).toMatchObject({ Corruption: 1 });
+  });
+
+  it('stops on an orphaned review instead of re-resolving', async () => {
+    const occ = ingest(observe('cmdb'));
+    const receivedAt = String(store.observations.get(`cmdb|${occ.observationId}`)!.receivedAt);
+    const review = reviewKey({ ...occ, receivedAt });
+    // An outside write creates the review, and the commit is cancelled (its new head's key is
+    // taken), so the next attempt finds a review without its decision.
+    store.beforeCommit = (c) => {
+      store.beforeCommit = undefined;
+      store.reviews.set(`${review.pk}|${review.sk}`, { status: 'open' });
+      if (c.assigned) store.heads.set(c.assigned.assetId, { assetId: c.assigned.assetId } as never);
+    };
+    expect(await processTodo(deps, occ)).toBe('stopped');
+    expect(deps.metrics).toMatchObject({ Corruption: 1 });
+    expect(store.todos.has(`cmdb|${occ.observationId}|${occ.instance}`)).toBe(true);
+  });
+
+  it('refuses an archive-only occurrence and leaves the to-do', async () => {
+    const occ = ingest(observe('cmdb'));
+    store.observations.get(`cmdb|${occ.observationId}`)!.instance = 'someone-else';
+    expect(await processTodo(deps, occ)).toBe('stopped');
+    expect(store.todos.size).toBe(1);
+    expect(deps.metrics).toMatchObject({ ValidationFailures: 1 });
+  });
+
+  it('refuses a stored observation that does not match its occurrence', async () => {
+    const occ = ingest(observe('cmdb'));
+    (
+      store.observations.get(`cmdb|${occ.observationId}`)!.observation as { sourceId: string }
+    ).sourceId = 'evil';
+    expect(await processTodo(deps, occ)).toBe('stopped');
+    expect(store.decisions.size).toBe(0);
+  });
+});
+
+describe('decision archive', () => {
+  it('a different existing archive copy is never overwritten and the decision never expires', async () => {
+    const occ = ingest(observe('cmdb'));
+    store.decisionObjects.set(decisionObjectKey(occ), '{"forged":true}');
+    expect(await processTodo(deps, occ)).toBe('done');
+    expect(store.decisionObjects.get(decisionObjectKey(occ))).toBe('{"forged":true}');
+    const item = store.decisions.get(`cmdb|${occ.observationId}|${occ.instance}`)!;
+    expect(item.archivedAt).toBeUndefined();
+    expect(item.archivePending).toMatch(/^D\d\d$/);
+    expect(deps.metrics).toMatchObject({ ArchiveMismatches: 1 });
+  });
+
+  it('archiving twice is a no-op', async () => {
+    const occ = ingest(observe('cmdb'));
+    await processTodo(deps, occ);
+    await archiveDecision(deps, decisionOf(occ), silentLog);
+    expect(store.decisionObjects.size).toBe(1);
+  });
+
+  it('records the evidence digest of the canonical occurrence', async () => {
+    const obs = observe('cmdb');
+    const occ = ingest(obs);
+    await processTodo(deps, occ);
+    const o: Occurrence = {
+      ...occ,
+      observation: obs,
+      receivedAt: obs.receivedAt,
+      hotUntil: 1_900_000_000,
+    };
+    expect(decisionOf(occ).evidenceDigest).toBe(evidenceDigestOf(o));
+  });
+});
+
+describe('projection failures are loud', () => {
+  it('stops on a missing pending marker and counts it', async () => {
+    const occ = ingest(observe('cmdb'));
+    store.beforeCommit = () => undefined;
+    await processTodo(deps, occ);
+    const assetId = (decisionOf(occ) as { assetId: string }).assetId;
+    // Pretend a second decision committed but its marker vanished.
+    store.heads.get(assetId)!.assignGen = 2;
+    const again = ingest(observe('cmdb'));
+    expect(await processTodo(deps, again)).toBe('retry');
+    expect(deps.metrics).toMatchObject({ MissingMarkers: expect.any(Number) });
+  });
+
+  it('retries while the registry or schema pointer is missing, then projects', async () => {
+    const occ = ingest(observe('cmdb'));
+    store.pointers = undefined;
+    expect(await processTodo(deps, occ)).toBe('retry');
+    store.pointers = { schemaRevision: '1', registryVersion: '01J00000000000000000000000' };
+    expect(await processTodo(deps, occ)).toBe('done');
+    expect(store.current.size).toBe(1);
+  });
+
+  it("stops when the source has no registration at the observation's frozen version", async () => {
+    const occ = ingest(observe('cmdb'));
+    store.registrations.delete('cmdb');
+    expect(await processTodo(deps, occ)).toBe('stopped');
+    expect(deps.metrics).toMatchObject({ ValidationFailures: 1 });
+    expect(store.decisions.size).toBe(0);
+  });
+
+  it('a second projection of an unchanged asset publishes nothing', async () => {
+    const occ = ingest(observe('cmdb'));
+    await processTodo(deps, occ);
+    const { project } = await import('../src/processing/project.js');
+    const assetId = (decisionOf(occ) as { assetId: string }).assetId;
+    const merges = store.merges;
+    expect(await project({ store, log: silentLog, metrics: {} }, assetId)).toBe('current');
+    expect(store.merges).toBe(merges);
+  });
+
+  it('refuses to fold an occurrence that is no longer in the hot table', async () => {
+    const occ = ingest(observe('cmdb'));
+    // The decision commits, then the hot item is gone before the fold reads it.
+    store.beforeCommit = () => {
+      store.beforeCommit = undefined;
+      store.observations.delete(`cmdb|${occ.observationId}`);
+    };
+    expect(await processTodo(deps, occ)).toBe('stopped');
+    expect(store.decisions.size).toBe(1);
+    expect(store.current.size).toBe(0);
+    expect(deps.metrics).toMatchObject({ ValidationFailures: 1 });
+  });
+});
+
+describe('review regressions (Codex round 1, security review)', () => {
+  it('1b-01: a fold that loses a race to another fold never drops a field origin', async () => {
+    const a = ingest(observe('cmdb', { attributes: { deviceName: 'one', hypervisor: 'hv-a' } }));
+    await processTodo(deps, a);
+    const assetId = (decisionOf(a) as { assetId: string }).assetId;
+    const b = ingest(
+      observe('cmdb', { attributes: { deviceName: 'two', hypervisor: 'hv-a', cpuCount: 8 } }),
+    );
+    // While this worker folds b, another fold of the same asset lands first.
+    const realWrite = store.writeView.bind(store);
+    let raced = false;
+    store.writeView = async (id, view, folded) => {
+      if (!raced) {
+        raced = true;
+        const { fold } = await import('../src/processing/project.js');
+        const inner = Object.assign(Object.create(store) as typeof store, { writeView: realWrite });
+        await fold({ store: inner, log: silentLog, metrics: {} }, id);
+      }
+      return realWrite(id, view, folded);
+    };
+    expect(await processTodo(deps, b)).toBe('done');
+    const attrs = store.current.get(assetId)!.attributes as Record<string, { value: unknown }>;
+    expect(attrs.deviceName!.value).toBe('two');
+    expect(attrs.cpuCount!.value).toBe(8);
+    const view = await store.getView(assetId, 'cmdb');
+    for (const reg of Object.values(view.values)) expect(view.origins[reg.i]).toBeDefined();
+  });
+
+  it('1b-03/S1: a match never loops on a weak value whose probe was cut at 25 holders', async () => {
+    // 26 older assets share a MAC that no applicable rule consults (no fqdn on the observation).
+    const mac = observe('cmdb', { identifiers: { 'vm-id': 'vm-mac', mac: '02:00:5e:00:00:01' } });
+    const macId = mac.identifiers.find((i) => i.type === 'mac')!;
+    const pk = identifierPk(macId);
+    const holders = new Map();
+    for (let i = 0; i < 26; i++) {
+      const id = `01J0${String(i).padStart(22, '0')}`;
+      holders.set(id, { assetId: id, raws: ['02:00:5e:00:00:01'] });
+    }
+    store.lookups.set(pk, holders);
+    const first = ingest(mac);
+    await processTodo(deps, first);
+    const assetId = (decisionOf(first) as { assetId: string }).assetId;
+    expect(store.lookups.get(pk)!.has(assetId)).toBe(true);
+    const again = ingest(
+      observe('hv', { identifiers: { 'vm-id': 'vm-mac', mac: '02:00:5e:00:00:01' } }),
+    );
+    expect(await processTodo(deps, again)).toBe('done');
+    expect(decisionOf(again)).toMatchObject({ kind: 'assigned', assetId });
+    expect(store.cancellations).toBe(0);
+  });
+
+  it('S1: commits cancelled every time with nothing committed count as an alarmed failure', async () => {
+    const occ = ingest(observe('cmdb'));
+    store.commitDecision = async () => 'cancelled';
+    expect(await processTodo(deps, occ)).toBe('retry');
+    expect(deps.metrics).toMatchObject({ Failures: 1 });
+  });
+
+  it('1b-05: an orphaned review stops the very first attempt, before anything commits', async () => {
+    const occ = ingest(observe('cmdb'));
+    const receivedAt = String(store.observations.get(`cmdb|${occ.observationId}`)!.receivedAt);
+    const review = reviewKey({ ...occ, receivedAt });
+    store.reviews.set(`${review.pk}|${review.sk}`, { status: 'open' });
+    expect(await processTodo(deps, occ)).toBe('stopped');
+    expect(store.commits).toBe(0);
+    expect(deps.metrics).toMatchObject({ Corruption: 1 });
+  });
+
+  it('1b-06: a stored value of the wrong type, or a field the source may not report, is refused', async () => {
+    const occ = ingest(observe('cmdb'));
+    const item = store.observations.get(`cmdb|${occ.observationId}`)!;
+    (item.observation as { attributes: Record<string, unknown> }).attributes.cpuCount = 'lots';
+    expect(await processTodo(deps, occ)).toBe('stopped');
+    const other = ingest(observe('scan'));
+    store.registrations.set('scan', source('scan', { allowedFields: ['deviceName'] }));
+    expect(await processTodo(deps, other)).toBe('stopped');
+    expect(store.decisions.size).toBe(0);
+    expect(deps.metrics).toMatchObject({ ValidationFailures: 2 });
+  });
+
+  it('1b-07/S5: a recovered decision with an unknown revision or a wrong evidence digest is never used', async () => {
+    const occ = ingest(observe('cmdb'));
+    store.loseNextResponse = true;
+    await processTodo(deps, occ);
+    const key = `cmdb|${occ.observationId}|${occ.instance}`;
+    const item = store.decisions.get(key)!;
+    (item.decision as { evidenceDigest: string }).evidenceDigest = 'b'.repeat(64);
+    expect(await processTodo(deps, occ)).toBe('stopped');
+    expect(store.current.size).toBe(0);
+    (item.decision as { schemaRevision: string }).schemaRevision = '99';
+    expect(await processTodo(deps, occ)).toBe('stopped');
+    expect(store.decisionObjects.size).toBe(0);
+  });
+
+  it('1b-04: a patch carrying an empty artifact list clears the list; omitting it does not', async () => {
+    const art = [{ sha256: 'a'.repeat(64), mediaType: 'text/plain', bytes: 1 }];
+    const a = ingest(observe('cmdb', { observationMode: 'patch', artifacts: art }));
+    await processTodo(deps, a);
+    const assetId = (decisionOf(a) as { assetId: string }).assetId;
+    expect(store.current.get(assetId)!.artifacts).toHaveLength(1);
+    const omitted = ingest(observe('cmdb', { observationMode: 'patch' }));
+    await processTodo(deps, omitted);
+    expect(store.current.get(assetId)!.artifacts).toHaveLength(1);
+    const cleared = ingest(observe('cmdb', { observationMode: 'patch', artifacts: [] }));
+    await processTodo(deps, cleared);
+    expect(store.current.get(assetId)!.artifacts).toHaveLength(0);
+  });
+});

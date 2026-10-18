@@ -1,0 +1,199 @@
+/**
+ * Lambda entry point for the inventory read routes. The gateway authenticates (a people-pool
+ * access token on /v1, IAM on /iam/v1); checkAccess authorizes against the same permission
+ * table as the administration routes (ADR-0016). This function has read-only access to the
+ * inventory table and the schema, nothing else.
+ */
+import {
+  BatchGetCommand,
+  GetCommand,
+  QueryCommand,
+  type DynamoDBDocumentClient,
+} from '@aws-sdk/lib-dynamodb';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { compileSchema, encodeKeyComponent, type CompiledSchema } from '@muster/shared';
+import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
+import { checkAccess, type AccessConfig } from '../admin/access.js';
+import { loadConfig } from '../config.js';
+import { json, problem, requestIdFrom, toResult } from '../http.js';
+import { createLogger, type Logger } from '../logging.js';
+import { controlKeys } from '../keys.js';
+import { documentClient } from '../store/dynamo.js';
+import { getAsset, listAssets, type ReadStore } from './service.js';
+
+/** Attributes of a current record: the only ones the read role may fetch (section 11 spirit). */
+export const CURRENT_ATTRIBUTES = [
+  'pk',
+  'sk',
+  'assetId',
+  'assetType',
+  'curationState',
+  'lastObservedAt',
+  'updatedAt',
+  'attributes',
+  'artifacts',
+  'sources',
+  'blocked',
+  'sizes',
+  'schemaRevision',
+  'schemaVersion',
+  'registryVersion',
+  'mergeEngineVersion',
+];
+
+export class DynamoReadStore implements ReadStore {
+  private readonly schemas = new Map<number, CompiledSchema>();
+
+  constructor(
+    private readonly doc: DynamoDBDocumentClient,
+    private readonly inventory: string,
+    private readonly control: string,
+    private readonly sleep: (ms: number) => Promise<void> = (ms) =>
+      new Promise((r) => setTimeout(r, ms)),
+  ) {}
+
+  async listType(assetType: string, startAfter: string | undefined, limit: number) {
+    const pk = `TYPE#${encodeKeyComponent(assetType)}`;
+    const r = await this.doc.send(
+      new QueryCommand({
+        TableName: this.inventory,
+        KeyConditionExpression: 'pk = :pk AND begins_with(sk, :a)',
+        ExpressionAttributeValues: { ':pk': pk, ':a': 'ASSET#' },
+        ProjectionExpression: 'pk, sk, assetId',
+        // One extra item says whether another page exists without a second request.
+        Limit: limit + 1,
+        ...(startAfter ? { ExclusiveStartKey: { pk, sk: `ASSET#${startAfter}` } } : {}),
+      }),
+    );
+    const ids = (r.Items ?? []).map((i) => String(i.assetId));
+    return { assetIds: ids.slice(0, limit), more: ids.length > limit };
+  }
+
+  async getCurrent(assetIds: string[]) {
+    const out = new Map<string, Record<string, unknown>>();
+    const names = Object.fromEntries(CURRENT_ATTRIBUTES.map((a, i) => [`#a${i}`, a]));
+    for (let i = 0; i < assetIds.length; i += 100) {
+      let keys: Record<string, unknown>[] = assetIds
+        .slice(i, i + 100)
+        .map((id) => ({ pk: `ASSET#${id}`, sk: 'CURRENT' }));
+      // BatchGetItem may return part of a batch when throttled: back off and retry the rest, and
+      // fail rather than report a record that exists as missing.
+      for (let attempt = 0; keys.length; attempt++) {
+        if (attempt > 0) {
+          if (attempt > 5) throw new Error('current records could not all be read; retry');
+          await this.sleep(50 * 2 ** attempt);
+        }
+        const r = await this.doc.send(
+          new BatchGetCommand({
+            RequestItems: {
+              [this.inventory]: {
+                Keys: keys,
+                ProjectionExpression: Object.keys(names).join(', '),
+                ExpressionAttributeNames: names,
+              },
+            },
+          }),
+        );
+        for (const item of r.Responses?.[this.inventory] ?? [])
+          out.set(String(item.assetId), item as Record<string, unknown>);
+        keys = (r.UnprocessedKeys?.[this.inventory]?.Keys as Record<string, unknown>[]) ?? [];
+      }
+    }
+    return out;
+  }
+
+  /** Strongly consistent, so a sensitivity raised a moment ago is already applied to masking. */
+  async getActiveSchema() {
+    const active = await this.doc.send(
+      new GetCommand({
+        TableName: this.control,
+        Key: controlKeys.schemaActive(),
+        ConsistentRead: true,
+      }),
+    );
+    const version = Number(active.Item?.version);
+    if (!Number.isSafeInteger(version) || version < 1) return undefined;
+    const cached = this.schemas.get(version);
+    if (cached) return cached;
+    const item = await this.doc.send(
+      new GetCommand({
+        TableName: this.control,
+        Key: controlKeys.schemaVersion(version),
+        ConsistentRead: true,
+      }),
+    );
+    if (!item.Item) return undefined;
+    const compiled = compileSchema(item.Item.document);
+    this.schemas.set(version, compiled);
+    return compiled;
+  }
+}
+
+export interface ReadHandlerDeps {
+  store: ReadStore;
+  access: AccessConfig;
+  log?: Logger;
+}
+
+export function createHandler(deps: ReadHandlerDeps) {
+  const baseLog = deps.log ?? createLogger({ service: 'read' });
+  return async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
+    const requestId = requestIdFrom(event);
+    const access = checkAccess(event, deps.access);
+    if (!access.ok) {
+      baseLog.warn('access denied', { requestId, reason: access.reason });
+      return toResult(problem(access.statusCode, requestId, access.reason));
+    }
+    const log = baseLog.child({ requestId, actor: access.principal.actor });
+    try {
+      let result;
+      if (access.route === 'GET /v1/assets') {
+        const q = event.queryStringParameters ?? {};
+        result = await listAssets(deps.store, {
+          ...(q.type !== undefined ? { type: q.type } : {}),
+          ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
+          ...(q.limit !== undefined ? { limit: q.limit } : {}),
+        });
+      } else if (access.route === 'GET /v1/assets/{assetId}') {
+        const raw = event.pathParameters?.assetId ?? '';
+        let assetId = '';
+        try {
+          assetId = decodeURIComponent(raw);
+        } catch {
+          assetId = '';
+        }
+        result = await getAsset(deps.store, assetId);
+      } else {
+        return toResult(problem(404, requestId, `no route for ${access.route}`));
+      }
+      const body =
+        typeof result.body === 'object' && result.body !== null
+          ? { requestId, ...(result.body as object) }
+          : result.body;
+      return toResult(json(result.statusCode, body, requestId));
+    } catch (err) {
+      log.error('read request failed', { error: (err as Error).message });
+      return toResult(
+        problem(500, requestId, 'internal error; quote the request id when reporting it'),
+      );
+    }
+  };
+}
+
+function fromEnvironment() {
+  const config = loadConfig();
+  const inventory = process.env.MUSTER_INVENTORY_TABLE;
+  if (!inventory) throw new Error('missing environment variable MUSTER_INVENTORY_TABLE');
+  if (!config.peopleIssuer) throw new Error('missing environment variable MUSTER_PEOPLE_ISSUER');
+  const doc = documentClient(new DynamoDBClient({}));
+  return createHandler({
+    store: new DynamoReadStore(doc, inventory, config.controlTable),
+    access: { issuer: config.peopleIssuer, clientIds: config.peopleClientIds },
+  });
+}
+
+let cached: ReturnType<typeof createHandler> | undefined;
+export const handler = async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
+  cached ??= fromEnvironment();
+  return cached(event);
+};

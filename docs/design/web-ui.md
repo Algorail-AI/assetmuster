@@ -126,8 +126,13 @@ In scope:
   with typed confirmation);
 - schema (read-only view of the active version, then upload, compare and activate).
 
-The inventory list, asset detail and CSV export wait for the read API, which arrives with the
-processing pipeline.
+- inventory list, thin first version: one asset type at a time, columns from the schema's display
+  fields, cursor paging, masked fields shown as masked;
+- asset detail, thin first version: every field with its value and the source and observation
+  that supplied it, schema defaults marked, sources, artifacts.
+
+Still to come in Phase 1: search, sort, filters and the column chooser (they need the field
+index), and CSV export.
 
 Deliberately absent in Phase 1, because the backend does not produce it yet:
 

@@ -38,6 +38,10 @@ export const PERMISSIONS: Readonly<Record<string, readonly Role[]>> = {
   'PUT /v1/collectors/{collectorId}': ADMIN,
   'DELETE /v1/collectors/{collectorId}': ADMIN,
   'PUT /v1/schema': ADMIN,
+  // The inventory read routes (ADR-0015), served by the read function. Every role may read;
+  // fields above `internal` sensitivity are masked in the response.
+  'GET /v1/assets': ROLES,
+  'GET /v1/assets/{assetId}': ROLES,
 };
 
 export interface AccessConfig {

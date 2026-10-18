@@ -37,8 +37,9 @@ MUSTER_CONFIG=config/dev.json pnpm -s cdk deploy --all         # storage first, 
 ```
 
 Stacks: `<prefix>-<env>-storage` (tables, evidence bucket), `<prefix>-<env>-ingestion`
-(collector and people user pools, API, functions), `<prefix>-<env>-archive`, and, with
-`web.hosting` on, `<prefix>-<env>-web` (the web interface; see
+(collector and people user pools, API, functions), `<prefix>-<env>-archive`, with
+`processing.enabled` on, `<prefix>-<env>-processing` (see [The processing pipeline](#the-processing-pipeline)),
+and with `web.hosting` on, `<prefix>-<env>-web` (the web interface; see
 [web-interface.md](web-interface.md), including the two-pass first deployment). The ingestion
 stack prints the outputs you need: `ApiUrl`, `TokenUrl`, `UserPoolId`, `IngestScope`,
 `PeopleUserPoolId`, `PeopleWebClientId`, `PeopleSignInUrl`, `IamRoutes`, and, where test sign-in is
@@ -254,6 +255,51 @@ interval and budgets are in the optional `archive` section of the deployment con
 destroy it and deploy fresh. Its observations lack the occurrence fields, the processing to-dos,
 and the version-2 archive objects the pipeline needs. ADR-0011's one-time conversion was removed
 for that reason. From ADR-0017 on, every change ships a real upgrade path.
+
+## The processing pipeline
+
+The processing pipeline (ADR-0017) turns observations into assets. It is switched on by
+`processing.enabled` and, for now, **only in environment `dev`**: the configuration refuses it
+anywhere else until the to-do sweep, the change log and rebuild are built.
+
+What it does, for each accepted observation:
+
+1. **Decides** which asset the observation describes. It uses the schema's correlation rules and
+   identifiers: a strong identifier (a VM ID, a serial within its vendor) is conclusive; weak ones
+   (hostname, IP) count only in combination, as the rules say. The outcome is a new asset, a
+   match to one existing asset, or **parked** for a person when the evidence points at more than
+   one asset or is otherwise unsafe. Muster never merges two existing assets on its own.
+2. **Records** that decision permanently, in the same transaction as every identity change, and
+   archives it to S3 under `decisions/auto/`.
+3. **Builds** the asset's record: each source's latest report per field, then the schema's merge
+   rules across sources, with the source and observation of every value.
+
+The inventory pages of the web interface and `GET /v1/assets` read the result. Fields marked
+confidential or restricted are masked for everyone until ADR-0012 is decided.
+
+Alarms (`<prefix>-<env>-processing-*`), each meaning a person should look:
+
+| Alarm | Meaning |
+|---|---|
+| `corruption` | A decision, to-do or review is in a state only corruption explains. Work on it stopped. |
+| `missing-markers` | An asset is missing a pending marker; it needs a rebuild (PR 1c). |
+| `validation-failures` | A stored observation or decision failed validation; work on it stopped. |
+| `archive-mismatches` | A decision's S3 copy differs from it; the decision will not expire. |
+| `failures` | Processing failed and waits for a retry. Before the decision commits, the stream retries it, then the to-do sweep (when built). After it commits, a failed archive or projection is retried by the stream, then by the decision-archive and projection sweeps (when built). |
+
+Not built yet, so expect these gaps in dev:
+
+- **Undecided work:** a to-do whose stream record is lost, or whose retries run out, waits for the
+  to-do sweep.
+- **Decided but unfinished work:** if archiving a decision or projecting its asset fails after the
+  decision committed, the stream retries it; once those retries run out, it waits for the
+  decision-archive sweep and the projection sweep. Until they ship, the next observation of the
+  same asset projects it again, but an unarchived decision stays in DynamoDB.
+- No change history on assets, and no rebuild command.
+
+**Turning it off.** Setting `processing.enabled` to false stops deploying the processing stack,
+but CDK does not delete a stack that is already deployed. Delete it explicitly:
+`MUSTER_CONFIG=config/dev.json pnpm -s cdk destroy <prefix>-<env>-processing`.
 
 ## Partition notes
 

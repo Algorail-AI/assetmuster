@@ -10,6 +10,8 @@ interface Backend {
   schema?: { version: number; activatedAt: string; document: unknown };
   /** Force a reply for "METHOD /path". */
   override: Record<string, () => Response>;
+  assets: Record<string, unknown>[];
+  details: Record<string, Record<string, unknown>>;
 }
 
 const NOW = '2026-10-17T12:00:00.000Z';
@@ -61,6 +63,56 @@ function newBackend(): Backend {
       },
     },
     override: {},
+    assets: [
+      {
+        assetId: '01JASSET000000000000000001',
+        assetType: 'virtual-system',
+        lastObservedAt: '2026-10-17T10:00:00.000000000Z',
+        sourceCount: 2,
+        attributes: { hostname: { value: 'web-01' }, owner: { masked: true } },
+      },
+      { assetId: '01JASSET000000000000000002', assetType: 'virtual-system', pending: true },
+      {
+        assetId: '01JASSET000000000000000003',
+        assetType: 'virtual-system',
+        sourceCount: 1,
+        attributes: { hostname: { value: null } },
+      },
+    ],
+    details: {
+      '01JASSET000000000000000001': {
+        assetId: '01JASSET000000000000000001',
+        assetType: 'virtual-system',
+        lastObservedAt: '2026-10-17T10:00:00.000000000Z',
+        attributes: {
+          hostname: {
+            value: 'web-01',
+            provenance: {
+              sourceId: 'example-cmdb',
+              observationId: 'obs-77',
+              observedAt: '2026-10-17T10:00:00.000000000Z',
+              rule: 'precedence:hostname',
+            },
+          },
+          owner: { masked: true },
+          site: { value: 'bldg-1', provenance: { default: true, rule: 'default:site' } },
+          tags: { value: { env: 'test' }, provenance: { sourceId: 'scan', observationId: 'o2' } },
+        },
+        sources: [
+          { sourceId: 'example-cmdb', lastObservedAt: '2026-10-17T10:00:00.000000000Z' },
+          { sourceId: 'scan' },
+        ],
+        artifacts: [
+          {
+            sha256: 'a'.repeat(64),
+            mediaType: 'text/plain',
+            bytes: 12,
+            sourceId: 'scan',
+            kind: 'report',
+          },
+        ],
+      },
+    },
   };
 }
 
@@ -75,6 +127,23 @@ function apiHandler(b: Backend, requests: { method: string; path: string; body?:
     requests.push({ method, path: u.pathname, ...(body ? { body } : {}) });
     const key = `${method} ${u.pathname}`;
     if (b.override[key]) return b.override[key]!();
+    if (key === 'GET /v1/assets') {
+      const type = u.searchParams.get('type');
+      const cursor = u.searchParams.get('cursor');
+      const list = b.assets.filter((a) => a.assetType === type);
+      const start = cursor ? Number(cursor) : 0;
+      const page = list.slice(start, start + 2);
+      return jsonResponse(200, {
+        assets: page,
+        columns: ['hostname', 'owner'],
+        ...(start + 2 < list.length ? { nextCursor: String(start + 2) } : {}),
+      });
+    }
+    const assetPath = /^\/v1\/assets\/(.+)$/.exec(u.pathname);
+    if (assetPath && method === 'GET') {
+      const a = b.details[decodeURIComponent(assetPath[1]!)];
+      return a ? jsonResponse(200, { asset: a }) : jsonResponse(404, { error: 'asset not found' });
+    }
     if (key === 'GET /v1/sources') return jsonResponse(200, { sources: b.sources });
     if (key === 'GET /v1/collectors') return jsonResponse(200, { collectors: b.collectors });
     if (key === 'GET /v1/schema')
@@ -167,27 +236,27 @@ describe('sign-in screen', () => {
 });
 
 describe('navigation by role', () => {
-  it('shows an administrator every screen and opens Sources from the root', async () => {
+  it('shows an administrator every screen and opens the inventory from the root', async () => {
     await start(['muster-administrator']);
     const nav = screen.getByRole('navigation', { name: 'Main' });
     expect(
       within(nav)
         .getAllByRole('link')
         .map((a) => a.textContent),
-    ).toEqual(['Sources', 'Collectors', 'Schema']);
-    await waitFor(() => expect(window.location.hash).toBe('#/sources'));
-    expect(await screen.findByText('Example CMDB')).toBeTruthy();
+    ).toEqual(['Inventory', 'Sources', 'Collectors', 'Schema']);
+    await waitFor(() => expect(window.location.hash).toBe('#/inventory'));
+    expect(await screen.findByRole('navigation', { name: 'Asset types' })).toBeTruthy();
     expect(screen.getByText('Administrator')).toBeTruthy();
   });
 
-  it('shows a reader only the schema, and refuses other screens by address', async () => {
+  it('shows a reader the inventory and the schema, and refuses other screens by address', async () => {
     await start(['muster-reader'], '#/collectors');
     const nav = screen.getByRole('navigation', { name: 'Main' });
     expect(
       within(nav)
         .getAllByRole('link')
         .map((a) => a.textContent),
-    ).toEqual(['Schema']);
+    ).toEqual(['Inventory', 'Schema']);
     expect(screen.getByRole('alert').textContent).toMatch('You do not have permission');
   });
 
@@ -199,6 +268,59 @@ describe('navigation by role', () => {
   it('shows not found for an unknown address', async () => {
     await start(['muster-administrator'], '#/nowhere');
     expect(screen.getByRole('alert').textContent).toMatch('There is no screen at this address');
+  });
+});
+
+describe('inventory', () => {
+  it('lists assets of the first type, masks what the API masks, and pages', async () => {
+    await start(['muster-reader'], '#/inventory');
+    expect(await screen.findByText('01JASSET000000000000000001')).toBeTruthy();
+    expect(screen.getByText('web-01')).toBeTruthy();
+    expect(screen.getAllByText('Masked').length).toBeGreaterThan(0);
+    expect(screen.getByText('Being assembled…')).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'Hostname' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(await screen.findByText('01JASSET000000000000000003')).toBeTruthy();
+    expect(screen.getByText('empty')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Previous' }));
+    expect(await screen.findByText('01JASSET000000000000000001')).toBeTruthy();
+  });
+
+  it('says when a type has no assets yet', async () => {
+    const b = newBackend();
+    b.assets = [];
+    await start(['muster-reader'], '#/inventory/virtual-system', b);
+    expect(await screen.findByText('No assets of this type yet')).toBeTruthy();
+  });
+
+  it('shows an asset: values with their source, masked and default fields, sources and artifacts', async () => {
+    await start(['muster-reader'], '#/assets/01JASSET000000000000000001');
+    expect(await screen.findByText('Hostname')).toBeTruthy();
+    expect(screen.getByText('web-01')).toBeTruthy();
+    expect(screen.getByText('obs-77')).toBeTruthy();
+    expect(screen.getByText('Hidden: this field is confidential.')).toBeTruthy();
+    expect(screen.getByText('Schema default')).toBeTruthy();
+    expect(screen.getByText('{"env":"test"}')).toBeTruthy();
+    expect(screen.getAllByText('scan').length).toBeGreaterThan(0);
+    expect(screen.getByText(/text\/plain, 12 bytes, report/)).toBeTruthy();
+  });
+
+  it('shows a blocked asset as a notice, not a crash', async () => {
+    const b = newBackend();
+    b.details['01JASSET000000000000000009'] = {
+      assetId: '01JASSET000000000000000009',
+      assetType: 'virtual-system',
+      blocked: true,
+      sizes: { record: 999_999 },
+    };
+    await start(['muster-reader'], '#/assets/01JASSET000000000000000009', b);
+    expect(await screen.findByText(/over its size budget/)).toBeTruthy();
+    expect(screen.getByText('No field values yet.')).toBeTruthy();
+  });
+
+  it('shows not found for an unknown asset', async () => {
+    await start(['muster-reader'], '#/assets/01JNOPE000000000000000000');
+    expect(await screen.findByText('Not found')).toBeTruthy();
   });
 });
 

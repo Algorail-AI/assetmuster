@@ -91,6 +91,9 @@ describe('ingestion stack', () => {
       'DELETE /v1/collectors/{collectorId}',
       'GET /v1/schema',
       'PUT /v1/schema',
+      // ADR-0015 read routes, served by the read function behind the same authorizers.
+      'GET /v1/assets',
+      'GET /v1/assets/{assetId}',
     ];
     const jwtAuthorizers = template.findResources('AWS::ApiGatewayV2::Authorizer', {
       Properties: { AuthorizerType: 'JWT' },
@@ -299,6 +302,50 @@ describe('ingestion stack', () => {
     ).toBe(false);
   });
 
+  it('gives the read function read-only access to asset records, type listings and the schema', () => {
+    const policy = Object.values(template.findResources('AWS::IAM::Policy')).find((p) =>
+      String(p.Properties.PolicyName).startsWith('ReadRoleDefaultPolicy'),
+    )!;
+    const st = policy.Properties.PolicyDocument.Statement as {
+      Sid?: string;
+      Action: string | string[];
+      Condition?: unknown;
+    }[];
+    const acts = (s: { Action: string | string[] }) =>
+      Array.isArray(s.Action) ? s.Action : [s.Action];
+    const all = st.flatMap(acts);
+    for (const write of [
+      'dynamodb:PutItem',
+      'dynamodb:UpdateItem',
+      'dynamodb:DeleteItem',
+      'dynamodb:Scan',
+    ])
+      expect(all).not.toContain(write);
+    // Type listings: asset ids only. Current records: only their own attributes, never the
+    // source views or ledger entries that hold unmasked values; a projection is mandatory.
+    expect(st.find((s) => s.Sid === 'ListTypes')!).toMatchObject({
+      Action: 'dynamodb:Query',
+      Condition: {
+        'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['TYPE#*'] },
+        Null: { 'dynamodb:LeadingKeys': 'false' },
+        'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'sk', 'assetId'] },
+        StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+      },
+    });
+    const current = st.find((s) => s.Sid === 'ReadCurrentRecords')!;
+    expect(current.Action).toBe('dynamodb:BatchGetItem');
+    const attrs = (current.Condition as Record<string, Record<string, string[]>>)[
+      'ForAllValues:StringEquals'
+    ]!['dynamodb:Attributes']!;
+    expect(attrs).toContain('attributes');
+    for (const hidden of ['values', 'origins', 'occurrence', 'decision'])
+      expect(attrs).not.toContain(hidden);
+    expect(st.find((s) => s.Sid === 'ReadSchema')!.Condition).toEqual({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SCHEMA'] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+    });
+  });
+
   it('denies the admin function writes to merge-engine, sweep and rebuild bookkeeping (ADR-0017 section 11)', () => {
     const policy = Object.values(template.findResources('AWS::IAM::Policy')).find((p) =>
       String(p.Properties.PolicyName).startsWith('AdminRoleDefaultPolicy'),
@@ -347,12 +394,12 @@ describe('ingestion stack', () => {
     const routes = template.findResources('AWS::ApiGatewayV2::Route');
     const adminRouteIds = Object.entries(routes)
       .filter(([, r]) =>
-        /^(GET|PUT|POST|DELETE) \/v1\/(sources|collectors|schema)/.test(
+        /^(GET|PUT|POST|DELETE) \/v1\/(sources|collectors|schema|assets)/.test(
           String((r as { Properties: { RouteKey: string } }).Properties.RouteKey),
         ),
       )
       .map(([id]) => id);
-    expect(adminRouteIds).toHaveLength(9);
+    expect(adminRouteIds).toHaveLength(11);
     const iamRouteIds = Object.entries(routes)
       .filter(([, r]) =>
         String((r as { Properties: { RouteKey: string } }).Properties.RouteKey).includes(
@@ -360,7 +407,7 @@ describe('ingestion stack', () => {
         ),
       )
       .map(([id]) => id);
-    expect(iamRouteIds).toHaveLength(9);
+    expect(iamRouteIds).toHaveLength(11);
     for (const id of iamRouteIds) expect(stage.DependsOn).toContain(id);
     for (const id of adminRouteIds) expect(stage.DependsOn).toContain(id);
   });

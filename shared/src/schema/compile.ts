@@ -254,10 +254,10 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
       if (!seenIdent.has(id)) bad(`${at}.identifiers[${j}]`, `unknown identifier type '${id}'`);
     });
     if (r.confidence < doc.correlation.threshold) {
-      // Allowed (the rule only ever produces review items), but almost always a mistake.
+      // Every rule matches automatically (ADR-0017 section 4); review-only rules do not exist.
       bad(
         `${at}.confidence`,
-        `confidence ${r.confidence} is below the threshold ${doc.correlation.threshold}; this rule can only ever create review items`,
+        `confidence ${r.confidence} is below the threshold ${doc.correlation.threshold}; every correlation rule must meet the threshold, because a rule's matches are applied automatically`,
       );
     }
   });

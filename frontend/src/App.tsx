@@ -8,7 +8,9 @@ import { SessionExpired } from './api.js';
 import { canSee, identityFrom, primaryRole, type Identity, type Screen } from './auth/roles.js';
 import type { Session } from './auth/session.js';
 import type { WebConfig } from './config.js';
+import { AssetPage } from './pages/Asset.js';
 import { CollectorsPage } from './pages/Collectors.js';
+import { InventoryPage } from './pages/Inventory.js';
 import { SchemaActivatePage } from './pages/SchemaActivate.js';
 import { SchemaPage } from './pages/Schema.js';
 import { SourceEditPage } from './pages/SourceEdit.js';
@@ -124,6 +126,7 @@ function SignIn({ message, onSignIn }: { message?: string; onSignIn: () => void 
 }
 
 const NAV: { screen: Screen; label: string; route: Route }[] = [
+  { screen: 'inventory', label: 'Inventory', route: { screen: 'inventory' } },
   { screen: 'sources', label: 'Sources', route: { screen: 'sources' } },
   { screen: 'collectors', label: 'Collectors', route: { screen: 'collectors' } },
   { screen: 'schema', label: 'Schema', route: { screen: 'schema' } },
@@ -131,6 +134,9 @@ const NAV: { screen: Screen; label: string; route: Route }[] = [
 
 function navScreen(route: Route): Screen | undefined {
   switch (route.screen) {
+    case 'inventory':
+    case 'asset':
+      return 'inventory';
     case 'sources':
     case 'source':
     case 'source-new':
@@ -233,6 +239,18 @@ function Guard({ screen, children }: { screen: Screen; children: ReactNode }) {
 
 function Screen({ route }: { route: Route }) {
   switch (route.screen) {
+    case 'inventory':
+      return (
+        <Guard screen="inventory">
+          <InventoryPage {...(route.assetType ? { assetType: route.assetType } : {})} />
+        </Guard>
+      );
+    case 'asset':
+      return (
+        <Guard screen="inventory">
+          <AssetPage assetId={route.assetId} />
+        </Guard>
+      );
     case 'sources':
       return (
         <Guard screen="sources">

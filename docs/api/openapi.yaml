@@ -278,6 +278,45 @@ paths:
         '204': { description: Revoked }
         '404': { description: Not found }
         '409': { description: The collector changed concurrently; re-read and retry }
+  /v1/assets:
+    get:
+      summary: List assets of one type (ADR-0015, data-model access pattern A2)
+      description: >-
+        Cursor-paged, in asset-id order, no totals. Each asset carries a summary of up to eight
+        display fields (listed in `columns`), without provenance. An asset whose decision has
+        committed but whose record is not merged yet is listed with `pending: true`. Fields marked
+        confidential or restricted come back as {"masked": true} for every role until ADR-0012
+        is accepted.
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator, steward, operator, auditor, reader]
+      parameters:
+        - { in: query, name: type, required: true, schema: { type: string } }
+        - { in: query, name: cursor, required: false, schema: { type: string } }
+        - {
+            in: query,
+            name: limit,
+            required: false,
+            schema: { type: integer, minimum: 1, maximum: 100, default: 25 },
+          }
+      responses:
+        '200': { description: 'Assets, columns, and nextCursor when another page exists' }
+        '400': { description: Missing or unknown type, bad limit, or a cursor from another list }
+        '404': { description: No active schema }
+  /v1/assets/{assetId}:
+    parameters:
+      - { in: path, name: assetId, required: true, schema: { type: string } }
+    get:
+      summary: Get one asset with per-field provenance (data-model access pattern A1)
+      description: >-
+        The current record: every attribute with its value and provenance (source, observation,
+        occurrence, rule, schema and registry versions, merge engine version), the asset's
+        sources, and artifacts. A record over its size budget is returned as a blocked envelope
+        (`blocked: true`, no attributes). Confidential and restricted fields are masked.
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator, steward, operator, auditor, reader]
+      responses:
+        '200': { description: Asset }
+        '404': { description: Unknown asset id, or no active schema }
   /v1/schema:
     get:
       summary: Get the active inventory schema
