@@ -21,6 +21,7 @@ import type {
   RebuildStore,
   ScannedItem,
 } from '../src/rebuild/ports.js';
+import { ownerOf } from '../src/rebuild/run.js';
 import type { FakeProcessingStore } from './processing-fakes.js';
 
 const k = (key: { pk: string; sk: string }) => `${key.pk}\u0000${key.sk}`;
@@ -60,8 +61,8 @@ export class FakeRebuildStore implements RebuildStore {
 
   // ----- Observations table
 
-  async scanObservations(cursor?: Cursor) {
-    const all: ScannedItem[] = [];
+  async scanObservations(cursor?: Cursor, segment?: { segment: number; of: number }) {
+    let all: ScannedItem[] = [];
     for (const it of this.src.observations.values()) {
       const o = it.observation as { sourceId: string; observationId: string };
       all.push({
@@ -70,7 +71,7 @@ export class FakeRebuildStore implements RebuildStore {
         receivedAt: it.receivedAt,
       });
     }
-    for (const t of this.src.todos) {
+    for (const t of this.src.todos.keys()) {
       const o = occOf(t);
       all.push(observationKeys.todo(o.sourceId, o.observationId, o.instance));
     }
@@ -82,6 +83,9 @@ export class FakeRebuildStore implements RebuildStore {
         decision: structuredClone(d.decision),
       });
     }
+    // A parallel scan's segment: a fixed partition of the items, by key.
+    if (segment && segment.of > 1)
+      all = all.filter((i) => ownerOf(k(i), segment.of) === segment.segment);
     return page(all, this.pageSize, cursor);
   }
 
@@ -106,9 +110,31 @@ export class FakeRebuildStore implements RebuildStore {
     return { keys: keys.slice(0, size), more: keys.length > size };
   }
 
+  /** Every occurrence archive key, here and in the processing fake, in key order. */
+  private occurrenceKeys(): string[] {
+    const keys = new Set([...this.objects.keys(), ...this.src.objects.keys()]);
+    return [...keys].filter((x) => x.startsWith('observations/')).sort(byteCompare);
+  }
+
+  async nextUnits(after: string | undefined, max: number) {
+    const units = [
+      ...new Set(this.occurrenceKeys().map((x) => x.split('/').slice(0, 3).join('/') + '/')),
+    ].sort(byteCompare);
+    return units.filter((u) => after === undefined || byteCompare(u, after) > 0).slice(0, max);
+  }
+
+  async listUnitKeys(unit: string, startAfter: string | undefined, max: number) {
+    const keys = this.occurrenceKeys().filter(
+      (x) => x.startsWith(unit) && (startAfter === undefined || byteCompare(x, startAfter) > 0),
+    );
+    const size = Math.min(max, this.pageSize);
+    return { keys: keys.slice(0, size), more: keys.length > size };
+  }
+
   async readObject(key: string): ReturnType<RebuildStore['readObject']> {
     if (this.invalidObjects.has(key)) return { kind: 'invalid' as const };
-    const body = this.src.decisionObjects.get(key) ?? this.objects.get(key);
+    const body =
+      this.src.decisionObjects.get(key) ?? this.objects.get(key) ?? this.src.objects.get(key);
     return body === undefined ? { kind: 'missing' as const } : { kind: 'found' as const, body };
   }
 
@@ -142,9 +168,38 @@ export class FakeRebuildStore implements RebuildStore {
     const r = this.runs.get(runId);
     return r ? structuredClone(r) : undefined;
   }
-  async putRun(runId: string, run: Record<string, unknown>) {
+  async putRun(runId: string, run: Record<string, unknown>, expectedPhase?: string) {
+    if (expectedPhase !== undefined && this.runs.get(runId)?.phase !== expectedPhase)
+      return 'conflict' as const;
     // Through JSON, as DynamoDB would store it: nothing that cannot be stored survives.
     this.runs.set(runId, JSON.parse(JSON.stringify(run)) as Record<string, unknown>);
+    return 'ok' as const;
+  }
+  shardStates = new Map<string, Record<string, unknown>>();
+  async getShard(runId: string, shard: number) {
+    const r = this.shardStates.get(`${runId}|${shard}`);
+    return r ? structuredClone(r) : undefined;
+  }
+  async putShard(
+    runId: string,
+    shard: number,
+    state: Record<string, unknown>,
+    lease: { token: string; now: string; claimSeq?: number | null },
+  ) {
+    const stored = this.shardStates.get(`${runId}|${shard}`);
+    const held = stored?.lease as { token: string; until: string } | undefined;
+    if (lease.claimSeq === undefined) {
+      if (held?.token !== lease.token) return 'lost' as const;
+    } else if (lease.claimSeq === null) {
+      if (stored) return 'lost' as const;
+    } else if (
+      stored?.seq !== lease.claimSeq ||
+      (held && held.token !== lease.token && !(held.until < lease.now))
+    ) {
+      return 'lost' as const;
+    }
+    this.shardStates.set(`${runId}|${shard}`, JSON.parse(JSON.stringify(state)));
+    return 'ok' as const;
   }
 
   // ----- Target table
@@ -173,7 +228,23 @@ export class FakeRebuildStore implements RebuildStore {
       ...(typeof it.version === 'number' ? { version: it.version } : {}),
     };
   }
-  async putHolder(key: { pk: string; sk: string }, h: HolderRecord) {
+  /** Runs before each holder write is checked; a racing shard can act here. */
+  beforeHolderWrite?: (key: { pk: string; sk: string }) => Promise<void> | void;
+  holderConflicts = 0;
+  async putHolder(key: { pk: string; sk: string }, h: HolderRecord, read?: HolderRecord) {
+    await this.beforeHolderWrite?.(key);
+    const now = await this.getHolder(key);
+    const same =
+      now === undefined
+        ? read === undefined
+        : read !== undefined &&
+          now.assetId === read.assetId &&
+          JSON.stringify(now.raws) === JSON.stringify(read.raws) &&
+          !!now.rawOverflow === !!read.rawOverflow;
+    if (!same) {
+      this.holderConflicts++;
+      return 'conflict' as const;
+    }
     this.putItem({
       ...key,
       assetId: h.assetId,
@@ -181,6 +252,7 @@ export class FakeRebuildStore implements RebuildStore {
       raws: h.raws,
       ...(h.rawOverflow ? { rawOverflow: true } : {}),
     });
+    return 'ok' as const;
   }
   async putTypeListing(assetType: string, assetId: string) {
     this.putItem({ ...processingKeys.typeListing(assetType, assetId), assetId });
@@ -275,7 +347,13 @@ export class FakeRebuildStore implements RebuildStore {
     };
   }
   publishes = 0;
+  /** Publishes still to be cancelled by a concurrent transaction, before any applies. */
+  contendNext = 0;
   async publish(p: RebuildPublish) {
+    if (this.contendNext > 0) {
+      this.contendNext--;
+      return 'contended' as const;
+    }
     const key = processingKeys.head(p.assetId);
     const head = this.getItem(key);
     const ptr = this.src.pointers;

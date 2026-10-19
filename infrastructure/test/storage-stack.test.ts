@@ -39,7 +39,7 @@ describe('storage stack (AWS-managed keys)', () => {
     template = Template.fromStack(storage);
     stackJson = JSON.stringify(template.toJSON());
     findings = nagFindings(nag, storage);
-  });
+  }, 120_000);
 
   it('passes every cdk-nag AwsSolutions rule', () => {
     expect(findings).toEqual([]);

@@ -140,7 +140,20 @@ describe('processing stack', () => {
     for (const forbidden of ['DECSTEWARD', 'MANUAL#', 'SWEEP#', 'REBUILD#', 'MERGEENGINE'])
       expect(json).not.toContain(forbidden);
     expect(statements.flatMap(acts)).not.toContain('dynamodb:Scan');
-    expect(statements.flatMap(acts)).not.toContain('s3:ListBucket');
+    // S3: decision archives written once; occurrence archives only read, and listed only under
+    // observations/ (ADR-0018 section 6).
+    const s3 = statements.filter((s) => acts(s).some((a) => a.startsWith('s3:')));
+    expect(s3.map((s) => s.Sid).sort()).toEqual([
+      'DecisionArchiveRead',
+      'DecisionArchiveWrite',
+      'OccurrenceArchiveList',
+      'OccurrenceArchiveRead',
+    ]);
+    expect(acts(sid('OccurrenceArchiveRead'))).toEqual(['s3:GetObject']);
+    expect(JSON.stringify(sid('OccurrenceArchiveRead').Resource)).toContain('/observations/*');
+    expect(sid('OccurrenceArchiveList').Condition).toEqual({
+      StringLike: { 's3:prefix': ['observations/*'] },
+    });
     const put = sid('DecisionArchiveWrite');
     expect(JSON.stringify(put.Resource)).toContain('/decisions/auto/*');
     expect(put.Condition).toEqual({ StringEquals: { 's3:if-none-match': '*' } });
@@ -212,18 +225,28 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
     template.hasOutput('Paused', { Value: 'true' });
   });
 
-  it('runs one rebuild at a time, for up to 15 minutes, into the target generation', () => {
+  it('runs one invocation per shard at a time, for up to 15 minutes, into the target generation', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
       FunctionName: 'muster-dev-rebuild',
       Timeout: 900,
-      ReservedConcurrentExecutions: 1,
+      ReservedConcurrentExecutions: 32,
       Environment: {
         Variables: {
           MUSTER_REBUILD_TARGET_TABLE: 'muster-dev-inventory-g2',
           MUSTER_REBUILD_LIVE_TABLE: 'muster-dev-inventory-g1',
+          MUSTER_REBUILD_SHARDS: '32',
         },
       },
     });
+    const four = buildApp(parseConfig({ ...config, rebuild: { ...config.rebuild, shards: 4 } }));
+    Template.fromStack(four.processing!).hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'muster-dev-rebuild',
+      ReservedConcurrentExecutions: 4,
+    });
+    for (const bad of [0, 257, 1.5])
+      expect(() => parseConfig({ ...config, rebuild: { ...config.rebuild, shards: bad } })).toThrow(
+        /rebuild.shards/,
+      );
     template.hasOutput('RebuildTargetTable', { Value: 'muster-dev-inventory-g2' });
     // The storage stack holds both generations while the rebuild runs.
     const tables = Object.values(

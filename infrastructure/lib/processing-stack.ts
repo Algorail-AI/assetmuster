@@ -195,7 +195,7 @@ export class ProcessingStack extends Stack {
       noReturn,
     );
 
-    // ----- Evidence bucket: decision archives only, write-once, no listing
+    // ----- Evidence bucket: decision archives, write-once
     fn.addToRolePolicy(
       new iam.PolicyStatement({
         sid: 'DecisionArchiveWrite',
@@ -215,6 +215,29 @@ export class ProcessingStack extends Stack {
       id: `AwsSolutions-IAM5[Resource::${storage.evidenceBucketArnExportName}/decisions/auto/*]`,
       reason:
         'Object reads and write-once writes need an object-level wildcard; it is limited to the decisions/auto/ prefix, and writes require If-None-Match.',
+    });
+    // ----- Evidence bucket: occurrence archives, read-only (ADR-0018 section 6). An occurrence no
+    // longer hot is read from its archive object. Listing the prefix makes a missing object answer
+    // 404 rather than 403, so absence is told apart from a refused read.
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'OccurrenceArchiveRead',
+        actions: ['s3:GetObject'],
+        resources: [`${evidenceArn}/observations/*`],
+      }),
+    );
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'OccurrenceArchiveList',
+        actions: ['s3:ListBucket'],
+        resources: [evidenceArn],
+        conditions: { StringLike: { 's3:prefix': ['observations/*'] } },
+      }),
+    );
+    Validations.of(fn.role as unknown as Construct).acknowledge({
+      id: `AwsSolutions-IAM5[Resource::${storage.evidenceBucketArnExportName}/observations/*]`,
+      reason:
+        'Object reads need an object-level wildcard; it is limited to the observations/ prefix, read-only, by exact key.',
     });
     if (storage.key) {
       fn.addToRolePolicy(
@@ -348,12 +371,18 @@ export class ProcessingStack extends Stack {
         MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
         MUSTER_REBUILD_TARGET_TABLE: target,
         MUSTER_REBUILD_LIVE_TABLE: liveInventory,
+        MUSTER_REBUILD_SHARDS: String(config.rebuild.shards),
         NODE_OPTIONS: '--enable-source-maps',
         ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
       },
-      // One runner at a time; each invocation stops well inside Lambda's 15 minutes and
-      // checkpoints, and scripts/rebuild.sh invokes it again until the run is done.
-      { timeout: Duration.minutes(15), memorySize: 1024, reservedConcurrentExecutions: 1 },
+      // One invocation per shard at a time (ADR-0018 section 8); each stops well inside Lambda's
+      // 15 minutes and checkpoints, and scripts/rebuild.sh invokes the shards again until the run
+      // is done.
+      {
+        timeout: Duration.minutes(15),
+        memorySize: 1024,
+        reservedConcurrentExecutions: config.rebuild.shards,
+      },
       trust,
     );
     const keys = (prefixes: string[]) => ({
@@ -449,6 +478,7 @@ export class ProcessingStack extends Stack {
     new CfnOutput(this, 'RebuildFunctionName', { value: fn.functionName });
     new CfnOutput(this, 'RebuildRoleName', { value: fn.role!.roleName });
     new CfnOutput(this, 'RebuildTargetTable', { value: target });
+    new CfnOutput(this, 'RebuildShards', { value: String(config.rebuild.shards) });
     return fn;
   }
 }

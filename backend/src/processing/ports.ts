@@ -5,6 +5,7 @@
  * guarantees it relies on, not against expression strings.
  */
 import type { CompiledSchema } from '@muster/shared';
+import type { BoundedObject } from '../store/bounded-object.js';
 import type { SourceRecord } from '../store/types.js';
 import type { OccurrenceId } from './keys.js';
 import type { Decision, HolderRecord, MergeState, PendingMarker, SourceView } from './model.js';
@@ -79,11 +80,15 @@ export interface DecisionSnapshot {
   /** The decision item's payload, unvalidated; absent when there is no decision. */
   decision?: unknown;
   todo: boolean;
+  /** The to-do's `receivedAt`, which locates the occurrence's archive object. */
+  todoReceivedAt?: string;
 }
 
 export interface ProcessingStore extends ResolveReads {
   /** Strong read of the hot observation item at this occurrence's key, unvalidated. */
   getObservationItem(o: OccurrenceId): Promise<RawObservationItem | undefined>;
+  /** A bounded evidence object, for an occurrence no longer hot (ADR-0018 section 6). */
+  readObject(key: string): Promise<BoundedObject>;
   /** Strong read of an immutable schema revision. */
   getSchemaRevision(revision: string): Promise<FrozenSchema | undefined>;
   commitDecision(c: DecisionCommit): Promise<'committed' | 'cancelled'>;

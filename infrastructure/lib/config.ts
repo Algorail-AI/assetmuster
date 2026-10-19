@@ -143,6 +143,12 @@ export interface DeploymentConfig {
     targetGeneration?: number;
     /** scripts/rebuild.sh asks for confirmation when its estimate is above this many dollars. */
     confirmAboveUsd: number;
+    /**
+     * Shards the rebuild runs as, concurrently (ADR-0018 section 8): 1 to 256, default 32. The
+     * runner reserves this much Lambda concurrency while it exists; the account must keep at
+     * least 100 unreserved.
+     */
+    shards: number;
   };
   /** The archiver (ADR-0011): confirms each observation's S3 copy before it may expire. */
   archive: {
@@ -418,6 +424,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       confirmAboveUsd: opt(reb.confirmAboveUsd, 100, (v) =>
         requireRange(v, 'rebuild.confirmAboveUsd', 0, 1_000_000),
       ),
+      shards: opt(reb.shards, 32, (v) => requireRange(v, 'rebuild.shards', 1, 256)),
     },
     archive: {
       sweepIntervalMinutes: opt(arc.sweepIntervalMinutes, 60, (v) =>

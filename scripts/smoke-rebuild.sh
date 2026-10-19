@@ -81,7 +81,8 @@ TARGET="$PREFIX-$ENVIRONMENT-inventory-g$TARGET_GEN"
 STACKS=("$PREFIX-$ENVIRONMENT-storage" "$PREFIX-$ENVIRONMENT-processing")
 RUN_ID="smoke-$(date -u +%Y%m%d%H%M%S)"
 TMP=$(mktemp -d)
-jq --argjson g "$TARGET_GEN" '.processing.paused = true | .rebuild = ((.rebuild // {}) + {enabled: true, targetGeneration: $g})' \
+# Four shards: enough to prove the parallel runner, light on a small deployment.
+jq --argjson g "$TARGET_GEN" '.processing.paused = true | .rebuild = ((.rebuild // {}) + {enabled: true, targetGeneration: $g, shards: (.rebuild.shards // 4)})' \
   "$CONFIG" > "$TMP/paused.json" || die "cannot write the paused configuration"
 
 deploy() { # deploy CONFIG: storage and processing only; the other stacks do not change

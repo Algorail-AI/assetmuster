@@ -274,6 +274,12 @@ What it does, for each accepted observation:
 3. **Builds** the asset's record: each source's latest report per field, then the schema's merge
    rules across sources, with the source and observation of every value.
 
+Every stored observation the worker uses is checked again against the schema revision and source
+registration it was accepted under, including ingestion's identifier checks. When an observation
+is no longer in DynamoDB (it expired, or a later report with the same observation id replaced
+it), the worker reads its archived copy from S3 instead (ADR-0018 section 6), with the same
+checks.
+
 The inventory pages of the web interface and `GET /v1/assets` read the result. Fields marked
 confidential or restricted are masked for everyone until ADR-0012 is decided.
 
@@ -383,6 +389,17 @@ trusts only Lambda acting for that one function, and nothing in Muster may invok
 own deployment credentials can start a rebuild. Deploying with `rebuild.enabled` false removes
 the function and its role.
 
+The rebuild runs as **shards**: `rebuild.shards` copies of the runner at once (default 32, at
+most 256; ADR-0018 section 8). Each takes its own share of the work: a part of the observations
+table, the evidence of some days and sources, some of the assets. The runner reserves that much
+Lambda concurrency while it exists, and AWS keeps at least 100 of the account's concurrency
+unreserved, so an account with the default limit of 1,000 can run 32 shards comfortably; a new
+account with a lower limit needs fewer (`aws lambda get-account-settings` shows the limit). The
+reservation also leaves less for the API's own functions while the runner exists, so check the
+limit before going above about 100. `scripts/rebuild.sh` starts at most 32 invocations at a time
+from your machine, and refuses to run unless your configuration's `rebuild.shards` matches the
+deployed runner's (and, when resuming, the run's).
+
 1. **Pause and enable.** Deploy with the pipeline paused and a fresh target generation (one no
    table has, live or retained):
    ```json
@@ -393,11 +410,15 @@ the function and its role.
    quiet, waits until 15 minutes have passed since the pause (the Lambda maximum, so no worker
    started before it can still be running), checks the target is empty, and prints a cost
    estimate (about $3.50 per million decisions; above `rebuild.confirmAboveUsd`, default $100, it
-   needs `--confirm`). It then invokes the runner until the run is done. Re-running with the same
-   `--run-id` resumes it.
+   needs `--confirm`). It then starts the run and invokes every shard at once, round after round,
+   until the run is done; each round's line shows the phase and how many shards have finished
+   their part of it. A shard whose invocation fails is retried in the next round; four failures
+   in a row end the script, and re-running with the same `--run-id` resumes the run.
    - A **stop** needs you: a decision that differs from its S3 copy, evidence that does not match
-     its decision, two decisions claiming one identifier, missing configuration. Nothing is ever
-     guessed. Fix the cause and start a new run into a fresh generation.
+     its decision, a decision whose occurrence archive is missing (the count of decision archives
+     differs from the decisions found through their occurrences), two decisions claiming one
+     identifier, missing configuration. Nothing is ever guessed. A stop on any shard stops the
+     run. Fix the cause and start a new run into a fresh generation.
    - A **report** does not stop the run: a review whose decision is missing or not parked, a
      parked decision without its review, a to-do that already has a decision. Look at each.
 3. **Compare.** `pnpm --filter @muster/backend exec tsx src/rebuild/compare-cli.ts <region>
@@ -414,9 +435,10 @@ the function and its role.
 
 `make smoke` runs this whole cycle in dev or test after the quick smoke test
 (`scripts/smoke-rebuild.sh`): it pauses, proves the rebuild role's permissions live, rebuilds into
-a fresh generation, compares, and deploys your configuration again, checking that the runner, its
-role and the target table are gone and the pipeline is running. It takes about 30 minutes and
-never edits your configuration file. `make smoke-quick` skips it.
+a fresh generation with 4 shards (unless your configuration names `rebuild.shards`), compares,
+and deploys your configuration again, checking that the runner, its role and the target table are
+gone and the pipeline is running. It takes about 30 minutes and never edits your configuration
+file. `make smoke-quick` skips it.
 
 Not rebuilt yet, because they do not exist yet: steward decisions, change history, findings.
 Identifier guards (housekeeping counters) are not copied; the worker treats a missing guard as new.

@@ -39,7 +39,9 @@
 #   denied:  the same writes outside a transaction; any write to an observation (SRC#); steward
 #            decisions, manual values and sweep checkpoints; a housekeeping update touching other
 #            attributes; a transaction asking for the old item; index queries; S3 writes outside
-#            decisions/auto/ or without If-None-Match; listing the bucket.
+#            decisions/auto/ or without If-None-Match; listing the bucket outside observations/;
+#            reading raw requests.
+#   and:     listing observations/ is allowed, so a missing occurrence archive reads as 404.
 # Rebuild runner (ADR-0017 section 13), while rebuild.enabled has it deployed:
 #   trust:   its role trusts only the Lambda service for this one function; your own credentials
 #            cannot assume it; the function has no resource policy, so nothing else may invoke it.
@@ -470,6 +472,16 @@ if [[ -n "$WORKER_ROLE" ]]; then
   probe "worker: S3 write outside decisions/auto/" denied put --key "observations/$RUN/worker.json" --if-none-match '*'
   probe "worker: listing the evidence bucket" denied \
     as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --max-items 1
+  # Occurrence archives, read-only (ADR-0018 section 6): listing observations/ makes a missing
+  # archive answer 404, so an occurrence no longer hot is told apart from a refused read.
+  probe "worker: listing observations/" allowed \
+    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix observations/ --max-items 1
+  probe "worker: listing decisions/auto/" denied \
+    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix decisions/auto/ --max-items 1
+  probe "worker: S3 read of a missing occurrence archive is not-found" NoSuchKey \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
+  probe "worker: S3 read outside observations/ and decisions/auto/" denied \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "raw/$RUN/missing.json" "$TMP/out"
 else
   echo "verify-archiver-iam: processing stack not deployed; worker probes skipped"
 fi

@@ -7,6 +7,7 @@
  * Reads come from the live tables and the evidence bucket; writes go only to the fresh target
  * inventory table and the run's own checkpoint item.
  */
+import type { BoundedObject } from '../store/bounded-object.js';
 import type { SourceRecord } from '../store/types.js';
 import type { OccurrenceId } from '../processing/keys.js';
 import type { HolderRecord, MergeState, SourceView } from '../processing/model.js';
@@ -23,11 +24,7 @@ export interface ScannedItem {
 
 export type Cursor = Record<string, unknown>;
 
-/**
- * The largest archive object the rebuild reads. An occurrence archive holds one observation of at
- * most 320 KB plus a few fields; a decision is far smaller. Anything bigger is not Muster's.
- */
-export const MAX_OBJECT_BYTES = 1024 * 1024;
+export { MAX_OBJECT_BYTES } from '../store/bounded-object.js';
 
 /** An open or closed review item, as far as the rebuild reads it. */
 export interface ReviewItem {
@@ -65,8 +62,14 @@ export interface RebuildHead {
 
 export interface RebuildStore {
   // ----- Observations table (read-only)
-  /** One strongly consistent page of the observations scan, projected to `ScannedItem`. */
-  scanObservations(cursor?: Cursor): Promise<{ items: ScannedItem[]; cursor?: Cursor }>;
+  /**
+   * One strongly consistent page of the observations scan, projected to `ScannedItem`: of the
+   * whole table, or of one segment of a parallel scan.
+   */
+  scanObservations(
+    cursor?: Cursor,
+    segment?: { segment: number; of: number },
+  ): Promise<{ items: ScannedItem[]; cursor?: Cursor }>;
   /** Strong read of the hot observation item at this occurrence's key. */
   getObservationItem(o: OccurrenceId): Promise<RawObservationItem | undefined>;
   /** Strong read: does an automated decision item exist at exactly this key? */
@@ -78,13 +81,19 @@ export interface RebuildStore {
     startAfter: string | undefined,
     max: number,
   ): Promise<{ keys: string[]; more: boolean }>;
+  /** A bounded, strictly decoded evidence object (store/bounded-object.ts). */
+  readObject(key: string): Promise<BoundedObject>;
   /**
-   * An object's body, strictly decoded as UTF-8: `invalid` when it is not, `oversized` when it is
-   * larger than MAX_OBJECT_BYTES (refused before it is read into memory).
+   * Up to `max` units after `after`, in key order: the prefixes `observations/<date>/<source>/`
+   * of the occurrence archives, each one day of one source (ADR-0018 section 8).
    */
-  readObject(
-    key: string,
-  ): Promise<{ kind: 'found'; body: string } | { kind: 'missing' | 'invalid' | 'oversized' }>;
+  nextUnits(after: string | undefined, max: number): Promise<string[]>;
+  /** One unit's occurrence archive keys after `startAfter`, in key order. */
+  listUnitKeys(
+    unit: string,
+    startAfter: string | undefined,
+    max: number,
+  ): Promise<{ keys: string[]; more: boolean }>;
 
   // ----- Control table (read-only, except the run's checkpoint)
   getSchemaRevision(revision: string): Promise<FrozenSchema | undefined>;
@@ -96,13 +105,43 @@ export interface RebuildStore {
   /** One page of a `REVIEW#<yyyy-mm>` partition, strongly consistent. */
   listReviews(month: string, cursor?: Cursor): Promise<{ items: ReviewItem[]; cursor?: Cursor }>;
   getRun(runId: string): Promise<unknown>;
-  putRun(runId: string, run: Record<string, unknown>): Promise<void>;
+  /**
+   * Write the run's checkpoint; with `expectedPhase`, only while the stored run is still in that
+   * phase (a new run is written unconditionally).
+   */
+  putRun(
+    runId: string,
+    run: Record<string, unknown>,
+    expectedPhase?: string,
+  ): Promise<'ok' | 'conflict'>;
+  /** One shard's checkpoint. */
+  getShard(runId: string, shard: number): Promise<unknown>;
+  /**
+   * Write one shard's checkpoint under the invocation's lease. Claiming (`claimSeq` given): only
+   * while the stored checkpoint is still the one read (absent when `claimSeq` is null, else at that
+   * `seq`) and its lease is free, expired before `now`, or this one. Otherwise: only while the
+   * stored checkpoint holds this lease. `lost` when the condition fails.
+   */
+  putShard(
+    runId: string,
+    shard: number,
+    state: Record<string, unknown>,
+    lease: { token: string; now: string; claimSeq?: number | null },
+  ): Promise<'ok' | 'lost'>;
 
   // ----- The fresh target inventory table (the only table it writes)
   /** Create the head with its type, or confirm an existing head has the same type. */
   ensureHead(assetId: string, assetType: string): Promise<'ok' | 'type-conflict'>;
   getHolder(key: { pk: string; sk: string }): Promise<HolderRecord | undefined>;
-  putHolder(key: { pk: string; sk: string }, holder: HolderRecord): Promise<void>;
+  /**
+   * Write a claim or lookup by compare-and-swap: only if it still holds exactly `read` (or is
+   * still absent, when `read` is undefined), so concurrent shards merge rather than overwrite.
+   */
+  putHolder(
+    key: { pk: string; sk: string },
+    holder: HolderRecord,
+    read: HolderRecord | undefined,
+  ): Promise<'ok' | 'conflict'>;
   putTypeListing(assetType: string, assetId: string): Promise<void>;
   putLedger(assetId: string, entry: LedgerEntry): Promise<void>;
   /** One page of an asset's ledger entries, in sort-key order. */
@@ -121,8 +160,12 @@ export interface RebuildStore {
     assetType: string,
     cursor?: Cursor,
   ): Promise<{ assetIds: string[]; cursor?: Cursor }>;
-  /** Publish, conditional on the head not yet carrying `rebuiltBy` and the pointers unchanged. */
-  publish(p: RebuildPublish): Promise<'ok' | 'conflict'>;
+  /**
+   * Publish, conditional on the head not yet carrying `rebuiltBy` and the pointers unchanged:
+   * `conflict` when a condition failed, `contended` when only a concurrent transaction on the same
+   * items cancelled it (another shard publishing at the same moment), which a retry resolves.
+   */
+  publish(p: RebuildPublish): Promise<'ok' | 'conflict' | 'contended'>;
   /** Strong read of the target head's generations and `rebuiltBy`. */
   getHead(
     assetId: string,

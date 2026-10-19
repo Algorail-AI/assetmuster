@@ -121,6 +121,98 @@ describe('DynamoRebuildStore', () => {
     );
   });
 
+  it('enumerates units, one day of one source each, in key order after any unit', async () => {
+    // An S3 listing over these keys: prefix, delimiter, StartAfter and two-entry pages.
+    const keys = [
+      'decisions/auto/a/o/1.json',
+      'observations/2026-10-16/hv/o/1.json',
+      'observations/2026-10-17/cmdb/o/1.json',
+      'observations/2026-10-17/cmdb/p/2.json',
+      'observations/2026-10-17/cmdb-x/o/1.json',
+      'observations/2026-10-17/hv/o/1.json',
+      'observations/2026-10-17/scan/o/1.json',
+      'observations/2026-10-18/cmdb/o/1.json',
+    ].sort();
+    const { store, sent } = stub((cmd) => {
+      const i = cmd.input as {
+        Prefix: string;
+        Delimiter?: string;
+        StartAfter?: string;
+        ContinuationToken?: string;
+        MaxKeys?: number;
+      };
+      const after = i.ContinuationToken ?? i.StartAfter ?? '';
+      const under = keys.filter((x) => x.startsWith(i.Prefix) && x > after);
+      if (!i.Delimiter) {
+        const max = i.MaxKeys ?? 1000;
+        return {
+          Contents: under.slice(0, max).map((Key) => ({ Key })),
+          IsTruncated: under.length > max,
+        };
+      }
+      const prefixes = [
+        ...new Set(under.map((x) => x.slice(0, x.indexOf('/', i.Prefix.length) + 1))),
+      ];
+      const page = prefixes.slice(0, 2);
+      const more = prefixes.length > 2;
+      return {
+        CommonPrefixes: page.map((Prefix) => ({ Prefix })),
+        IsTruncated: more,
+        ...(more ? { NextContinuationToken: `${page.at(-1)!.slice(0, -1)}0` } : {}),
+      };
+    });
+    expect(await store.nextUnits(undefined, 100)).toEqual([
+      'observations/2026-10-16/hv/',
+      'observations/2026-10-17/cmdb-x/',
+      'observations/2026-10-17/cmdb/',
+      'observations/2026-10-17/hv/',
+      'observations/2026-10-17/scan/',
+      'observations/2026-10-18/cmdb/',
+    ]);
+    // After a unit: the rest of its day, then the following days; never the unit again.
+    expect(await store.nextUnits('observations/2026-10-17/cmdb/', 2)).toEqual([
+      'observations/2026-10-17/hv/',
+      'observations/2026-10-17/scan/',
+    ]);
+    expect(await store.nextUnits('observations/2026-10-17/scan/', 100)).toEqual([
+      'observations/2026-10-18/cmdb/',
+    ]);
+    expect(await store.nextUnits('observations/2026-10-18/cmdb/', 100)).toEqual([]);
+    sent.length = 0;
+    expect(await store.listUnitKeys('observations/2026-10-17/cmdb/', undefined, 1)).toEqual({
+      keys: ['observations/2026-10-17/cmdb/o/1.json'],
+      more: true,
+    });
+    expect(
+      await store.listUnitKeys(
+        'observations/2026-10-17/cmdb/',
+        'observations/2026-10-17/cmdb/o/1.json',
+        5,
+      ),
+    ).toEqual({ keys: ['observations/2026-10-17/cmdb/p/2.json'], more: false });
+    expect(sent[1]!.input).toEqual({
+      Bucket: 'bucket',
+      Prefix: 'observations/2026-10-17/cmdb/',
+      MaxKeys: 5,
+      StartAfter: 'observations/2026-10-17/cmdb/o/1.json',
+    });
+  });
+
+  it("scans one segment of a parallel scan, and keeps each shard's checkpoint", async () => {
+    const { store, sent } = stub((cmd) =>
+      cmd.constructor.name === 'GetCommand'
+        ? { Item: { pk: 'REBUILD#r', sk: 'SHARD#002', shard: 2, phase: 'views' } }
+        : {},
+    );
+    await store.scanObservations(undefined, { segment: 2, of: 4 });
+    expect(sent[0]!.input).toMatchObject({ Segment: 2, TotalSegments: 4 });
+    await store.scanObservations(undefined, { segment: 0, of: 1 });
+    expect(sent[1]!.input.Segment).toBeUndefined();
+    expect(await store.getShard('r', 2)).toEqual({ shard: 2, phase: 'views' });
+    expect(sent[2]!.input.Key).toEqual({ pk: 'REBUILD#r', sk: 'SHARD#002' });
+    expect(await stub(() => ({})).store.getShard('r', 1)).toBeUndefined();
+  });
+
   it('reads control items: activation time, reviews, the run checkpoint', async () => {
     const { store, sent } = stub((cmd) => {
       if (cmd.constructor.name === 'QueryCommand')
@@ -158,8 +250,13 @@ describe('DynamoRebuildStore', () => {
     await store.putHolder(
       { pk: 'ID#a', sk: 'CLAIM' },
       { assetId: 'A', raws: ['x'], version: 1, rawOverflow: true },
+      undefined,
     );
-    await store.putHolder({ pk: 'ID#a', sk: 'ASSET#A' }, { assetId: 'A', raws: ['x'] });
+    await store.putHolder(
+      { pk: 'ID#a', sk: 'ASSET#A' },
+      { assetId: 'A', raws: ['x', 'y'] },
+      { assetId: 'A', raws: ['x'] },
+    );
     await store.putTypeListing('virtual-system', 'A');
     await store.putLedger('A', { sk: 'LEDGER#1', gen: 2, occurrence: {} as never });
     await store.putLedger('A', { sk: 'LEDGER#2', occurrence: {} as never });
@@ -178,7 +275,7 @@ describe('DynamoRebuildStore', () => {
     }
     expect(sent.map((c) => c.input.Item ?? c.input.Key)).toEqual([
       { pk: 'ID#a', sk: 'CLAIM', assetId: 'A', version: 1, raws: ['x'], rawOverflow: true },
-      { pk: 'ID#a', sk: 'ASSET#A', assetId: 'A', raws: ['x'] },
+      { pk: 'ID#a', sk: 'ASSET#A', assetId: 'A', raws: ['x', 'y'] },
       { pk: 'TYPE#virtual-system', sk: 'ASSET#A', assetId: 'A' },
       { pk: 'ASSET#A', sk: 'LEDGER#1', gen: 2, occurrence: {} },
       { pk: 'ASSET#A', sk: 'LEDGER#2', occurrence: {} },
@@ -203,6 +300,49 @@ describe('DynamoRebuildStore', () => {
       { pk: 'ASSET#A', sk: 'HEAD' },
     ]);
     expect(sent.at(-1)!.input.ExpressionAttributeValues[':s']).toEqual(new Set(['cmdb']));
+    // Holders by compare-and-swap on what was read: absent, or exactly the same holder.
+    expect(sent[0]!.input.ConditionExpression).toBe('attribute_not_exists(pk)');
+    expect(sent[1]!.input.ConditionExpression).toBe(
+      'assetId = :a AND raws = :r AND attribute_not_exists(rawOverflow)',
+    );
+    expect(sent[1]!.input.ExpressionAttributeValues).toEqual({ ':a': 'A', ':r': ['x'] });
+  });
+
+  it('reports a lost compare-and-swap on a holder, and a lost race for the run phase', async () => {
+    const lost = stub(() => {
+      throw Object.assign(new Error('x'), { name: 'ConditionalCheckFailedException' });
+    });
+    expect(
+      await lost.store.putHolder(
+        { pk: 'ID#a', sk: 'CLAIM' },
+        { assetId: 'A', raws: ['x', 'y'], version: 1 },
+        { assetId: 'A', raws: ['x'], rawOverflow: true },
+      ),
+    ).toBe('conflict');
+    expect(lost.sent[0]!.input.ConditionExpression).toContain('rawOverflow = :t');
+    expect(await lost.store.putRun('r', { phase: 'views' }, 'identity')).toBe('conflict');
+    expect(lost.sent[1]!.input.ConditionExpression).toBe('phase = :p');
+    const ok = stub(() => ({}));
+    expect(await ok.store.putRun('r', { phase: 'config' })).toBe('ok');
+    expect(ok.sent[0]!.input.ConditionExpression).toBeUndefined();
+    expect(await ok.store.putShard('r', 7, { shard: 7 }, { token: 'T', now: 'N' })).toBe('ok');
+    expect(ok.sent[1]!.input.Item).toMatchObject({ pk: 'REBUILD#r', sk: 'SHARD#007', shard: 7 });
+    // Saving: only while this invocation holds the lease.
+    expect(ok.sent[1]!.input.ConditionExpression).toBe('lease.#t = :t');
+    expect(ok.sent[1]!.input.ExpressionAttributeValues).toEqual({ ':t': 'T' });
+    // Claiming: only the checkpoint read, with its lease free, expired or this one.
+    await ok.store.putShard('r', 7, { shard: 7 }, { token: 'T', now: 'N', claimSeq: 4 });
+    expect(ok.sent[2]!.input.ConditionExpression).toBe(
+      '#s = :seq AND (attribute_not_exists(lease) OR lease.#u < :now OR lease.#t = :t)',
+    );
+    expect(ok.sent[2]!.input.ExpressionAttributeValues).toEqual({
+      ':seq': 4,
+      ':t': 'T',
+      ':now': 'N',
+    });
+    await ok.store.putShard('r', 7, { shard: 7 }, { token: 'T', now: 'N', claimSeq: null });
+    expect(ok.sent[3]!.input.ConditionExpression).toBe('attribute_not_exists(pk)');
+    expect(await lost.store.putShard('r', 7, { shard: 7 }, { token: 'T', now: 'N' })).toBe('lost');
   });
 
   it('creates a head once per type and reports a type conflict', async () => {
@@ -317,6 +457,29 @@ describe('DynamoRebuildStore', () => {
     );
     expect(await stub(() => err('TransactionCanceledException')).store.publish(p)).toBe('conflict');
     await expect(stub(() => err('Throttled')).store.publish(p)).rejects.toThrow('Throttled');
+  });
+
+  it('tells contention from a refusal when a publish is cancelled', async () => {
+    const cancel = (codes: string[]) =>
+      stub(() =>
+        Object.assign(new Error('x'), {
+          name: 'TransactionCanceledException',
+          CancellationReasons: codes.map((Code) => ({ Code })),
+        }),
+      ).store.publish({
+        assetId: 'A',
+        runId: 'r',
+        state: { viewsVersion: 1, foldedGen: 1, targetKey: 'k' },
+        blocked: false,
+        current: {},
+        pointers: { schemaRevision: '1', registryVersion: 'v' },
+      });
+    expect(await cancel(['None', 'None', 'TransactionConflict', 'None'])).toBe('contended');
+    expect(await cancel(['ConditionalCheckFailed', 'None', 'TransactionConflict', 'None'])).toBe(
+      'conflict',
+    );
+    expect(await cancel(['None', 'None', 'ConditionalCheckFailed', 'None'])).toBe('conflict');
+    expect(await cancel([])).toBe('conflict');
   });
 });
 
@@ -447,15 +610,22 @@ describe('rebuild handler', () => {
     const h = createRebuildHandler({
       store,
       targetTable: 't',
+      shards: 2,
       now: () => new Date('2026-10-18T00:00:00Z'),
       log: silentLog,
     });
     const ctx = { getRemainingTimeInMillis: () => 10 * 60_000 };
     await expect(h({ action: 'drop', runId: 'r' }, ctx)).rejects.toThrow(/expected/);
     await expect(h(null, ctx)).rejects.toThrow(/expected/);
+    await expect(h({ action: 'continue', runId: 'r', shard: 0.5 }, ctx)).rejects.toThrow(
+      /expected/,
+    );
+    await expect(h({ action: 'continue', runId: 'r', shard: 2 }, ctx)).rejects.toThrow(
+      /shard must be an integer from 0 to 1/,
+    );
     const s = await h({ action: 'start', runId: 'r' }, ctx);
     // An empty deployment has no schema pointer: the run stops at once and says why.
-    expect(s.stopped).toEqual({
+    expect(s.stopped).toMatchObject({
       phase: 'config',
       reason: expect.stringContaining('pointer is missing'),
     });

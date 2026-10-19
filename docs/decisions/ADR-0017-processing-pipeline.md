@@ -786,6 +786,9 @@ above `foldedGen` can disappear.
 - `GetObject` on `decisions/auto/*` and `observations/*`, granted on object ARNs only. No
   `ListBucket`: every normal operation
   knows its exact key, so a denied read is treated as missing-or-denied and retried.
+  *Amended by ADR-0018 section 6:* the worker also holds `ListBucket` limited to the
+  `observations/` prefix, so a missing occurrence archive answers 404 rather than 403 when it
+  reads an occurrence that is no longer hot.
 - The four named KMS actions on the customer-managed key, when one is configured.
 
 **Projection roles** (projection sweep, re-merge pass) hold only what fold and merge use:
@@ -884,7 +887,8 @@ fallback to an unscoped grant. A script like `verify-archiver-iam.sh` proves:
 - writes to `DECSTEWARD#`, `MANUAL#` and `decisions/steward/` are denied;
 - index queries outside each role's shard letters are denied, for the worker and the archiver,
   against real GSI partition values;
-- no worker role can list the bucket, query the `D` shards, or write `SWEEP#process-archive`;
+- no worker role can list the bucket (except `observations/`, ADR-0018 section 6), query the `D`
+  shards, or write `SWEEP#process-archive`;
 - the stream consumer's role can read the observations stream and no other stream;
 - each worker role holds only its own function's grants: only the stream consumer reads the
   stream, the resolver roles cannot query `byHead` or `byProjectPending`, and the projection

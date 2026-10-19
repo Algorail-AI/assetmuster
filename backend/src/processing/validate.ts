@@ -11,8 +11,10 @@ import {
   LIMITS,
   MAX_KEY_BYTES,
   MAX_NAMESPACE_BYTES,
+  storedIdentifierProblem,
   valueProblem,
   type CompiledSchema,
+  type NormalizedIdentifier,
   type NormalizedObservation,
 } from '@muster/shared';
 import { isUlid } from '../ids.js';
@@ -168,8 +170,8 @@ export interface FrozenRegistration {
 /**
  * Check a stored observation against its occurrence and its frozen schema revision: shape,
  * identity, size, and that its asset type and identifier types exist there with the strength
- * it records. Full re-validation of attribute values arrives with archive-only reads (ADR-0018);
- * hot items were fully validated by ingestion, which wrote them.
+ * it records, each stored value under its field, and ingestion's identifier checks run again
+ * (ADR-0018). The same checks apply whether the item came from the hot table or from S3.
  */
 export function validateStoredObservation(
   item: { observation?: unknown; receivedAt?: unknown; instance?: unknown; hotUntil?: unknown },
@@ -266,20 +268,9 @@ export function validateStoredObservation(
       Buffer.byteLength(id.namespace, 'utf8') > MAX_NAMESPACE_BYTES
     )
       fail(`identifier ${String(id.type)} is malformed`);
-    // The namespace is the kind the frozen type declares; a source namespace is this
-    // observation's own source, so a source-scoped id can never speak for another source.
-    const kind = type!.namespace.kind;
-    const ns = id.namespace as string;
-    const nsOk =
-      kind === 'global'
-        ? ns === ''
-        : kind === 'source'
-          ? ns === `src:${expected.sourceId}`
-          : ns.startsWith('attr:') || ns.startsWith('id:');
-    if (!nsOk) fail(`identifier ${String(id.type)} has a namespace its type does not allow`);
     const key = identifierKey({
       type: String(id.type),
-      namespace: ns,
+      namespace: id.namespace as string,
       value: id.value as string,
       normalized: id.normalized as string,
       strength: type!.strength,
@@ -289,6 +280,16 @@ export function validateStoredObservation(
     if (seen.has(String(id.type))) fail(`identifier type ${String(id.type)} appears twice`);
     seen.add(String(id.type));
   }
+  // Ingestion's own identifier checks, again: pattern, normalized form and its shape, and the
+  // exact namespace the type and this observation's values give. A source-scoped identifier can
+  // never speak for another source, and nothing read from S3 is taken on trust (1b-06).
+  const identifierProblem = storedIdentifierProblem(
+    schema,
+    expected.sourceId,
+    obs.attributes as Record<string, unknown>,
+    ids as NormalizedIdentifier[],
+  );
+  if (identifierProblem) fail(identifierProblem);
   return {
     sourceId: expected.sourceId,
     observationId: expected.observationId,

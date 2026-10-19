@@ -144,8 +144,17 @@ describe('deployment config', () => {
       rebuild: { enabled: true, targetGeneration: 2 },
     });
     expect(c.processing).toEqual(on);
-    expect(c.rebuild).toEqual({ enabled: true, targetGeneration: 2, confirmAboveUsd: 100 });
-    expect(parseConfig(valid).rebuild).toEqual({ enabled: false, confirmAboveUsd: 100 });
+    expect(c.rebuild).toEqual({
+      enabled: true,
+      targetGeneration: 2,
+      confirmAboveUsd: 100,
+      shards: 32,
+    });
+    expect(parseConfig(valid).rebuild).toEqual({
+      enabled: false,
+      confirmAboveUsd: 100,
+      shards: 32,
+    });
     expect(parseConfig(valid).processing.paused).toBe(false);
     const bad = (extra: Record<string, unknown>) => () => parseConfig({ ...valid, ...extra });
     expect(bad({ processing: { paused: true } })).toThrow(/nothing to pause/);
