@@ -11,12 +11,12 @@ import {
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
-import { DynamoEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import type { Construct } from 'constructs';
 import { inventoryTableName, type DeploymentConfig } from './config.js';
 import { musterFunction } from './function.js';
 import type { StorageStack } from './storage-stack.js';
+import { liveObservationsStream, liveTables, type TableRef } from './tables.js';
 
 export interface ProcessingStackProps extends StackProps {
   config: DeploymentConfig;
@@ -51,13 +51,12 @@ export class ProcessingStack extends Stack {
     Tags.of(this).add('muster:environment', config.environment);
     Tags.of(this).add('muster:component', 'processing');
 
-    const observations = storage.observationsTable;
-    const control = storage.controlTable;
-    // Inventory tables by name, never by import: a rebuild's switch changes which one is live.
+    // Tables by name, never by import: a rebuild or an evidence restore switches generations.
+    const tables = liveTables(this, config);
+    const { observations, control, inventory } = tables;
+    const liveInventory = inventory.tableName;
     const tableArn = (tableName: string) =>
       this.formatArn({ service: 'dynamodb', resource: 'table', resourceName: tableName });
-    const liveInventory = inventoryTableName(config, config.inventory.tableGeneration);
-    const inventory = { tableName: liveInventory, tableArn: tableArn(liveInventory) };
     const paused = config.processing.paused;
     const evidenceArn = Fn.importValue(storage.evidenceBucketArnExportName);
 
@@ -230,7 +229,7 @@ export class ProcessingStack extends Stack {
     // ----- Stream: to-do inserts only (section 12). No dead-letter queue: the to-do is the
     // durable work token, and a lost stream record costs latency, never correctness.
     fn.addEventSource(
-      new DynamoEventSource(observations, {
+      liveObservationsStream(this, config, {
         // Disabled while paused: the mapping keeps its place in the stream, and records wait up
         // to the stream's 24 hours. A to-do older than that waits for the to-do sweep.
         enabled: !paused,
@@ -299,7 +298,13 @@ export class ProcessingStack extends Stack {
     new CfnOutput(this, 'Paused', { value: String(paused) });
 
     if (config.rebuild.enabled && config.rebuild.targetGeneration !== undefined)
-      this.rebuildFunction = this.rebuildRunner(props, tableArn, liveInventory, evidenceArn);
+      this.rebuildFunction = this.rebuildRunner(
+        props,
+        tables,
+        tableArn,
+        liveInventory,
+        evidenceArn,
+      );
   }
 
   /**
@@ -310,6 +315,7 @@ export class ProcessingStack extends Stack {
    */
   private rebuildRunner(
     props: ProcessingStackProps,
+    tables: Record<'observations' | 'control', TableRef>,
     tableArn: (name: string) => string,
     liveInventory: string,
     evidenceArn: string,
@@ -318,8 +324,7 @@ export class ProcessingStack extends Stack {
     const functionName = `${config.namePrefix}-${config.environment}-rebuild`;
     const target = inventoryTableName(config, config.rebuild.targetGeneration!);
     const targetArn = tableArn(target);
-    const observations = storage.observationsTable;
-    const control = storage.controlTable;
+    const { observations, control } = tables;
     const trust = new iam.ServicePrincipal('lambda.amazonaws.com').withConditions({
       StringEquals: { 'aws:SourceAccount': this.account },
       ArnEquals: {

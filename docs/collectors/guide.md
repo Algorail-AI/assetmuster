@@ -85,6 +85,10 @@ a duplicate, and 400 when nothing was usable. Treat `duplicate` as success.
 - 429, 5xx, or a network error: retry with exponential backoff and jitter (start at one second,
   double, cap at a minute, give up after a bounded number of tries and alert). Because
   `observationId` makes submission idempotent, a retry after an uncertain outcome is safe.
+- 503 with a `Retry-After` header: Muster is paused for maintenance. Nothing in the request was
+  kept. Keep the observations, wait at least `Retry-After` seconds, and send them again. A pause
+  can last hours (a recovery after losing tables pauses ingestion until the observations are
+  back), so do not give up on these: queue and keep retrying at the advertised interval.
 
 ## 7. What Muster keeps
 

@@ -99,6 +99,28 @@ export interface DeploymentConfig {
      */
     retainedGenerations: number[];
   };
+  /**
+   * Which observations table is live: generation 1 is `<prefix>-<env>-observations`, a later one
+   * `<prefix>-<env>-observations-g<generation>`. Only an evidence restore fills a fresh generation
+   * (ADR-0018 section 2); switching to an empty one loses every hot observation and to-do.
+   */
+  observations: TableGenerations;
+  /**
+   * Which control table is live: generation 1 is `<prefix>-<env>-control`, a later one
+   * `<prefix>-<env>-control-g<generation>`. Only an evidence restore fills a fresh generation
+   * (ADR-0018 section 3); switching to an empty one loses every source, schema and collector.
+   */
+  control: TableGenerations;
+  /**
+   * Pause switches (ADR-0018 section 5). Reads keep working. Callers get `503` with
+   * `Retry-After` and try again later, as they do for any `503`.
+   */
+  maintenance: {
+    /** Refuse observation submissions. */
+    ingestion: boolean;
+    /** Refuse every administration write: sources, collectors and the schema. */
+    configuration: boolean;
+  };
   processing: {
     /**
      * Deploy the processing pipeline (ADR-0017): the worker that turns observations into assets.
@@ -131,6 +153,37 @@ export interface DeploymentConfig {
     /** Minutes one sweep run may spend confirming, 1 to 12 (inside Lambda's 15-minute limit). */
     sweepTimeBudgetMinutes: number;
   };
+}
+
+/** A table's live generation and the earlier ones kept until an operator has verified a switch. */
+export interface TableGenerations {
+  /** Starts at 1. */
+  tableGeneration: number;
+  /**
+   * Earlier generations whose tables are kept after a switch, until the operator has verified
+   * the result. Removing one deletes its table when removalPolicy is destroy.
+   */
+  retainedGenerations: number[];
+}
+
+/** The observations table of one generation; generation 1 keeps the original name (ADR-0018). */
+export function observationsTableName(config: DeploymentConfig, generation: number): string {
+  const base = `${config.namePrefix}-${config.environment}-observations`;
+  return generation === 1 ? base : `${base}-g${generation}`;
+}
+
+/** The control table of one generation; generation 1 keeps the original name (ADR-0018). */
+export function controlTableName(config: DeploymentConfig, generation: number): string {
+  const base = `${config.namePrefix}-${config.environment}-control`;
+  return generation === 1 ? base : `${base}-g${generation}`;
+}
+
+/**
+ * The SSM parameter holding an observations generation's stream ARN, which cannot be derived from
+ * the table's name. Consumers read it at deploy time, so it never locks the way an export does.
+ */
+export function observationsStreamParameter(config: DeploymentConfig, generation: number): string {
+  return `/${config.namePrefix}/${config.environment}/observations/g${generation}/stream-arn`;
 }
 
 /** The inventory table of one generation: `<prefix>-<env>-inventory-g<generation>`. */
@@ -239,6 +292,28 @@ function requireBoolean(value: unknown, name: string): boolean {
   return value;
 }
 
+/** A table's generations: the live one (default 1) and distinct retained ones, at most 5. */
+function generations(value: unknown, table: string): TableGenerations {
+  if (value !== undefined && (typeof value !== 'object' || value === null || Array.isArray(value)))
+    fail(`${table} must be an object`);
+  const v = (value ?? {}) as Record<string, unknown>;
+  const opt = <T>(x: unknown, fallback: T, check: (x: unknown) => T): T =>
+    x === undefined ? fallback : check(x);
+  const tableGeneration = opt(v.tableGeneration, 1, (x) =>
+    requireRange(x, `${table}.tableGeneration`, 1, 999_999),
+  );
+  const retainedGenerations = opt(v.retainedGenerations, [] as number[], (x) => {
+    if (!Array.isArray(x) || x.length > 5)
+      fail(`${table}.retainedGenerations must be a list of at most 5 generations`);
+    return x.map((g, i) => requireRange(g, `${table}.retainedGenerations[${i}]`, 1, 999_999));
+  });
+  if (new Set(retainedGenerations).size !== retainedGenerations.length)
+    fail(`${table}.retainedGenerations lists a generation twice`);
+  if (retainedGenerations.includes(tableGeneration))
+    fail(`${table}.retainedGenerations may not include the live ${table}.tableGeneration`);
+  return { tableGeneration, retainedGenerations };
+}
+
 /** Validate an untyped object into a DeploymentConfig, failing loudly on anything off. */
 export function parseConfig(raw: unknown): DeploymentConfig {
   if (typeof raw !== 'object' || raw === null) fail('must be a JSON object');
@@ -277,6 +352,13 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   const proc = (r.processing ?? {}) as Record<string, unknown>;
   const reb = (r.rebuild ?? {}) as Record<string, unknown>;
   const api = (r.adminApi ?? {}) as Record<string, unknown>;
+  // A malformed section must fail, not quietly leave both switches off.
+  if (
+    r.maintenance !== undefined &&
+    (typeof r.maintenance !== 'object' || r.maintenance === null || Array.isArray(r.maintenance))
+  )
+    fail('maintenance must be an object');
+  const mnt = (r.maintenance ?? {}) as Record<string, unknown>;
   const devOrTest = ['dev', 'test'].includes(r.environment);
   const opt = <T>(v: unknown, fallback: T, check: (v: unknown) => T): T =>
     v === undefined ? fallback : check(v);
@@ -308,15 +390,14 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       pointInTimeRecovery: requireBoolean(bak.pointInTimeRecovery, 'backups.pointInTimeRecovery'),
     },
     logging: { retentionDays: requireNumber(log.retentionDays, 'logging.retentionDays', 1) },
-    inventory: {
-      tableGeneration: opt(inv.tableGeneration, 1, (v) =>
-        requireRange(v, 'inventory.tableGeneration', 1, 999_999),
+    inventory: generations(inv, 'inventory'),
+    observations: generations(r.observations, 'observations'),
+    control: generations(r.control, 'control'),
+    maintenance: {
+      ingestion: opt(mnt.ingestion, false, (v) => requireBoolean(v, 'maintenance.ingestion')),
+      configuration: opt(mnt.configuration, false, (v) =>
+        requireBoolean(v, 'maintenance.configuration'),
       ),
-      retainedGenerations: opt(inv.retainedGenerations, [], (v) => {
-        if (!Array.isArray(v) || v.length > 5)
-          fail('inventory.retainedGenerations must be a list of at most 5 generations');
-        return v.map((g, i) => requireRange(g, `inventory.retainedGenerations[${i}]`, 1, 999_999));
-      }),
     },
     processing: {
       enabled: opt(proc.enabled, false, (v) => requireBoolean(v, 'processing.enabled')),
@@ -373,10 +454,6 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     );
   }
   const { tableGeneration, retainedGenerations } = config.inventory;
-  if (new Set(retainedGenerations).size !== retainedGenerations.length)
-    fail('inventory.retainedGenerations lists a generation twice');
-  if (retainedGenerations.includes(tableGeneration))
-    fail('inventory.retainedGenerations may not include the live inventory.tableGeneration');
   if (config.processing.paused && !config.processing.enabled)
     fail('processing.paused needs processing.enabled: there is nothing to pause');
   // The rebuild runs only against a quiesced pipeline, into a generation no table holds yet.

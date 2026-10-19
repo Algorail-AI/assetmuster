@@ -18,6 +18,8 @@ export interface BackendConfig {
   environment: string;
   /** Archive sweep budgets (ADR-0011 decision 4). */
   sweep: SweepBudget;
+  /** Pause switches (ADR-0018 section 5): refuse submissions, or administration writes, with 503. */
+  maintenance: { ingestion: boolean; configuration: boolean };
 }
 
 function required(name: string): string {
@@ -50,6 +52,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
       maxItems: num('MUSTER_SWEEP_MAX_ITEMS', DEFAULT_SWEEP_BUDGET.maxItems),
       timeBudgetMs:
         num('MUSTER_SWEEP_TIME_BUDGET_SECONDS', DEFAULT_SWEEP_BUDGET.timeBudgetMs / 1000) * 1000,
+    },
+    maintenance: {
+      ingestion: env.MUSTER_MAINTENANCE_INGESTION === 'true',
+      configuration: env.MUSTER_MAINTENANCE_CONFIGURATION === 'true',
     },
   };
 }

@@ -111,9 +111,10 @@ describe('http helpers', () => {
 });
 
 describe('ingest handler', () => {
-  const build = () => {
+  const build = (paused = false) => {
     const control = new FakeControlStore();
     const handler = createIngestHandler({
+      paused,
       control,
       observations: new FakeObservationStore(),
       evidence: new FakeEvidenceStore(),
@@ -141,6 +142,29 @@ describe('ingest handler', () => {
       lambda: { clientId: 'c1', scope: SCOPE },
     };
     expect(status(await handler(lambdaShaped))).toBe(403); // known identity, but no collector registered for it
+  });
+
+  it('answers 503 with Retry-After while ingestion is paused, before reading anything', async () => {
+    const { control, handler } = build(true);
+    let reads = 0;
+    control.getCollectorByClientId = async () => {
+      reads++;
+      return undefined;
+    };
+    const r = (await handler(
+      event({ body: '{}', claims: { client_id: 'c1' }, scopes: [SCOPE] }),
+    )) as { statusCode: number; headers: Record<string, string>; body: string };
+    expect(r.statusCode).toBe(503);
+    expect(r.headers['retry-after']).toBe('300');
+    expect(JSON.parse(r.body)).toMatchObject({ requestId: 'gw-req-1', error: /paused/ });
+    expect(reads).toBe(0);
+    // Off, the same request goes on to the collector lookup.
+    const off = build();
+    expect(
+      status(
+        await off.handler(event({ body: '{}', claims: { client_id: 'c1' }, scopes: [SCOPE] })),
+      ),
+    ).toBe(403);
   });
 
   it('rejects malformed bodies before touching stores and echoes the request id', async () => {
@@ -175,9 +199,10 @@ describe('admin handler', () => {
     'cognito:groups': `[${groups.join(' ')}]`,
   });
   type Result = { statusCode: number; body: string };
-  function setup() {
+  function setup(paused = false) {
     const lines: Record<string, unknown>[] = [];
     const handler = createAdminHandler({
+      paused,
       control: new FakeControlStore(),
       identity: new FakeIdentity(),
       access,
@@ -297,5 +322,32 @@ describe('admin handler', () => {
       404,
     );
     expect((await call('POST', '/v1/collectors', '/v1/collectors', admin)).statusCode).toBe(400);
+  });
+
+  it('refuses every write while configuration is paused, after the access check; reads go on', async () => {
+    const { call } = setup(true);
+    const admin = { claims: user(['muster-administrator']) };
+    for (const [method, route, path] of [
+      ['PUT', '/v1/schema', '/v1/schema'],
+      ['PUT', '/v1/sources/{sourceId}', '/v1/sources/s1'],
+      ['POST', '/v1/collectors', '/v1/collectors'],
+      ['PUT', '/v1/collectors/{collectorId}', '/v1/collectors/c1'],
+      ['DELETE', '/v1/collectors/{collectorId}', '/v1/collectors/c1'],
+    ] as const) {
+      const r = (await call(method, route, path, admin, {})) as Result & {
+        headers: Record<string, string>;
+      };
+      expect(r.statusCode, `${method} ${route}`).toBe(503);
+      expect(r.headers['retry-after']).toBe('300');
+    }
+    const iam = await call('PUT', '/iam/v1/schema', '/iam/v1/schema', { iam: 'arn:x' }, {});
+    expect(iam.statusCode).toBe(503);
+    expect((await call('GET', '/v1/sources', '/v1/sources', admin)).statusCode).toBe(200);
+    expect((await call('GET', '/v1/schema', '/v1/schema', admin)).statusCode).toBe(404);
+    // Who may not write learns that first.
+    const reader = await call('PUT', '/v1/schema', '/v1/schema', {
+      claims: user(['muster-reader']),
+    });
+    expect(reader.statusCode).toBe(403);
   });
 });

@@ -4,13 +4,14 @@ import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
-import { DynamoEventSource, SqsDlq } from 'aws-cdk-lib/aws-lambda-event-sources';
+import { SqsDlq } from 'aws-cdk-lib/aws-lambda-event-sources';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import type { Construct } from 'constructs';
 import type { DeploymentConfig } from './config.js';
 import { musterFunction } from './function.js';
 import type { StorageStack } from './storage-stack.js';
+import { liveObservationsStream, liveTables } from './tables.js';
 
 export interface ArchiveStackProps extends StackProps {
   config: DeploymentConfig;
@@ -50,7 +51,8 @@ export class ArchiveStack extends Stack {
     Tags.of(this).add('muster:environment', config.environment);
     Tags.of(this).add('muster:component', 'archive');
 
-    const table = storage.observationsTable;
+    // Tables by name, never by import: an evidence restore switches generations (ADR-0018).
+    const { observations: table, control } = liveTables(this, config);
     const evidenceArn = Fn.importValue(storage.evidenceBucketArnExportName);
     const archive = config.archive;
 
@@ -62,7 +64,7 @@ export class ArchiveStack extends Stack {
       {
         MUSTER_ENVIRONMENT: config.environment,
         MUSTER_OBSERVATIONS_TABLE: table.tableName,
-        MUSTER_CONTROL_TABLE: storage.controlTable.tableName,
+        MUSTER_CONTROL_TABLE: control.tableName,
         MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
         MUSTER_OBSERVATION_HOT_DAYS: String(config.retention.observationHotDays),
         MUSTER_SWEEP_MAX_ITEMS: String(archive.sweepMaxItems),
@@ -149,7 +151,7 @@ export class ArchiveStack extends Stack {
       new iam.PolicyStatement({
         sid: 'SweepCheckpoints',
         actions: ['dynamodb:GetItem', 'dynamodb:PutItem'],
-        resources: [storage.controlTable.tableArn],
+        resources: [control.tableArn],
         conditions: { 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['SWEEP#archive'] } },
       }),
     );
@@ -178,7 +180,7 @@ export class ArchiveStack extends Stack {
         'This is the dead-letter queue. It holds stream-record pointers only; the sweep confirms those observations anyway.',
     });
     fn.addEventSource(
-      new DynamoEventSource(table, {
+      liveObservationsStream(this, config, {
         startingPosition: lambda.StartingPosition.TRIM_HORIZON,
         batchSize: 100,
         maxBatchingWindow: Duration.seconds(5),

@@ -248,7 +248,7 @@ describe('ingestion stack', () => {
     // INV-D1, ADR-0017 section 11: observations and to-dos are written only inside a
     // transaction; receipts standalone; reads of observations only. Nothing updates or deletes.
     const onObservations = statements.filter((st) =>
-      JSON.stringify(st.Resource).includes('Observations'),
+      JSON.stringify(st.Resource).includes('table/muster-test-observations'),
     ) as { Sid?: string; Action: string | string[]; Condition?: unknown }[];
     expect(onObservations.map((st) => st.Sid).sort()).toEqual([
       'BatchReceipts',
@@ -274,7 +274,9 @@ describe('ingestion stack', () => {
       Null: { 'dynamodb:LeadingKeys': 'false' },
     });
     // Control table: reads limited to registration keys, writes limited to HEALTH#.
-    const onControl = statements.filter((st) => JSON.stringify(st.Resource).includes('Control'));
+    const onControl = statements.filter((st) =>
+      JSON.stringify(st.Resource).includes('table/muster-test-control'),
+    );
     const update = onControl.find((st) => acts(st).includes('dynamodb:UpdateItem'))!;
     expect(acts(update)).toEqual(['dynamodb:UpdateItem']);
     expect(update.Condition).toEqual({
@@ -432,8 +434,8 @@ describe('ingestion stack', () => {
         },
     );
     const adminPolicy = policies.find((p) => p.PolicyName.startsWith('AdminRoleDefaultPolicy'))!;
-    expect(JSON.stringify(adminPolicy.PolicyDocument)).not.toMatch(/Observations/);
-    expect(JSON.stringify(adminPolicy.PolicyDocument)).toMatch(/Control/);
+    expect(JSON.stringify(adminPolicy.PolicyDocument)).not.toMatch(/observations/i);
+    expect(JSON.stringify(adminPolicy.PolicyDocument)).toMatch(/table\/muster-test-control/);
   });
 
   it('has no queue: processing is driven by the observations table stream', () => {
