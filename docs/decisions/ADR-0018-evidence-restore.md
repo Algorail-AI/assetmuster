@@ -1,6 +1,6 @@
 # ADR-0018: Restoring from evidence after losing tables
 
-**Status:** Proposed
+**Status:** Accepted (2026-10-19)
 **Date:** 2026-10-19
 
 ## Context
@@ -316,8 +316,8 @@ ingestion, so it is separate from `make smoke`.
   if the ingestion pause at scale matters more.
 - **Resume ingestion before the evidence pass**, accepting duplicates during the restore. It
   would shorten the ingestion pause to the control copy, but a resubmission could then race the
-  pass for a hot slot, which the pass would have to resolve. Kept as the maintainer's choice
-  (Consequences).
+  pass for a hot slot, which the pass would have to resolve. Declined by the maintainer
+  on 2026-10-19 (Consequences).
 - **Deterministic asset IDs**, so a re-decided creation keeps its ID. It only matters within the
   recovery point, and a re-decision that comes out "new" while another asset already holds the
   derived ID needs its own conflict rule. Not worth it for a 15-minute window.
@@ -329,10 +329,9 @@ ingestion, so it is separate from `make smoke`.
 
 ## Consequences
 
-**Product decisions for the maintainer**, each with the recommendation above:
+**Product decisions**, each accepted by the maintainer on 2026-10-19 as recommended:
 - ingestion stays paused until the hot items are back, about 12 hours at the example scale, so
-  duplicates are refused throughout; the alternative is resuming early and accepting duplicates
-  during the restore;
+  duplicates are refused throughout (resuming early and accepting duplicates was declined);
 - decisions lost within the recovery point are decided again and may come out differently, and an
   asset that only a lost decision created comes back with a new ID;
 - `make smoke-restore` is a separate target, because it pauses ingestion.
