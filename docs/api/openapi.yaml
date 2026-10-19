@@ -156,8 +156,7 @@ paths:
         '413': { description: Body too large }
         '503':
           {
-            description: No active schema,
-            or ingestion is paused for maintenance (Retry-After gives the seconds to wait),
+            description: 'No active schema, or ingestion is paused for maintenance (Retry-After gives the seconds to wait)',
           }
   /v1/observations/batch:
     post:
@@ -191,8 +190,7 @@ paths:
         '413': { description: Too many observations or body too large }
         '503':
           {
-            description: No active schema,
-            or ingestion is paused for maintenance (Retry-After gives the seconds to wait),
+            description: 'No active schema, or ingestion is paused for maintenance (Retry-After gives the seconds to wait)',
           }
   /v1/sources:
     get:

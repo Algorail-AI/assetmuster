@@ -352,6 +352,12 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   const proc = (r.processing ?? {}) as Record<string, unknown>;
   const reb = (r.rebuild ?? {}) as Record<string, unknown>;
   const api = (r.adminApi ?? {}) as Record<string, unknown>;
+  // A malformed section must fail, not quietly leave both switches off.
+  if (
+    r.maintenance !== undefined &&
+    (typeof r.maintenance !== 'object' || r.maintenance === null || Array.isArray(r.maintenance))
+  )
+    fail('maintenance must be an object');
   const mnt = (r.maintenance ?? {}) as Record<string, unknown>;
   const devOrTest = ['dev', 'test'].includes(r.environment);
   const opt = <T>(v: unknown, fallback: T, check: (v: unknown) => T): T =>

@@ -129,6 +129,11 @@ describe('deployment config', () => {
     expect(() => parseConfig({ ...valid, maintenance: { configuration: 'yes' } })).toThrow(
       /maintenance.configuration/,
     );
+    // A malformed section fails rather than leaving both switches off.
+    for (const bad of [null, true, 'on', [{ ingestion: true, configuration: true }]])
+      expect(() => parseConfig({ ...valid, maintenance: bad })).toThrow(
+        /maintenance must be an object/,
+      );
   });
 
   it('pauses processing and enables a rebuild only in the order ADR-0017 section 13 requires', () => {

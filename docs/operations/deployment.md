@@ -353,12 +353,17 @@ moment. So remove the two stacks that hold them, which keep no data, and deploy 
    `aws sqs get-queue-attributes --attribute-names ApproximateNumberOfMessages`). Its messages
    only point at observations the sweep confirms anyway, but look at any before they go.
 2. `pnpm -s cdk destroy <prefix>-<env>-processing <prefix>-<env>-archive`
-3. `pnpm -s cdk deploy --all`
+3. Only with `removalPolicy: retain`: the destroy keeps the two functions' log groups, and a log
+   group name can exist only once, so the redeploy would fail on them. Export what you want to
+   keep (`aws logs create-export-task`), then delete `/muster/<env>/archiver` and
+   `/muster/<env>/processworker` (`aws logs delete-log-group --log-group-name ...`). With
+   `destroy` they are already gone.
+4. `pnpm -s cdk deploy --all`
 
 The storage stack keeps the old exports while generation 1 exists, so the ingestion stack moves
 off them in place. The new stream connections start from the oldest record the stream still
 holds (24 hours), so to-dos and observations that arrived in between are picked up; the
-archiver's sweep confirms anything else. Run step 3 right after step 2: a to-do older than the
+archiver's sweep confirms anything else. Run steps 3 and 4 right after step 2: a to-do older than the
 stream's 24 hours when the worker reconnects waits for the to-do sweep (not built yet).
 
 ## Rebuilding the inventory
