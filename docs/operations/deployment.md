@@ -340,9 +340,22 @@ processing worker read at deploy time.
 
 **Upgrading a deployment from before this version.** The ingestion, archive and processing
 stacks used to import the observations and control tables through CloudFormation exports; they
-now find them by name, and the stream ARN through SSM. A plain `cdk deploy --all` upgrades: the
-storage stack deploys first and keeps the old exports while generation 1 exists, and then the
-other stacks stop importing them.
+now find them by name, and the stream ARN through SSM. The archiver's and the worker's stream
+connections (event source mappings) must be recreated for this, and Lambda refuses a second
+connection between one function and one stream, which an in-place update would need for a
+moment. So remove the two stacks that hold them, which keep no data, and deploy everything:
+
+1. Check the archiver's dead-letter queue is empty (stack output `ArchiverDeadLetterQueueUrl`;
+   `aws sqs get-queue-attributes --attribute-names ApproximateNumberOfMessages`). Its messages
+   only point at observations the sweep confirms anyway, but look at any before they go.
+2. `pnpm -s cdk destroy <prefix>-<env>-processing <prefix>-<env>-archive`
+3. `pnpm -s cdk deploy --all`
+
+The storage stack keeps the old exports while generation 1 exists, so the ingestion stack moves
+off them in place. The new stream connections start from the oldest record the stream still
+holds (24 hours), so to-dos and observations that arrived in between are picked up; the
+archiver's sweep confirms anything else. Run step 3 right after step 2: a to-do older than the
+stream's 24 hours when the worker reconnects waits for the to-do sweep (not built yet).
 
 ## Rebuilding the inventory
 

@@ -160,9 +160,10 @@ export class StorageStack extends Stack {
     this.controlTable = controlTables.get(config.control.tableGeneration)!;
 
     // Upgrading from before ADR-0018: the other stacks imported generation 1's names and ARNs
-    // through these automatic exports. Keeping them while generation 1 exists lets one
-    // `cdk deploy --all` move the importers off them (an export cannot be removed while it is
-    // imported). Nothing imports them any more; they can go once every deployment has upgraded.
+    // through these automatic exports. Keeping them while generation 1 exists lets the ingestion
+    // stack move off them in place (an export cannot be removed while it is imported; see the
+    // upgrade steps in docs/operations/deployment.md). Nothing imports them any more; they can go
+    // once every deployment has upgraded.
     const g1 = observationTables.get(1);
     if (g1) for (const v of [g1.tableName, g1.tableArn, g1.tableStreamArn!]) this.exportValue(v);
     const c1 = controlTables.get(1);

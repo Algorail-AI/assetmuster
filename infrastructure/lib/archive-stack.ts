@@ -52,8 +52,7 @@ export class ArchiveStack extends Stack {
     Tags.of(this).add('muster:component', 'archive');
 
     // Tables by name, never by import: an evidence restore switches generations (ADR-0018).
-    const table = liveObservationsWithStream(this, config);
-    const control = liveTables(this, config).control;
+    const { observations: table, control } = liveTables(this, config);
     const evidenceArn = Fn.importValue(storage.evidenceBucketArnExportName);
     const archive = config.archive;
 
@@ -181,7 +180,7 @@ export class ArchiveStack extends Stack {
         'This is the dead-letter queue. It holds stream-record pointers only; the sweep confirms those observations anyway.',
     });
     fn.addEventSource(
-      new DynamoEventSource(table, {
+      new DynamoEventSource(liveObservationsWithStream(this, config), {
         startingPosition: lambda.StartingPosition.TRIM_HORIZON,
         batchSize: 100,
         maxBatchingWindow: Duration.seconds(5),

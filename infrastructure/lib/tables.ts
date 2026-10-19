@@ -38,7 +38,8 @@ export function liveTables(
 /**
  * The live observations table with its stream, for a stream consumer. The stream ARN comes from
  * the storage stack's SSM parameter as a deploy-time dynamic reference, which does not lock the
- * value the way an export does.
+ * value the way an export does. A switch to another generation creates a new event source
+ * mapping for the new stream and removes the old one.
  */
 export function liveObservationsWithStream(stack: Stack, config: DeploymentConfig) {
   const generation = config.observations.tableGeneration;
