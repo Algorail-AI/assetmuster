@@ -99,7 +99,7 @@ async function decideOrRecover(
 
     // Not committed. Before any resolution, a review without its decision is checked for: it can
     // only be corruption or an outside write, unless another worker committed both just now.
-    const occurrence = await loadOccurrence(deps, occ);
+    const occurrence = await loadOccurrence(deps, occ, snap.todoReceivedAt);
     if (await store.reviewExists(reviewKeyOnly({ ...occ, receivedAt: occurrence.receivedAt }))) {
       const again = await store.snapshot(occ);
       if (again.decision !== undefined) return acceptExisting(deps, occ, again, log);
@@ -155,12 +155,10 @@ async function acceptExisting(
     throw new ValidationFailure(
       `decision names schema revision ${decision.schemaRevision}, which does not exist`,
     );
-  const item = await deps.store.getObservationItem(occ);
-  if (item && item.instance === occ.instance) {
-    const occurrence = await loadOccurrence(deps, occ);
-    if (evidenceDigestOf(occurrence) !== decision.evidenceDigest)
-      throw new CorruptionError("the decision's evidence digest does not match its occurrence");
-  }
+  // The evidence, hot or archived, must be what the decision was decided from.
+  const occurrence = await loadOccurrence(deps, occ, decision.receivedAt);
+  if (evidenceDigestOf(occurrence) !== decision.evidenceDigest)
+    throw new CorruptionError("the decision's evidence digest does not match its occurrence");
   if (snap.todo) {
     // Both present: something deleted nothing, or wrote the decision outside a transaction.
     count(deps.metrics, ProcessingMetric.corruption);
@@ -176,9 +174,13 @@ function reviewKeyOnly(o: OccurrenceId & { receivedAt: string }) {
   return { pk, sk };
 }
 
-/** The hot observation for this occurrence, validated (see load.ts). */
-function loadOccurrence(deps: DecideDeps, occ: OccurrenceId): Promise<Occurrence> {
-  return loadValidated(deps.store, occ);
+/** This occurrence, hot or archived, validated (see load.ts). */
+function loadOccurrence(
+  deps: DecideDeps,
+  occ: OccurrenceId,
+  receivedAt: string | undefined,
+): Promise<Occurrence> {
+  return loadValidated(deps.store, occ, receivedAt);
 }
 
 /** SHA-256 of the canonical occurrence object: what the decision was decided from (section 1). */

@@ -7,6 +7,7 @@
  * Reads come from the live tables and the evidence bucket; writes go only to the fresh target
  * inventory table and the run's own checkpoint item.
  */
+import type { BoundedObject } from '../store/bounded-object.js';
 import type { SourceRecord } from '../store/types.js';
 import type { OccurrenceId } from '../processing/keys.js';
 import type { HolderRecord, MergeState, SourceView } from '../processing/model.js';
@@ -23,11 +24,7 @@ export interface ScannedItem {
 
 export type Cursor = Record<string, unknown>;
 
-/**
- * The largest archive object the rebuild reads. An occurrence archive holds one observation of at
- * most 320 KB plus a few fields; a decision is far smaller. Anything bigger is not Muster's.
- */
-export const MAX_OBJECT_BYTES = 1024 * 1024;
+export { MAX_OBJECT_BYTES } from '../store/bounded-object.js';
 
 /** An open or closed review item, as far as the rebuild reads it. */
 export interface ReviewItem {
@@ -78,13 +75,8 @@ export interface RebuildStore {
     startAfter: string | undefined,
     max: number,
   ): Promise<{ keys: string[]; more: boolean }>;
-  /**
-   * An object's body, strictly decoded as UTF-8: `invalid` when it is not, `oversized` when it is
-   * larger than MAX_OBJECT_BYTES (refused before it is read into memory).
-   */
-  readObject(
-    key: string,
-  ): Promise<{ kind: 'found'; body: string } | { kind: 'missing' | 'invalid' | 'oversized' }>;
+  /** A bounded, strictly decoded evidence object (store/bounded-object.ts). */
+  readObject(key: string): Promise<BoundedObject>;
 
   // ----- Control table (read-only, except the run's checkpoint)
   getSchemaRevision(revision: string): Promise<FrozenSchema | undefined>;

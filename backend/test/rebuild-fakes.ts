@@ -70,7 +70,7 @@ export class FakeRebuildStore implements RebuildStore {
         receivedAt: it.receivedAt,
       });
     }
-    for (const t of this.src.todos) {
+    for (const t of this.src.todos.keys()) {
       const o = occOf(t);
       all.push(observationKeys.todo(o.sourceId, o.observationId, o.instance));
     }
@@ -108,7 +108,8 @@ export class FakeRebuildStore implements RebuildStore {
 
   async readObject(key: string): ReturnType<RebuildStore['readObject']> {
     if (this.invalidObjects.has(key)) return { kind: 'invalid' as const };
-    const body = this.src.decisionObjects.get(key) ?? this.objects.get(key);
+    const body =
+      this.src.decisionObjects.get(key) ?? this.objects.get(key) ?? this.src.objects.get(key);
     return body === undefined ? { kind: 'missing' as const } : { kind: 'found' as const, body };
   }
 

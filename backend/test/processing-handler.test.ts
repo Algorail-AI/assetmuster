@@ -37,7 +37,7 @@ describe('processing stream handler', () => {
     store.getObservationItem = async () => {
       throw new Error('throttled');
     };
-    store.todos.add('a|retry|i');
+    store.todos.set('a|retry|i', '2026-10-01T00:00:00.000000000Z');
     const r = await handler({
       Records: [
         rec('INSERT', 'TODO#a#stop', 'i', '10'),

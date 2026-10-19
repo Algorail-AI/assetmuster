@@ -41,7 +41,7 @@ import {
 import { byteCompare, mergeRaws } from '../processing/resolve.js';
 import { validateDecision, ValidationFailure } from '../processing/validate.js';
 import { applyOccurrence, emptyView } from '../processing/views.js';
-import { loadEvidence } from './evidence.js';
+import { loadOccurrence } from '../processing/load.js';
 import type { Cursor, LedgerEntry, RebuildStore } from './ports.js';
 
 export const PHASES = [
@@ -330,7 +330,7 @@ async function verifiedDecision(
     throw new StopRun(`decision archive ${key} holds the decision of another occurrence`);
   let occurrence: Occurrence;
   try {
-    occurrence = await loadEvidence(deps.store, occ, decision.receivedAt);
+    occurrence = await loadOccurrence(deps.store, occ, decision.receivedAt);
   } catch (err) {
     if (err instanceof ValidationFailure)
       throw new StopRun(`the evidence of ${key} is unusable: ${err.message}`);

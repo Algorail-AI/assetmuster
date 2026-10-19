@@ -140,7 +140,20 @@ describe('processing stack', () => {
     for (const forbidden of ['DECSTEWARD', 'MANUAL#', 'SWEEP#', 'REBUILD#', 'MERGEENGINE'])
       expect(json).not.toContain(forbidden);
     expect(statements.flatMap(acts)).not.toContain('dynamodb:Scan');
-    expect(statements.flatMap(acts)).not.toContain('s3:ListBucket');
+    // S3: decision archives written once; occurrence archives only read, and listed only under
+    // observations/ (ADR-0018 section 6).
+    const s3 = statements.filter((s) => acts(s).some((a) => a.startsWith('s3:')));
+    expect(s3.map((s) => s.Sid).sort()).toEqual([
+      'DecisionArchiveRead',
+      'DecisionArchiveWrite',
+      'OccurrenceArchiveList',
+      'OccurrenceArchiveRead',
+    ]);
+    expect(acts(sid('OccurrenceArchiveRead'))).toEqual(['s3:GetObject']);
+    expect(JSON.stringify(sid('OccurrenceArchiveRead').Resource)).toContain('/observations/*');
+    expect(sid('OccurrenceArchiveList').Condition).toEqual({
+      StringLike: { 's3:prefix': ['observations/*'] },
+    });
     const put = sid('DecisionArchiveWrite');
     expect(JSON.stringify(put.Resource)).toContain('/decisions/auto/*');
     expect(put.Condition).toEqual({ StringEquals: { 's3:if-none-match': '*' } });

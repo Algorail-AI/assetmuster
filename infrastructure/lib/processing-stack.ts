@@ -195,7 +195,7 @@ export class ProcessingStack extends Stack {
       noReturn,
     );
 
-    // ----- Evidence bucket: decision archives only, write-once, no listing
+    // ----- Evidence bucket: decision archives, write-once
     fn.addToRolePolicy(
       new iam.PolicyStatement({
         sid: 'DecisionArchiveWrite',
@@ -215,6 +215,29 @@ export class ProcessingStack extends Stack {
       id: `AwsSolutions-IAM5[Resource::${storage.evidenceBucketArnExportName}/decisions/auto/*]`,
       reason:
         'Object reads and write-once writes need an object-level wildcard; it is limited to the decisions/auto/ prefix, and writes require If-None-Match.',
+    });
+    // ----- Evidence bucket: occurrence archives, read-only (ADR-0018 section 6). An occurrence no
+    // longer hot is read from its archive object. Listing the prefix makes a missing object answer
+    // 404 rather than 403, so absence is told apart from a refused read.
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'OccurrenceArchiveRead',
+        actions: ['s3:GetObject'],
+        resources: [`${evidenceArn}/observations/*`],
+      }),
+    );
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'OccurrenceArchiveList',
+        actions: ['s3:ListBucket'],
+        resources: [evidenceArn],
+        conditions: { StringLike: { 's3:prefix': ['observations/*'] } },
+      }),
+    );
+    Validations.of(fn.role as unknown as Construct).acknowledge({
+      id: `AwsSolutions-IAM5[Resource::${storage.evidenceBucketArnExportName}/observations/*]`,
+      reason:
+        'Object reads need an object-level wildcard; it is limited to the observations/ prefix, read-only, by exact key.',
     });
     if (storage.key) {
       fn.addToRolePolicy(

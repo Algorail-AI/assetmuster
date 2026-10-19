@@ -69,7 +69,7 @@ export async function fold(deps: ProjectDeps, assetId: string): Promise<void> {
         changed.set(m.sourceId, new Set());
       }
       // A validation failure propagates to the caller, which counts and alarms it once.
-      const occ = await loadOccurrence(store, m.occurrence);
+      const occ = await loadOccurrence(store, m.occurrence, m.occurrence.receivedAt);
       for (const part of applyOccurrence(view, occ)) changed.get(m.sourceId)!.add(part);
     }
 

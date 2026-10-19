@@ -5,6 +5,7 @@ import {
   identifierKey,
   MAX_KEY_BYTES,
   MAX_OBSERVATION_BYTES,
+  storedIdentifierProblem,
   validateObservation,
   type IngestionContext,
   type SourceRegistration,
@@ -781,5 +782,84 @@ describe('validateObservation (final review round two)', () => {
     const ident = ok.observation!.identifiers[0]!;
     expect(Buffer.byteLength(identifierKey(ident), 'utf8')).toBeLessThanOrEqual(MAX_KEY_BYTES);
     expect(identifierKey(ident)).toBe('IDENT#serial#attr:vendor%23acme#' + 'x'.repeat(256));
+  });
+});
+
+describe('storedIdentifierProblem (ADR-0018, Codex 1b-06)', () => {
+  it('accepts every identifier ingestion produced, including an identifier namespaced by another', () => {
+    for (const name of [
+      'valid/virtual-system-snapshot.json',
+      'valid/cloud-resource-patch.json',
+      'valid/network-device-with-scope.json',
+    ]) {
+      const raw = load(name) as { sourceId: string };
+      const r = v(schema, { ...cmdb, sourceId: raw.sourceId }, raw);
+      expect(r.problems, name).toEqual([]);
+      const o = r.observation!;
+      expect(storedIdentifierProblem(schema, o.sourceId, o.attributes, o.identifiers), name).toBe(
+        undefined,
+      );
+    }
+    // An identifier namespaced by another identifier whose value needs encoding.
+    const sch = compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'virtual-system', label: 'VM' }],
+      identifierTypes: [
+        { name: 'native', label: 'n', strength: 'strong', namespace: { kind: 'source' } },
+        {
+          name: 'serial',
+          label: 's',
+          strength: 'strong',
+          namespace: { kind: 'field', field: 'native' },
+        },
+      ],
+      fields: [],
+    });
+    const r = v(
+      sch,
+      { ...cmdb, sourceId: 'src-b' },
+      {
+        sourceId: 'src-b',
+        observationId: 'o',
+        observedAt: '2026-09-07T00:00:00Z',
+        assetType: 'virtual-system',
+        identifiers: { serial: '456', native: '1#23' },
+      },
+    );
+    expect(r.problems).toEqual([]);
+    const o = r.observation!;
+    expect(storedIdentifierProblem(sch, o.sourceId, o.attributes, o.identifiers)).toBe(undefined);
+    const serial = o.identifiers.find((i) => i.type === 'serial')!;
+    expect(serial.namespace).toBe('id:native#src:src-b#1%2323');
+  });
+
+  it('names the first identifier ingestion would not have produced', () => {
+    const r = v(schema, cmdb, load('valid/virtual-system-snapshot.json'));
+    const o = r.observation!;
+    const check = (edit: (ids: typeof o.identifiers) => void, attrs = o.attributes) => {
+      const ids = structuredClone(o.identifiers);
+      edit(ids);
+      return storedIdentifierProblem(schema, o.sourceId, attrs, ids);
+    };
+    const at = (ids: typeof o.identifiers, type: string) => ids.find((i) => i.type === type)!;
+    expect(check((ids) => (at(ids, 'vm-id').namespace = 'attr:hypervisor#other'))).toMatch(
+      /vm-id has a namespace/,
+    );
+    expect(check(() => {}, { ...o.attributes, hypervisor: 'moved' })).toMatch(
+      /vm-id has a namespace/,
+    );
+    expect(check((ids) => (at(ids, 'source-native-id').namespace = 'src:other'))).toMatch(
+      /source-native-id has a namespace/,
+    );
+    expect(check((ids) => (at(ids, 'fqdn').normalized = 'other.example.com'))).toMatch(
+      /fqdn is not stored as its value normalized/,
+    );
+    expect(
+      check((ids) => {
+        at(ids, 'ipv4').value = 'x';
+        at(ids, 'ipv4').normalized = 'x';
+      }),
+    ).toMatch(/ipv4: 'x' is not an IPv4 or IPv6 address/);
+    expect(check((ids) => (at(ids, 'vm-id').type = 'nope'))).toMatch(/nope is not in its schema/);
   });
 });

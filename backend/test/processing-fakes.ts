@@ -9,6 +9,8 @@ import {
   type InventorySchemaInput,
   type NormalizedObservation,
 } from '@muster/shared';
+import { evidenceKeys } from '../src/keys.js';
+import { occurrenceArchiveBody } from '../src/occurrence.js';
 import { processingKeys, type OccurrenceId, type ViewPart } from '../src/processing/keys.js';
 import type { Head, HolderRecord, PendingMarker, SourceView } from '../src/processing/model.js';
 import type {
@@ -33,7 +35,8 @@ interface DecisionItem {
 
 export class FakeProcessingStore implements ProcessingStore {
   observations = new Map<string, RawObservationItem>();
-  todos = new Set<string>();
+  /** To-dos by occurrence, with their receivedAt. */
+  todos = new Map<string, string>();
   decisions = new Map<string, DecisionItem>();
   heads = new Map<string, Head & { projectPendingAt?: string; projectPendingShard?: string }>();
   ledger = new Map<string, Record<string, unknown>>();
@@ -46,6 +49,8 @@ export class FakeProcessingStore implements ProcessingStore {
   current = new Map<string, Record<string, unknown>>();
   reviews = new Map<string, Record<string, unknown>>();
   decisionObjects = new Map<string, string>();
+  /** Occurrence archive objects (observations/…), written by `ingest` as ingestion does. */
+  objects = new Map<string, string>();
   schemas = new Map<string, FrozenSchema>();
   registrations = new Map<string, SourceRecord>();
   pointers?: { schemaRevision: string; registryVersion: string };
@@ -78,7 +83,12 @@ export class FakeProcessingStore implements ProcessingStore {
       hotUntil,
     });
     const occ = { sourceId: obs.sourceId, observationId: obs.observationId, instance };
-    this.todos.add(occKey(occ));
+    this.todos.set(occKey(occ), obs.receivedAt);
+    // INV-D7: the occurrence object exists once the occurrence is acknowledged.
+    this.objects.set(
+      evidenceKeys.occurrence(obs.sourceId, obs.receivedAt, obs.observationId, instance),
+      occurrenceArchiveBody({ observation: obs, instance, receivedAt: obs.receivedAt, hotUntil }),
+    );
     return occ;
   }
 
@@ -113,6 +123,10 @@ export class FakeProcessingStore implements ProcessingStore {
   }
   async getSchemaRevision(revision: string) {
     return this.schemas.get(revision);
+  }
+  async readObject(key: string) {
+    const body = this.decisionObjects.get(key) ?? this.objects.get(key);
+    return body === undefined ? { kind: 'missing' as const } : { kind: 'found' as const, body };
   }
 
   // ----- the decision transaction
@@ -236,6 +250,7 @@ export class FakeProcessingStore implements ProcessingStore {
     return {
       ...(d ? { decision: structuredClone(d.decision) } : {}),
       todo: this.todos.has(occKey(o)),
+      ...(this.todos.has(occKey(o)) ? { todoReceivedAt: this.todos.get(occKey(o))! } : {}),
     };
   }
   async reviewExists(key: { pk: string; sk: string }) {

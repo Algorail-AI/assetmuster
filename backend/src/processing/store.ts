@@ -14,6 +14,7 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import { compileSchema } from '@muster/shared';
 import { controlKeys, observationKeys } from '../keys.js';
+import { readBoundedObject } from '../store/bounded-object.js';
 import { estimateItemBytes } from '../store/item-size.js';
 import type { SourceRecord } from '../store/types.js';
 import { gen12, processingKeys, VIEW_PARTS, type OccurrenceId, type ViewPart } from './keys.js';
@@ -455,9 +456,11 @@ export class DynamoProcessingStore implements ProcessingStore {
       }),
     );
     const [dec, todo] = r.Responses ?? [];
+    const todoReceivedAt = (todo?.Item as { receivedAt?: unknown } | undefined)?.receivedAt;
     return {
       ...(dec?.Item ? { decision: (dec.Item as { decision?: unknown }).decision ?? null } : {}),
       todo: !!todo?.Item,
+      ...(typeof todoReceivedAt === 'string' ? { todoReceivedAt } : {}),
     };
   }
 
@@ -515,6 +518,10 @@ export class DynamoProcessingStore implements ProcessingStore {
       if (name === 'AccessDenied' || status === 403) return 'forbidden' as const;
       throw err;
     }
+  }
+
+  readObject(key: string) {
+    return readBoundedObject(this.s3, this.t.evidenceBucket, key);
   }
 
   async readDecisionObject(key: string) {

@@ -284,7 +284,7 @@ describe('repair rebuild: acceptance', () => {
     for (const [key] of store.observations) {
       const [src, obs] = key.split('|');
       const hasDecision = [...store.decisions.keys()].some((k) => k.startsWith(`${src}|${obs}|`));
-      const hasTodo = [...store.todos].some((k) => k.startsWith(`${src}|${obs}|`));
+      const hasTodo = [...store.todos.keys()].some((k) => k.startsWith(`${src}|${obs}|`));
       expect(hasDecision !== hasTodo, key).toBe(true);
     }
   });
@@ -323,7 +323,7 @@ describe('repair rebuild: acceptance', () => {
     const d = decisionOf(occ);
     const rk = reviewKey(d);
     store.reviews.set(`${rk.pk}|${rk.sk}`, { status: 'open', occurrence: occ });
-    store.todos.add(`${occ.sourceId}|${occ.observationId}|${occ.instance}`);
+    store.todos.set(`${occ.sourceId}|${occ.observationId}|${occ.instance}`, d.receivedAt);
     const s = await rebuild();
     expect(s.done).toBe(true);
     expect(s.reports.map((r) => r.kind).sort()).toEqual(['orphaned-review', 'todo-with-decision']);
@@ -411,6 +411,7 @@ describe('repair rebuild: conditions that stop the run', () => {
     expect((await rebuild(1_000_000, 'd')).stopped?.reason).toMatch(/is not UTF-8/);
     rb.invalidObjects.clear();
     rb.objects.delete(archive);
+    store.objects.delete(archive);
     expect((await rebuild(1_000_000, 'e')).stopped?.reason).toMatch(
       /neither the hot table nor the archive/,
     );

@@ -5,7 +5,7 @@
  * target table and the run's checkpoint only. Items are written in exactly the worker's shapes,
  * so the worker carries on from a rebuilt table as if it had built it.
  */
-import { GetObjectCommand, ListObjectsV2Command, type S3Client } from '@aws-sdk/client-s3';
+import { ListObjectsV2Command, type S3Client } from '@aws-sdk/client-s3';
 import {
   GetCommand,
   PutCommand,
@@ -20,6 +20,7 @@ import { controlKeys } from '../keys.js';
 import { processingKeys, VIEW_PARTS, type OccurrenceId } from '../processing/keys.js';
 import type { HolderRecord, SourceView } from '../processing/model.js';
 import { DynamoProcessingStore, measured, toHolder, viewItem } from '../processing/store.js';
+import { readBoundedObject } from '../store/bounded-object.js';
 import type {
   Cursor,
   LedgerEntry,
@@ -29,7 +30,6 @@ import type {
   ReviewItem,
   ScannedItem,
 } from './ports.js';
-import { MAX_OBJECT_BYTES } from './ports.js';
 
 export interface RebuildTables {
   observations: string;
@@ -124,34 +124,8 @@ export class DynamoRebuildStore implements RebuildStore {
     };
   }
 
-  async readObject(key: string) {
-    try {
-      const r = await this.s3.send(
-        new GetObjectCommand({ Bucket: this.t.evidenceBucket, Key: key }),
-      );
-      // Bounded before the body is buffered: an oversized object must not exhaust memory.
-      if (r.ContentLength === undefined || r.ContentLength > MAX_OBJECT_BYTES) {
-        (r.Body as { destroy?: () => void } | undefined)?.destroy?.();
-        return { kind: 'oversized' as const };
-      }
-      const bytes = (await r.Body?.transformToByteArray()) ?? new Uint8Array();
-      if (bytes.length > MAX_OBJECT_BYTES) return { kind: 'oversized' as const };
-      try {
-        return {
-          kind: 'found' as const,
-          body: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes),
-        };
-      } catch {
-        return { kind: 'invalid' as const };
-      }
-    } catch (err) {
-      const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
-      // With listing granted on the prefix, S3 answers 404 for a missing key. A 403 is a refusal,
-      // never proof of absence, so it propagates and the run is retried.
-      if (e.name === 'NoSuchKey' || e.$metadata?.httpStatusCode === 404)
-        return { kind: 'missing' as const };
-      throw err;
-    }
+  readObject(key: string) {
+    return readBoundedObject(this.s3, this.t.evidenceBucket, key);
   }
 
   // ----- Control table

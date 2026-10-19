@@ -150,7 +150,7 @@ export function encodeKeyComponent(value: string): string {
 function namespaceFor(
   type: IdentifierTypeDefinition,
   schema: CompiledSchema,
-  env: ObservationEnvelope,
+  sourceId: string,
   resolved: Map<string, NormalizedIdentifier>,
   attributes: Record<string, unknown>,
 ): { namespace?: string; problem?: string } {
@@ -158,7 +158,7 @@ function namespaceFor(
     case 'global':
       return { namespace: '' };
     case 'source':
-      return { namespace: `src:${encodeKeyComponent(env.sourceId)}` };
+      return { namespace: `src:${encodeKeyComponent(sourceId)}` };
     case 'field': {
       const ref = type.namespace.field;
       if (schema.identifierTypes.has(ref)) {
@@ -185,6 +185,37 @@ function namespaceFor(
       };
     }
   }
+}
+
+/**
+ * Re-run ingestion's identifier checks on a stored observation, against its frozen schema
+ * revision: each value matches its type's pattern, normalizes to the stored normalized form,
+ * has that form's shape, and carries exactly the namespace its type and the observation's other
+ * values give (ADR-0018 section 5; Codex finding 1b-06). An observation read back from S3 has
+ * no decision pinning it, so nothing it says is taken on trust. Returns the first problem.
+ */
+export function storedIdentifierProblem(
+  schema: CompiledSchema,
+  sourceId: string,
+  attributes: Record<string, unknown>,
+  identifiers: readonly NormalizedIdentifier[],
+): string | undefined {
+  const byType = new Map(identifiers.map((i) => [i.type, i]));
+  for (const id of identifiers) {
+    const type = schema.identifierTypes.get(id.type);
+    if (!type) return `identifier type ${id.type} is not in its schema revision`;
+    if (type.pattern && !matcherFor(type.pattern).test(id.value))
+      return `identifier ${id.type} does not match the pattern of its type`;
+    if (normalize(type.normalization, id.value) !== id.normalized)
+      return `identifier ${id.type} is not stored as its value normalized`;
+    const format = formatProblemAfterNormalization(type.normalization, id.normalized);
+    if (format) return `identifier ${id.type}: ${format}`;
+    const { namespace, problem } = namespaceFor(type, schema, sourceId, byType, attributes);
+    if (problem) return problem;
+    if (namespace !== id.namespace)
+      return `identifier ${id.type} has a namespace its type and observation do not give`;
+  }
+  return undefined;
 }
 
 export function validateObservation(
@@ -318,7 +349,7 @@ export function validateObservation(
     for (const ident of pending.values()) {
       const type = schema.identifierTypes.get(ident.type)!;
       if (!wanted(type.namespace.kind) || resolved.has(ident.type)) continue;
-      const { namespace, problem } = namespaceFor(type, schema, env, resolved, attributes);
+      const { namespace, problem } = namespaceFor(type, schema, env.sourceId, resolved, attributes);
       if (problem) {
         bad(`identifiers.${ident.type}`, problem);
         continue;

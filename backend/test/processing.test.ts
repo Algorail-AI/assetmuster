@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import {
+  canonicalJson,
   parseConfigText,
   validateObservation,
   type CompiledSchema,
@@ -349,7 +350,7 @@ describe('cancellations, redelivery and corruption', () => {
   it('stops for an operator when both the decision and the to-do exist, after deleting the to-do', async () => {
     const occ = ingest(observe('cmdb'));
     await processTodo(deps, occ);
-    store.todos.add(`cmdb|${occ.observationId}|${occ.instance}`);
+    store.todos.set(`cmdb|${occ.observationId}|${occ.instance}`, decisionOf(occ).receivedAt);
     expect(await processTodo(deps, occ)).toBe('done');
     expect(store.todos.size).toBe(0);
     expect(deps.metrics).toMatchObject({ Corruption: 1 });
@@ -378,12 +379,45 @@ describe('cancellations, redelivery and corruption', () => {
     expect(store.todos.has(`cmdb|${occ.observationId}|${occ.instance}`)).toBe(true);
   });
 
-  it('refuses an archive-only occurrence and leaves the to-do', async () => {
+  it('decides an occurrence whose hot item a later occurrence replaced, from its archive object', async () => {
     const occ = ingest(observe('cmdb'));
     store.observations.get(`cmdb|${occ.observationId}`)!.instance = 'someone-else';
+    expect(await processTodo(deps, occ)).toBe('done');
+    expect(store.todos.size).toBe(0);
+    expect(decisionOf(occ)).toMatchObject({ kind: 'assigned', instance: occ.instance });
+  });
+
+  it('decides an occurrence whose hot item expired, from its archive object', async () => {
+    const occ = ingest(observe('cmdb'));
+    store.observations.delete(`cmdb|${occ.observationId}`);
+    expect(await processTodo(deps, occ)).toBe('done');
+    expect(decisionOf(occ)).toMatchObject({ kind: 'assigned' });
+  });
+
+  it('refuses an occurrence in neither the hot table nor the archive, and leaves the to-do', async () => {
+    const occ = ingest(observe('cmdb'));
+    store.observations.delete(`cmdb|${occ.observationId}`);
+    store.objects.clear();
     expect(await processTodo(deps, occ)).toBe('stopped');
     expect(store.todos.size).toBe(1);
     expect(deps.metrics).toMatchObject({ ValidationFailures: 1 });
+  });
+
+  it('refuses an archive object that is not canonical, names another occurrence or another day', async () => {
+    for (const tamper of [
+      (body: string) => ` ${body}`,
+      (body: string) => body.replace('"format":2', '"format":3'),
+      (body: string) =>
+        body.replace(/"instance":"[^"]*"/, '"instance":"01J00000000000000000000000"'),
+      (body: string) => body.replace(/"receivedAt":"2026-/, '"receivedAt":"2025-'),
+    ]) {
+      const occ = ingest(observe('cmdb'));
+      store.observations.delete(`cmdb|${occ.observationId}`);
+      const [key, body] = [...store.objects].find(([k]) => k.includes(occ.observationId))!;
+      store.objects.set(key, tamper(body));
+      expect(await processTodo(deps, occ)).toBe('stopped');
+      expect(store.todos.has(`cmdb|${occ.observationId}|${occ.instance}`)).toBe(true);
+    }
   });
 
   it('refuses a stored observation that does not match its occurrence', async () => {
@@ -469,12 +503,23 @@ describe('projection failures are loud', () => {
     expect(store.merges).toBe(merges);
   });
 
-  it('refuses to fold an occurrence that is no longer in the hot table', async () => {
+  it('folds an occurrence that left the hot table from its archive object', async () => {
     const occ = ingest(observe('cmdb'));
     // The decision commits, then the hot item is gone before the fold reads it.
     store.beforeCommit = () => {
       store.beforeCommit = undefined;
       store.observations.delete(`cmdb|${occ.observationId}`);
+    };
+    expect(await processTodo(deps, occ)).toBe('done');
+    expect(store.current.size).toBe(1);
+  });
+
+  it('refuses to fold an occurrence in neither the hot table nor the archive', async () => {
+    const occ = ingest(observe('cmdb'));
+    store.beforeCommit = () => {
+      store.beforeCommit = undefined;
+      store.observations.delete(`cmdb|${occ.observationId}`);
+      store.objects.clear();
     };
     expect(await processTodo(deps, occ)).toBe('stopped');
     expect(store.decisions.size).toBe(1);
@@ -561,6 +606,63 @@ describe('review regressions (Codex round 1, security review)', () => {
     expect(await processTodo(deps, other)).toBe('stopped');
     expect(store.decisions.size).toBe(0);
     expect(deps.metrics).toMatchObject({ ValidationFailures: 2 });
+  });
+
+  it('1b-06: a stored identifier that ingestion would not have produced is refused, hot or archived', async () => {
+    type Ident = { type: string; value: string; normalized: string; namespace: string };
+    const tampers: [string, Record<string, unknown>, (ids: Ident[]) => void][] = [
+      // A field-derived namespace that the observation's own hypervisor does not give.
+      ['vm-id namespace', {}, (ids) => (ids[0]!.namespace = 'attr:hypervisor#hv-z')],
+      // A source namespace naming another source.
+      [
+        'source namespace',
+        { identifiers: { 'source-native-id': 'n1' } },
+        (ids) => (ids[0]!.namespace = 'src:other'),
+      ],
+      // A normalized form that is not the value normalized.
+      [
+        'normalized form',
+        { identifiers: { hostname: 'Web-01' } },
+        (ids) => (ids[0]!.normalized = 'web-02'),
+      ],
+      // A value that fails its type's pattern, normalized consistently.
+      [
+        'pattern',
+        { identifiers: { 'cloud-resource-id': 'arn:aws:ec2:us-east-1:123456789012:instance/i-1' } },
+        (ids) => {
+          ids[0]!.value = 'not-an-arn';
+          ids[0]!.normalized = 'not-an-arn';
+        },
+      ],
+      // A normalized form without the shape its rule implies.
+      [
+        'format',
+        { identifiers: { ipv4: '192.0.2.1' } },
+        (ids) => {
+          ids[0]!.value = 'nope';
+          ids[0]!.normalized = 'nope';
+        },
+      ],
+    ];
+    for (const fromArchive of [false, true])
+      for (const [what, over, tamper] of tampers) {
+        const occ = ingest(observe('cmdb', over));
+        const item = store.observations.get(`cmdb|${occ.observationId}`)!;
+        const obs = item.observation as { identifiers: Ident[] };
+        if (fromArchive) {
+          // Gone from the hot table; the archive object carries the tampered identifier.
+          store.observations.delete(`cmdb|${occ.observationId}`);
+          const [key, body] = [...store.objects].find(([k]) => k.includes(occ.observationId))!;
+          const parsed = JSON.parse(body) as { observation: { identifiers: Ident[] } };
+          tamper(parsed.observation.identifiers);
+          store.objects.set(key, canonicalJson(parsed));
+        } else {
+          tamper(obs.identifiers);
+        }
+        expect(await processTodo(deps, occ), `${what}, archived: ${fromArchive}`).toBe('stopped');
+      }
+    expect(store.decisions.size).toBe(0);
+    expect(deps.metrics).toMatchObject({ ValidationFailures: 2 * tampers.length });
   });
 
   it('1b-07/S5: a recovered decision with an unknown revision or a wrong evidence digest is never used', async () => {
