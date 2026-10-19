@@ -575,6 +575,31 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
     expect(s?.counts).toMatchObject({ tableDecisions: 13, decisions: 13, decisionsListed: 13 });
   });
 
+  it('releases the shard when reading the run fails just after claiming it', async () => {
+    await process(observe('cmdb'));
+    const d: RebuildDeps = {
+      store: rb,
+      log: silentLog,
+      now: () => new Date('2026-10-18T09:00:00.000Z'),
+      remainingMs: () => RESERVE_MS + 1,
+      targetTable: 'muster-dev-inventory-g2',
+      shards: 1,
+    };
+    await rebuildStep({ ...d, remainingMs: () => 0 }, { action: 'start', runId: 'r' });
+    const realGetRun = rb.getRun.bind(rb);
+    let reads = 0;
+    rb.getRun = async (runId) => {
+      // The first read checks the request; the second, after the claim, fails.
+      if (++reads === 2) throw new Error('throttled');
+      return realGetRun(runId);
+    };
+    await expect(rebuildStep(d, { action: 'continue', runId: 'r' })).rejects.toThrow('throttled');
+    // The retry is not kept waiting for the failed invocation's lease.
+    const s = await rebuildStep(d, { action: 'continue', runId: 'r' });
+    expect(s.busy).toBeUndefined();
+    expect(s.done).toBe(true);
+  });
+
   it('retries publishes cancelled by other shards publishing at the same moment', async () => {
     await deployment();
     rb.contendNext = 3;

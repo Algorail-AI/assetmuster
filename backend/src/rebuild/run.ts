@@ -289,10 +289,11 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
     log.info('another invocation holds this shard; nothing to do');
     return { ...summary(run), busy: true };
   }
-  // The run as it is now that the shard is held: another shard may have moved it meanwhile.
-  run = checkRun(await deps.store.getRun(run.runId), run.runId);
-  let state = shardFor(saved, run);
+  let state = saved;
   try {
+    // The run as it is now that the shard is held: another shard may have moved it meanwhile.
+    run = checkRun(await deps.store.getRun(run.runId), run.runId);
+    state = shardFor(saved, run);
     if (state !== saved) await write(state, false);
     while (run.phase !== 'done' && !run.stopped && deps.remainingMs() > RESERVE_MS) {
       if (!state.finished) {
