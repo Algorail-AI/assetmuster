@@ -134,9 +134,9 @@ assets is parked for a person (INV-D4).
 
 **Reviews.** The worker treats "a review exists, the decision does not" as corruption (ADR-0017
 section 3). So the control copy sets aside every **open** review whose occurrence is undecided:
-the restore classifies occurrences (phase 3) before it copies control (phase 4). If the
+the evidence pass (phase 2) classifies every occurrence before the control copy (phase 3). If the
 occurrence parks again, the worker writes a fresh review at the same deterministic key. A parked
-decision whose review is missing from the copy gets its review written (phase 4). Steward actions
+decision whose review is missing from the copy gets its review written (phase 3). Steward actions
 on reviews arrive in Phase 3, which must revisit this rule (section 10).
 
 ### 5. The restore procedure
@@ -156,14 +156,15 @@ with, so configuration stays frozen until the switch.
    and admin functions' timeouts and the 15-minute quiesce.
 2. **Fresh tables.** Deploy fresh generations of all three tables, warmed to the estimate's
    throughput (section 8), and the runner in **observations stage**.
-3. **Observations stage:** phases 1 to 4 below.
-4. **Resume ingestion.** Deploy with the fresh observations generation live,
-   `maintenance.ingestion` off, and the runner in **inventory stage**. Configuration refuses
-   observations-stage grants on a live observations generation, so from this deploy on the runner
-   holds no observation-table writes at all (section 7).
-5. **Inventory stage:** phases 5 and 6.
-6. **Switch.** Deploy with the fresh control and inventory generations live,
-   `maintenance.configuration` off, `processing.paused` false and `rebuild.enabled` false. The
+3. **Observations stage:** phases 1 to 3 below.
+4. **Resume ingestion.** Deploy with the fresh observations **and control** generations live,
+   `maintenance.ingestion` off (`maintenance.configuration` stays on), and the runner in
+   **inventory stage**. Ingestion needs control (collectors, sources, schema, source health), so
+   both go live together. Configuration refuses observations-stage grants on a live generation,
+   so from this deploy on the runner holds no observation or control writes at all (section 7).
+5. **Inventory stage:** phases 4 and 5.
+6. **Switch.** Deploy with the fresh inventory generation live, `maintenance.configuration` off,
+   `processing.paused` false and `rebuild.enabled` false. The
    worker decides the restore's to-dos and anything ingested since step 4. The fresh observations
    table has a new stream; its to-do inserts older than the stream's 24 hours are found by the
    to-do sweep (section 10).
@@ -173,38 +174,44 @@ starts, every write is idempotent, a **stop** needs an operator and nothing is e
 **report** does not stop the run.
 
 1. **Configuration check.** As ADR-0017 section 13 phase 1, against the control copy's source.
-2. **Occurrences.** Enumerate `observations/` by date and source, in parallel. Read and validate
-   every occurrence object with the one stored-observation validator at its frozen schema
-   revision and registry version, **including** the identifier checks deferred from PR 1b
-   (re-deriving field namespaces and re-running format patterns, Codex finding 1b-06): this is
-   evidence entering Muster with no decision to pin it. An object at the wrong key, or failing
-   validation, stops the restore.
-3. **Decisions.** For each occurrence, read its decision at its deterministic key
-   (`decisions/auto/…`); a not-found answer means undecided. Validate each decision and check it
-   against its occurrence by `evidenceDigest`; a mismatch stops the restore. Separately, list
-   `decisions/auto/` by source and confirm every decision object has its occurrence object; one
-   without stops the restore, since its identity cannot be applied without evidence. The result
-   is a classification of every occurrence: decided (assigned or parked), or undecided.
-4. **Observations and control.**
-   - **The hot slot.** For each observation key, at most one occurrence is hot (`hotUntil` after
-     the restore's cutoff): a key is reused only after its item expired, which is after its
-     `hotUntil`. That occurrence's item is written back exactly as ingestion wrote it, marked
-     archived (`archivedAt`, `ttl = hotUntil`, no `archivePending`), as a standalone conditional
-     put. Two hot occurrences for one key stop the restore.
-   - **To-dos.** Every undecided occurrence gets its to-do, whether or not it holds the hot slot.
-     The worker reads an occurrence from its hot item when the instance matches, and otherwise
-     from its S3 object (section 6), so a to-do never depends on the hot slot.
-   - **Decision items.** Every decision still hot (its own `hotUntil` after the cutoff) gets its
-     item back, marked archived.
-   - **Control.** The control copy of section 3, setting aside open reviews of undecided
-     occurrences; then a review written for every parked decision whose review is missing.
-   - **Retries.** Every write is conditioned on the key being absent. When the key is present, the
-     runner reads it back and compares it with what it would have written: identical means an
-     earlier attempt wrote it; anything else stops the restore. Nothing else writes these tables
-     yet: ingestion is paused until this phase ends.
-5. **Inventory.** ADR-0017 section 13 phases 4, 7 and 9 into the fresh inventory table: identity,
-   views and publish, from the decisions classified in phase 3.
-6. **Verify.** Every occurrence ends with exactly one of a decision or a to-do (counting to-dos
+2. **Evidence pass.** One pass over every occurrence, enumerated from `observations/` by date and
+   source, in parallel. For each occurrence:
+   - read and validate its object with the one stored-observation validator at its frozen schema
+     revision and registry version, **including** the identifier checks deferred from PR 1b
+     (re-deriving field namespaces and re-running format patterns, Codex finding 1b-06): this is
+     evidence entering Muster with no decision to pin it. An object at the wrong key, or failing
+     validation, stops the restore;
+   - read its decision at the deterministic key (`decisions/auto/…`); not-found means undecided.
+     Validate a decision and check it against the occurrence by `evidenceDigest`; a mismatch stops
+     the restore;
+   - **the hot slot:** if the occurrence is hot (`hotUntil` after the restore's cutoff), write its
+     observation item back exactly as ingestion wrote it, marked archived (`archivedAt`,
+     `ttl = hotUntil`, no `archivePending`), as a standalone conditional put. At most one
+     occurrence per observation key can be hot, since a key is reused only after its item
+     expired, which is after its `hotUntil`; a second one finds the slot taken by different
+     content, and the restore stops;
+   - **to-do:** if it is undecided, write its to-do, whether or not it holds the hot slot. The
+     worker reads an occurrence from its hot item when the instance matches and otherwise from
+     its S3 object (section 6), so a to-do never depends on the hot slot;
+   - **decision item:** if its decision is still hot (the decision's own `hotUntil` after the
+     cutoff), write the decision item back, marked archived;
+   - record whether it is undecided, or parked, in the run's per-shard results, for phase 3.
+
+   Every write is conditioned on the key being absent. When the key is present, the runner reads
+   it back and compares it with what it would have written: identical means an earlier attempt
+   wrote it; anything else stops the restore. Nothing else writes these tables: ingestion is
+   paused until this stage ends.
+
+   Alongside the pass, and finishing before phase 3, list `decisions/auto/` by source and confirm
+   every decision object has its occurrence object. One without stops the restore: its identity
+   cannot be applied without its evidence. This listing cannot be split finely, but it is not on
+   the critical path.
+3. **Control.** The control copy of section 3, setting aside open reviews of occurrences the
+   evidence pass found undecided; then a review written for every parked decision whose review is
+   missing, under the same conditional, compare-on-retry rule.
+4. **Inventory.** ADR-0017 section 13 phases 4, 7 and 9 into the fresh inventory table: identity,
+   views and publish, from the decisions the evidence pass validated.
+5. **Verify.** Every occurrence ends with exactly one of a decision or a to-do (counting to-dos
    ingestion created since step 4); every assigned decision's asset has a head and a current
    record; and the schema and registry pointers still equal the ones the run started with. Then
    the counts and reports are printed.
@@ -224,11 +231,11 @@ answers not-found rather than denied.
 ### 7. Roles
 
 The rebuild runner's role gains, only in restore mode:
-- **observations stage**, on the fresh observations generation: standalone `PutItem` on `SRC#*`
-  and `DECAUTO#*`, transaction-only `PutItem` on `TODO#*`, `GetItem` on all three, all with
+- **observations stage**, on the fresh observations generation: standalone `PutItem` on `SRC#*`,
+  `DECAUTO#*` and `TODO#*`, and `GetItem` on all three, all with
   `ReturnValues` `NONE`; and on the fresh control generation, `GetItem` and transaction-only
-  `PutItem` on `REVIEW#*`. Configuration refuses this stage when the observations generation it
-  names is live or retained.
+  `PutItem` on `REVIEW#*`. Configuration refuses this stage when the observations or control
+  generation it names is live or retained.
 - **inventory stage**: the repair rebuild's grants against the fresh inventory generation, and
   reads of the fresh observations and control generations. No observation or control writes.
 
@@ -254,14 +261,13 @@ requests a second at 30 ms each), and tables warmed to 40,000 write units a seco
 
 | Phase | Work | Time | Cost |
 |---|---|---|---|
-| 2–3: read occurrences and decisions | 550 million S3 GETs, 550,000 lists | About 10 hours | About $220 |
-| 4: hot items (standalone puts: 5 base write units each, 5 more in `bySourceTime`) | 290 million items | About 10 hours, overlapping the reads | About $1,800 |
-| 4: decision items still hot, to-dos, reviews | About 260 million small items | About 2 hours | About $170 |
-| 5: identity, views, publish (reads every occurrence again while folding) | ADR-0017 section 14 | About 20 hours | About $1,000 |
+| 2: evidence pass: 550 million S3 GETs; 290 million hot items (standalone puts: 5 base write units each, 5 more in `bySourceTime`); about 260 million decision items still hot, and to-dos | One pass; reads and writes proceed together, each occurrence written as soon as it is read | About 12 hours: the reads (about 10 hours at 15,000 a second) and the base-table writes (about 11 hours at 40,000 write units a second) overlap | About $2,200 |
+| 3: control copy, missing reviews | Small | Minutes | A few dollars |
+| 4: identity, views, publish (reads every occurrence again while folding) | ADR-0017 section 14 | About 20 hours | About $1,000 |
 | Lambda, 32 shards | | | Under $100 |
 | **Total** | | **About a day and a half** | **About $3,300** |
 
-**Ingestion is paused** for phases 1 to 4, about **12 hours** at this scale. The inventory stage
+**Ingestion is paused** for phases 1 to 3, about **12 hours** at this scale. The inventory stage
 runs with ingestion back on. A smaller deployment scales down in proportion: 1,000 assets with one
 hourly source is under an hour in all. These are estimates; the implementing PR measures dev and
 reports the rate per shard.
@@ -279,7 +285,7 @@ archive-only while the later holds the hot slot; archive-only occurrences; a dec
 but never archived (re-decided); an occurrence never decided; a blocked asset; an open review left
 by a lost decision, with the control table intact and with it recovered; a control table behind
 the evidence (stops); a tampered occurrence object (stops); a decision object without its
-occurrence (stops); two shards meeting on one claim; a retried phase-4 write; a resubmitted
+occurrence (stops); two shards meeting on one claim; a retried evidence-pass write; a resubmitted
 observation after the restore, refused as a duplicate.
 
 **Smoke.** `make smoke-restore` runs the whole cycle in dev or test and discards it: freeze, fresh
@@ -305,18 +311,19 @@ ingestion, so it is separate from `make smoke`.
   path, and the survivors stay retained for comparison.
 - **Adopt the recovered control table into the stack** (`cdk import`). Every setting the recovery
   drops becomes a runbook step, and a failed import leaves the stack half-owning a table.
-- **Rehydrate key stubs instead of whole hot items**, about ten times cheaper for phase 4. Every
+- **Rehydrate key stubs instead of whole hot items**, about ten times cheaper for the evidence pass. Every
   reader of an observation item would then need a "body is in S3" path for hot items too. Revisit
   if the ingestion pause at scale matters more.
-- **Resume ingestion before phase 4**, accepting duplicates during the restore. It would shorten
-  the ingestion pause to the control copy, but a resubmission could then race phase 4 for a hot
-  slot, which phase 4 would have to resolve. Kept as the maintainer's choice (Consequences).
+- **Resume ingestion before the evidence pass**, accepting duplicates during the restore. It
+  would shorten the ingestion pause to the control copy, but a resubmission could then race the
+  pass for a hot slot, which the pass would have to resolve. Kept as the maintainer's choice
+  (Consequences).
 - **Deterministic asset IDs**, so a re-decided creation keeps its ID. It only matters within the
   recovery point, and a re-decision that comes out "new" while another asset already holds the
   derived ID needs its own conflict rule. Not worth it for a 15-minute window.
 - **Enumerate decisions by listing**, instead of a read at each occurrence's deterministic key.
   Decision keys are grouped by source, so listing cannot be split finely enough to be fast; it is
-  kept only for the orphan check of phase 3, which is not on the critical path.
+  kept only for the orphan check alongside the evidence pass, which is not on the critical path.
 - **DynamoDB import from S3** into new tables. Cheaper per gigabyte, but it creates the tables
   itself, outside the stack, from export-format files Muster does not write.
 
