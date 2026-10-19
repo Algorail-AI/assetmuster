@@ -26,7 +26,7 @@
  * marker, and the schema compatibility check of section 5. Guards are not written: an absent
  * guard reads as generation 0, which the worker handles, and guard counters are housekeeping.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJson } from '@muster/shared';
 import type { Logger } from '../logging.js';
 import { evidenceKeys } from '../keys.js';
@@ -126,6 +126,11 @@ export interface ShardState {
   assetTypes?: string[];
   /** Archive decisions: the latest frozen registry version its occurrences name. */
   maxRegistryVersion?: string;
+  /**
+   * The invocation working on this shard, until its deadline: one invocation per shard at a
+   * time, so a retried or overlapping invocation can never write over another's work.
+   */
+  lease?: { token: string; until: string };
 }
 
 export interface RebuildDeps {
@@ -155,6 +160,8 @@ export interface RunSummary {
   done: boolean;
   /** This shard has finished its part of the current phase and waits for the others. */
   shardFinished?: boolean;
+  /** Another invocation of this shard is running; this one did nothing. */
+  busy?: boolean;
   stopped?: { phase: Phase; reason: string; shard?: number };
   counts: Record<string, number>;
   reports: Report[];
@@ -179,6 +186,10 @@ const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** Ends the run for an operator. */
 export class StopRun extends Error {}
+/** Another invocation of the shard holds its lease: this one stops without writing. */
+class LeaseLost extends Error {}
+/** Slack on a lease beyond the invocation's own deadline, for clocks that differ. */
+const LEASE_SLACK_MS = 60_000;
 
 /** The shard that owns a unit of work: the first four bytes of its SHA-256, modulo the shards. */
 export function ownerOf(unit: string, shards: number): number {
@@ -227,7 +238,37 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
   if (req.action === 'status' || run.stopped || run.phase === 'done') return summary(run);
 
   const log = deps.log.child({ runId: run.runId, shard });
+  // One invocation per shard at a time: claim the shard until this invocation's deadline.
+  const lease = {
+    token: randomUUID(),
+    until: new Date(deps.now().getTime() + deps.remainingMs() + LEASE_SLACK_MS).toISOString(),
+  };
+  const save = async (s: ShardState) => {
+    s.lease = lease;
+    const r = await deps.store.putShard(
+      run.runId,
+      s.shard,
+      s as unknown as Record<string, unknown>,
+      {
+        token: lease.token,
+        now: deps.now().toISOString(),
+      },
+    );
+    if (r === 'lost') throw new LeaseLost();
+  };
   let state = await loadShard(deps, run, shard);
+  // Release the shard for the next invocation: a lease that ended just before now.
+  const release = async () => {
+    lease.until = new Date(deps.now().getTime() - 1).toISOString();
+    await save(state).catch(() => undefined);
+  };
+  try {
+    await save(state);
+  } catch (err) {
+    if (!(err instanceof LeaseLost)) throw err;
+    log.info('another invocation holds this shard; nothing to do');
+    return { ...summary(run), busy: true };
+  }
   try {
     while (run.phase !== 'done' && !run.stopped && deps.remainingMs() > RESERVE_MS) {
       if (!state.finished) {
@@ -239,7 +280,7 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
           delete state.cursor;
           log.info('shard finished its part', { phase, counts: state.counts });
         }
-        await saveShard(deps, run, state);
+        await save(state);
         if (!finished) break;
       }
       // The last shard to finish merges every shard's results and moves the run on.
@@ -248,12 +289,22 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
       run = next;
       if (run.stopped) break;
       state = await loadShard(deps, run, shard);
+      await save(state);
     }
   } catch (err) {
-    if (!(err instanceof StopRun)) throw err;
+    if (err instanceof LeaseLost) {
+      log.warn('this shard was taken over; stopping without writing');
+      return { ...summary(run), busy: true };
+    }
+    if (!(err instanceof StopRun)) {
+      // A failed invocation releases the shard too, so the retry need not wait for the lease.
+      await release();
+      throw err;
+    }
     log.error('rebuild stopped for an operator', { phase: run.phase, reason: err.message });
     run = await stop(deps, run.runId, { phase: run.phase, reason: err.message, shard });
   }
+  await release();
   return {
     ...summary(run),
     ...(run.phase !== 'done' && !run.stopped ? { shardFinished: state.finished } : {}),
@@ -307,10 +358,6 @@ async function loadShard(deps: RebuildDeps, run: RunState, shard: number): Promi
     if (raw.phase === run.phase) return raw as ShardState;
   }
   return { shard, phase: run.phase, finished: false, counts: {}, reports: [], reportCount: 0 };
-}
-
-async function saveShard(deps: RebuildDeps, run: RunState, s: ShardState) {
-  await deps.store.putShard(run.runId, s.shard, s as unknown as Record<string, unknown>);
 }
 
 /**
@@ -604,18 +651,19 @@ async function overDecidedOccurrences(
             await each(key, decision, occurrence);
           });
           if (page.keys.length) after = page.keys.at(-1);
-          s.cursor = { ...s.cursor, unit: u, ...(after ? { after } : {}) };
           if (!page.more) break;
+          s.cursor = { ...s.cursor, unit: u, ...(after ? { after } : {}) };
           if (!budgetLeft(deps)) return false;
         }
       }
+      // The unit is done: the checkpoint names it, without a position inside it.
       unit = u;
       after = undefined;
       s.cursor = { ...s.cursor, unit: u };
       delete s.cursor.after;
+      if (!budgetLeft(deps)) return false;
     }
     units = undefined;
-    if (!budgetLeft(deps)) return false;
   }
 }
 

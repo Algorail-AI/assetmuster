@@ -370,7 +370,10 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
       todos: 1,
     });
     // Every shard worked on the run and finished it.
-    const finished = [...rb.shardStates.values()].filter((x) => x.phase === 'publish');
+    // (The shard that finished last moved the run to done, and its checkpoint with it.)
+    const finished = [...rb.shardStates.values()].filter(
+      (x) => x.phase === 'publish' || x.phase === 'done',
+    );
     expect(finished.map((x) => x.shard).sort()).toEqual([0, 1, 2, 3]);
   });
 
@@ -462,6 +465,96 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
       expect(again.stopped?.phase).toBe('archive-decisions');
     }
     expect(rb.target.size).toBe(0);
+  });
+
+  it('runs one invocation per shard at a time: an overlapping one does nothing', async () => {
+    await deployment();
+    const d = (remainingMs: () => number): RebuildDeps => ({
+      store: rb,
+      log: silentLog,
+      now: () => new Date('2026-10-18T09:00:00.000Z'),
+      remainingMs,
+      targetTable: 'muster-dev-inventory-g2',
+      shards: 1,
+    });
+    await rebuildStep(
+      d(() => 0),
+      { action: 'start', runId: 'r' },
+    );
+    // While an invocation works, a retried or overlapping invocation of the same shard arrives.
+    const realList = rb.listUnitKeys.bind(rb);
+    let overlapping: RunSummary | undefined;
+    const writesBefore = { target: 0 };
+    rb.listUnitKeys = async (...args) => {
+      if (!overlapping) {
+        writesBefore.target = rb.target.size;
+        overlapping = await rebuildStep(
+          d(() => RESERVE_MS + 1),
+          {
+            action: 'continue',
+            runId: 'r',
+            shard: 0,
+          },
+        );
+      }
+      return realList(...args);
+    };
+    const s = await rebuildStep(
+      d(() => RESERVE_MS + 1),
+      { action: 'continue', runId: 'r' },
+    );
+    expect(overlapping).toMatchObject({ busy: true });
+    expect(s.done).toBe(true);
+    expect(compareInventories(inventoryItems(store), rb.targetItems()).equal).toBe(true);
+    // Once the first invocation released the shard, the next one may take it.
+    const after = await rebuildStep(
+      d(() => RESERVE_MS + 1),
+      { action: 'status', runId: 'r' },
+    );
+    expect(after.done).toBe(true);
+  });
+
+  it('checkpoints within its time even when every unit is one page and time passes in I/O', async () => {
+    // 120 single-page units of undecided occurrences, one per day.
+    for (let i = 0; i < 120; i++) {
+      const day = new Date(Date.UTC(2026, 5, 1) + i * 86_400_000).toISOString().slice(0, 10);
+      rb.objects.set(
+        `observations/${day}/cmdb/o${i}/01JINST${String(i).padStart(19, '0')}.json`,
+        '{}',
+      );
+    }
+    let clock = 0;
+    const realList = rb.listUnitKeys.bind(rb);
+    let lists = 0;
+    rb.listUnitKeys = async (...args) => {
+      lists++;
+      clock += 1_000; // each listing takes a second
+      return realList(...args);
+    };
+    let invocations = 0;
+    for (let n = 0; n < 200; n++) {
+      invocations++;
+      const deadline = clock + RESERVE_MS + 10_500; // about ten listings per invocation
+      const s = await rebuildStep(
+        {
+          store: rb,
+          log: silentLog,
+          now: () => new Date(Date.UTC(2026, 9, 18) + clock),
+          remainingMs: () => deadline - clock,
+          targetTable: 'muster-dev-inventory-g2',
+          shards: 1,
+        },
+        { action: n === 0 ? 'start' : 'continue', runId: 'r' },
+      );
+      if (s.done || s.stopped) {
+        expect(s.stopped).toBeUndefined();
+        expect(s.counts.undecided).toBe(120);
+        break;
+      }
+    }
+    // Two passes (verification and identity) over 120 units, never repeating finished ones.
+    expect(invocations).toBeGreaterThan(20);
+    expect(lists).toBeLessThanOrEqual(240 + invocations);
   });
 
   it('decides which shard owns a unit by hash, the same way every time', () => {

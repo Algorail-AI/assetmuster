@@ -70,6 +70,8 @@ LIMIT=$(jq -r '.rebuild.confirmAboveUsd // 100' "$CONFIG")
 SHARDS=$(jq -r '.rebuild.shards // 32' "$CONFIG")
 [[ "$SHARDS" =~ ^[0-9]+$ && $SHARDS -ge 1 && $SHARDS -le 256 ]] || die "rebuild.shards must be 1 to 256"
 MAX_FAILURES=4
+# At most this many invocations at once from this machine (each AWS CLI takes tens of MB).
+PARALLEL=32
 [[ $(jq -r '.rebuild.enabled // false' "$CONFIG") == true ]] ||
   die "$CONFIG does not have rebuild.enabled; deploy with it (and processing.paused) first"
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "no AWS credentials"
@@ -85,6 +87,11 @@ FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || FUNCTION=""
   die "the rebuild runner is not deployed; deploy $CONFIG (rebuild.enabled) first"
 WORKER=$(output processing WorkerFunctionName) || die "cannot read WorkerFunctionName"
 TARGET=$(output processing RebuildTargetTable) || die "cannot read RebuildTargetTable"
+# The runner checks every invocation against its deployed shard count; invoking another number
+# would leave shards waiting for ever, so the two must agree before anything starts.
+DEPLOYED=$(output processing RebuildShards) || die "cannot read RebuildShards"
+[[ "$DEPLOYED" == "$SHARDS" ]] ||
+  die "the deployed runner has $DEPLOYED shards but $CONFIG says $SHARDS; deploy $CONFIG first"
 OBS_TABLE=$(output storage ObservationsTableName) || die "cannot read ObservationsTableName"
 BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
 CONTROL=$(output storage ControlTableName) || die "cannot read ControlTableName"
@@ -124,6 +131,9 @@ existing=$(aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --co
   --key "$run_key" --output json) || die "cannot read the run checkpoint"
 if jq -e .Item <<<"$existing" >/dev/null 2>&1; then
   ACTION=continue
+  started=$(jq -r '.Item.shards.N // empty' <<<"$existing")
+  [[ "$started" == "$SHARDS" ]] ||
+    die "run $RUN_ID was started with ${started:-an unknown number of} shards, not $SHARDS; deploy with rebuild.shards $started to resume it"
   echo "rebuild: resuming run $RUN_ID at phase $(jq -r '.Item.phase.S' <<<"$existing")"
 else
   ACTION=start
@@ -206,9 +216,15 @@ declare -a fails
 for ((i = 0; i < SHARDS; i++)); do fails[i]=0; done
 echo "rebuild: $SHARDS shard(s)"
 while :; do
+  running=0
   for ((i = 0; i < SHARDS; i++)); do
-    rm -f "$TMP/out.$i.json" "$TMP/err.$i"
+    rm -f "$TMP/out.$i.json" "$TMP/err.$i" "$TMP/rc.$i"
     (invoke "$i" continue; echo $? > "$TMP/rc.$i") &
+    running=$((running + 1))
+    if [[ $running -ge $PARALLEL ]]; then
+      wait -n
+      running=$((running - 1))
+    fi
   done
   wait
   answer=""

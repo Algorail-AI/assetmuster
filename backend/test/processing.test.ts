@@ -514,6 +514,27 @@ describe('projection failures are loud', () => {
     expect(store.current.size).toBe(1);
   });
 
+  it('refuses to fold an archived occurrence that differs from what its decision was made from', async () => {
+    // A commits, but its projection fails before folding; later its hot item expires and its
+    // archive is altered (still valid). Processing B for the same asset must not fold the change.
+    const a = ingest(
+      observe('cmdb', { attributes: { deviceName: 'web-01', hypervisor: 'hv-a', cpuCount: 2 } }),
+    );
+    const realWrite = store.writeView.bind(store);
+    store.writeView = async () => {
+      throw new Error('throttled');
+    };
+    expect(await processTodo(deps, a)).not.toBe('done');
+    store.writeView = realWrite;
+    store.observations.delete(`cmdb|${a.observationId}`);
+    const [key, body] = [...store.objects].find(([k]) => k.includes(a.observationId))!;
+    store.objects.set(key, body.replace('"cpuCount":2', '"cpuCount":64'));
+    const b = ingest(observe('hv', { attributes: { hypervisor: 'hv-a', cpuCount: 2 } }));
+    expect(await processTodo(deps, b)).toBe('stopped');
+    for (const record of store.current.values()) expect(JSON.stringify(record)).not.toContain('64');
+    expect(deps.metrics).toMatchObject({ ValidationFailures: 1 });
+  });
+
   it('refuses to fold an occurrence in neither the hot table nor the archive', async () => {
     const occ = ingest(observe('cmdb'));
     store.beforeCommit = () => {

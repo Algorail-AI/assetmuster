@@ -325,8 +325,14 @@ describe('DynamoRebuildStore', () => {
     const ok = stub(() => ({}));
     expect(await ok.store.putRun('r', { phase: 'config' })).toBe('ok');
     expect(ok.sent[0]!.input.ConditionExpression).toBeUndefined();
-    await ok.store.putShard('r', 7, { shard: 7 });
+    expect(await ok.store.putShard('r', 7, { shard: 7 }, { token: 'T', now: 'N' })).toBe('ok');
     expect(ok.sent[1]!.input.Item).toMatchObject({ pk: 'REBUILD#r', sk: 'SHARD#007', shard: 7 });
+    // Only while the checkpoint is free, this invocation's, or held by an expired lease.
+    expect(ok.sent[1]!.input.ConditionExpression).toBe(
+      'attribute_not_exists(pk) OR attribute_not_exists(lease) OR lease.#t = :t OR lease.#u < :now',
+    );
+    expect(ok.sent[1]!.input.ExpressionAttributeValues).toEqual({ ':t': 'T', ':now': 'N' });
+    expect(await lost.store.putShard('r', 7, { shard: 7 }, { token: 'T', now: 'N' })).toBe('lost');
   });
 
   it('creates a head once per type and reports a type conflict', async () => {

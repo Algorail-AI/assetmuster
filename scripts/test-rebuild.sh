@@ -18,6 +18,7 @@ case "$*" in
   *RebuildFunctionName*) echo "${STUB_FUNCTION-muster-dev-rebuild}" ;;
   *WorkerFunctionName*) echo "muster-dev-processworker" ;;
   *RebuildTargetTable*) echo "muster-dev-inventory-g2" ;;
+  *RebuildShards*) echo "${STUB_SHARDS:-1}" ;;
   *ObservationsTableName*) echo "muster-dev-observations" ;;
   *EvidenceBucketName*) echo "muster-dev-evidence" ;;
   *ControlTableName*) echo "muster-dev-control" ;;
@@ -27,7 +28,7 @@ case "$*" in
   *NumberOfObjects*) echo "${STUB_OBJECTS:-10.0}" ;;
   *"s3api list-objects-v2"*) printf '%b\n' "${STUB_LISTED:-7}" ;;
   *get-metric-statistics*) echo "${STUB_BUSY:-0.0}" ;;
-  *"dynamodb get-item"*) [[ -n "${STUB_RUN_EXISTS:-}" ]] && echo '{"Item":{"phase":{"S":"views"}}}' || echo '{}' ;;
+  *"dynamodb get-item"*) [[ -n "${STUB_RUN_EXISTS:-}" ]] && echo "{\"Item\":{\"phase\":{\"S\":\"views\"},\"shards\":{\"N\":\"${STUB_RUN_SHARDS:-1}\"}}}" || echo '{}' ;;
   *"dynamodb scan"*) echo "${STUB_TARGET_COUNT:-0}" ;;
   *describe-table*) echo "${STUB_ITEMS:-1000}" ;;
   *"lambda invoke"*)
@@ -100,8 +101,10 @@ STUB_RUN_EXISTS=1 run "$TMPD/cfg.json" --run-id r1
 STUB_INVOKE=stopped run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"STOPPED in phase identity: claimed twice"* ]] && ok "a stopped run exits 1 with its reason" || bad "stopped ($rc)"
 STUB_INVOKE=error run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"boom"* && "$out" == *"giving up"* && $(wc -l < "$INVOKES") == 4 ]] && ok "retries a failing start, then gives up" || bad "error ($rc)"
 STUB_INVOKE=later-error run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"shard 0 failed (4 in a row): shard boom"* && "$out" == *"giving up"* && $(wc -l < "$INVOKES") == 5 ]] && ok "retries a failing shard each round, then gives up" || bad "shard error ($rc): $out"
+STUB_SHARDS=2 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"deployed runner has 2 shards"* && ! -f "$INVOKES" ]] && ok "a configuration that disagrees with the deployed runner exits 2" || bad "deployed shards ($rc)"
+STUB_RUN_EXISTS=1 STUB_RUN_SHARDS=4 run "$TMPD/cfg.json" --run-id r1; [[ $rc -eq 2 && "$out" == *"started with 4 shards"* && ! -f "$INVOKES" ]] && ok "resuming a run started with another shard count exits 2" || bad "resume shards ($rc)"
 cfg dev '.rebuild.shards = 3'
-run "$TMPD/cfg.json" --run-id r3
+STUB_SHARDS=3 run "$TMPD/cfg.json" --run-id r3
 [[ $rc -eq 0 && "$out" == *"3 shard(s)"* ]] && for i in 0 1 2; do grep -q "\"action\":\"continue\",\"runId\":\"r3\",\"shard\":$i" "$AWS_LOG" || false; done &&
   ok "invokes every shard of the run" || bad "shards ($rc): $out"
 cfg dev '.rebuild.shards = 0'

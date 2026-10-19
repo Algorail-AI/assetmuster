@@ -478,6 +478,7 @@ export class ProcessingStack extends Stack {
     new CfnOutput(this, 'RebuildFunctionName', { value: fn.functionName });
     new CfnOutput(this, 'RebuildRoleName', { value: fn.role!.roleName });
     new CfnOutput(this, 'RebuildTargetTable', { value: target });
+    new CfnOutput(this, 'RebuildShards', { value: String(config.rebuild.shards) });
     return fn;
   }
 }

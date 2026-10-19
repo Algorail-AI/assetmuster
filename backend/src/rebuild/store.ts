@@ -269,14 +269,29 @@ export class DynamoRebuildStore implements RebuildStore {
     return Object.fromEntries(Object.entries(item).filter(([k]) => k !== 'pk' && k !== 'sk'));
   }
 
-  async putShard(runId: string, shard: number, state: Record<string, unknown>) {
-    await this.doc.send(
-      new PutCommand({
-        TableName: this.t.control,
-        Item: measured({ kind: 'rebuild-shard', ...state, ...shardKey(runId, shard) }),
-        ReturnValues: 'NONE',
-      }),
-    );
+  async putShard(
+    runId: string,
+    shard: number,
+    state: Record<string, unknown>,
+    lease: { token: string; now: string },
+  ) {
+    try {
+      await this.doc.send(
+        new PutCommand({
+          TableName: this.t.control,
+          Item: measured({ kind: 'rebuild-shard', ...state, ...shardKey(runId, shard) }),
+          ConditionExpression:
+            'attribute_not_exists(pk) OR attribute_not_exists(lease) OR lease.#t = :t OR lease.#u < :now',
+          ExpressionAttributeNames: { '#t': 'token', '#u': 'until' },
+          ExpressionAttributeValues: { ':t': lease.token, ':now': lease.now },
+          ReturnValues: 'NONE',
+        }),
+      );
+      return 'ok' as const;
+    } catch (err) {
+      if (isConditionFailure(err)) return 'lost' as const;
+      throw err;
+    }
   }
 
   // ----- Target table

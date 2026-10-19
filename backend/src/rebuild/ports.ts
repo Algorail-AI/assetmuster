@@ -116,7 +116,17 @@ export interface RebuildStore {
   ): Promise<'ok' | 'conflict'>;
   /** One shard's checkpoint. */
   getShard(runId: string, shard: number): Promise<unknown>;
-  putShard(runId: string, shard: number, state: Record<string, unknown>): Promise<void>;
+  /**
+   * Write one shard's checkpoint under the invocation's lease: only while the stored checkpoint
+   * is absent, holds this lease, or holds a lease that expired before `now`. `lost` when another
+   * invocation of the shard holds it.
+   */
+  putShard(
+    runId: string,
+    shard: number,
+    state: Record<string, unknown>,
+    lease: { token: string; now: string },
+  ): Promise<'ok' | 'lost'>;
 
   // ----- The fresh target inventory table (the only table it writes)
   /** Create the head with its type, or confirm an existing head has the same type. */

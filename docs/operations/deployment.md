@@ -394,7 +394,11 @@ most 256; ADR-0018 section 8). Each takes its own share of the work: a part of t
 table, the evidence of some days and sources, some of the assets. The runner reserves that much
 Lambda concurrency while it exists, and AWS keeps at least 100 of the account's concurrency
 unreserved, so an account with the default limit of 1,000 can run 32 shards comfortably; a new
-account with a lower limit needs fewer (`aws lambda get-account-settings` shows the limit).
+account with a lower limit needs fewer (`aws lambda get-account-settings` shows the limit). The
+reservation also leaves less for the API's own functions while the runner exists, so check the
+limit before going above about 100. `scripts/rebuild.sh` starts at most 32 invocations at a time
+from your machine, and refuses to run unless your configuration's `rebuild.shards` matches the
+deployed runner's (and, when resuming, the run's).
 
 1. **Pause and enable.** Deploy with the pipeline paused and a fresh target generation (one no
    table has, live or retained):

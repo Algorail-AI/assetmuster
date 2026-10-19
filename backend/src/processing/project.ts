@@ -11,7 +11,8 @@ import { count, ProcessingMetric, type ProcessingMetrics } from './metrics.js';
 import { FOLD_CHUNK, MAX_CURRENT_RECORD_BYTES, type SourceView } from './model.js';
 import { blockedEnvelope, mergeRecord, targetKeyOf } from './merge.js';
 import type { ProcessingStore } from './ports.js';
-import { loadOccurrence } from './load.js';
+import { evidenceDigestOf, loadOccurrence, recordedDecision } from './load.js';
+import { ValidationFailure } from './validate.js';
 import { applyOccurrence } from './views.js';
 
 export class ProjectionError extends Error {}
@@ -68,8 +69,18 @@ export async function fold(deps: ProjectDeps, assetId: string): Promise<void> {
         views.set(m.sourceId, view);
         changed.set(m.sourceId, new Set());
       }
-      // A validation failure propagates to the caller, which counts and alarms it once.
+      // A validation failure propagates to the caller, which counts and alarms it once. What is
+      // folded must be what was decided: assigned here, from exactly this evidence, hot or archived.
       const occ = await loadOccurrence(store, m.occurrence, m.occurrence.receivedAt);
+      const decision = await recordedDecision(store, m.occurrence);
+      if (decision.kind !== 'assigned' || decision.assetId !== assetId)
+        throw new ValidationFailure(
+          `marker ${m.gen} of ${assetId} has no decision assigning it here`,
+        );
+      if (evidenceDigestOf(occ) !== decision.evidenceDigest)
+        throw new ValidationFailure(
+          `marker ${m.gen} of ${assetId} does not match its decision's digest`,
+        );
       for (const part of applyOccurrence(view, occ)) changed.get(m.sourceId)!.add(part);
     }
 

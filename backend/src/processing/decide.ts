@@ -6,11 +6,10 @@
  * cancelled or lost commit is never guessed at: the worker reads the decision and the to-do
  * together, atomically, and acts on what it finds. Contention is never classified as ambiguity.
  */
-import { createHash } from 'node:crypto';
 import { canonicalJson } from '@muster/shared';
 import { newAssetId } from '../ids.js';
 import type { Logger } from '../logging.js';
-import { hotUntilOf, occurrenceArchiveBody } from '../occurrence.js';
+import { hotUntilOf } from '../occurrence.js';
 import {
   decisionObjectKey,
   occurrenceIdentity,
@@ -28,7 +27,9 @@ import {
   type Occurrence,
 } from './model.js';
 import type { AssignedPlan, DecisionCommit, ParkedPlan, ProcessingStore } from './ports.js';
-import { loadOccurrence as loadValidated } from './load.js';
+import { evidenceDigestOf, loadOccurrence as loadValidated } from './load.js';
+
+export { evidenceDigestOf };
 import { project } from './project.js';
 import { mergeRaws, resolve, type Resolution } from './resolve.js';
 import { validateDecision, ValidationFailure } from './validate.js';
@@ -140,9 +141,9 @@ async function decideOrRecover(
 }
 
 /**
- * A decision already exists: validate it fully, confirm its schema revision exists and, while
- * the hot occurrence is still there, that its evidence digest matches it (section 1). Only then
- * may it delete a stray to-do, be archived, or drive projection.
+ * A decision already exists: validate it fully, confirm its schema revision exists and that its
+ * evidence digest matches its occurrence, hot or archived (section 1; ADR-0018 section 6). Only
+ * then may it delete a stray to-do, be archived, or drive projection.
  */
 async function acceptExisting(
   deps: DecideDeps,
@@ -181,11 +182,6 @@ function loadOccurrence(
   receivedAt: string | undefined,
 ): Promise<Occurrence> {
   return loadValidated(deps.store, occ, receivedAt);
-}
-
-/** SHA-256 of the canonical occurrence object: what the decision was decided from (section 1). */
-export function evidenceDigestOf(o: Occurrence): string {
-  return createHash('sha256').update(occurrenceArchiveBody(o)).digest('hex');
 }
 
 async function buildCommit(deps: DecideDeps, occ: Occurrence): Promise<DecisionCommit> {

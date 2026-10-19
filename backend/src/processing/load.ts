@@ -6,13 +6,22 @@
  * archive object (ADR-0018 section 6). Both go through the one stored-observation validator, with
  * ingestion's identifier checks, so the worker and the rebuild accept exactly the same evidence.
  */
+import { createHash } from 'node:crypto';
 import { canonicalJson } from '@muster/shared';
 import { evidenceKeys } from '../keys.js';
-import { ARCHIVE_FORMAT } from '../occurrence.js';
-import type { OccurrenceId } from './keys.js';
-import type { Occurrence } from './model.js';
+import { ARCHIVE_FORMAT, occurrenceArchiveBody } from '../occurrence.js';
+import { decisionObjectKey, type OccurrenceId } from './keys.js';
+import type { Decision, Occurrence } from './model.js';
 import type { ProcessingStore, RawObservationItem } from './ports.js';
-import { validateStoredObservation, ValidationFailure } from './validate.js';
+import { validateDecision, validateStoredObservation, ValidationFailure } from './validate.js';
+
+/** The shared normalizer's fixed-width UTC timestamp, which every receivedAt is. */
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/;
+
+/** SHA-256 of the canonical occurrence object: what the decision was decided from (section 1). */
+export function evidenceDigestOf(o: Occurrence): string {
+  return createHash('sha256').update(occurrenceArchiveBody(o)).digest('hex');
+}
 
 /** What validation reads: the frozen schema revision and the frozen registration. */
 export type FrozenReads = Pick<ProcessingStore, 'getSchemaRevision' | 'getRegistration'>;
@@ -34,6 +43,9 @@ export async function loadOccurrence(
   if (hot && hot.instance === occ.instance) return validateLoaded(store, occ, hot);
   if (receivedAt === undefined)
     throw new ValidationFailure('the occurrence is not hot and its receivedAt is unknown');
+  // Checked before it becomes part of a key.
+  if (!TIMESTAMP.test(receivedAt))
+    throw new ValidationFailure('the occurrence receivedAt is not a canonical timestamp');
 
   const key = evidenceKeys.occurrence(occ.sourceId, receivedAt, occ.observationId, occ.instance);
   const r = await store.readObject(key);
@@ -82,4 +94,28 @@ export async function validateLoaded(
   if (!registration || registration.registryVersion !== version)
     throw new ValidationFailure(`the source has no registration at version ${version}`);
   return validateStoredObservation(item, occ, schema.compiled, revision, registration);
+}
+
+/**
+ * The occurrence's recorded decision: the hot decision item while it exists, otherwise its S3
+ * copy (ADR-0017 section 10), validated. A fold uses it to check that what it folds is what was
+ * decided (ADR-0018 section 6).
+ */
+export async function recordedDecision(
+  store: Pick<ProcessingStore, 'snapshot' | 'readDecisionObject'>,
+  occ: OccurrenceId,
+): Promise<Decision> {
+  const snap = await store.snapshot(occ);
+  if (snap.decision !== undefined) return validateDecision(snap.decision, occ);
+  const r = await store.readDecisionObject(decisionObjectKey(occ));
+  if (r.kind !== 'found') throw new ValidationFailure(`the occurrence's decision is ${r.kind}`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(r.body);
+  } catch {
+    throw new ValidationFailure("the occurrence's decision archive is not JSON");
+  }
+  if (canonicalJson(parsed) !== r.body)
+    throw new ValidationFailure("the occurrence's decision archive is not canonical JSON");
+  return validateDecision(parsed, occ);
 }
