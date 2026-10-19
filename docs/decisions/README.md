@@ -27,3 +27,4 @@ issue that carries the detail.
 | [0015](ADR-0015-read-api-for-the-web-ui.md) | Read-API shapes for the web interface | Proposed |
 | [0016](ADR-0016-human-sign-in-and-roles.md) | Human sign-in and application roles for the administration routes | Accepted |
 | [0017](ADR-0017-processing-pipeline.md) | The processing pipeline: resolution, source views, merge, and repair rebuild | Accepted |
+| [0018](ADR-0018-evidence-restore.md) | Restoring from evidence after losing tables | Accepted |
