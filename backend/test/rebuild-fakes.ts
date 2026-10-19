@@ -184,11 +184,20 @@ export class FakeRebuildStore implements RebuildStore {
     runId: string,
     shard: number,
     state: Record<string, unknown>,
-    lease: { token: string; now: string },
+    lease: { token: string; now: string; claimSeq?: number | null },
   ) {
-    const held = this.shardStates.get(`${runId}|${shard}`)?.lease as
-      { token: string; until: string } | undefined;
-    if (held && held.token !== lease.token && !(held.until < lease.now)) return 'lost' as const;
+    const stored = this.shardStates.get(`${runId}|${shard}`);
+    const held = stored?.lease as { token: string; until: string } | undefined;
+    if (lease.claimSeq === undefined) {
+      if (held?.token !== lease.token) return 'lost' as const;
+    } else if (lease.claimSeq === null) {
+      if (stored) return 'lost' as const;
+    } else if (
+      stored?.seq !== lease.claimSeq ||
+      (held && held.token !== lease.token && !(held.until < lease.now))
+    ) {
+      return 'lost' as const;
+    }
     this.shardStates.set(`${runId}|${shard}`, JSON.parse(JSON.stringify(state)));
     return 'ok' as const;
   }
@@ -338,7 +347,13 @@ export class FakeRebuildStore implements RebuildStore {
     };
   }
   publishes = 0;
+  /** Publishes still to be cancelled by a concurrent transaction, before any applies. */
+  contendNext = 0;
   async publish(p: RebuildPublish) {
+    if (this.contendNext > 0) {
+      this.contendNext--;
+      return 'contended' as const;
+    }
     const key = processingKeys.head(p.assetId);
     const head = this.getItem(key);
     const ptr = this.src.pointers;

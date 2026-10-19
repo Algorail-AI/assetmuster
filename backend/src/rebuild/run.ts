@@ -126,6 +126,8 @@ export interface ShardState {
   assetTypes?: string[];
   /** Archive decisions: the latest frozen registry version its occurrences name. */
   maxRegistryVersion?: string;
+  /** Incremented on every write: a claim writes back exactly the checkpoint it read. */
+  seq: number;
   /**
    * The invocation working on this shard, until its deadline: one invocation per shard at a
    * time, so a retried or overlapping invocation can never write over another's work.
@@ -143,6 +145,8 @@ export interface RebuildDeps {
   targetTable: string;
   /** How many shards this deployment runs (rebuild.shards); a run is bound to it. */
   shards: number;
+  /** Waits between retries; real time unless a test replaces it. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface RebuildRequest {
@@ -178,6 +182,9 @@ export const IN_FLIGHT = 16;
 export const MAX_REPORTS = 50;
 /** Most shards a run may have (rebuild.shards). */
 export const MAX_SHARDS = 256;
+/** Attempts at one contended publish before the invocation fails and is retried. */
+const PUBLISH_ATTEMPTS = 10;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Attempts at one identifier's compare-and-swap before the invocation fails and is retried. */
 const HOLDER_ATTEMPTS = 20;
 /** The unit holding the decision archive listing, whose count proves every decision was found. */
@@ -238,38 +245,55 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
   if (req.action === 'status' || run.stopped || run.phase === 'done') return summary(run);
 
   const log = deps.log.child({ runId: run.runId, shard });
-  // One invocation per shard at a time: claim the shard until this invocation's deadline.
+  // One invocation per shard at a time: claim the shard until this invocation's deadline, by
+  // writing back exactly the checkpoint read (its `seq`), so nothing newer is ever overwritten.
   const lease = {
     token: randomUUID(),
     until: new Date(deps.now().getTime() + deps.remainingMs() + LEASE_SLACK_MS).toISOString(),
   };
-  const save = async (s: ShardState) => {
-    s.lease = lease;
+  const raw = checkShard(await deps.store.getShard(run.runId, shard), run.runId, shard);
+  let saved: ShardState = raw ?? {
+    shard,
+    phase: run.phase,
+    finished: false,
+    counts: {},
+    reports: [],
+    reportCount: 0,
+    seq: 0,
+  };
+  const write = async (s: ShardState, claim: boolean) => {
+    const next: ShardState = { ...structuredClone(s), seq: saved.seq + 1, lease: { ...lease } };
     const r = await deps.store.putShard(
       run.runId,
-      s.shard,
-      s as unknown as Record<string, unknown>,
+      shard,
+      next as unknown as Record<string, unknown>,
       {
         token: lease.token,
         now: deps.now().toISOString(),
+        ...(claim ? { claimSeq: raw ? raw.seq : null } : {}),
       },
     );
     if (r === 'lost') throw new LeaseLost();
+    saved = next;
   };
-  let state = await loadShard(deps, run, shard);
-  // Release the shard for the next invocation: a lease that ended just before now.
+  // Release the shard for the next invocation with the last checkpoint saved, never with work
+  // in memory that its cursor does not cover, under a lease that ended just before now.
   const release = async () => {
     lease.until = new Date(deps.now().getTime() - 1).toISOString();
-    await save(state).catch(() => undefined);
+    await write(saved, false).catch(() => undefined);
   };
   try {
-    await save(state);
+    await write(saved, true);
   } catch (err) {
     if (!(err instanceof LeaseLost)) throw err;
     log.info('another invocation holds this shard; nothing to do');
     return { ...summary(run), busy: true };
   }
+  // The run as it is now that the shard is held: another shard may have moved it meanwhile.
+  run = checkRun(await deps.store.getRun(run.runId), run.runId);
+  let state = shardFor(saved, run);
   try {
+    if (state !== saved) await write(state, false);
     while (run.phase !== 'done' && !run.stopped && deps.remainingMs() > RESERVE_MS) {
       if (!state.finished) {
         const phase = run.phase as WorkPhase;
@@ -280,7 +304,7 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
           delete state.cursor;
           log.info('shard finished its part', { phase, counts: state.counts });
         }
-        await save(state);
+        await write(state, false);
         if (!finished) break;
       }
       // The last shard to finish merges every shard's results and moves the run on.
@@ -288,8 +312,8 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
       if (!next) break;
       run = next;
       if (run.stopped) break;
-      state = await loadShard(deps, run, shard);
-      await save(state);
+      state = shardFor(saved, run);
+      if (state !== saved) await write(state, false);
     }
   } catch (err) {
     if (err instanceof LeaseLost) {
@@ -307,7 +331,7 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
   await release();
   return {
     ...summary(run),
-    ...(run.phase !== 'done' && !run.stopped ? { shardFinished: state.finished } : {}),
+    ...(run.phase !== 'done' && !run.stopped ? { shardFinished: saved.finished } : {}),
   };
 }
 
@@ -344,20 +368,36 @@ function checkRun(raw: unknown, runId: string): RunState {
   return s as RunState;
 }
 
-async function loadShard(deps: RebuildDeps, run: RunState, shard: number): Promise<ShardState> {
-  const raw = (await deps.store.getShard(run.runId, shard)) as Partial<ShardState> | undefined;
-  if (raw !== undefined) {
-    if (
-      raw.shard !== shard ||
-      !PHASES.includes(raw.phase as Phase) ||
-      typeof raw.finished !== 'boolean' ||
-      typeof raw.counts !== 'object' ||
-      !Array.isArray(raw.reports)
-    )
-      throw new Error(`the checkpoint of shard ${shard} of run ${run.runId} is malformed`);
-    if (raw.phase === run.phase) return raw as ShardState;
-  }
-  return { shard, phase: run.phase, finished: false, counts: {}, reports: [], reportCount: 0 };
+/** A shard checkpoint read back, checked, or undefined when there is none yet. */
+function checkShard(raw: unknown, runId: string, shard: number): ShardState | undefined {
+  if (raw === undefined) return undefined;
+  const s = raw as Partial<ShardState>;
+  if (
+    typeof raw !== 'object' ||
+    raw === null ||
+    s.shard !== shard ||
+    !PHASES.includes(s.phase as Phase) ||
+    typeof s.finished !== 'boolean' ||
+    typeof s.counts !== 'object' ||
+    !Array.isArray(s.reports) ||
+    !Number.isInteger(s.seq)
+  )
+    throw new Error(`the checkpoint of shard ${shard} of run ${runId} is malformed`);
+  return s as ShardState;
+}
+
+/** The shard's state for the run's phase: its own, or a fresh one when the run moved on. */
+function shardFor(saved: ShardState, run: RunState): ShardState {
+  if (saved.phase === run.phase) return structuredClone(saved);
+  return {
+    shard: saved.shard,
+    phase: run.phase,
+    finished: false,
+    counts: {},
+    reports: [],
+    reportCount: 0,
+    seq: saved.seq,
+  };
 }
 
 /**
@@ -372,7 +412,7 @@ async function advance(
 ): Promise<RunState | undefined> {
   const shards: ShardState[] = [];
   for (let i = 0; i < read.shards; i++) {
-    const raw = (await deps.store.getShard(read.runId, i)) as ShardState | undefined;
+    const raw = checkShard(await deps.store.getShard(read.runId, i), read.runId, i);
     if (!raw || raw.phase !== read.phase || !raw.finished) return undefined;
     shards.push(raw);
   }
@@ -1001,14 +1041,23 @@ const publish: Runner = async (deps, run, s) => {
     });
     const bytes = estimateItemBytes({ pk: `ASSET#${assetId}`, sk: 'CURRENT', ...record });
     const blocked = bytes > MAX_CURRENT_RECORD_BYTES;
-    const result = await store.publish({
+    const plan = {
       assetId,
       runId: run.runId,
       state: { viewsVersion: head.viewsVersion, foldedGen: head.assignGen, targetKey },
       blocked,
       current: blocked ? blockedEnvelope(record, bytes) : record,
       pointers,
-    });
+    };
+    // Every shard's publish checks the same two pointers, so publishes at the same moment can
+    // cancel each other; that is contention, retried, never a refusal.
+    let result = await store.publish(plan);
+    for (let attempt = 1; result === 'contended'; attempt++) {
+      if (attempt > PUBLISH_ATTEMPTS)
+        throw new Error(`asset ${assetId} kept meeting other publishes; retry the invocation`);
+      await (deps.sleep ?? sleep)(Math.min(1000, 20 * 2 ** attempt) + Math.random() * 20);
+      result = await store.publish(plan);
+    }
     if (result === 'conflict') {
       const again = await store.getHead(assetId);
       if (again?.rebuiltBy !== run.runId) {

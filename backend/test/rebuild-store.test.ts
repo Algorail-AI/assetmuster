@@ -327,11 +327,21 @@ describe('DynamoRebuildStore', () => {
     expect(ok.sent[0]!.input.ConditionExpression).toBeUndefined();
     expect(await ok.store.putShard('r', 7, { shard: 7 }, { token: 'T', now: 'N' })).toBe('ok');
     expect(ok.sent[1]!.input.Item).toMatchObject({ pk: 'REBUILD#r', sk: 'SHARD#007', shard: 7 });
-    // Only while the checkpoint is free, this invocation's, or held by an expired lease.
-    expect(ok.sent[1]!.input.ConditionExpression).toBe(
-      'attribute_not_exists(pk) OR attribute_not_exists(lease) OR lease.#t = :t OR lease.#u < :now',
+    // Saving: only while this invocation holds the lease.
+    expect(ok.sent[1]!.input.ConditionExpression).toBe('lease.#t = :t');
+    expect(ok.sent[1]!.input.ExpressionAttributeValues).toEqual({ ':t': 'T' });
+    // Claiming: only the checkpoint read, with its lease free, expired or this one.
+    await ok.store.putShard('r', 7, { shard: 7 }, { token: 'T', now: 'N', claimSeq: 4 });
+    expect(ok.sent[2]!.input.ConditionExpression).toBe(
+      '#s = :seq AND (attribute_not_exists(lease) OR lease.#u < :now OR lease.#t = :t)',
     );
-    expect(ok.sent[1]!.input.ExpressionAttributeValues).toEqual({ ':t': 'T', ':now': 'N' });
+    expect(ok.sent[2]!.input.ExpressionAttributeValues).toEqual({
+      ':seq': 4,
+      ':t': 'T',
+      ':now': 'N',
+    });
+    await ok.store.putShard('r', 7, { shard: 7 }, { token: 'T', now: 'N', claimSeq: null });
+    expect(ok.sent[3]!.input.ConditionExpression).toBe('attribute_not_exists(pk)');
     expect(await lost.store.putShard('r', 7, { shard: 7 }, { token: 'T', now: 'N' })).toBe('lost');
   });
 
@@ -447,6 +457,29 @@ describe('DynamoRebuildStore', () => {
     );
     expect(await stub(() => err('TransactionCanceledException')).store.publish(p)).toBe('conflict');
     await expect(stub(() => err('Throttled')).store.publish(p)).rejects.toThrow('Throttled');
+  });
+
+  it('tells contention from a refusal when a publish is cancelled', async () => {
+    const cancel = (codes: string[]) =>
+      stub(() =>
+        Object.assign(new Error('x'), {
+          name: 'TransactionCanceledException',
+          CancellationReasons: codes.map((Code) => ({ Code })),
+        }),
+      ).store.publish({
+        assetId: 'A',
+        runId: 'r',
+        state: { viewsVersion: 1, foldedGen: 1, targetKey: 'k' },
+        blocked: false,
+        current: {},
+        pointers: { schemaRevision: '1', registryVersion: 'v' },
+      });
+    expect(await cancel(['None', 'None', 'TransactionConflict', 'None'])).toBe('contended');
+    expect(await cancel(['ConditionalCheckFailed', 'None', 'TransactionConflict', 'None'])).toBe(
+      'conflict',
+    );
+    expect(await cancel(['None', 'None', 'ConditionalCheckFailed', 'None'])).toBe('conflict');
+    expect(await cancel([])).toBe('conflict');
   });
 });
 

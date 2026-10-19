@@ -514,6 +514,75 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
     expect(after.done).toBe(true);
   });
 
+  it('a claim that read an older checkpoint loses, even after the other invocation released it', async () => {
+    await deployment();
+    const d = (shards = 1): RebuildDeps => ({
+      store: rb,
+      log: silentLog,
+      now: () => new Date('2026-10-18T09:00:00.000Z'),
+      remainingMs: () => RESERVE_MS + 1,
+      targetTable: 'muster-dev-inventory-g2',
+      shards,
+    });
+    await rebuildStep({ ...d(), remainingMs: () => 0 }, { action: 'start', runId: 'r' });
+    // A slow invocation reads the checkpoint; before it claims the shard, another runs the
+    // whole rebuild and releases it. The slow one must not write its stale state back.
+    const realGet = rb.getShard.bind(rb);
+    rb.getShard = async (runId, shard) => {
+      const stale = await realGet(runId, shard);
+      rb.getShard = realGet;
+      expect((await rebuildStep(d(), { action: 'continue', runId: 'r' })).done).toBe(true);
+      return stale;
+    };
+    const slow = await rebuildStep(d(), { action: 'continue', runId: 'r' });
+    expect(slow).toMatchObject({ busy: true });
+    expect(compareInventories(inventoryItems(store), rb.targetItems()).equal).toBe(true);
+  });
+
+  it('a failed invocation keeps only its saved checkpoint, so a retry counts nothing twice', async () => {
+    await deployment();
+    const realRead = rb.readObject.bind(rb);
+    let reads = 0;
+    rb.readObject = async (key) => {
+      // Fail once, in the middle of a page of decision reads, after some were counted.
+      if (key.startsWith('decisions/auto/') && ++reads === 4) throw new Error('throttled');
+      return realRead(key);
+    };
+    let failures = 0;
+    let s: RunSummary | undefined;
+    for (let n = 0; n < 20 && !s?.done && !s?.stopped; n++) {
+      try {
+        s = await rebuildStep(
+          {
+            store: rb,
+            log: silentLog,
+            now: () => new Date('2026-10-18T09:00:00.000Z'),
+            remainingMs: () => RESERVE_MS + 1,
+            targetTable: 'muster-dev-inventory-g2',
+            shards: 1,
+          },
+          { action: rb.runs.has('r') ? 'continue' : 'start', runId: 'r' },
+        );
+      } catch (err) {
+        expect((err as Error).message).toBe('throttled');
+        failures++;
+      }
+    }
+    expect(failures).toBe(1);
+    expect(s?.stopped).toBeUndefined();
+    expect(s?.done).toBe(true);
+    // Exactly once each, wherever the failure fell.
+    expect(s?.counts).toMatchObject({ tableDecisions: 13, decisions: 13, decisionsListed: 13 });
+  });
+
+  it('retries publishes cancelled by other shards publishing at the same moment', async () => {
+    await deployment();
+    rb.contendNext = 3;
+    const s = await rebuild(1_000_000, 'run-p', 2);
+    expect(s.done).toBe(true);
+    expect(compareInventories(inventoryItems(store), rb.targetItems()).equal).toBe(true);
+  });
+
   it('checkpoints within its time even when every unit is one page and time passes in I/O', async () => {
     // 120 single-page units of undecided occurrences, one per day.
     for (let i = 0; i < 120; i++) {

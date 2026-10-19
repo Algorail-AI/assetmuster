@@ -117,15 +117,16 @@ export interface RebuildStore {
   /** One shard's checkpoint. */
   getShard(runId: string, shard: number): Promise<unknown>;
   /**
-   * Write one shard's checkpoint under the invocation's lease: only while the stored checkpoint
-   * is absent, holds this lease, or holds a lease that expired before `now`. `lost` when another
-   * invocation of the shard holds it.
+   * Write one shard's checkpoint under the invocation's lease. Claiming (`claimSeq` given): only
+   * while the stored checkpoint is still the one read (absent when `claimSeq` is null, else at that
+   * `seq`) and its lease is free, expired before `now`, or this one. Otherwise: only while the
+   * stored checkpoint holds this lease. `lost` when the condition fails.
    */
   putShard(
     runId: string,
     shard: number,
     state: Record<string, unknown>,
-    lease: { token: string; now: string },
+    lease: { token: string; now: string; claimSeq?: number | null },
   ): Promise<'ok' | 'lost'>;
 
   // ----- The fresh target inventory table (the only table it writes)
@@ -159,8 +160,12 @@ export interface RebuildStore {
     assetType: string,
     cursor?: Cursor,
   ): Promise<{ assetIds: string[]; cursor?: Cursor }>;
-  /** Publish, conditional on the head not yet carrying `rebuiltBy` and the pointers unchanged. */
-  publish(p: RebuildPublish): Promise<'ok' | 'conflict'>;
+  /**
+   * Publish, conditional on the head not yet carrying `rebuiltBy` and the pointers unchanged:
+   * `conflict` when a condition failed, `contended` when only a concurrent transaction on the same
+   * items cancelled it (another shard publishing at the same moment), which a retry resolves.
+   */
+  publish(p: RebuildPublish): Promise<'ok' | 'conflict' | 'contended'>;
   /** Strong read of the target head's generations and `rebuiltBy`. */
   getHead(
     assetId: string,

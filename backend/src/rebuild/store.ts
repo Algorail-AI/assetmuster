@@ -273,17 +273,37 @@ export class DynamoRebuildStore implements RebuildStore {
     runId: string,
     shard: number,
     state: Record<string, unknown>,
-    lease: { token: string; now: string },
+    lease: { token: string; now: string; claimSeq?: number | null },
   ) {
+    const condition: {
+      ConditionExpression: string;
+      ExpressionAttributeNames?: Record<string, string>;
+      ExpressionAttributeValues?: Record<string, unknown>;
+    } =
+      lease.claimSeq === undefined
+        ? {
+            ConditionExpression: 'lease.#t = :t',
+            ExpressionAttributeNames: { '#t': 'token' },
+            ExpressionAttributeValues: { ':t': lease.token },
+          }
+        : lease.claimSeq === null
+          ? { ConditionExpression: 'attribute_not_exists(pk)' }
+          : {
+              ConditionExpression:
+                '#s = :seq AND (attribute_not_exists(lease) OR lease.#u < :now OR lease.#t = :t)',
+              ExpressionAttributeNames: { '#s': 'seq', '#t': 'token', '#u': 'until' },
+              ExpressionAttributeValues: {
+                ':seq': lease.claimSeq,
+                ':t': lease.token,
+                ':now': lease.now,
+              },
+            };
     try {
       await this.doc.send(
         new PutCommand({
           TableName: this.t.control,
           Item: measured({ kind: 'rebuild-shard', ...state, ...shardKey(runId, shard) }),
-          ConditionExpression:
-            'attribute_not_exists(pk) OR attribute_not_exists(lease) OR lease.#t = :t OR lease.#u < :now',
-          ExpressionAttributeNames: { '#t': 'token', '#u': 'until' },
-          ExpressionAttributeValues: { ':t': lease.token, ':now': lease.now },
+          ...condition,
           ReturnValues: 'NONE',
         }),
       );
@@ -465,7 +485,7 @@ export class DynamoRebuildStore implements RebuildStore {
     };
   }
 
-  async publish(p: RebuildPublish): Promise<'ok' | 'conflict'> {
+  async publish(p: RebuildPublish): Promise<'ok' | 'conflict' | 'contended'> {
     try {
       await this.doc.send(
         new TransactWriteCommand({
@@ -508,7 +528,19 @@ export class DynamoRebuildStore implements RebuildStore {
       );
       return 'ok';
     } catch (err) {
-      if (isCancel(err)) return 'conflict';
+      if (isCancel(err)) {
+        // Only a failed condition is a refusal; a transaction conflict is another shard's
+        // publish checking the same pointers at the same moment.
+        const reasons = (err as { CancellationReasons?: { Code?: string }[] }).CancellationReasons;
+        const codes = (reasons ?? []).map((r) => r.Code);
+        if (
+          codes.length &&
+          codes.includes('TransactionConflict') &&
+          !codes.includes('ConditionalCheckFailed')
+        )
+          return 'contended';
+        return 'conflict';
+      }
       throw err;
     }
   }
