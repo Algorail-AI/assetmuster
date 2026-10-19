@@ -349,7 +349,9 @@ connections (event source mappings) must be recreated for this, and Lambda refus
 connection between one function and one stream, which an in-place update would need for a
 moment. So remove the two stacks that hold them, which keep no data, and deploy everything:
 
-1. Check the archiver's dead-letter queue is empty (stack output `ArchiverDeadLetterQueueUrl`;
+1. Make sure no rebuild is in progress and your configuration has `rebuild.enabled` false (or
+   absent), so the processing stack has no rebuild runner. Check the archiver's dead-letter
+   queue is empty (stack output `ArchiverDeadLetterQueueUrl`;
    `aws sqs get-queue-attributes --attribute-names ApproximateNumberOfMessages`). Its messages
    only point at observations the sweep confirms anyway, but look at any before they go.
 2. `pnpm -s cdk destroy <prefix>-<env>-processing <prefix>-<env>-archive`
