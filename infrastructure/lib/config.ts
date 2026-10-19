@@ -92,6 +92,12 @@ export interface DeploymentConfig {
      * fresh generation and switches to it (ADR-0017 section 13). Starts at 1.
      */
     tableGeneration: number;
+    /**
+     * Earlier generations whose tables are kept after a rebuild switched away from them, until
+     * the operator has verified the result. Removing one deletes its table when removalPolicy is
+     * destroy.
+     */
+    retainedGenerations: number[];
   };
   processing: {
     /**
@@ -100,6 +106,21 @@ export interface DeploymentConfig {
      * still missing, so nothing real may run on it (maintainer decision, 2026-10-17).
      */
     enabled: boolean;
+    /**
+     * Quiesce the pipeline without removing it (ADR-0017 section 13, step 1): the stream
+     * consumer's event source mapping is disabled and its reserved concurrency set to zero.
+     * Ingestion and the archiver keep running; to-dos wait. Required while a rebuild is enabled.
+     */
+    paused: boolean;
+  };
+  /** The repair rebuild (ADR-0017 section 13). Its function and role exist only while enabled. */
+  rebuild: {
+    /** Deploy the rebuild function, its role, and the target table. Requires processing.paused. */
+    enabled: boolean;
+    /** The fresh inventory generation the rebuild fills. Must differ from every existing one. */
+    targetGeneration?: number;
+    /** scripts/rebuild.sh asks for confirmation when its estimate is above this many dollars. */
+    confirmAboveUsd: number;
   };
   /** The archiver (ADR-0011): confirms each observation's S3 copy before it may expire. */
   archive: {
@@ -110,6 +131,11 @@ export interface DeploymentConfig {
     /** Minutes one sweep run may spend confirming, 1 to 12 (inside Lambda's 15-minute limit). */
     sweepTimeBudgetMinutes: number;
   };
+}
+
+/** The inventory table of one generation: `<prefix>-<env>-inventory-g<generation>`. */
+export function inventoryTableName(config: DeploymentConfig, generation: number): string {
+  return `${config.namePrefix}-${config.environment}-inventory-g${generation}`;
 }
 
 const NAME_PREFIX = /^[a-z][a-z0-9-]{1,19}$/;
@@ -249,6 +275,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   const web = (r.web ?? {}) as Record<string, unknown>;
   const inv = (r.inventory ?? {}) as Record<string, unknown>;
   const proc = (r.processing ?? {}) as Record<string, unknown>;
+  const reb = (r.rebuild ?? {}) as Record<string, unknown>;
   const api = (r.adminApi ?? {}) as Record<string, unknown>;
   const devOrTest = ['dev', 'test'].includes(r.environment);
   const opt = <T>(v: unknown, fallback: T, check: (v: unknown) => T): T =>
@@ -285,9 +312,31 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       tableGeneration: opt(inv.tableGeneration, 1, (v) =>
         requireRange(v, 'inventory.tableGeneration', 1, 999_999),
       ),
+      retainedGenerations: opt(inv.retainedGenerations, [], (v) => {
+        if (!Array.isArray(v) || v.length > 5)
+          fail('inventory.retainedGenerations must be a list of at most 5 generations');
+        return v.map((g, i) => requireRange(g, `inventory.retainedGenerations[${i}]`, 1, 999_999));
+      }),
     },
     processing: {
       enabled: opt(proc.enabled, false, (v) => requireBoolean(v, 'processing.enabled')),
+      paused: opt(proc.paused, false, (v) => requireBoolean(v, 'processing.paused')),
+    },
+    rebuild: {
+      enabled: opt(reb.enabled, false, (v) => requireBoolean(v, 'rebuild.enabled')),
+      ...(reb.targetGeneration === undefined
+        ? {}
+        : {
+            targetGeneration: requireRange(
+              reb.targetGeneration,
+              'rebuild.targetGeneration',
+              1,
+              999_999,
+            ),
+          }),
+      confirmAboveUsd: opt(reb.confirmAboveUsd, 100, (v) =>
+        requireRange(v, 'rebuild.confirmAboveUsd', 0, 1_000_000),
+      ),
     },
     archive: {
       sweepIntervalMinutes: opt(arc.sweepIntervalMinutes, 60, (v) =>
@@ -322,6 +371,24 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     fail(
       "processing.enabled may be true only when environment is 'dev' until the to-do sweep, change log and rebuild are built (ADR-0017)",
     );
+  }
+  const { tableGeneration, retainedGenerations } = config.inventory;
+  if (new Set(retainedGenerations).size !== retainedGenerations.length)
+    fail('inventory.retainedGenerations lists a generation twice');
+  if (retainedGenerations.includes(tableGeneration))
+    fail('inventory.retainedGenerations may not include the live inventory.tableGeneration');
+  if (config.processing.paused && !config.processing.enabled)
+    fail('processing.paused needs processing.enabled: there is nothing to pause');
+  // The rebuild runs only against a quiesced pipeline, into a generation no table holds yet.
+  if (config.rebuild.enabled) {
+    if (!config.processing.enabled || !config.processing.paused)
+      fail('rebuild.enabled needs processing.enabled and processing.paused (ADR-0017 section 13)');
+    const target = config.rebuild.targetGeneration;
+    if (target === undefined) fail('rebuild.enabled needs rebuild.targetGeneration');
+    if (target === tableGeneration || retainedGenerations.includes(target))
+      fail('rebuild.targetGeneration must be a fresh generation, not the live or a retained one');
+  } else if (config.rebuild.targetGeneration !== undefined) {
+    fail('rebuild.targetGeneration is set but rebuild.enabled is not');
   }
   // ADR-0011's one-time conversion was removed with ADR-0017, which requires a fresh deployment.
   if (arc.legacyConversion === true) {

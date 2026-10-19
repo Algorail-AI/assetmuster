@@ -1,0 +1,349 @@
+/**
+ * An in-memory rebuild store over a FakeProcessingStore: the live tables and decision archives are
+ * the processing fake's, occurrence archives and the target table are raw items here. Pages are
+ * deliberately small, so every paging and checkpoint path runs. `inventoryItems` turns the
+ * processing fake's state into the items the DynamoDB store would have written, so the two tables
+ * can be compared as the smoke test compares the real ones.
+ */
+import { encodeKeyComponent } from '@muster/shared';
+import { observationKeys } from '../src/keys.js';
+import { processingKeys, VIEW_PARTS, type OccurrenceId } from '../src/processing/keys.js';
+import type { HolderRecord, SourceView } from '../src/processing/model.js';
+import { byteCompare } from '../src/processing/resolve.js';
+import { viewItem } from '../src/processing/store.js';
+import { emptyView } from '../src/processing/views.js';
+import type { Item } from '../src/rebuild/compare.js';
+import type {
+  Cursor,
+  LedgerEntry,
+  RebuildHead,
+  RebuildPublish,
+  RebuildStore,
+  ScannedItem,
+} from '../src/rebuild/ports.js';
+import type { FakeProcessingStore } from './processing-fakes.js';
+
+const k = (key: { pk: string; sk: string }) => `${key.pk}\u0000${key.sk}`;
+const byKey = (a: { pk: string; sk: string }, b: { pk: string; sk: string }) =>
+  byteCompare(a.pk, b.pk) || byteCompare(a.sk, b.sk);
+
+/** Page a sorted list after a `{pk, sk}` cursor. */
+function page<T extends { pk: string; sk: string }>(all: T[], size: number, cursor?: Cursor) {
+  const sorted = [...all].sort(byKey);
+  const start = cursor
+    ? sorted.findIndex((i) => byKey(i, cursor as { pk: string; sk: string }) > 0)
+    : 0;
+  const from = start === -1 ? sorted.length : start;
+  const items = sorted.slice(from, from + size);
+  const more = from + size < sorted.length;
+  return { items, ...(more ? { cursor: { pk: items.at(-1)!.pk, sk: items.at(-1)!.sk } } : {}) };
+}
+
+const occOf = (key: string): OccurrenceId => {
+  const [sourceId, observationId, instance] = key.split('|') as [string, string, string];
+  return { sourceId, observationId, instance };
+};
+
+export class FakeRebuildStore implements RebuildStore {
+  /** Occurrence archive objects (observations/…) and anything else not a decision archive. */
+  objects = new Map<string, string>();
+  /** Keys whose bytes are not UTF-8. */
+  invalidObjects = new Set<string>();
+  target = new Map<string, Item>();
+  runs = new Map<string, Record<string, unknown>>();
+  activatedAt = new Map<number, string>([[1, '2026-09-01T00:00:00.000Z']]);
+  /** When set, the next publish applies and then throws, like a lost response. */
+  loseNextPublish = false;
+  pageSize = 3;
+
+  constructor(readonly src: FakeProcessingStore) {}
+
+  // ----- Observations table
+
+  async scanObservations(cursor?: Cursor) {
+    const all: ScannedItem[] = [];
+    for (const it of this.src.observations.values()) {
+      const o = it.observation as { sourceId: string; observationId: string };
+      all.push({
+        ...observationKeys.observation(o.sourceId, o.observationId),
+        instance: it.instance,
+        receivedAt: it.receivedAt,
+      });
+    }
+    for (const t of this.src.todos) {
+      const o = occOf(t);
+      all.push(observationKeys.todo(o.sourceId, o.observationId, o.instance));
+    }
+    for (const [key, d] of this.src.decisions) {
+      const dec = d.decision as { receivedAt: string };
+      all.push({
+        ...processingKeys.decision(occOf(key)),
+        receivedAt: dec.receivedAt,
+        decision: structuredClone(d.decision),
+      });
+    }
+    return page(all, this.pageSize, cursor);
+  }
+
+  async getObservationItem(o: OccurrenceId) {
+    return this.src.getObservationItem(o);
+  }
+
+  async decisionItemExists(key: { pk: string; sk: string }) {
+    for (const d of this.src.decisions.keys())
+      if (k(processingKeys.decision(occOf(d))) === k(key)) return true;
+    return false;
+  }
+
+  // ----- Evidence bucket
+
+  async listDecisionKeys(startAfter: string | undefined, max: number) {
+    const keys = [...this.src.decisionObjects.keys()]
+      .filter((x) => x.startsWith('decisions/auto/'))
+      .sort(byteCompare)
+      .filter((x) => startAfter === undefined || byteCompare(x, startAfter) > 0);
+    const size = Math.min(max, this.pageSize);
+    return { keys: keys.slice(0, size), more: keys.length > size };
+  }
+
+  async readObject(key: string): ReturnType<RebuildStore['readObject']> {
+    if (this.invalidObjects.has(key)) return { kind: 'invalid' as const };
+    const body = this.src.decisionObjects.get(key) ?? this.objects.get(key);
+    return body === undefined ? { kind: 'missing' as const } : { kind: 'found' as const, body };
+  }
+
+  // ----- Control table
+
+  async getSchemaRevision(revision: string) {
+    return this.src.getSchemaRevision(revision);
+  }
+  async schemaActivatedAt(n: number) {
+    return this.activatedAt.get(n);
+  }
+  async getPointers() {
+    return this.src.getPointers();
+  }
+  async getRegistration(sourceId: string, registryVersion: string) {
+    return this.src.getRegistration(sourceId, registryVersion);
+  }
+  async reviewExists(key: { pk: string; sk: string }) {
+    return this.src.reviewExists({ pk: key.pk, sk: key.sk });
+  }
+  async listReviews(month: string, cursor?: Cursor) {
+    const all = [...this.src.reviews.entries()]
+      .map(([key, r]) => {
+        const [pk, sk] = key.split('|') as [string, string];
+        return { pk, sk, status: r.status, occurrence: r.occurrence };
+      })
+      .filter((r) => r.pk === `REVIEW#${month}`);
+    return page(all, 2, cursor);
+  }
+  async getRun(runId: string) {
+    const r = this.runs.get(runId);
+    return r ? structuredClone(r) : undefined;
+  }
+  async putRun(runId: string, run: Record<string, unknown>) {
+    // Through JSON, as DynamoDB would store it: nothing that cannot be stored survives.
+    this.runs.set(runId, JSON.parse(JSON.stringify(run)) as Record<string, unknown>);
+  }
+
+  // ----- Target table
+
+  private getItem(key: { pk: string; sk: string }) {
+    return this.target.get(k(key));
+  }
+  private putItem(item: Item) {
+    this.target.set(k(item), structuredClone(item));
+  }
+
+  async ensureHead(assetId: string, assetType: string) {
+    const key = processingKeys.head(assetId);
+    const head = this.getItem(key);
+    if (head && head.assetType !== assetType) return 'type-conflict' as const;
+    this.putItem({ ...(head ?? key), assetId, assetType });
+    return 'ok' as const;
+  }
+  async getHolder(key: { pk: string; sk: string }): Promise<HolderRecord | undefined> {
+    const it = this.getItem(key);
+    if (!it) return undefined;
+    return {
+      assetId: String(it.assetId),
+      raws: it.raws as string[],
+      ...(it.rawOverflow === true ? { rawOverflow: true as const } : {}),
+      ...(typeof it.version === 'number' ? { version: it.version } : {}),
+    };
+  }
+  async putHolder(key: { pk: string; sk: string }, h: HolderRecord) {
+    this.putItem({
+      ...key,
+      assetId: h.assetId,
+      ...(h.version !== undefined ? { version: h.version } : {}),
+      raws: h.raws,
+      ...(h.rawOverflow ? { rawOverflow: true } : {}),
+    });
+  }
+  async putTypeListing(assetType: string, assetId: string) {
+    this.putItem({ ...processingKeys.typeListing(assetType, assetId), assetId });
+  }
+  async putLedger(assetId: string, e: LedgerEntry) {
+    this.putItem({
+      pk: `ASSET#${assetId}`,
+      sk: e.sk,
+      ...(e.gen !== undefined ? { gen: e.gen } : {}),
+      occurrence: e.occurrence,
+    });
+  }
+  async queryLedger(assetId: string, cursor?: Cursor) {
+    const all = [...this.target.values()].filter(
+      (i) => i.pk === `ASSET#${assetId}` && i.sk.startsWith('LEDGER#'),
+    );
+    const p = page(all, 2, cursor);
+    return {
+      entries: p.items.map((i) => ({
+        sk: i.sk,
+        ...(typeof i.gen === 'number' ? { gen: i.gen } : {}),
+        occurrence: i.occurrence as LedgerEntry['occurrence'],
+      })),
+      ...(p.cursor ? { cursor: p.cursor } : {}),
+    };
+  }
+  async setLedgerGen(assetId: string, sk: string, gen: number) {
+    const it = this.getItem({ pk: `ASSET#${assetId}`, sk });
+    if (!it) throw new Error('ConditionalCheckFailedException');
+    this.putItem({ ...it, gen });
+  }
+  async putView(assetId: string, view: SourceView) {
+    for (const part of VIEW_PARTS) this.putItem(viewItem(assetId, view, part, 1));
+  }
+  async getAllViews(assetId: string) {
+    const views = new Map<string, SourceView>();
+    for (const it of this.target.values()) {
+      if (it.pk !== `ASSET#${assetId}` || !it.sk.startsWith('SRC#')) continue;
+      const s = String(it.sourceId);
+      const v = views.get(s) ?? emptyView(s);
+      const version = Number(it.version);
+      if (it.part === 'VALUES') {
+        v.values = it.values as SourceView['values'];
+        v.versions.VALUES = version;
+      } else if (it.part === 'ORIGINS') {
+        v.origins = it.origins as SourceView['origins'];
+        if (typeof it.latest === 'string') v.latest = it.latest;
+        v.versions.ORIGINS = version;
+      } else {
+        if (it.artifacts) v.artifacts = it.artifacts as SourceView['artifacts'];
+        v.versions.ARTIFACTS = version;
+      }
+      views.set(s, v);
+    }
+    return structuredClone([...views.values()]);
+  }
+  async putHead(h: RebuildHead) {
+    const key = processingKeys.head(h.assetId);
+    const head = this.getItem(key);
+    if (!head || head.assetType !== h.assetType) throw new Error('ConditionalCheckFailedException');
+    this.putItem({
+      ...head,
+      headShard: h.headShard,
+      sources: new Set(h.sources),
+      assignGen: h.assignGen,
+      foldedGen: h.assignGen,
+      viewsVersion: 1,
+      mergeGen: 0,
+    });
+  }
+  async listTypeAssets(assetType: string, cursor?: Cursor) {
+    const all = [...this.target.values()].filter(
+      (i) => i.pk === `TYPE#${encodeKeyComponent(assetType)}`,
+    );
+    const p = page(all, 2, cursor);
+    return {
+      assetIds: p.items.map((i) => String(i.assetId)),
+      ...(p.cursor ? { cursor: p.cursor } : {}),
+    };
+  }
+  async getHead(assetId: string) {
+    const it = this.getItem(processingKeys.head(assetId));
+    if (!it) return undefined;
+    return {
+      assetId,
+      assetType: String(it.assetType),
+      headShard: String(it.headShard),
+      sources: [...((it.sources as Set<string>) ?? [])].sort(),
+      assignGen: Number(it.assignGen ?? 0),
+      viewsVersion: Number(it.viewsVersion ?? 0),
+      ...(typeof it.rebuiltBy === 'string' ? { rebuiltBy: it.rebuiltBy } : {}),
+    };
+  }
+  publishes = 0;
+  async publish(p: RebuildPublish) {
+    const key = processingKeys.head(p.assetId);
+    const head = this.getItem(key);
+    const ptr = this.src.pointers;
+    if (
+      !head ||
+      head.rebuiltBy !== undefined ||
+      ptr?.schemaRevision !== p.pointers.schemaRevision ||
+      ptr?.registryVersion !== p.pointers.registryVersion
+    )
+      return 'conflict' as const;
+    const next: Item = { ...head, mergeGen: 1, mergedState: p.state, rebuiltBy: p.runId };
+    if (p.blocked) next.mergeBlocked = p.state;
+    else delete next.mergeBlocked;
+    this.putItem(next);
+    this.putItem({ ...processingKeys.current(p.assetId), ...p.current });
+    this.publishes++;
+    if (this.loseNextPublish) {
+      this.loseNextPublish = false;
+      throw new Error('simulated lost response');
+    }
+    return 'ok' as const;
+  }
+
+  /** The target's items, for comparison. */
+  targetItems(): Item[] {
+    return [...this.target.values()].map((i) => structuredClone(i));
+  }
+}
+
+/** The processing fake's inventory state as the items the DynamoDB store writes. */
+export function inventoryItems(s: FakeProcessingStore): Item[] {
+  const out: Item[] = [];
+  for (const h of s.heads.values()) {
+    const { sources, ...rest } = h;
+    out.push({
+      ...processingKeys.head(h.assetId),
+      ...structuredClone(rest),
+      sources: new Set(sources),
+    });
+  }
+  for (const [type, ids] of s.typeListings)
+    for (const id of ids) out.push({ ...processingKeys.typeListing(type, id), assetId: id });
+  for (const [key, entry] of s.ledger) {
+    const i = key.indexOf('|');
+    out.push({ pk: `ASSET#${key.slice(0, i)}`, sk: key.slice(i + 1), ...structuredClone(entry) });
+  }
+  for (const [assetId, markers] of s.pending)
+    for (const m of markers.values())
+      out.push({ ...processingKeys.pending(assetId, m.gen), ...structuredClone(m) });
+  for (const [idPk, c] of s.claims)
+    out.push({ ...processingKeys.claim(idPk), ...structuredClone(c) });
+  for (const [idPk, g] of s.guards) out.push({ ...processingKeys.guard(idPk), generation: g });
+  for (const [idPk, m] of s.lookups)
+    for (const [assetId, h] of m)
+      out.push({ ...processingKeys.lookup(idPk, assetId), ...structuredClone(h) });
+  for (const [assetId, bySource] of s.views)
+    for (const [sourceId, parts] of bySource) {
+      const view = emptyView(sourceId);
+      const origins = parts.ORIGINS?.body as
+        { origins: SourceView['origins']; latest?: string } | undefined;
+      view.values = (parts.VALUES?.body as SourceView['values']) ?? {};
+      view.origins = origins?.origins ?? {};
+      if (origins?.latest) view.latest = origins.latest;
+      if (parts.ARTIFACTS?.body) view.artifacts = parts.ARTIFACTS.body as SourceView['artifacts'];
+      for (const part of VIEW_PARTS)
+        out.push(structuredClone(viewItem(assetId, view, part, parts[part]?.version ?? 0)));
+    }
+  for (const [assetId, record] of s.current)
+    out.push({ ...processingKeys.current(assetId), ...structuredClone(record) });
+  return out;
+}

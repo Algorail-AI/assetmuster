@@ -23,6 +23,8 @@ export function musterFunction(
   config: DeploymentConfig,
   environment: Record<string, string>,
   extra: Partial<lambda.FunctionProps> = {},
+  /** Who may assume the role. Defaults to the Lambda service, unconditioned. */
+  assumedBy: iam.IPrincipal = new iam.ServicePrincipal('lambda.amazonaws.com'),
 ): NodejsFunction {
   const removalPolicy =
     config.removalPolicy === 'retain' ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
@@ -32,7 +34,7 @@ export function musterFunction(
     removalPolicy,
   });
   const role = new iam.Role(scope, `${id}Role`, {
-    assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+    assumedBy,
     description: `Muster ${id} function execution role`,
     inlinePolicies: {
       logs: new iam.PolicyDocument({

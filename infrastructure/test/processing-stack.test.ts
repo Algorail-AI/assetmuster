@@ -176,3 +176,185 @@ describe('processing gate', () => {
     );
   });
 });
+
+describe('processing paused and the temporary rebuild runner (ADR-0017 section 13)', () => {
+  let template: Template;
+  let findings: string[];
+  let statements: Statement[];
+  let built: ReturnType<typeof buildApp>;
+  const sid = (id: string) => statements.find((s) => s.Sid === id)!;
+  const config = {
+    ...base,
+    processing: { enabled: true, paused: true },
+    rebuild: { enabled: true, targetGeneration: 2 },
+  };
+
+  beforeAll(() => {
+    built = buildApp(parseConfig(config));
+    template = Template.fromStack(built.processing!);
+    findings = nagFindings(built.nag, built.processing!);
+    const policy = Object.values(template.findResources('AWS::IAM::Policy')).find((p) =>
+      String(p.Properties.PolicyName).startsWith('RebuildRoleDefaultPolicy'),
+    )!;
+    statements = policy.Properties.PolicyDocument.Statement as Statement[];
+  }, 120_000);
+
+  it('passes every cdk-nag AwsSolutions rule', () => {
+    expect(findings).toEqual([]);
+  });
+
+  it('quiesces the worker: stream mapping disabled, reserved concurrency zero', () => {
+    template.hasResourceProperties('AWS::Lambda::EventSourceMapping', { Enabled: false });
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'muster-dev-processworker',
+      ReservedConcurrentExecutions: 0,
+    });
+    template.hasOutput('Paused', { Value: 'true' });
+  });
+
+  it('runs one rebuild at a time, for up to 15 minutes, into the target generation', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'muster-dev-rebuild',
+      Timeout: 900,
+      ReservedConcurrentExecutions: 1,
+      Environment: {
+        Variables: {
+          MUSTER_REBUILD_TARGET_TABLE: 'muster-dev-inventory-g2',
+          MUSTER_REBUILD_LIVE_TABLE: 'muster-dev-inventory-g1',
+        },
+      },
+    });
+    template.hasOutput('RebuildTargetTable', { Value: 'muster-dev-inventory-g2' });
+    // The storage stack holds both generations while the rebuild runs.
+    const tables = Object.values(
+      Template.fromStack(built.storage).findResources('AWS::DynamoDB::Table'),
+    ).map((t) => t.Properties.TableName);
+    expect(tables).toEqual(
+      expect.arrayContaining(['muster-dev-inventory-g1', 'muster-dev-inventory-g2']),
+    );
+  });
+
+  it('its role trusts only the Lambda service acting for this one function', () => {
+    const role = Object.values(template.findResources('AWS::IAM::Role')).find((r) =>
+      String(r.Properties.Description).includes('Rebuild'),
+    )!;
+    const trust = role.Properties.AssumeRolePolicyDocument.Statement;
+    expect(trust).toHaveLength(1);
+    expect(trust[0].Principal).toEqual({ Service: 'lambda.amazonaws.com' });
+    expect(trust[0].Condition.StringEquals['aws:SourceAccount']).toEqual({ Ref: 'AWS::AccountId' });
+    expect(JSON.stringify(trust[0].Condition.ArnEquals['aws:SourceArn'])).toContain(
+      ':function:muster-dev-rebuild',
+    );
+  });
+
+  it('holds exactly the rebuild grants: reads everywhere, writes only to the target and its run', () => {
+    const keys = (p: string[]) => ({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': p },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+    });
+    const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
+    const expected: Record<string, [string[], Record<string, unknown>]> = {
+      TargetReads: [['dynamodb:GetItem', 'dynamodb:Query'], keys(['ASSET#*', 'ID#*', 'TYPE#*'])],
+      TargetWrites: [
+        ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
+        { ...keys(['ASSET#*', 'ID#*', 'TYPE#*']), ...noReturn },
+      ],
+      TargetChecks: [['dynamodb:ConditionCheckItem'], { ...keys(['ASSET#*']), ...noReturn }],
+      ObsScan: [
+        ['dynamodb:Scan'],
+        {
+          'ForAllValues:StringEquals': {
+            'dynamodb:Attributes': ['pk', 'sk', 'instance', 'receivedAt', 'decision'],
+          },
+          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+        },
+      ],
+      ObsReads: [['dynamodb:GetItem'], keys(['SRC#*', 'DECAUTO#*'])],
+      CtlReads: [['dynamodb:GetItem'], keys(['SCHEMA', 'SOURCEREGISTRY', 'REVIEW#*', 'REBUILD#*'])],
+      CtlQueries: [['dynamodb:Query'], keys(['SOURCE#*', 'REVIEW#*'])],
+      CtlChecks: [
+        ['dynamodb:ConditionCheckItem'],
+        { ...keys(['SCHEMA', 'SOURCEREGISTRY']), ...noReturn },
+      ],
+      CtlRunWrite: [['dynamodb:PutItem'], { ...keys(['REBUILD#*']), ...noReturn }],
+    };
+    for (const [id, [actions, condition]] of Object.entries(expected)) {
+      expect([...acts(sid(id))].sort(), id).toEqual([...actions].sort());
+      expect(sid(id).Condition, id).toEqual(condition);
+    }
+    // Every DynamoDB write lands on the target table, or the run's own item in control.
+    for (const s of statements.filter((x) => acts(x).some((a) => /Put|Update|Delete/.test(a)))) {
+      const resource = JSON.stringify(s.Resource);
+      if (s.Sid === 'CtlRunWrite') expect(resource).not.toContain('inventory');
+      else expect(resource, s.Sid).toContain('table/muster-dev-inventory-g2');
+    }
+    const all = statements.flatMap(acts);
+    for (const a of [
+      'dynamodb:DeleteItem',
+      's3:PutObject',
+      's3:DeleteObject',
+      'dynamodb:BatchWriteItem',
+    ])
+      expect(all).not.toContain(a);
+    expect(JSON.stringify(statements)).not.toContain('inventory-g1');
+    expect(sid('EvidenceList').Condition).toEqual({
+      StringLike: { 's3:prefix': ['decisions/auto/*', 'observations/*'] },
+    });
+    expect(JSON.stringify(sid('EvidenceRead').Resource)).toContain('/observations/*');
+  });
+
+  it('nothing in Muster may invoke the rebuild function or pass its role', () => {
+    for (const stack of [built.storage, built.ingestion, built.archive, built.processing!]) {
+      const t = Template.fromStack(stack);
+      // No identity policy anywhere grants invoking a function or passing a role.
+      const policies = JSON.stringify([
+        t.findResources('AWS::IAM::Policy'),
+        t.findResources('AWS::IAM::ManagedPolicy'),
+        Object.values(t.findResources('AWS::IAM::Role')).map((r) => r.Properties.Policies ?? []),
+      ]);
+      expect(policies, stack.stackName).not.toMatch(/lambda:Invoke|lambda:\*|iam:PassRole|iam:\*/);
+      // Resource permissions exist only for the API's own functions, never for the rebuild.
+      for (const perm of Object.values(t.findResources('AWS::Lambda::Permission')))
+        expect(JSON.stringify(perm.Properties.FunctionName), stack.stackName).not.toMatch(
+          /Rebuild/,
+        );
+    }
+    expect(Object.keys(template.findResources('AWS::Lambda::Permission'))).toEqual([]);
+  });
+
+  it('exists only while rebuild.enabled is set', () => {
+    const off = buildApp(parseConfig({ ...config, rebuild: { enabled: false } }));
+    const t = Template.fromStack(off.processing!);
+    expect(JSON.stringify(t.toJSON())).not.toContain('muster-dev-rebuild');
+    expect(off.processing!.rebuildFunction).toBeUndefined();
+  });
+});
+
+describe('inventory tables are found by name, never through an export', () => {
+  it('lets the live generation change without a stuck CloudFormation export', () => {
+    const built = buildApp(
+      parseConfig({
+        ...base,
+        processing: { enabled: true },
+        inventory: { tableGeneration: 3, retainedGenerations: [2] },
+      }),
+    );
+    const storage = Template.fromStack(built.storage).toJSON();
+    const exports = Object.values(storage.Outputs ?? {})
+      .map((o) => JSON.stringify((o as { Export?: unknown }).Export ?? ''))
+      .join(' ');
+    expect(exports).not.toMatch(/Inventory/);
+    const tables = Object.values(
+      Template.fromStack(built.storage).findResources('AWS::DynamoDB::Table'),
+    ).map((t) => t.Properties.TableName);
+    expect(tables).toEqual(
+      expect.arrayContaining(['muster-dev-inventory-g3', 'muster-dev-inventory-g2']),
+    );
+    expect(tables).not.toContain('muster-dev-inventory-g1');
+    for (const stack of [built.ingestion, built.processing!]) {
+      const json = JSON.stringify(Template.fromStack(stack).toJSON());
+      expect(json).toContain('muster-dev-inventory-g3');
+      expect(json).not.toMatch(/ImportValue[^}]*Inventory/);
+    }
+  });
+});

@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Run a repair rebuild (ADR-0017 section 13): regenerate every inventory projection, into a fresh
+# table, from the recorded decisions and the evidence they were decided from.
+#
+# NETWORK: yes. Uses Lambda, CloudFormation, CloudWatch, DynamoDB and STS with the AWS credentials
+# in your environment. Only these credentials can run a rebuild: nothing in Muster may invoke the
+# rebuild function.
+#
+#   scripts/rebuild.sh path/to/config.json [--run-id ID] [--confirm]
+#
+# Before you run it, deploy with the pipeline quiesced and the runner enabled:
+#   "processing": { "enabled": true, "paused": true },
+#   "rebuild":    { "enabled": true, "targetGeneration": <a generation no table has> }
+#
+# What it does:
+#   1. Checks the pipeline is quiesced: the worker's stream mapping is disabled and its reserved
+#      concurrency is zero. Waits until 15 minutes (the Lambda maximum) have passed since the
+#      mapping was disabled, then confirms no worker has run in the last 5 minutes.
+#   2. Checks the target table is empty, unless it is resuming this run id.
+#   3. Estimates the cost (about $3.50 per million decisions, section 14), from an upper bound on
+#      the archived decisions (the evidence bucket's object count). Above
+#      rebuild.confirmAboveUsd (default $100) it stops unless you pass --confirm.
+#   4. Invokes the runner until the run is done or stopped. Each invocation works for about 12
+#      minutes and checkpoints; a failed invocation is retried, and the run resumes.
+#
+# Afterwards, compare the rebuilt table with the live one:
+#   pnpm --filter @muster/backend exec tsx src/rebuild/compare-cli.ts <region> <live> <target>
+# and switch by deploying with inventory.tableGeneration set to the target generation, the old
+# one in inventory.retainedGenerations, rebuild.enabled false and processing.paused false.
+# Re-running with the same --run-id resumes a run; a stopped run stays stopped (start a new one
+# into a fresh table after fixing the cause).
+#
+# Exit codes: 0 the run is done, 1 it stopped for an operator or failed, 2 usage, setup, or a
+# safety refusal (nothing was changed).
+set -uo pipefail
+
+QUIESCE_SECONDS=900
+IDLE_SECONDS=300
+DOLLARS_PER_MILLION=3.50
+
+die() {
+  echo "rebuild: $*" >&2
+  exit 2
+}
+usage() { sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'; }
+
+CONFIG=""
+RUN_ID="rebuild-$(date -u +%Y%m%d%H%M%S)"
+CONFIRM=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --run-id) [[ $# -ge 2 ]] || die "--run-id needs a value"; RUN_ID=$2; shift 2 ;;
+    --confirm) CONFIRM=1; shift ;;
+    -*) die "unknown option $1 (see --help)" ;;
+    *) [[ -z "$CONFIG" ]] || die "one configuration file only"; CONFIG=$1; shift ;;
+  esac
+done
+[[ -n "$CONFIG" ]] || die "name the deployment configuration (see --help)"
+[[ "$RUN_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "--run-id must be 1-64 letters, digits, . _ or -"
+for tool in aws jq; do command -v "$tool" >/dev/null || die "$tool is required"; done
+[[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
+PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
+ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
+REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
+ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
+LIMIT=$(jq -r '.rebuild.confirmAboveUsd // 100' "$CONFIG")
+[[ $(jq -r '.rebuild.enabled // false' "$CONFIG") == true ]] ||
+  die "$CONFIG does not have rebuild.enabled; deploy with it (and processing.paused) first"
+CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "no AWS credentials"
+[[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG is for $ACCOUNT"
+[[ $(jq -r '.fipsEndpoints // false' "$CONFIG") == true ]] && export AWS_USE_FIPS_ENDPOINT=true
+
+output() {
+  aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-$1" \
+    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
+}
+FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || FUNCTION=""
+[[ -n "$FUNCTION" && "$FUNCTION" != None ]] ||
+  die "the rebuild runner is not deployed; deploy $CONFIG (rebuild.enabled) first"
+WORKER=$(output processing WorkerFunctionName) || die "cannot read WorkerFunctionName"
+TARGET=$(output processing RebuildTargetTable) || die "cannot read RebuildTargetTable"
+OBS_TABLE=$(output storage ObservationsTableName) || die "cannot read ObservationsTableName"
+BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
+CONTROL=$(output storage ControlTableName) || die "cannot read ControlTableName"
+[[ $(output processing Paused) == true ]] || die "the deployed pipeline is not paused (processing.paused)"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+echo "rebuild: $PREFIX-$ENVIRONMENT, run $RUN_ID, into $TARGET"
+
+# ---- 1. Quiesced: no worker can start, and none started before the pause is still running.
+mapping=$(aws lambda list-event-source-mappings --region "$REGION" --function-name "$WORKER" \
+  --query 'EventSourceMappings[0].[State, LastModified]' --output text) || die "cannot read the worker's stream mapping"
+read -r state modified <<<"$mapping"
+[[ "$state" == Disabled ]] || die "the worker's stream mapping is $state, not Disabled; deploy with processing.paused"
+reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$WORKER" \
+  --query ReservedConcurrentExecutions --output text) || die "cannot read the worker's concurrency"
+[[ "$reserved" == 0 ]] || die "the worker's reserved concurrency is $reserved, not 0; deploy with processing.paused"
+# The CLI prints the time as ISO 8601, or as epoch seconds with cli_timestamp_format=none.
+[[ "$modified" =~ ^[0-9.]+$ ]] && modified="@${modified%%.*}"
+since=$(date -u -d "$modified" +%s 2>/dev/null) || die "cannot read when the mapping was disabled ($modified)"
+wait_for=$((since + QUIESCE_SECONDS - $(date -u +%s)))
+if [[ $wait_for -gt 0 ]]; then
+  echo "rebuild: waiting $(((wait_for + 59) / 60)) minutes, until 15 minutes after the pause, for running workers to finish"
+  sleep "$wait_for"
+fi
+busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/Lambda \
+  --metric-name ConcurrentExecutions --dimensions "Name=FunctionName,Value=$WORKER" \
+  --start-time "$(date -u -d "-$IDLE_SECONDS seconds" +%Y-%m-%dT%H:%M:%SZ)" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --period 60 --statistics Maximum --query 'max(Datapoints[].Maximum) || `0`' --output text) ||
+  die "cannot read the worker's concurrency metric"
+[[ "${busy%.*}" == 0 ]] || die "a worker ran in the last $((IDLE_SECONDS / 60)) minutes; the pipeline is not quiet"
+echo "rebuild: the pipeline is quiesced"
+
+# ---- 2. A fresh target, unless this run is being resumed.
+run_key=$(jq -cn --arg p "REBUILD#$RUN_ID" '{pk: {S: $p}, sk: {S: "RUN"}}')
+existing=$(aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --consistent-read \
+  --key "$run_key" --output json) || die "cannot read the run checkpoint"
+if jq -e .Item <<<"$existing" >/dev/null 2>&1; then
+  ACTION=continue
+  echo "rebuild: resuming run $RUN_ID at phase $(jq -r '.Item.phase.S' <<<"$existing")"
+else
+  ACTION=start
+  count=$(aws dynamodb scan --region "$REGION" --table-name "$TARGET" --select COUNT --limit 1 \
+    --query Count --output text) || die "cannot read $TARGET"
+  [[ "$count" == 0 ]] ||
+    die "$TARGET is not empty; a new run needs a fresh table (deploy another rebuild.targetGeneration)"
+
+  # ---- 3. The estimate. Decisions live in S3 for ever and expire from DynamoDB, so count them
+  # from the bucket: CloudWatch's daily object count for the whole bucket is an upper bound
+  # (raw and occurrence archives are counted too). A new bucket has no metric yet; it is small,
+  # so the decision archives are listed and counted instead.
+  objects=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/S3 \
+    --metric-name NumberOfObjects --dimensions "Name=BucketName,Value=$BUCKET" "Name=StorageType,Value=AllStorageTypes" \
+    --start-time "$(date -u -d '-3 days' +%Y-%m-%dT%H:%M:%SZ)" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --period 86400 --statistics Maximum --query 'max(Datapoints[].Maximum) || `-1`' --output text) ||
+    die "cannot read the evidence bucket's object count"
+  objects=${objects%.*}
+  if [[ "$objects" == -1 ]]; then
+    objects=$(aws s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix decisions/auto/ \
+      --query 'length(Contents || `[]`)' --output text) || die "cannot count the decision archives"
+    # The CLI applies the query to each page of 1,000 keys and prints one count per page.
+    objects=$(awk '{ n += $1 } END { print n + 0 }' <<<"$objects")
+  fi
+  items=$(aws dynamodb describe-table --region "$REGION" --table-name "$OBS_TABLE" \
+    --query Table.ItemCount --output text) || die "cannot read $OBS_TABLE"
+  [[ "$objects" =~ ^[0-9]+$ && "$items" =~ ^[0-9]+$ ]] || die "cannot read the counts ($objects, $items)"
+  [[ $items -gt $objects ]] && objects=$items
+  items=$objects
+  estimate=$(awk -v n="$items" -v p="$DOLLARS_PER_MILLION" 'BEGIN { printf "%.2f", n * p / 1000000 }')
+  echo "rebuild: estimated cost \$$estimate (at most $items decisions, \$$DOLLARS_PER_MILLION per million)"
+  if awk -v e="$estimate" -v l="$LIMIT" 'BEGIN { exit !(e > l) }' && [[ $CONFIRM -ne 1 ]]; then
+    die "the estimate is above rebuild.confirmAboveUsd (\$$LIMIT); re-run with --confirm to proceed"
+  fi
+fi
+
+# ---- 4. Invoke until the run is done or stopped.
+failures=0
+while :; do
+  payload=$(jq -cn --arg a "$ACTION" --arg r "$RUN_ID" '{action: $a, runId: $r}')
+  meta=$(aws lambda invoke --region "$REGION" --function-name "$FUNCTION" --cli-read-timeout 960 \
+    --cli-binary-format raw-in-base64-out --payload "$payload" "$TMP/out.json" --output json 2>"$TMP/err")
+  rc=$?
+  if [[ $rc -ne 0 ]] || jq -e '.FunctionError' <<<"$meta" >/dev/null 2>&1; then
+    failures=$((failures + 1))
+    detail=$( (jq -r '.errorMessage // empty' "$TMP/out.json" 2>/dev/null; head -c 300 "$TMP/err") | head -3)
+    echo "rebuild: invocation failed ($failures in a row): ${detail:-unknown error}" >&2
+    [[ $failures -lt 4 ]] || { echo "rebuild: giving up; re-run with --run-id $RUN_ID to resume" >&2; exit 1; }
+    sleep $((failures * 15))
+    # A failed start may still have written the checkpoint; resuming is always safe.
+    aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --consistent-read --key "$run_key" \
+      --output json 2>/dev/null | jq -e .Item >/dev/null 2>&1 && ACTION=continue
+    continue
+  fi
+  failures=0
+  ACTION=continue
+  echo "rebuild: phase $(jq -r .phase "$TMP/out.json"), counts $(jq -c .counts "$TMP/out.json")"
+  if jq -e '.stopped' "$TMP/out.json" >/dev/null; then
+    echo "rebuild: STOPPED in phase $(jq -r .stopped.phase "$TMP/out.json"): $(jq -r .stopped.reason "$TMP/out.json")" >&2
+    jq -r '.reports[] | "rebuild: report \(.kind): \(.detail)"' "$TMP/out.json"
+    exit 1
+  fi
+  if jq -e '.done' "$TMP/out.json" >/dev/null; then
+    jq -r '.reports[] | "rebuild: report \(.kind): \(.detail)"' "$TMP/out.json"
+    n=$(jq -r .reportCount "$TMP/out.json")
+    [[ "$n" -gt 0 ]] && echo "rebuild: $n report(s) need a look; they did not stop the run"
+    echo "rebuild: done. $TARGET holds the rebuilt inventory; compare it with the live table before switching."
+    exit 0
+  fi
+done

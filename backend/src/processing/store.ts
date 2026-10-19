@@ -41,7 +41,7 @@ export interface ProcessingTables {
 
 const ITEM_LIMIT = 400 * 1024;
 
-function measured<T extends Record<string, unknown>>(item: T): T {
+export function measured<T extends Record<string, unknown>>(item: T): T {
   const bytes = estimateItemBytes(item);
   if (bytes > ITEM_LIMIT)
     throw new Error(`item ${String(item.pk)}/${String(item.sk)} is ${bytes} bytes`);
@@ -56,6 +56,23 @@ const isConditionFailure = (err: unknown) =>
 function s3Status(err: unknown): { name?: string; status?: number } {
   const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
   return { name: e.name, status: e.$metadata?.httpStatusCode };
+}
+
+/** One of a source view's three items, as the worker and the rebuild both write it. */
+export function viewItem(assetId: string, view: SourceView, part: ViewPart, version: number) {
+  const body =
+    part === 'VALUES'
+      ? { values: view.values }
+      : part === 'ORIGINS'
+        ? { origins: view.origins, ...(view.latest ? { latest: view.latest } : {}) }
+        : { ...(view.artifacts ? { artifacts: view.artifacts } : {}) };
+  return {
+    ...processingKeys.view(assetId, view.sourceId, part),
+    sourceId: view.sourceId,
+    part,
+    version,
+    ...body,
+  };
 }
 
 function toHead(item: Record<string, unknown>): Head {
@@ -74,7 +91,7 @@ function toHead(item: Record<string, unknown>): Head {
   };
 }
 
-function toHolder(item: Record<string, unknown>): HolderRecord {
+export function toHolder(item: Record<string, unknown>): HolderRecord {
   return {
     assetId: String(item.assetId),
     raws: Array.isArray(item.raws) ? (item.raws as string[]) : [],
@@ -622,22 +639,10 @@ export class DynamoProcessingStore implements ProcessingStore {
     // a concurrent folder that changed any item makes this write lose, never half-apply.
     const items: TransactItem[] = VIEW_PARTS.map((part) => {
       const read = view.versions[part];
-      const body =
-        part === 'VALUES'
-          ? { values: view.values }
-          : part === 'ORIGINS'
-            ? { origins: view.origins, ...(view.latest ? { latest: view.latest } : {}) }
-            : { ...(view.artifacts ? { artifacts: view.artifacts } : {}) };
       return {
         Put: {
           TableName: this.t.inventory,
-          Item: measured({
-            ...processingKeys.view(assetId, view.sourceId, part),
-            sourceId: view.sourceId,
-            part,
-            version: read + 1,
-            ...body,
-          }),
+          Item: measured(viewItem(assetId, view, part, read + 1)),
           ...(read === 0
             ? { ConditionExpression: 'attribute_not_exists(pk)' }
             : { ConditionExpression: 'version = :v', ExpressionAttributeValues: { ':v': read } }),

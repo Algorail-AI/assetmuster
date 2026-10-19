@@ -1,0 +1,627 @@
+/**
+ * The repair rebuild's acceptance test (ADR-0017 section 13): process a synthetic deployment with
+ * the real pipeline, rebuild it into a fresh table, and compare the logical content of every
+ * projection. Then each condition that must stop a run, and each that must only be reported.
+ */
+import { readFileSync } from 'node:fs';
+import {
+  canonicalJson,
+  parseConfigText,
+  validateObservation,
+  type CompiledSchema,
+  type InventorySchemaInput,
+  type NormalizedObservation,
+} from '@muster/shared';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { evidenceKeys } from '../src/keys.js';
+import { occurrenceArchiveBody } from '../src/occurrence.js';
+import { processTodo, type DecideDeps } from '../src/processing/decide.js';
+import { decisionObjectKey, processingKeys, reviewKey } from '../src/processing/keys.js';
+import type { Decision } from '../src/processing/model.js';
+import { targetKeyOf } from '../src/processing/merge.js';
+import { compareInventories } from '../src/rebuild/compare.js';
+import { RESERVE_MS, rebuildStep, type RebuildDeps, type RunSummary } from '../src/rebuild/run.js';
+import type { SourceRecord } from '../src/store/types.js';
+import { silentLog } from './fakes.js';
+import { FakeProcessingStore } from './processing-fakes.js';
+import { FakeRebuildStore, inventoryItems } from './rebuild-fakes.js';
+
+// A small record budget, so one deliberately large asset is published as a blocked envelope.
+vi.mock('../src/processing/model.js', async (original) => ({
+  ...(await original<typeof import('../src/processing/model.js')>()),
+  MAX_CURRENT_RECORD_BYTES: 4000,
+}));
+
+const SCHEMA = parseConfigText(
+  readFileSync(new URL('../../config/example-schema.yaml', import.meta.url), 'utf8'),
+) as InventorySchemaInput;
+const REGISTRY = '01J00000000000000000000000';
+
+const source = (sourceId: string): SourceRecord => ({
+  sourceId,
+  displayName: sourceId,
+  enabled: true,
+  defaultObservationMode: 'snapshot',
+  allowedAssetTypes: [],
+  allowedFields: [],
+  authoritativeFields: [],
+  defaultPriority: 100,
+  registryVersion: REGISTRY,
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:00:00.000Z',
+});
+
+let store: FakeProcessingStore;
+let rb: FakeRebuildStore;
+let compiled: CompiledSchema;
+let deps: DecideDeps;
+let ids: number;
+let seq: number;
+let inst: number;
+
+beforeEach(() => {
+  store = new FakeProcessingStore();
+  compiled = store.addSchema(1, SCHEMA);
+  store.pointers = { schemaRevision: '1', registryVersion: REGISTRY };
+  for (const s of ['cmdb', 'hv', 'scan']) store.registrations.set(s, source(s));
+  rb = new FakeRebuildStore(store);
+  ids = 0;
+  seq = 0;
+  inst = 0;
+  deps = {
+    store,
+    log: silentLog,
+    metrics: {},
+    now: () => new Date('2026-10-17T12:00:00.000Z'),
+    observationHotDays: 400,
+    newAssetId: () => `01JASSET${String(++ids).padStart(18, '0')}`,
+    sleep: async () => undefined,
+  };
+});
+
+function observe(sourceId: string, over: Record<string, unknown> = {}): NormalizedObservation {
+  seq++;
+  const v = validateObservation(
+    compiled,
+    source(sourceId),
+    {
+      sourceId,
+      observationId: `obs-${seq}`,
+      observedAt: `2026-10-17T10:${String(seq).padStart(2, '0')}:00Z`,
+      assetType: 'virtual-system',
+      identifiers: { 'vm-id': 'vm-0001' },
+      attributes: { deviceName: 'web-01', hypervisor: 'hv-a', cpuCount: 2 },
+      ...over,
+    },
+    { receivedAt: `2026-10-17T11:${String(seq).padStart(2, '0')}:00Z`, schemaRevision: '1' },
+  );
+  if (!v.ok) throw new Error(JSON.stringify(v.problems));
+  return v.observation!;
+}
+
+/** Ingestion's writes, including the occurrence's archive object. */
+function ingest(obs: NormalizedObservation) {
+  const instance = `01JINST${String(++inst).padStart(19, '0')}`;
+  const occ = store.ingest(obs, instance);
+  const item = store.observations.get(`${obs.sourceId}|${obs.observationId}`)!;
+  rb.objects.set(
+    evidenceKeys.occurrence(obs.sourceId, obs.receivedAt, obs.observationId, instance),
+    occurrenceArchiveBody({
+      ...occ,
+      receivedAt: obs.receivedAt,
+      hotUntil: item.hotUntil as number,
+      observation: obs,
+    } as never),
+  );
+  return occ;
+}
+
+async function process(obs: NormalizedObservation) {
+  const occ = ingest(obs);
+  expect(await processTodo(deps, occ)).toBe('done');
+  return occ;
+}
+
+const decisionOf = (o: { sourceId: string; observationId: string; instance: string }) =>
+  store.decisions.get(`${o.sourceId}|${o.observationId}|${o.instance}`)!.decision as Decision;
+
+/** Run the rebuild to the end like scripts/rebuild.sh: invoke again until done or stopped. */
+async function rebuild(callsPerInvocation = 1_000_000, runId = 'run-1'): Promise<RunSummary> {
+  let action: 'start' | 'continue' = 'start';
+  for (let i = 0; i < 5_000; i++) {
+    let calls = 0;
+    const d: RebuildDeps = {
+      store: rb,
+      log: silentLog,
+      now: () => new Date('2026-10-18T09:00:00.000Z'),
+      remainingMs: () => (calls++ < callsPerInvocation ? RESERVE_MS + 1 : 0),
+      targetTable: 'muster-dev-inventory-g2',
+    };
+    let s: RunSummary;
+    try {
+      s = await rebuildStep(d, { action, runId });
+    } catch (err) {
+      // A lost response or a transient failure: the script invokes again, and the run resumes.
+      if ((err as Error).message !== 'simulated lost response') throw err;
+      action = 'continue';
+      continue;
+    }
+    action = 'continue';
+    if (s.done || s.stopped) return s;
+  }
+  throw new Error('rebuild did not finish');
+}
+
+/** A synthetic deployment touching every path the acceptance test names. */
+async function deployment() {
+  // An asset reported by two sources, merged through its vm-id; and one with weak lookups only.
+  const a1 = await process(
+    observe('cmdb', { identifiers: { 'vm-id': 'vm-0001', hostname: 'web-01' } }),
+  );
+  await process(
+    observe('hv', {
+      identifiers: { 'vm-id': 'vm-0001' },
+      attributes: { cpuCount: 4, hypervisor: 'hv-a' },
+    }),
+  );
+  await process(
+    observe('scan', {
+      identifiers: { 'vm-id': 'vm-0002', hostname: 'db-01', 'source-native-id': 'n-1' },
+      attributes: { deviceName: 'db-01', hypervisor: 'hv-a' },
+    }),
+  );
+  // A raw spelling that differs: two spellings on one claim.
+  await process(
+    observe('cmdb', {
+      identifiers: { 'vm-id': 'VM-0002' },
+      attributes: { deviceName: 'db-01', hypervisor: 'hv-a' },
+    }),
+  );
+  // Reused keys: the same observation id twice. The second occurrence replaces the hot item, so
+  // the rebuild reads the first one from its archive.
+  const reused = observe('cmdb', {
+    observationId: 'obs-reused',
+    identifiers: { 'vm-id': 'vm-0003' },
+    attributes: { deviceName: 'app-01', hypervisor: 'hv-b' },
+  });
+  await process(reused);
+  await process(
+    observe('cmdb', {
+      observationId: 'obs-reused',
+      identifiers: { 'vm-id': 'vm-0003' },
+      attributes: { deviceName: 'app-01', hypervisor: 'hv-b', cpuCount: 8 },
+    }),
+  );
+  // Parked: strong identifiers of two assets on one observation.
+  const parked = await process(
+    observe('scan', {
+      identifiers: { 'vm-id': 'vm-0001', 'source-native-id': 'n-1' },
+      attributes: { deviceName: 'x', hypervisor: 'hv-a' },
+    }),
+  );
+  await process(
+    observe('scan', {
+      identifiers: { 'vm-id': 'vm-0003', 'source-native-id': 'n-1' },
+      attributes: { deviceName: 'app-01', hypervisor: 'hv-b' },
+    }),
+  );
+  // A deliberately large asset: published as a blocked envelope.
+  const big = 'x'.repeat(250);
+  await process(
+    observe('cmdb', {
+      identifiers: { 'vm-id': 'vm-0009' },
+      attributes: {
+        deviceName: 'big',
+        hypervisor: 'hv-c',
+        vendor: big,
+        'os.release': big,
+        subsystem: big,
+        'network.interfaces': [big, `${big}y`, `${big}z`],
+      },
+    }),
+  );
+  // More assets, so a type listing spans several pages.
+  for (let n = 10; n < 14; n++)
+    await process(
+      observe('hv', {
+        identifiers: { 'vm-id': `vm-00${n}` },
+        attributes: { deviceName: `vm-${n}`, hypervisor: 'hv-a' },
+      }),
+    );
+  // Never decided: its to-do stays, and the rebuild leaves it alone.
+  ingest(observe('cmdb', { identifiers: { 'vm-id': 'vm-0100' } }));
+  // An archive-only occurrence: its hot item expired after its archive was confirmed.
+  store.observations.delete(`hv|obs-${2}`);
+  return { a1, parked };
+}
+
+describe('repair rebuild: acceptance', () => {
+  it('rebuilds every projection of a synthetic deployment, equal to the original', async () => {
+    const { a1, parked } = await deployment();
+    const asset = (decisionOf(a1) as { assetId: string }).assetId;
+    // A missing review, and an orphaned review older than every decision.
+    const rk = reviewKey(decisionOf(parked));
+    store.reviews.delete(`${rk.pk}|${rk.sk}`);
+    store.reviews.set('REVIEW#2026-09|2026-09-02T00:00:00Z#R0', {
+      status: 'open',
+      occurrence: {
+        sourceId: 'cmdb',
+        observationId: 'nope',
+        instance: '01JINST0000000000000000000',
+      },
+    });
+    rb.loseNextPublish = true;
+
+    const s = await rebuild();
+    expect(s.stopped).toBeUndefined();
+    expect(s.done).toBe(true);
+    expect(s.counts).toMatchObject({
+      decisions: 13,
+      tableDecisions: 13,
+      parked: 2,
+      assigned: 11,
+      assets: 9,
+      blocked: 1,
+    });
+    expect(s.counts.published! + s.counts.alreadyPublished!).toBe(8);
+    expect(s.counts.todos).toBe(1);
+    expect(s.reports.map((r) => r.kind).sort()).toEqual(['missing-review', 'orphaned-review']);
+
+    const cmp = compareInventories(inventoryItems(store), rb.targetItems());
+    expect(cmp.differences).toEqual([]);
+    expect(cmp).toMatchObject({ equal: true, olderRules: 0 });
+    expect(cmp.items.new).toBeGreaterThan(40);
+
+    // The worker would treat every rebuilt asset as current for the active rules.
+    const head = rb.target.get(`ASSET#${asset}\u0000HEAD`)!;
+    expect(head.mergedState).toEqual({
+      viewsVersion: 1,
+      foldedGen: head.assignGen,
+      targetKey: targetKeyOf('1', REGISTRY),
+    });
+    expect(head.rebuiltBy).toBe('run-1');
+    // Every occurrence ends with exactly one of a decision or a to-do.
+    for (const [key] of store.observations) {
+      const [src, obs] = key.split('|');
+      const hasDecision = [...store.decisions.keys()].some((k) => k.startsWith(`${src}|${obs}|`));
+      const hasTodo = [...store.todos].some((k) => k.startsWith(`${src}|${obs}|`));
+      expect(hasDecision !== hasTodo, key).toBe(true);
+    }
+  });
+
+  it('gives the same result when every invocation runs out of time almost at once', async () => {
+    await deployment();
+    const s = await rebuild(4);
+    expect(s.done).toBe(true);
+    expect(compareInventories(inventoryItems(store), rb.targetItems()).equal).toBe(true);
+  });
+
+  it('rebuilds a deployment with no decisions, reporting an orphan older than everything', async () => {
+    store.reviews.set('REVIEW#2026-09|2026-09-02T00:00:00Z#R0', {
+      status: 'open',
+      occurrence: { sourceId: 'cmdb', observationId: 'o', instance: 'i' },
+    });
+    store.reviews.set('REVIEW#2026-10|2026-10-02T00:00:00Z#R1', { status: 'closed' });
+    store.reviews.set('REVIEW#2026-10|2026-10-03T00:00:00Z#R2', { status: 'open' });
+    const s = await rebuild();
+    expect(s.done).toBe(true);
+    expect(s.reports).toEqual([
+      expect.objectContaining({
+        kind: 'orphaned-review',
+        detail: expect.stringContaining('decision is absent'),
+      }),
+      expect.objectContaining({
+        kind: 'orphaned-review',
+        detail: expect.stringContaining('names no occurrence'),
+      }),
+    ]);
+    expect(rb.target.size).toBe(0);
+  });
+
+  it('reports an open review whose decision is assigned, and a to-do that already has a decision', async () => {
+    const occ = await process(observe('cmdb'));
+    const d = decisionOf(occ);
+    const rk = reviewKey(d);
+    store.reviews.set(`${rk.pk}|${rk.sk}`, { status: 'open', occurrence: occ });
+    store.todos.add(`${occ.sourceId}|${occ.observationId}|${occ.instance}`);
+    const s = await rebuild();
+    expect(s.done).toBe(true);
+    expect(s.reports.map((r) => r.kind).sort()).toEqual(['orphaned-review', 'todo-with-decision']);
+  });
+
+  it('keeps at most 50 reports while counting every one', async () => {
+    for (let n = 0; n < 55; n++)
+      store.reviews.set(`REVIEW#2026-10|2026-10-02T00:00:00Z#R${n}`, { status: 'open' });
+    const s = await rebuild();
+    expect(s.reports).toHaveLength(50);
+    expect(s.reportCount).toBe(55);
+  });
+});
+
+describe('repair rebuild: conditions that stop the run', () => {
+  async function oneAsset() {
+    const occ = await process(
+      observe('cmdb', { identifiers: { 'vm-id': 'vm-0001', hostname: 'web-01' } }),
+    );
+    return { occ, d: decisionOf(occ), key: decisionObjectKey(occ) };
+  }
+
+  it('a table decision that differs from its archive copy, before anything is written', async () => {
+    const { key } = await oneAsset();
+    store.decisionObjects.set(
+      key,
+      store.decisionObjects.get(key)!.replace('"rule":"new"', '"rule":"other"'),
+    );
+    const s = await rebuild();
+    expect(s.stopped).toEqual({
+      phase: 'table-decisions',
+      reason: expect.stringContaining('differs from its archive copy'),
+    });
+    expect(rb.target.size).toBe(0);
+    // A stopped run stays stopped.
+    expect((await rebuild(1_000_000, 'run-1').catch((e: Error) => e.message)) as string).toMatch(
+      /already exists/,
+    );
+  });
+
+  it('a table decision with no archive copy', async () => {
+    const { key } = await oneAsset();
+    store.decisionObjects.delete(key);
+    const s = await rebuild();
+    expect(s.stopped?.reason).toMatch(/has no archive copy/);
+  });
+
+  it('a table decision that is invalid or under the wrong key', async () => {
+    const { occ } = await oneAsset();
+    const k = `${occ.sourceId}|${occ.observationId}|${occ.instance}`;
+    store.decisions.get(k)!.decision = { ...decisionOf(occ), instance: 'other' };
+    expect((await rebuild()).stopped?.reason).toMatch(/names a different occurrence/);
+    store.decisions.get(k)!.decision = { nonsense: true };
+    expect((await rebuild(1_000_000, 'run-2')).stopped?.reason).toMatch(/is invalid/);
+  });
+
+  it('evidence that does not match its decision', async () => {
+    const { occ } = await oneAsset();
+    const item = store.observations.get(`${occ.sourceId}|${occ.observationId}`)!;
+    (item.observation as NormalizedObservation).attributes.cpuCount = 3;
+    const s = await rebuild();
+    expect(s.stopped).toEqual({
+      phase: 'archive-decisions',
+      reason: expect.stringContaining("does not match its decision's digest"),
+    });
+  });
+
+  it('evidence that is gone, unreadable or malformed in the archive', async () => {
+    const { occ, d } = await oneAsset();
+    store.observations.delete(`${occ.sourceId}|${occ.observationId}`);
+    const archive = evidenceKeys.occurrence(
+      occ.sourceId,
+      d.receivedAt,
+      occ.observationId,
+      occ.instance,
+    );
+    const body = rb.objects.get(archive)!;
+    rb.objects.set(archive, body.replace('"format":2', '"format":3'));
+    expect((await rebuild(1_000_000, 'a')).stopped?.reason).toMatch(/is not format 2/);
+    rb.objects.set(archive, ` ${body}`);
+    expect((await rebuild(1_000_000, 'b')).stopped?.reason).toMatch(/not canonical JSON/);
+    rb.objects.set(archive, '[]');
+    expect((await rebuild(1_000_000, 'c')).stopped?.reason).toMatch(/not an object/);
+    rb.invalidObjects.add(archive);
+    expect((await rebuild(1_000_000, 'd')).stopped?.reason).toMatch(/is not UTF-8/);
+    rb.invalidObjects.clear();
+    rb.objects.delete(archive);
+    expect((await rebuild(1_000_000, 'e')).stopped?.reason).toMatch(
+      /neither the hot table nor the archive/,
+    );
+  });
+
+  it('evidence that expires between verification and folding, replaced by an altered archive', async () => {
+    const { occ, d } = await oneAsset();
+    const archive = evidenceKeys.occurrence(
+      occ.sourceId,
+      d.receivedAt,
+      occ.observationId,
+      occ.instance,
+    );
+    // Structurally valid, but not what the worker decided on.
+    rb.objects.set(archive, rb.objects.get(archive)!.replace('"cpuCount":2', '"cpuCount":64'));
+    const realHot = rb.getObservationItem.bind(rb);
+    let folding = false;
+    const realList = rb.listTypeAssets.bind(rb);
+    rb.listTypeAssets = async (t, c) => {
+      folding = true;
+      return realList(t, c);
+    };
+    rb.getObservationItem = async (o) => (folding ? undefined : realHot(o));
+    const s = await rebuild();
+    expect(s.stopped).toEqual({
+      phase: 'views',
+      reason: expect.stringContaining("does not match its decision's digest"),
+    });
+  });
+
+  it('a decision archive rewritten after identity, onto another asset', async () => {
+    const { occ, d, key } = await oneAsset();
+    const realList = rb.listTypeAssets.bind(rb);
+    rb.listTypeAssets = async (t, c) => {
+      store.decisionObjects.set(
+        key,
+        canonicalJson({ ...d, assetId: '01JASSET999999999999999999' }),
+      );
+      return realList(t, c);
+    };
+    const s = await rebuild();
+    expect(s.stopped?.reason).toMatch(/has no decision assigning it there/);
+    expect(occ.instance).toBeTruthy();
+  });
+
+  it('an oversized archive object', async () => {
+    const { occ, d } = await oneAsset();
+    store.observations.delete(`${occ.sourceId}|${occ.observationId}`);
+    const archive = evidenceKeys.occurrence(
+      occ.sourceId,
+      d.receivedAt,
+      occ.observationId,
+      occ.instance,
+    );
+    const realRead = rb.readObject.bind(rb);
+    rb.readObject = async (k) => (k === archive ? { kind: 'oversized' as const } : realRead(k));
+    expect((await rebuild()).stopped?.reason).toMatch(/is oversized/);
+  });
+
+  it('a decision archive that is not canonical, unreadable, or holds another occurrence', async () => {
+    const { key } = await oneAsset();
+    // Only the archive listing is affected: remove the table copy so phase 2a passes.
+    store.decisions.clear();
+    const body = store.decisionObjects.get(key)!;
+    store.decisionObjects.set(key, `${body}\n`);
+    expect((await rebuild(1_000_000, 'a')).stopped?.reason).toMatch(/not canonical JSON/);
+    store.decisionObjects.delete(key);
+    store.decisionObjects.set(`${key.slice(0, -5)}x.json`, body);
+    expect((await rebuild(1_000_000, 'b')).stopped?.reason).toMatch(
+      /holds the decision of another occurrence/,
+    );
+    rb.invalidObjects.add(`${key.slice(0, -5)}x.json`);
+    expect((await rebuild(1_000_000, 'c')).stopped?.reason).toMatch(/is invalid/);
+  });
+
+  it('two decisions claiming one strong identifier for different assets', async () => {
+    await oneAsset();
+    const other = await process(observe('cmdb', { identifiers: { 'vm-id': 'vm-0002' } }));
+    // Rewrite the second decision, consistently in the table and the archive, onto vm-0001's
+    // evidence, so it claims the same identifier for another asset.
+    const first = [...store.decisions.values()][0]!.decision as Decision & { assetId: string };
+    const firstOcc = {
+      sourceId: first.sourceId,
+      observationId: first.observationId,
+      instance: first.instance,
+    };
+    const forged = { ...first, assetId: (decisionOf(other) as { assetId: string }).assetId };
+    store.decisions.get(
+      `${firstOcc.sourceId}|${firstOcc.observationId}|${firstOcc.instance}`,
+    )!.decision = forged;
+    store.decisionObjects.set(decisionObjectKey(firstOcc), canonicalJson(forged));
+    // vm-0002's decision is untouched; add a third, again on vm-0001, for the original asset.
+    await process(observe('hv', { identifiers: { 'vm-id': 'vm-0001' } }));
+    const s = await rebuild();
+    expect(s.stopped).toEqual({
+      phase: 'identity',
+      reason: expect.stringContaining('is claimed by'),
+    });
+  });
+
+  it('an asset assigned observations of two asset types', async () => {
+    const { occ } = await oneAsset();
+    const c = await process(
+      observe('cmdb', {
+        assetType: 'physical-system',
+        identifiers: { 'serial-number': 'S1' },
+        attributes: { deviceName: 'p', vendor: 'v' },
+      }),
+    );
+    const forged = { ...decisionOf(c), assetId: (decisionOf(occ) as { assetId: string }).assetId };
+    store.decisions.get(`${c.sourceId}|${c.observationId}|${c.instance}`)!.decision = forged;
+    store.decisionObjects.set(decisionObjectKey(c), canonicalJson(forged));
+    const s = await rebuild();
+    expect(s.stopped?.reason).toMatch(/observations of two asset types/);
+  });
+
+  it('missing or inconsistent configuration', async () => {
+    await oneAsset();
+    rb.activatedAt.clear();
+    expect((await rebuild(1_000_000, 'a')).stopped?.reason).toMatch(/schema revision 1 is missing/);
+    rb.activatedAt.set(1, '2026-09-01T00:00:00.000Z');
+    store.pointers = { schemaRevision: '7', registryVersion: REGISTRY };
+    expect((await rebuild(1_000_000, 'b')).stopped?.reason).toMatch(
+      /active schema revision 7 is missing/,
+    );
+    store.pointers = undefined;
+    expect((await rebuild(1_000_000, 'c')).stopped?.reason).toMatch(/pointer is missing/);
+    store.pointers = { schemaRevision: '1', registryVersion: '01H00000000000000000000000' };
+    expect((await rebuild(1_000_000, 'd')).stopped).toEqual({
+      phase: 'archive-decisions',
+      reason: expect.stringContaining('before version'),
+    });
+  });
+
+  it('a registry or schema change during the publish', async () => {
+    await oneAsset();
+    const realPublish = rb.publish.bind(rb);
+    rb.publish = async (p) => {
+      store.pointers = { schemaRevision: '1', registryVersion: '01J99999999999999999999999' };
+      return realPublish(p);
+    };
+    const s = await rebuild();
+    expect(s.stopped).toEqual({
+      phase: 'publish',
+      reason: expect.stringContaining('changed during the rebuild'),
+    });
+  });
+
+  it('a publish refused for any other reason, and a source with no registration', async () => {
+    const { d } = await oneAsset();
+    rb.publish = async () => 'conflict';
+    expect((await rebuild(1_000_000, 'a')).stopped?.reason).toMatch(/refused its publish/);
+    rb.target.clear();
+    store.registrations.delete(d.sourceId);
+    const s = await rebuild(1_000_000, 'b');
+    // Without its registration the evidence itself is refused first.
+    expect(s.stopped?.reason).toMatch(/no registration/);
+  });
+});
+
+describe('repair rebuild: requests and checkpoints', () => {
+  const d = (): RebuildDeps => ({
+    store: rb,
+    log: silentLog,
+    now: () => new Date('2026-10-18T09:00:00.000Z'),
+    remainingMs: () => RESERVE_MS + 1,
+    targetTable: 'muster-dev-inventory-g2',
+  });
+
+  it('refuses bad run ids, a second start, and continuing an unknown run', async () => {
+    await expect(rebuildStep(d(), { action: 'start', runId: '../x' })).rejects.toThrow(/runId/);
+    await expect(rebuildStep(d(), { action: 'continue', runId: 'none' })).rejects.toThrow(
+      /does not exist/,
+    );
+    await rebuildStep(d(), { action: 'start', runId: 'r' });
+    await expect(rebuildStep(d(), { action: 'start', runId: 'r' })).rejects.toThrow(
+      /already exists/,
+    );
+    const status = await rebuildStep(d(), { action: 'status', runId: 'r' });
+    expect(status.done).toBe(true);
+  });
+
+  it('binds a run to its target table and refuses a malformed checkpoint', async () => {
+    await rebuildStep({ ...d(), remainingMs: () => 0 }, { action: 'start', runId: 'r' });
+    await expect(
+      rebuildStep(
+        { ...d(), targetTable: 'muster-dev-inventory-g3' },
+        { action: 'continue', runId: 'r' },
+      ),
+    ).rejects.toThrow(/fills muster-dev-inventory-g2/);
+    rb.runs.set('bad', { runId: 'bad', phase: 'nowhere' });
+    await expect(rebuildStep(d(), { action: 'continue', runId: 'bad' })).rejects.toThrow(
+      /malformed/,
+    );
+  });
+
+  it('keeps going from a checkpoint after a failure mid-phase', async () => {
+    await process(observe('cmdb'));
+    const realScan = rb.scanObservations.bind(rb);
+    let fail = true;
+    rb.scanObservations = async (c) => {
+      if (c && fail) {
+        fail = false;
+        throw new Error('throttled');
+      }
+      return realScan(c);
+    };
+    rb.pageSize = 1;
+    await expect(rebuildStep(d(), { action: 'start', runId: 'r' })).rejects.toThrow('throttled');
+    const s = await rebuildStep(d(), { action: 'continue', runId: 'r' });
+    expect(s.done).toBe(true);
+    expect(processingKeys.head('x').sk).toBe('HEAD');
+  });
+});

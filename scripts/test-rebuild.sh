@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Tests for scripts/rebuild.sh and scripts/smoke-rebuild.sh. Offline: aws and pnpm are stubs on PATH.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="$HERE/rebuild.sh"
+SMOKE="$HERE/smoke-rebuild.sh"
+TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+fails=0
+ok()  { echo "ok: $1"; }
+bad() { echo "FAIL: $1"; fails=$((fails+1)); }
+
+mkdir -p "$TMPD/bin"
+cat > "$TMPD/bin/aws" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$AWS_LOG"
+case "$*" in
+  *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
+  *RebuildFunctionName*) echo "${STUB_FUNCTION-muster-dev-rebuild}" ;;
+  *WorkerFunctionName*) echo "muster-dev-processworker" ;;
+  *RebuildTargetTable*) echo "muster-dev-inventory-g2" ;;
+  *ObservationsTableName*) echo "muster-dev-observations" ;;
+  *EvidenceBucketName*) echo "muster-dev-evidence" ;;
+  *ControlTableName*) echo "muster-dev-control" ;;
+  *"OutputKey=='Paused'"*) echo "${STUB_PAUSED:-true}" ;;
+  *list-event-source-mappings*) printf '%s\t%s\n' "${STUB_STATE:-Disabled}" "${STUB_MODIFIED:-2020-01-01T00:00:00.000+00:00}" ;;
+  *get-function-concurrency*) echo "${STUB_RESERVED:-0}" ;;
+  *NumberOfObjects*) echo "${STUB_OBJECTS:-10.0}" ;;
+  *"s3api list-objects-v2"*) printf '%b\n' "${STUB_LISTED:-7}" ;;
+  *get-metric-statistics*) echo "${STUB_BUSY:-0.0}" ;;
+  *"dynamodb get-item"*) [[ -n "${STUB_RUN_EXISTS:-}" ]] && echo '{"Item":{"phase":{"S":"views"}}}' || echo '{}' ;;
+  *"dynamodb scan"*) echo "${STUB_TARGET_COUNT:-0}" ;;
+  *describe-table*) echo "${STUB_ITEMS:-1000}" ;;
+  *"lambda invoke"*)
+    out=""; skip=0
+    for a in "$@"; do
+      if [[ $skip -eq 1 ]]; then skip=0; continue; fi
+      case "$a" in --payload|--region|--function-name|--cli-read-timeout|--cli-binary-format|--output) skip=1 ;; lambda|invoke) ;; *) out=$a ;; esac
+    done
+    n=$(($(cat "$INVOKES" 2>/dev/null || echo 0) + 1)); echo "$n" > "$INVOKES"
+    case "${STUB_INVOKE:-done}" in
+      done) if [[ $n -lt 2 ]]; then echo '{"phase":"identity","done":false,"counts":{},"reports":[],"reportCount":0}' > "$out"
+            else echo '{"phase":"done","done":true,"counts":{"assets":3},"reports":[{"kind":"orphaned-review","detail":"R1"}],"reportCount":1}' > "$out"; fi
+            echo '{"StatusCode":200}' ;;
+      stopped) echo '{"phase":"identity","done":false,"stopped":{"phase":"identity","reason":"claimed twice"},"counts":{},"reports":[],"reportCount":0}' > "$out"
+            echo '{"StatusCode":200}' ;;
+      error) echo '{"errorMessage":"boom"}' > "$out"; echo '{"StatusCode":200,"FunctionError":"Unhandled"}' ;;
+    esac ;;
+  *) exit 0 ;;
+esac
+EOF
+printf '#!/usr/bin/env bash\necho "PNPM $*" >> "$AWS_LOG"\nexit 0\n' > "$TMPD/bin/pnpm"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMPD/bin/sleep"
+chmod +x "$TMPD/bin/aws" "$TMPD/bin/pnpm" "$TMPD/bin/sleep"
+export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" INVOKES="$TMPD/invokes"
+cfg() { # cfg ENVIRONMENT [jq-edit]
+  jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012",
+    removalPolicy: "destroy", processing: {enabled: true, paused: true}, rebuild: {enabled: true, targetGeneration: 2}}' |
+    jq "${2:-.}" > "$TMPD/cfg.json"
+}
+run() { rm -f "$INVOKES"; : > "$AWS_LOG"; out=$(bash "$SCRIPT" "$@" 2>&1); rc=$?; }
+
+bash -n "$SCRIPT" && ok "rebuild.sh parses" || bad "rebuild.sh syntax error"
+bash -n "$SMOKE" && ok "smoke-rebuild.sh parses" || bad "smoke-rebuild.sh syntax error"
+out=$(bash "$SCRIPT" --help); [[ $? -eq 0 && "$out" == *"Run a repair rebuild"* ]] && ok "--help prints usage" || bad "--help"
+
+cfg dev
+run; [[ $rc -eq 2 && "$out" == *"name the deployment configuration"* ]] && ok "no configuration exits 2" || bad "no configuration ($rc)"
+run "$TMPD/cfg.json" --run-id '../x'; [[ $rc -eq 2 && "$out" == *"--run-id"* ]] && ok "a bad run id exits 2" || bad "bad run id ($rc)"
+timeout 10 bash "$SCRIPT" "$TMPD/cfg.json" --run-id >/dev/null 2>&1; [[ $? -eq 2 ]] && ok "a trailing --run-id exits 2, not a hang" || bad "trailing --run-id"
+run "$TMPD/cfg.json" --bogus; [[ $rc -eq 2 ]] && ok "an unknown option exits 2" || bad "unknown option ($rc)"
+cfg dev '.rebuild.enabled = false'
+run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"rebuild.enabled"* ]] && ok "a configuration without the runner exits 2" || bad "runner off ($rc)"
+cfg dev
+STUB_ACCOUNT=999999999999 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"account 999999999999"* ]] && ok "another account is refused" || bad "account ($rc)"
+STUB_FUNCTION=None run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"not deployed"* ]] && ok "an undeployed runner is refused" || bad "undeployed ($rc)"
+STUB_PAUSED=false run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"not paused"* ]] && ok "an unpaused pipeline is refused" || bad "unpaused ($rc)"
+STUB_STATE=Enabled run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"is Enabled, not Disabled"* ]] && ok "an enabled stream mapping is refused" || bad "mapping ($rc)"
+STUB_RESERVED=2 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"reserved concurrency is 2"* ]] && ok "a worker that may still run is refused" || bad "reserved ($rc)"
+STUB_BUSY=1.0 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"not quiet"* ]] && ok "a recently busy worker is refused" || bad "busy ($rc)"
+STUB_MODIFIED=$(date -u +%s) run "$TMPD/cfg.json"
+[[ "$out" == *"waiting 15 minutes"* ]] && ok "waits out 15 minutes after a fresh pause (epoch time)" || bad "quiesce wait: $out"
+STUB_TARGET_COUNT=1 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"is not empty"* && ! -f "$INVOKES" ]] && ok "a non-empty target is refused for a new run" || bad "target ($rc)"
+STUB_ITEMS=50000000 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"--confirm"* && ! -f "$INVOKES" ]] && ok "an estimate above the limit needs --confirm" || bad "estimate ($rc)"
+STUB_ITEMS=50000000 run "$TMPD/cfg.json" --confirm; [[ $rc -eq 0 ]] && ok "--confirm proceeds" || bad "--confirm ($rc)"
+STUB_OBJECTS=50000000.0 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"at most 50000000 decisions"* ]] && ok "archived decisions count toward the estimate, not just hot items" || bad "archive estimate ($rc): $out"
+STUB_OBJECTS=-1 run "$TMPD/cfg.json"; [[ "$out" == *"at most 1000 decisions"* ]] && grep -q "s3api list-objects-v2" "$AWS_LOG" && ok "a bucket without the metric is counted by listing" || bad "listing fallback: $out"
+STUB_OBJECTS=-1 STUB_ITEMS=5 STUB_LISTED='1000\n1' run "$TMPD/cfg.json"; [[ "$out" == *"at most 1001 decisions"* ]] && ok "a listing over several pages adds up its page counts" || bad "multi-page listing: $out"
+
+run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 0 && "$out" == *"done."* && "$out" == *"report orphaned-review: R1"* && $(cat "$INVOKES") == 2 ]] && ok "invokes until done and prints reports" || bad "done ($rc): $out"
+grep -q '"action":"start","runId":"r1"' "$AWS_LOG" && grep -q '"action":"continue","runId":"r1"' "$AWS_LOG" &&
+  ok "starts, then continues the same run" || bad "actions"
+STUB_RUN_EXISTS=1 run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 0 && "$out" == *"resuming run r1 at phase views"* ]] && ! grep -q '"action":"start"' "$AWS_LOG" && ! grep -q 'dynamodb scan' "$AWS_LOG" &&
+  ok "resumes an existing run without the fresh-table check" || bad "resume ($rc)"
+STUB_INVOKE=stopped run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"STOPPED in phase identity: claimed twice"* ]] && ok "a stopped run exits 1 with its reason" || bad "stopped ($rc)"
+STUB_INVOKE=error run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"boom"* && "$out" == *"giving up"* && $(cat "$INVOKES") == 4 ]] && ok "retries a failing runner, then gives up" || bad "error ($rc)"
+
+# ---- smoke-rebuild.sh: refusals happen before any deploy.
+srun() { : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }
+scfg() { jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012", removalPolicy: "destroy", processing: {enabled: true}}' | jq "${2:-.}" > "$TMPD/s.json"; }
+out=$(bash "$SMOKE" --help); [[ $? -eq 0 && "$out" == *"whole cycle"* ]] && ok "smoke-rebuild --help prints usage" || bad "smoke-rebuild --help"
+scfg prod; srun; [[ $rc -eq 2 && "$out" == *"SMOKE_CONFIRM=prod"* ]] && ! grep -q 'cdk deploy' "$AWS_LOG" && ok "smoke-rebuild refuses prod" || bad "smoke prod ($rc)"
+scfg dev '.processing.enabled = false'; srun; [[ $rc -eq 2 && "$out" == *"nothing to rebuild"* ]] && ok "smoke-rebuild refuses without processing" || bad "smoke processing ($rc)"
+scfg dev '.processing.paused = true'; srun; [[ $rc -eq 2 && "$out" == *"already pauses"* ]] && ok "smoke-rebuild refuses an already paused config" || bad "smoke paused ($rc)"
+scfg dev '.rebuild = {enabled: true}'; srun; [[ $rc -eq 2 && "$out" == *"already enables a rebuild"* ]] && ok "smoke-rebuild refuses a config with a rebuild" || bad "smoke rebuild ($rc)"
+scfg dev; STUB_ACCOUNT=999999999999 srun; [[ $rc -eq 2 && "$out" == *"999999999999"* ]] && ok "smoke-rebuild refuses another account" || bad "smoke account ($rc)"
+
+if [[ $fails -eq 0 ]]; then echo "PASS rebuild scripts"; else echo "FAIL rebuild scripts ($fails)"; exit 1; fi

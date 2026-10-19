@@ -34,6 +34,7 @@ case "$*" in
   *AdminRoleName*) echo "muster-dev-adminrole" ;;
   *ReadRoleName*) echo "None" ;;
   *WorkerRoleName*) echo "None" ;;
+  *RebuildRoleName*|*RebuildFunctionName*|*RebuildTargetTable*) echo "None" ;;
   *) exit 0 ;;
 esac
 EOF
@@ -43,7 +44,7 @@ cfg() { printf '{"namePrefix":"muster","environment":"%s","region":"example-regi
 
 bash -n "$SCRIPT" && ok "parses" || bad "syntax error"
 out=$(bash "$SCRIPT" --help); rc=$?
-[[ $rc -eq 0 && "$out" == *"deployed archiver, ingest and admin roles"* ]] && ok "--help prints usage" || bad "--help (rc=$rc)"
+[[ $rc -eq 0 && "$out" == *"deployed archiver, ingest, admin, read, worker and"* ]] && ok "--help prints usage" || bad "--help (rc=$rc)"
 
 bash "$SCRIPT" "$TMPD/missing.json" >/dev/null 2>&1; rc=$?
 [[ $rc -eq 2 ]] && ok "missing config exits 2" || bad "missing config exited $rc"

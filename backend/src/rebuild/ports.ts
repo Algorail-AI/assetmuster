@@ -1,0 +1,130 @@
+/**
+ * What the repair rebuild (ADR-0017 section 13) needs from storage. Like the pipeline's own
+ * store, it is expressed as plans rather than raw DynamoDB expressions: the DynamoDB store turns
+ * each into requests the rebuild role is allowed to make, and the tests' in-memory store applies
+ * the same semantics.
+ *
+ * Reads come from the live tables and the evidence bucket; writes go only to the fresh target
+ * inventory table and the run's own checkpoint item.
+ */
+import type { SourceRecord } from '../store/types.js';
+import type { OccurrenceId } from '../processing/keys.js';
+import type { HolderRecord, MergeState, SourceView } from '../processing/model.js';
+import type { FrozenSchema, RawObservationItem } from '../processing/ports.js';
+
+/** One item of the observations scan, limited to the attributes the rebuild role may read. */
+export interface ScannedItem {
+  pk: string;
+  sk: string;
+  instance?: unknown;
+  receivedAt?: unknown;
+  decision?: unknown;
+}
+
+export type Cursor = Record<string, unknown>;
+
+/**
+ * The largest archive object the rebuild reads. An occurrence archive holds one observation of at
+ * most 320 KB plus a few fields; a decision is far smaller. Anything bigger is not Muster's.
+ */
+export const MAX_OBJECT_BYTES = 1024 * 1024;
+
+/** An open or closed review item, as far as the rebuild reads it. */
+export interface ReviewItem {
+  pk: string;
+  sk: string;
+  status?: unknown;
+  occurrence?: unknown;
+}
+
+/** One ledger entry of the target table, in sort-key order. */
+export interface LedgerEntry {
+  sk: string;
+  gen?: number;
+  occurrence: OccurrenceId & { receivedAt: string; observedAt: string };
+}
+
+/** The rebuild-specific publish of one asset (section 13, phase 9). */
+export interface RebuildPublish {
+  assetId: string;
+  runId: string;
+  state: MergeState;
+  blocked: boolean;
+  current: Record<string, unknown>;
+  /** The pointers the run started with; the publish is conditional on them being unchanged. */
+  pointers: { schemaRevision: string; registryVersion: string };
+}
+
+export interface RebuildHead {
+  assetId: string;
+  assetType: string;
+  headShard: string;
+  sources: string[];
+  assignGen: number;
+}
+
+export interface RebuildStore {
+  // ----- Observations table (read-only)
+  /** One strongly consistent page of the observations scan, projected to `ScannedItem`. */
+  scanObservations(cursor?: Cursor): Promise<{ items: ScannedItem[]; cursor?: Cursor }>;
+  /** Strong read of the hot observation item at this occurrence's key. */
+  getObservationItem(o: OccurrenceId): Promise<RawObservationItem | undefined>;
+  /** Strong read: does an automated decision item exist at exactly this key? */
+  decisionItemExists(key: { pk: string; sk: string }): Promise<boolean>;
+
+  // ----- Evidence bucket (read-only)
+  /** Decision archive keys under `decisions/auto/`, in key order, after `startAfter`. */
+  listDecisionKeys(
+    startAfter: string | undefined,
+    max: number,
+  ): Promise<{ keys: string[]; more: boolean }>;
+  /**
+   * An object's body, strictly decoded as UTF-8: `invalid` when it is not, `oversized` when it is
+   * larger than MAX_OBJECT_BYTES (refused before it is read into memory).
+   */
+  readObject(
+    key: string,
+  ): Promise<{ kind: 'found'; body: string } | { kind: 'missing' | 'invalid' | 'oversized' }>;
+
+  // ----- Control table (read-only, except the run's checkpoint)
+  getSchemaRevision(revision: string): Promise<FrozenSchema | undefined>;
+  /** When schema revision `n` was activated; reviews cannot be older than revision 1's. */
+  schemaActivatedAt(n: number): Promise<string | undefined>;
+  getPointers(): Promise<{ schemaRevision: string; registryVersion: string } | undefined>;
+  getRegistration(sourceId: string, registryVersion: string): Promise<SourceRecord | undefined>;
+  reviewExists(key: { pk: string; sk: string }): Promise<boolean>;
+  /** One page of a `REVIEW#<yyyy-mm>` partition, strongly consistent. */
+  listReviews(month: string, cursor?: Cursor): Promise<{ items: ReviewItem[]; cursor?: Cursor }>;
+  getRun(runId: string): Promise<unknown>;
+  putRun(runId: string, run: Record<string, unknown>): Promise<void>;
+
+  // ----- The fresh target inventory table (the only table it writes)
+  /** Create the head with its type, or confirm an existing head has the same type. */
+  ensureHead(assetId: string, assetType: string): Promise<'ok' | 'type-conflict'>;
+  getHolder(key: { pk: string; sk: string }): Promise<HolderRecord | undefined>;
+  putHolder(key: { pk: string; sk: string }, holder: HolderRecord): Promise<void>;
+  putTypeListing(assetType: string, assetId: string): Promise<void>;
+  putLedger(assetId: string, entry: LedgerEntry): Promise<void>;
+  /** One page of an asset's ledger entries, in sort-key order. */
+  queryLedger(
+    assetId: string,
+    cursor?: Cursor,
+  ): Promise<{ entries: LedgerEntry[]; cursor?: Cursor }>;
+  setLedgerGen(assetId: string, sk: string, gen: number): Promise<void>;
+  /** Write a source view's three items whole. */
+  putView(assetId: string, view: SourceView): Promise<void>;
+  getAllViews(assetId: string): Promise<SourceView[]>;
+  /** Write the head's identity and generations: `assignGen = foldedGen`, views folded. */
+  putHead(head: RebuildHead): Promise<void>;
+  /** One page of a `TYPE#<assetType>` partition: asset ids in key order. */
+  listTypeAssets(
+    assetType: string,
+    cursor?: Cursor,
+  ): Promise<{ assetIds: string[]; cursor?: Cursor }>;
+  /** Publish, conditional on the head not yet carrying `rebuiltBy` and the pointers unchanged. */
+  publish(p: RebuildPublish): Promise<'ok' | 'conflict'>;
+  /** Strong read of the target head's generations and `rebuiltBy`. */
+  getHead(
+    assetId: string,
+  ): Promise<(RebuildHead & { viewsVersion: number; rebuiltBy?: string }) | undefined>;
+}
