@@ -25,7 +25,7 @@ case "$*" in
   *list-event-source-mappings*) printf '%s\t%s\n' "${STUB_STATE:-Disabled}" "${STUB_MODIFIED:-2020-01-01T00:00:00.000+00:00}" ;;
   *get-function-concurrency*) echo "${STUB_RESERVED:-0}" ;;
   *NumberOfObjects*) echo "${STUB_OBJECTS:-10.0}" ;;
-  *"s3api list-objects-v2"*) echo "${STUB_LISTED:-7}" ;;
+  *"s3api list-objects-v2"*) printf '%b\n' "${STUB_LISTED:-7}" ;;
   *get-metric-statistics*) echo "${STUB_BUSY:-0.0}" ;;
   *"dynamodb get-item"*) [[ -n "${STUB_RUN_EXISTS:-}" ]] && echo '{"Item":{"phase":{"S":"views"}}}' || echo '{}' ;;
   *"dynamodb scan"*) echo "${STUB_TARGET_COUNT:-0}" ;;
@@ -84,7 +84,7 @@ STUB_ITEMS=50000000 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"--confirm"
 STUB_ITEMS=50000000 run "$TMPD/cfg.json" --confirm; [[ $rc -eq 0 ]] && ok "--confirm proceeds" || bad "--confirm ($rc)"
 STUB_OBJECTS=50000000.0 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"at most 50000000 decisions"* ]] && ok "archived decisions count toward the estimate, not just hot items" || bad "archive estimate ($rc): $out"
 STUB_OBJECTS=-1 run "$TMPD/cfg.json"; [[ "$out" == *"at most 1000 decisions"* ]] && grep -q "s3api list-objects-v2" "$AWS_LOG" && ok "a bucket without the metric is counted by listing" || bad "listing fallback: $out"
-XX
+STUB_OBJECTS=-1 STUB_ITEMS=5 STUB_LISTED='1000\n1' run "$TMPD/cfg.json"; [[ "$out" == *"at most 1001 decisions"* ]] && ok "a listing over several pages adds up its page counts" || bad "multi-page listing: $out"
 
 run "$TMPD/cfg.json" --run-id r1
 [[ $rc -eq 0 && "$out" == *"done."* && "$out" == *"report orphaned-review: R1"* && $(cat "$INVOKES") == 2 ]] && ok "invokes until done and prints reports" || bad "done ($rc): $out"
