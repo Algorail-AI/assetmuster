@@ -11,13 +11,12 @@ import {
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
-import { DynamoEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import type { Construct } from 'constructs';
 import { inventoryTableName, type DeploymentConfig } from './config.js';
 import { musterFunction } from './function.js';
 import type { StorageStack } from './storage-stack.js';
-import { liveObservationsWithStream, liveTables, type TableRef } from './tables.js';
+import { liveObservationsStream, liveTables, type TableRef } from './tables.js';
 
 export interface ProcessingStackProps extends StackProps {
   config: DeploymentConfig;
@@ -230,7 +229,7 @@ export class ProcessingStack extends Stack {
     // ----- Stream: to-do inserts only (section 12). No dead-letter queue: the to-do is the
     // durable work token, and a lost stream record costs latency, never correctness.
     fn.addEventSource(
-      new DynamoEventSource(liveObservationsWithStream(this, config), {
+      liveObservationsStream(this, config, {
         // Disabled while paused: the mapping keeps its place in the stream, and records wait up
         // to the stream's 24 hours. A to-do older than that waits for the to-do sweep.
         enabled: !paused,

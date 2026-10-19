@@ -4,14 +4,14 @@ import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
-import { DynamoEventSource, SqsDlq } from 'aws-cdk-lib/aws-lambda-event-sources';
+import { SqsDlq } from 'aws-cdk-lib/aws-lambda-event-sources';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import type { Construct } from 'constructs';
 import type { DeploymentConfig } from './config.js';
 import { musterFunction } from './function.js';
 import type { StorageStack } from './storage-stack.js';
-import { liveObservationsWithStream, liveTables } from './tables.js';
+import { liveObservationsStream, liveTables } from './tables.js';
 
 export interface ArchiveStackProps extends StackProps {
   config: DeploymentConfig;
@@ -180,7 +180,7 @@ export class ArchiveStack extends Stack {
         'This is the dead-letter queue. It holds stream-record pointers only; the sweep confirms those observations anyway.',
     });
     fn.addEventSource(
-      new DynamoEventSource(liveObservationsWithStream(this, config), {
+      liveObservationsStream(this, config, {
         startingPosition: lambda.StartingPosition.TRIM_HORIZON,
         batchSize: 100,
         maxBatchingWindow: Duration.seconds(5),

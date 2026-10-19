@@ -99,7 +99,7 @@ describe('observations and control generations', () => {
     }
   });
 
-  it('reads the live stream ARN from SSM at deploy time in both stream consumers', () => {
+  it('reads the live stream ARN from SSM, and grants reads only on the live table streams', () => {
     for (const stack of [built.archive, built.processing!]) {
       const mappings = Object.values(
         Template.fromStack(stack).findResources('AWS::Lambda::EventSourceMapping'),
@@ -108,8 +108,11 @@ describe('observations and control generations', () => {
       expect(mappings[0]!.Properties.EventSourceArn).toBe(
         '{{resolve:ssm:/muster/dev/observations/g2/stream-arn}}',
       );
+      // Reads are granted on the table's own streams, never on the parameter's value, so a
+      // tampered parameter cannot widen what the role may read.
       const policies = JSON.stringify(Template.fromStack(stack).findResources('AWS::IAM::Policy'));
-      expect(policies).toContain('{{resolve:ssm:/muster/dev/observations/g2/stream-arn}}');
+      expect(policies).not.toContain('resolve:ssm');
+      expect(policies).toContain(':table/muster-dev-observations-g2/stream/*');
     }
   });
 

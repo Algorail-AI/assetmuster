@@ -334,7 +334,11 @@ Generation 1 keeps the original names, `<prefix>-<env>-observations` and `<prefi
 a later one is `<prefix>-<env>-observations-g<N>` or `<prefix>-<env>-control-g<N>`. Only an
 evidence restore (ADR-0018, not built yet) fills a fresh generation. **Do not change these by
 hand:** a fresh generation is empty, so switching to one loses every hot observation and to-do,
-or every source, schema and collector. Each observations generation publishes its stream's ARN
+or every source, schema and collector. And when you do switch, list the previous generation in
+`retainedGenerations` in that same deploy: with `removalPolicy: destroy`, a generation left out
+of the configuration is **deleted**, including observations not yet copied to S3. With
+`removalPolicy: retain` (anything real), every table has deletion protection and a generation
+left out is only detached from the stack, never deleted; delete it yourself once you are sure. Each observations generation publishes its stream's ARN
 in the SSM parameter `/<prefix>/<env>/observations/g<N>/stream-arn`, which the archiver and the
 processing worker read at deploy time.
 

@@ -1,6 +1,12 @@
-import { type Stack } from 'aws-cdk-lib';
+import { Names, Stack, Token, Validations } from 'aws-cdk-lib';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import type * as lambda from 'aws-cdk-lib/aws-lambda';
+import {
+  DynamoEventSource,
+  type DynamoEventSourceProps,
+} from 'aws-cdk-lib/aws-lambda-event-sources';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
+import type { IConstruct } from 'constructs';
 import {
   controlTableName,
   inventoryTableName,
@@ -36,14 +42,20 @@ export function liveTables(
 }
 
 /**
- * The live observations table with its stream, for a stream consumer. The stream ARN comes from
- * the storage stack's SSM parameter as a deploy-time dynamic reference, which does not lock the
- * value the way an export does. A switch to another generation creates a new event source
- * mapping for the new stream and removes the old one.
+ * The live observations table's stream as a Lambda event source. The stream ARN, which cannot be
+ * derived from the table's name, comes from the storage stack's SSM parameter as a deploy-time
+ * dynamic reference, which does not lock the value the way an export does. The role's stream
+ * reads are granted on the table's own streams (`<table ARN>/stream/*`), not on the parameter's
+ * value, so a tampered parameter cannot widen what the role may read. A switch to another
+ * generation creates a new event source mapping for the new stream and removes the old one.
  */
-export function liveObservationsWithStream(stack: Stack, config: DeploymentConfig) {
+export function liveObservationsStream(
+  stack: Stack,
+  config: DeploymentConfig,
+  props: DynamoEventSourceProps,
+): DynamoEventSource {
   const generation = config.observations.tableGeneration;
-  const { tableArn } = liveTables(stack, config).observations;
+  const { tableArn, tableName } = liveTables(stack, config).observations;
   const streamArn = ssm.StringParameter.fromStringParameterAttributes(
     stack,
     `ObservationsStreamArnG${generation}`,
@@ -52,8 +64,44 @@ export function liveObservationsWithStream(stack: Stack, config: DeploymentConfi
       forceDynamicReference: true,
     },
   ).stringValue;
-  return dynamodb.Table.fromTableAttributes(stack, `ObservationsG${generation}`, {
+  const table = dynamodb.Table.fromTableAttributes(stack, `ObservationsG${generation}`, {
     tableArn,
-    tableStreamArn: streamArn,
+    tableStreamArn: `${tableArn}/stream/*`,
   });
+  return new LiveStreamSource(table, tableName, streamArn, props);
+}
+
+/** DynamoEventSource reading `streamArn`, with its grants on `table`'s streams. */
+class LiveStreamSource extends DynamoEventSource {
+  constructor(
+    private readonly grantTable: dynamodb.ITable,
+    private readonly tableName: string,
+    private readonly streamArn: string,
+    props: DynamoEventSourceProps,
+  ) {
+    super(grantTable, props);
+  }
+
+  /** DynamoEventSource's own bind, with the mapping pointed at `streamArn`. */
+  override bind(target: lambda.IFunction): void {
+    target.addEventSourceMapping(
+      `DynamoDBEventSource:${Names.nodeUniqueId(this.grantTable.node)}`,
+      this.enrichMappingOptions({
+        eventSourceArn: this.streamArn,
+        ...(this.props.metricsConfig ? { metricsConfig: this.props.metricsConfig } : {}),
+        supportS3OnFailureDestination: true,
+      }),
+    );
+    this.grantTable.grantStreamRead(target);
+    // cdk-nag names a pseudo parameter by its name and a configured region or account by value.
+    const stack = Stack.of(target);
+    const shown = (value: string, name: string) =>
+      Token.isUnresolved(value) ? `<AWS::${name}>` : value;
+    if (target.role)
+      Validations.of(target.role as unknown as IConstruct).acknowledge({
+        id: `AwsSolutions-IAM5[Resource::arn:${shown(stack.partition, 'Partition')}:dynamodb:${shown(stack.region, 'Region')}:${shown(stack.account, 'AccountId')}:table/${this.tableName}/stream/*]`,
+        reason:
+          "Stream reads cover only this table's own streams; the stream's label is not known until the table exists.",
+      });
+  }
 }
