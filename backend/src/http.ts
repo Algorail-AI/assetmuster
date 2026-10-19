@@ -77,6 +77,18 @@ export function parseJsonBody(
   }
 }
 
+/** Seconds a caller is asked to wait while a pause switch is on (ADR-0018 section 5). */
+export const MAINTENANCE_RETRY_AFTER_SECONDS = 300;
+
+/** 503 with Retry-After: the deployment is paused for maintenance, so try again later. */
+export function maintenance(requestId: string, what: string): HttpResponse {
+  const res = problem(503, requestId, `${what} is paused for maintenance; retry later`);
+  return {
+    ...res,
+    headers: { ...res.headers, 'retry-after': String(MAINTENANCE_RETRY_AFTER_SECONDS) },
+  };
+}
+
 export type Handler = (event: APIGatewayProxyEventV2) => Promise<HttpResponse>;
 
 /** Convert to the shape API Gateway expects. */

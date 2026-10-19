@@ -9,6 +9,7 @@ import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda
 import { loadConfig } from '../config.js';
 import {
   json,
+  maintenance,
   parseJsonBody,
   problem,
   requestIdFrom,
@@ -42,6 +43,8 @@ export interface AdminHandlerDeps {
   access: AccessConfig;
   now: () => Date;
   log?: Logger;
+  /** maintenance.configuration (ADR-0018 section 5): refuse every write; reads keep working. */
+  paused?: boolean;
 }
 
 /** The last path segment, decoded, when the path has exactly the expected parent. */
@@ -69,6 +72,9 @@ export function createHandler(deps: AdminHandlerDeps) {
       return toResult(problem(access.statusCode, requestId, access.reason));
     }
     const { principal, route } = access;
+    // After the access check, so a caller who may not write learns that first.
+    if (deps.paused && !route.startsWith('GET '))
+      return toResult(maintenance(requestId, 'configuration'));
     const actor = principal.actor;
     const log = baseLog.child({
       requestId,
@@ -171,6 +177,7 @@ function fromEnvironment() {
       clientIds: config.peopleClientIds,
     },
     now: () => new Date(),
+    paused: config.maintenance.configuration,
   });
 }
 

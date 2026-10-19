@@ -11,8 +11,15 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as ssm from 'aws-cdk-lib/aws-ssm';
 import type { Construct } from 'constructs';
-import type { DeploymentConfig } from './config.js';
+import {
+  controlTableName,
+  inventoryTableName,
+  observationsStreamParameter,
+  observationsTableName,
+  type DeploymentConfig,
+} from './config.js';
 
 export interface StorageStackProps extends StackProps {
   config: DeploymentConfig;
@@ -24,11 +31,13 @@ export interface StorageStackProps extends StackProps {
  * business attribute lives inside items, never in the table schema.
  */
 export class StorageStack extends Stack {
+  /** The live observations generation. Other stacks use liveTables(), never this object. */
   readonly observationsTable: dynamodb.Table;
   /** The live inventory generation. */
   readonly inventoryTable: dynamodb.Table;
   /** The fresh generation a rebuild fills; present only while rebuild.enabled is set. */
   readonly rebuildTargetTable?: dynamodb.Table;
+  /** The live control generation. Other stacks use liveTables(), never this object. */
   readonly controlTable: dynamodb.Table;
   readonly evidenceBucket: s3.Bucket;
   readonly key?: kms.Key;
@@ -60,9 +69,9 @@ export class StorageStack extends Stack {
       : { encryption: dynamodb.TableEncryption.AWS_MANAGED };
 
     // ----- Tables ----------------------------------------------------------------------
-    const table = (id: string, suffix: string, extra: Partial<dynamodb.TableProps> = {}) =>
+    const table = (id: string, tableName: string, extra: Partial<dynamodb.TableProps> = {}) =>
       new dynamodb.Table(this, id, {
-        tableName: name(suffix),
+        tableName,
         partitionKey: { name: 'pk', type: dynamodb.AttributeType.STRING },
         sortKey: { name: 'sk', type: dynamodb.AttributeType.STRING },
         billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
@@ -81,23 +90,40 @@ export class StorageStack extends Stack {
         ...(sortKey ? { sortKey: { name: sortKey, type: dynamodb.AttributeType.STRING } } : {}),
       });
 
-    // Evidence: observations, assignments, batch receipts. Observations expire by `ttl`, which
-    // only the archiver sets, after confirming the S3 copy (ADR-0011).
-    this.observationsTable = table('Observations', 'observations', {
-      timeToLiveAttribute: 'ttl',
-      stream: dynamodb.StreamViewType.NEW_IMAGE,
-    });
-    gsi(this.observationsTable, 'bySourceTime', 'sourceId', 'observedAt');
-    gsi(this.observationsTable, 'byAsset', 'assetId', 'observedAt');
-    // Sparse: only observations whose archival is not yet confirmed carry `archivePending`, so
-    // the sweep's cost follows the backlog, not the table (ADR-0011). Keys plus `instance` only.
-    this.observationsTable.addGlobalSecondaryIndex({
-      indexName: 'byArchivePending',
-      partitionKey: { name: 'archivePending', type: dynamodb.AttributeType.STRING },
-      sortKey: { name: 'receivedAt', type: dynamodb.AttributeType.STRING },
-      projectionType: dynamodb.ProjectionType.INCLUDE,
-      nonKeyAttributes: ['instance'],
-    });
+    // Evidence: observations, decisions, to-dos, batch receipts. Observations expire by `ttl`,
+    // which only the archiver sets, after confirming the S3 copy (ADR-0011). The generation
+    // selects which table is live; an evidence restore fills a fresh one (ADR-0018 section 2).
+    // Generation 1 keeps its original construct id and name, so existing deployments keep their
+    // table. Each generation publishes its stream ARN in SSM for the stream consumers.
+    const observations = (generation: number) => {
+      const t = table(
+        generation === 1 ? 'Observations' : `ObservationsG${generation}`,
+        observationsTableName(config, generation),
+        { timeToLiveAttribute: 'ttl', stream: dynamodb.StreamViewType.NEW_IMAGE },
+      );
+      gsi(t, 'bySourceTime', 'sourceId', 'observedAt');
+      gsi(t, 'byAsset', 'assetId', 'observedAt');
+      // Sparse: only observations whose archival is not yet confirmed carry `archivePending`, so
+      // the sweep's cost follows the backlog, not the table (ADR-0011). Keys plus `instance` only.
+      t.addGlobalSecondaryIndex({
+        indexName: 'byArchivePending',
+        partitionKey: { name: 'archivePending', type: dynamodb.AttributeType.STRING },
+        sortKey: { name: 'receivedAt', type: dynamodb.AttributeType.STRING },
+        projectionType: dynamodb.ProjectionType.INCLUDE,
+        nonKeyAttributes: ['instance'],
+      });
+      new ssm.StringParameter(this, `ObservationsStreamArnG${generation}`, {
+        parameterName: observationsStreamParameter(config, generation),
+        stringValue: t.tableStreamArn!,
+        description: `Stream of observations generation ${generation} (ADR-0018)`,
+      });
+      return t;
+    };
+    const live = config.observations.tableGeneration;
+    const observationTables = new Map<number, dynamodb.Table>();
+    for (const g of [live, ...config.observations.retainedGenerations])
+      observationTables.set(g, observations(g));
+    this.observationsTable = observationTables.get(live)!;
 
     // Projections plus manual values: current records, identifiers, source views, indexes. The
     // generation selects which table is live; a rebuild fills a fresh one and the operator
@@ -107,7 +133,7 @@ export class StorageStack extends Stack {
     // (inventoryTableName), never through a CloudFormation export: an export cannot be removed
     // while another stack imports it, which would block every switch.
     const inventory = (generation: number) => {
-      const t = table(`InventoryG${generation}`, `inventory-g${generation}`);
+      const t = table(`InventoryG${generation}`, inventoryTableName(config, generation));
       gsi(t, 'byFreshness', 'freshnessStatus', 'lastObservedAt');
       gsi(t, 'byCuration', 'curationState', 'updatedAt');
       return t;
@@ -117,9 +143,30 @@ export class StorageStack extends Stack {
     if (config.rebuild.enabled && config.rebuild.targetGeneration !== undefined)
       this.rebuildTargetTable = inventory(config.rebuild.targetGeneration);
 
-    // Configuration and workflow state: sources, schemas, exports, review queue, audit.
-    this.controlTable = table('Control', 'control', { timeToLiveAttribute: 'ttl' });
-    gsi(this.controlTable, 'byStatus', 'status', 'updatedAt');
+    // Configuration and workflow state: sources, schemas, exports, review queue, audit. Generations
+    // as for observations; an evidence restore copies a fresh one (ADR-0018 section 3).
+    const control = (generation: number) => {
+      const t = table(
+        generation === 1 ? 'Control' : `ControlG${generation}`,
+        controlTableName(config, generation),
+        { timeToLiveAttribute: 'ttl' },
+      );
+      gsi(t, 'byStatus', 'status', 'updatedAt');
+      return t;
+    };
+    const controlTables = new Map<number, dynamodb.Table>();
+    for (const g of [config.control.tableGeneration, ...config.control.retainedGenerations])
+      controlTables.set(g, control(g));
+    this.controlTable = controlTables.get(config.control.tableGeneration)!;
+
+    // Upgrading from before ADR-0018: the other stacks imported generation 1's names and ARNs
+    // through these automatic exports. Keeping them while generation 1 exists lets one
+    // `cdk deploy --all` move the importers off them (an export cannot be removed while it is
+    // imported). Nothing imports them any more; they can go once every deployment has upgraded.
+    const g1 = observationTables.get(1);
+    if (g1) for (const v of [g1.tableName, g1.tableArn, g1.tableStreamArn!]) this.exportValue(v);
+    const c1 = controlTables.get(1);
+    if (c1) for (const v of [c1.tableName, c1.tableArn]) this.exportValue(v);
 
     // ----- Evidence bucket -------------------------------------------------------------
     const accessLogs = new s3.Bucket(this, 'AccessLogs', {

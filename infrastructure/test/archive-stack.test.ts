@@ -75,7 +75,7 @@ describe('archive stack', () => {
     expect(writes.map((st) => st.Sid).sort()).toEqual(['HousekeepingUpdate', 'SweepCheckpoints']);
     const update = sid('HousekeepingUpdate');
     expect(acts(update)).toEqual(['dynamodb:UpdateItem']);
-    expect(JSON.stringify(update.Resource)).toContain('Observations');
+    expect(JSON.stringify(update.Resource)).toContain('table/muster-test-observations');
     expect(update.Condition).toEqual({
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
       'ForAllValues:StringEquals': { 'dynamodb:Attributes': HOUSEKEEPING_ATTRIBUTES },
@@ -119,7 +119,7 @@ describe('archive stack', () => {
   it('touches the control table only at the sweep checkpoint partition', () => {
     const cp = sid('SweepCheckpoints');
     expect(acts(cp).sort()).toEqual(['dynamodb:GetItem', 'dynamodb:PutItem']);
-    expect(JSON.stringify(cp.Resource)).toContain('Control');
+    expect(JSON.stringify(cp.Resource)).toContain('table/muster-test-control');
     expect(cp.Condition).toEqual({
       'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['SWEEP#archive'] },
     });

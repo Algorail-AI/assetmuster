@@ -357,10 +357,11 @@ keys in code and checked on retry. The control copy runs with the operator's cre
 worker gains read access to occurrence objects. No role gains S3 writes. INV-D1 is unchanged: a
 restored item is a new item in a new table, carrying the archived evidence unchanged.
 
-**Delivery.** One pull request after this record is accepted, in stages: generations and name
-references; the pause switches; the worker's archive path with the full checks; the sharded
-runner; restore mode, `restore.sh`, the acceptance test and `make smoke-restore`. Before any real
-data is loaded, as ADR-0017 requires.
+**Delivery.** Three pull requests after this record is accepted (the maintainer chose three over
+one on 2026-10-19, so each gets a full review and a dev deploy): generations, name references and
+the pause switches; the worker's archive path with the full checks, and the sharded runner;
+restore mode, `restore.sh`, the acceptance test and `make smoke-restore`. All before any real data
+is loaded, as ADR-0017 requires.
 
 **Out of scope:** cross-region recovery, recovery of the evidence bucket itself (its versioning
 and the planned AWS Backup plan cover that), and steward state (Phase 3).

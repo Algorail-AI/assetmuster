@@ -306,6 +306,44 @@ a to-do paused longer than that waits for the to-do sweep (not built yet), so ke
 but CDK does not delete a stack that is already deployed. Delete it explicitly:
 `MUSTER_CONFIG=config/dev.json pnpm -s cdk destroy <prefix>-<env>-processing`.
 
+## Pausing ingestion and configuration
+
+Two switches put parts of the API into maintenance (ADR-0018 section 5). An evidence restore
+uses them; you can also use them for any planned work that must not race new data or
+configuration changes.
+
+```json
+"maintenance": { "ingestion": true, "configuration": true }
+```
+
+- `maintenance.ingestion` makes `POST /v1/observations` and `/v1/observations/batch` answer
+  `503` with `Retry-After: 300` before reading or writing anything. Collectors retry, as they do
+  for any `503`. Nothing is lost: nothing was acknowledged.
+- `maintenance.configuration` makes every administration write (`PUT` and `POST` on sources,
+  collectors and the schema, and collector `DELETE`) answer the same way, after the usual sign-in
+  and role checks. Reads keep working, on both switches.
+
+Both are off by default. Each takes effect when its deploy finishes; a request already running
+when the deploy finishes may still complete (a function runs for at most its timeout).
+
+## Table generations
+
+Like the inventory table, the observations and control tables have **generations**
+(`observations.tableGeneration`, `control.tableGeneration`, each with `retainedGenerations`).
+Generation 1 keeps the original names, `<prefix>-<env>-observations` and `<prefix>-<env>-control`;
+a later one is `<prefix>-<env>-observations-g<N>` or `<prefix>-<env>-control-g<N>`. Only an
+evidence restore (ADR-0018, not built yet) fills a fresh generation. **Do not change these by
+hand:** a fresh generation is empty, so switching to one loses every hot observation and to-do,
+or every source, schema and collector. Each observations generation publishes its stream's ARN
+in the SSM parameter `/<prefix>/<env>/observations/g<N>/stream-arn`, which the archiver and the
+processing worker read at deploy time.
+
+**Upgrading a deployment from before this version.** The ingestion, archive and processing
+stacks used to import the observations and control tables through CloudFormation exports; they
+now find them by name, and the stream ARN through SSM. A plain `cdk deploy --all` upgrades: the
+storage stack deploys first and keeps the old exports while generation 1 exists, and then the
+other stacks stop importing them.
+
 ## Rebuilding the inventory
 
 A **repair rebuild** (ADR-0017 section 13) regenerates every inventory projection (asset records,

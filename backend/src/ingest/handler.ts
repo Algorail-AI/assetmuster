@@ -6,6 +6,7 @@ import { loadConfig } from '../config.js';
 import {
   clientRequestIdFrom,
   json,
+  maintenance,
   parseJsonBody,
   problem,
   requestIdFrom,
@@ -58,6 +59,8 @@ export function scopesFrom(event: APIGatewayProxyEventV2): string[] {
 export interface HandlerDeps extends Omit<IngestDeps, 'log'> {
   control: ControlStore;
   requiredScope: string;
+  /** maintenance.ingestion (ADR-0018 section 5): refuse every submission before reading it. */
+  paused?: boolean;
 }
 
 export function createHandler(deps: HandlerDeps) {
@@ -65,6 +68,8 @@ export function createHandler(deps: HandlerDeps) {
   return async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
     const requestId = requestIdFrom(event);
     const log = baseLog.child({ requestId });
+    // Nothing is read or written while paused, so a restore sees no new evidence.
+    if (deps.paused) return toResult(maintenance(requestId, 'ingestion'));
     try {
       const clientId = clientIdFrom(event);
       if (!clientId) return toResult(problem(401, requestId, 'missing client identity'));
@@ -118,6 +123,7 @@ function fromEnvironment() {
     observationHotDays: config.observationHotDays,
     now: () => new Date(),
     requiredScope: process.env.MUSTER_INGEST_SCOPE ?? 'muster-ingest/observations:write',
+    paused: config.maintenance.ingestion,
   });
 }
 

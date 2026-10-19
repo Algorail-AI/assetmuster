@@ -154,7 +154,11 @@ paths:
               { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
           }
         '413': { description: Body too large }
-        '503': { description: No active schema }
+        '503':
+          {
+            description: No active schema,
+            or ingestion is paused for maintenance (Retry-After gives the seconds to wait),
+          }
   /v1/observations/batch:
     post:
       summary: Submit a batch of observations for one source
@@ -185,6 +189,11 @@ paths:
               { application/json: { schema: { $ref: '#/components/schemas/IngestResponse' } } },
           }
         '413': { description: Too many observations or body too large }
+        '503':
+          {
+            description: No active schema,
+            or ingestion is paused for maintenance (Retry-After gives the seconds to wait),
+          }
   /v1/sources:
     get:
       summary: List sources
@@ -217,6 +226,7 @@ paths:
             description: Invalid,
             or references asset types or fields the active schema does not define,
           }
+        '503': { description: Configuration is paused for maintenance; retry after Retry-After }
   /v1/collectors:
     get:
       summary: List collectors (never includes secrets)
@@ -236,6 +246,7 @@ paths:
           { description: Created; body includes credentials.clientId and credentials.clientSecret }
         '400': { description: Invalid or unknown sources }
         '409': { description: Collector already exists }
+        '503': { description: Configuration is paused for maintenance; retry after Retry-After }
   /v1/collectors/{collectorId}:
     parameters:
       - { in: path, name: collectorId, required: true, schema: { type: string } }
@@ -263,6 +274,7 @@ paths:
           {
             description: The collector changed concurrently (re-read and retry) or is being deleted,
           }
+        '503': { description: Configuration is paused for maintenance; retry after Retry-After }
     delete:
       summary: Revoke a collector (deletes its credentials and records)
       description: >-
@@ -278,6 +290,7 @@ paths:
         '204': { description: Revoked }
         '404': { description: Not found }
         '409': { description: The collector changed concurrently; re-read and retry }
+        '503': { description: Configuration is paused for maintenance; retry after Retry-After }
   /v1/assets:
     get:
       summary: List assets of one type (ADR-0015, data-model access pattern A2)
@@ -341,3 +354,4 @@ paths:
             description: Schema would exceed 300 KB as a DynamoDB item (measured by its rules,
             not JSON size),
           }
+        '503': { description: Configuration is paused for maintenance; retry after Retry-After }

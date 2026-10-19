@@ -23,10 +23,11 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import type { Construct } from 'constructs';
-import { inventoryTableName, type DeploymentConfig } from './config.js';
+import type { DeploymentConfig } from './config.js';
 import { musterFunction, retentionFor } from './function.js';
 import { People } from './people.js';
 import type { StorageStack } from './storage-stack.js';
+import { liveTables } from './tables.js';
 
 export interface IngestionStackProps extends StackProps {
   config: DeploymentConfig;
@@ -138,10 +139,12 @@ export class IngestionStack extends Stack {
     this.people = new People(this, 'People', { config, removalPolicy, name });
 
     // ----- Functions -------------------------------------------------------------------
+    // Tables by name, never by import: an evidence restore or rebuild switches generations.
+    const tables = liveTables(this, config);
     const commonEnv = {
       MUSTER_ENVIRONMENT: config.environment,
-      MUSTER_OBSERVATIONS_TABLE: storage.observationsTable.tableName,
-      MUSTER_CONTROL_TABLE: storage.controlTable.tableName,
+      MUSTER_OBSERVATIONS_TABLE: tables.observations.tableName,
+      MUSTER_CONTROL_TABLE: tables.control.tableName,
       MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
       MUSTER_USER_POOL_ID: this.userPool.userPoolId,
       MUSTER_INGEST_SCOPE: INGEST_SCOPE,
@@ -153,8 +156,12 @@ export class IngestionStack extends Stack {
     const fn = (id: string, entry: string, extra: Partial<lambda.FunctionProps> = {}) =>
       musterFunction(this, id, entry, config, commonEnv, extra);
 
+    // The pause switches (ADR-0018 section 5): the function answers 503 before doing anything.
     this.ingestFunction = fn('Ingest', 'ingest/handler.ts', {
       reservedConcurrentExecutions: config.ingestConcurrency,
+      ...(config.maintenance.ingestion
+        ? { environment: { ...commonEnv, MUSTER_MAINTENANCE_INGESTION: 'true' } }
+        : {}),
     });
     // Reserved capacity: administrators can always revoke, whatever collectors are doing.
     this.adminFunction = fn('Admin', 'admin/handler.ts', {
@@ -166,16 +173,12 @@ export class IngestionStack extends Stack {
           ',',
           this.people.clients.map((c) => c.userPoolClientId),
         ),
+        ...(config.maintenance.configuration ? { MUSTER_MAINTENANCE_CONFIGURATION: 'true' } : {}),
       },
     });
     // Inventory reads (ADR-0015): read-only access to asset records and the schema, nothing else.
-    // The live table is named, not imported, so a rebuild's switch never meets a stuck export.
-    const liveInventory = inventoryTableName(config, config.inventory.tableGeneration);
-    const liveInventoryArn = this.formatArn({
-      service: 'dynamodb',
-      resource: 'table',
-      resourceName: liveInventory,
-    });
+    const liveInventory = tables.inventory.tableName;
+    const liveInventoryArn = tables.inventory.tableArn;
     this.readFunction = fn('Read', 'read/handler.ts', {
       reservedConcurrentExecutions: 5,
       environment: {
@@ -222,7 +225,7 @@ export class IngestionStack extends Stack {
       new iam.PolicyStatement({
         sid: 'ReadSchema',
         actions: ['dynamodb:GetItem'],
-        resources: [storage.controlTable.tableArn],
+        resources: [tables.control.tableArn],
         conditions: {
           'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SCHEMA'] },
           Null: { 'dynamodb:LeadingKeys': 'false' },
@@ -248,7 +251,7 @@ export class IngestionStack extends Stack {
       new iam.PolicyStatement({
         sid: 'ObservationAndTodoInTransaction',
         actions: ['dynamodb:PutItem'],
-        resources: [storage.observationsTable.tableArn],
+        resources: [tables.observations.tableArn],
         conditions: {
           'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*', 'TODO#*'] },
           // Fail closed if a request ever reaches IAM without a leading key.
@@ -262,7 +265,7 @@ export class IngestionStack extends Stack {
       new iam.PolicyStatement({
         sid: 'BatchReceipts',
         actions: ['dynamodb:PutItem'],
-        resources: [storage.observationsTable.tableArn],
+        resources: [tables.observations.tableArn],
         conditions: {
           'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['BATCH#*'] },
           Null: { 'dynamodb:LeadingKeys': 'false' },
@@ -274,7 +277,7 @@ export class IngestionStack extends Stack {
       new iam.PolicyStatement({
         sid: 'ReadObservations',
         actions: ['dynamodb:GetItem'],
-        resources: [storage.observationsTable.tableArn],
+        resources: [tables.observations.tableArn],
         conditions: {
           'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
           Null: { 'dynamodb:LeadingKeys': 'false' },
@@ -286,7 +289,7 @@ export class IngestionStack extends Stack {
     this.ingestFunction.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['dynamodb:GetItem'],
-        resources: [storage.controlTable.tableArn],
+        resources: [tables.control.tableArn],
         conditions: {
           'ForAllValues:StringLike': {
             'dynamodb:LeadingKeys': [
@@ -303,7 +306,7 @@ export class IngestionStack extends Stack {
     this.ingestFunction.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['dynamodb:UpdateItem'],
-        resources: [storage.controlTable.tableArn],
+        resources: [tables.control.tableArn],
         conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['HEALTH#*'] } },
       }),
     );
@@ -347,10 +350,7 @@ export class IngestionStack extends Stack {
     this.adminFunction.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:Query'],
-        resources: [
-          storage.controlTable.tableArn,
-          `${storage.controlTable.tableArn}/index/byStatus`,
-        ],
+        resources: [tables.control.tableArn, `${tables.control.tableArn}/index/byStatus`],
       }),
     );
     // An administrator cannot fake merge-engine activation, sweep progress or rebuild state
@@ -367,7 +367,7 @@ export class IngestionStack extends Stack {
           'dynamodb:BatchWriteItem',
           'dynamodb:ConditionCheckItem',
         ],
-        resources: [storage.controlTable.tableArn],
+        resources: [tables.control.tableArn],
         conditions: {
           'ForAnyValue:StringLike': {
             'dynamodb:LeadingKeys': ['MERGEENGINE', 'SWEEP#*', 'REBUILD#*'],

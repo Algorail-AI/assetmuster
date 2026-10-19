@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { isLoopback, loadConfig, parseConfig } from '../lib/config.js';
+import {
+  controlTableName,
+  isLoopback,
+  loadConfig,
+  observationsStreamParameter,
+  observationsTableName,
+  parseConfig,
+} from '../lib/config.js';
 
 const valid = {
   environment: 'dev',
@@ -87,6 +94,41 @@ describe('deployment config', () => {
     expect(() => inv({ retainedGenerations: 3 })).toThrow(/at most 5/);
     expect(() => inv({ retainedGenerations: [1, 2, 3, 4, 5, 6] })).toThrow(/at most 5/);
     expect(() => inv({ retainedGenerations: [0] })).toThrow(/retainedGenerations\[0\]/);
+  });
+
+  it('gives observations and control generations, with the same rules, and keeps generation 1 names', () => {
+    const c = parseConfig(valid);
+    expect(c.observations).toEqual({ tableGeneration: 1, retainedGenerations: [] });
+    expect(c.control).toEqual({ tableGeneration: 1, retainedGenerations: [] });
+    for (const table of ['observations', 'control'] as const) {
+      const p = (v: unknown) => parseConfig({ ...valid, [table]: v })[table];
+      expect(p({ tableGeneration: 2, retainedGenerations: [1] })).toEqual({
+        tableGeneration: 2,
+        retainedGenerations: [1],
+      });
+      expect(() => p({ tableGeneration: 0 })).toThrow(new RegExp(`${table}.tableGeneration`));
+      expect(() => p({ tableGeneration: 2, retainedGenerations: [2] })).toThrow(
+        /may not include the live/,
+      );
+      expect(() => p({ retainedGenerations: [3, 3] })).toThrow(/twice/);
+      expect(() => p(5)).toThrow(new RegExp(`${table} must be an object`));
+    }
+    expect(observationsTableName(c, 1)).toBe('muster-dev-observations');
+    expect(observationsTableName(c, 4)).toBe('muster-dev-observations-g4');
+    expect(controlTableName(c, 1)).toBe('muster-dev-control');
+    expect(controlTableName(c, 2)).toBe('muster-dev-control-g2');
+    expect(observationsStreamParameter(c, 3)).toBe('/muster/dev/observations/g3/stream-arn');
+  });
+
+  it('defaults both pause switches off and validates them', () => {
+    expect(parseConfig(valid).maintenance).toEqual({ ingestion: false, configuration: false });
+    expect(parseConfig({ ...valid, maintenance: { ingestion: true } }).maintenance).toEqual({
+      ingestion: true,
+      configuration: false,
+    });
+    expect(() => parseConfig({ ...valid, maintenance: { configuration: 'yes' } })).toThrow(
+      /maintenance.configuration/,
+    );
   });
 
   it('pauses processing and enables a rebuild only in the order ADR-0017 section 13 requires', () => {
