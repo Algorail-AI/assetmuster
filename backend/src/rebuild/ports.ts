@@ -62,8 +62,14 @@ export interface RebuildHead {
 
 export interface RebuildStore {
   // ----- Observations table (read-only)
-  /** One strongly consistent page of the observations scan, projected to `ScannedItem`. */
-  scanObservations(cursor?: Cursor): Promise<{ items: ScannedItem[]; cursor?: Cursor }>;
+  /**
+   * One strongly consistent page of the observations scan, projected to `ScannedItem`: of the
+   * whole table, or of one segment of a parallel scan.
+   */
+  scanObservations(
+    cursor?: Cursor,
+    segment?: { segment: number; of: number },
+  ): Promise<{ items: ScannedItem[]; cursor?: Cursor }>;
   /** Strong read of the hot observation item at this occurrence's key. */
   getObservationItem(o: OccurrenceId): Promise<RawObservationItem | undefined>;
   /** Strong read: does an automated decision item exist at exactly this key? */
@@ -77,6 +83,17 @@ export interface RebuildStore {
   ): Promise<{ keys: string[]; more: boolean }>;
   /** A bounded, strictly decoded evidence object (store/bounded-object.ts). */
   readObject(key: string): Promise<BoundedObject>;
+  /**
+   * Up to `max` units after `after`, in key order: the prefixes `observations/<date>/<source>/`
+   * of the occurrence archives, each one day of one source (ADR-0018 section 8).
+   */
+  nextUnits(after: string | undefined, max: number): Promise<string[]>;
+  /** One unit's occurrence archive keys after `startAfter`, in key order. */
+  listUnitKeys(
+    unit: string,
+    startAfter: string | undefined,
+    max: number,
+  ): Promise<{ keys: string[]; more: boolean }>;
 
   // ----- Control table (read-only, except the run's checkpoint)
   getSchemaRevision(revision: string): Promise<FrozenSchema | undefined>;
@@ -88,13 +105,32 @@ export interface RebuildStore {
   /** One page of a `REVIEW#<yyyy-mm>` partition, strongly consistent. */
   listReviews(month: string, cursor?: Cursor): Promise<{ items: ReviewItem[]; cursor?: Cursor }>;
   getRun(runId: string): Promise<unknown>;
-  putRun(runId: string, run: Record<string, unknown>): Promise<void>;
+  /**
+   * Write the run's checkpoint; with `expectedPhase`, only while the stored run is still in that
+   * phase (a new run is written unconditionally).
+   */
+  putRun(
+    runId: string,
+    run: Record<string, unknown>,
+    expectedPhase?: string,
+  ): Promise<'ok' | 'conflict'>;
+  /** One shard's checkpoint. */
+  getShard(runId: string, shard: number): Promise<unknown>;
+  putShard(runId: string, shard: number, state: Record<string, unknown>): Promise<void>;
 
   // ----- The fresh target inventory table (the only table it writes)
   /** Create the head with its type, or confirm an existing head has the same type. */
   ensureHead(assetId: string, assetType: string): Promise<'ok' | 'type-conflict'>;
   getHolder(key: { pk: string; sk: string }): Promise<HolderRecord | undefined>;
-  putHolder(key: { pk: string; sk: string }, holder: HolderRecord): Promise<void>;
+  /**
+   * Write a claim or lookup by compare-and-swap: only if it still holds exactly `read` (or is
+   * still absent, when `read` is undefined), so concurrent shards merge rather than overwrite.
+   */
+  putHolder(
+    key: { pk: string; sk: string },
+    holder: HolderRecord,
+    read: HolderRecord | undefined,
+  ): Promise<'ok' | 'conflict'>;
   putTypeListing(assetType: string, assetId: string): Promise<void>;
   putLedger(assetId: string, entry: LedgerEntry): Promise<void>;
   /** One page of an asset's ledger entries, in sort-key order. */

@@ -36,7 +36,8 @@ case "$*" in
       if [[ $skip -eq 1 ]]; then skip=0; continue; fi
       case "$a" in --payload|--region|--function-name|--cli-read-timeout|--cli-binary-format|--output) skip=1 ;; lambda|invoke) ;; *) out=$a ;; esac
     done
-    n=$(($(cat "$INVOKES" 2>/dev/null || echo 0) + 1)); echo "$n" > "$INVOKES"
+    # Shards run concurrently: one line per invocation, appended, then counted.
+    echo x >> "$INVOKES"; n=$(wc -l < "$INVOKES")
     case "${STUB_INVOKE:-done}" in
       done) if [[ $n -lt 2 ]]; then echo '{"phase":"identity","done":false,"counts":{},"reports":[],"reportCount":0}' > "$out"
             else echo '{"phase":"done","done":true,"counts":{"assets":3},"reports":[{"kind":"orphaned-review","detail":"R1"}],"reportCount":1}' > "$out"; fi
@@ -44,6 +45,9 @@ case "$*" in
       stopped) echo '{"phase":"identity","done":false,"stopped":{"phase":"identity","reason":"claimed twice"},"counts":{},"reports":[],"reportCount":0}' > "$out"
             echo '{"StatusCode":200}' ;;
       error) echo '{"errorMessage":"boom"}' > "$out"; echo '{"StatusCode":200,"FunctionError":"Unhandled"}' ;;
+      later-error)
+            if [[ $n -lt 2 ]]; then echo '{"phase":"config","done":false,"counts":{},"reports":[],"reportCount":0}' > "$out"; echo '{"StatusCode":200}'
+            else echo '{"errorMessage":"shard boom"}' > "$out"; echo '{"StatusCode":200,"FunctionError":"Unhandled"}'; fi ;;
     esac ;;
   *) exit 0 ;;
 esac
@@ -54,7 +58,7 @@ chmod +x "$TMPD/bin/aws" "$TMPD/bin/pnpm" "$TMPD/bin/sleep"
 export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" INVOKES="$TMPD/invokes"
 cfg() { # cfg ENVIRONMENT [jq-edit]
   jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012",
-    removalPolicy: "destroy", processing: {enabled: true, paused: true}, rebuild: {enabled: true, targetGeneration: 2}}' |
+    removalPolicy: "destroy", processing: {enabled: true, paused: true}, rebuild: {enabled: true, targetGeneration: 2, shards: 1}}' |
     jq "${2:-.}" > "$TMPD/cfg.json"
 }
 run() { rm -f "$INVOKES"; : > "$AWS_LOG"; out=$(bash "$SCRIPT" "$@" 2>&1); rc=$?; }
@@ -87,14 +91,21 @@ STUB_OBJECTS=-1 run "$TMPD/cfg.json"; [[ "$out" == *"at most 1000 decisions"* ]]
 STUB_OBJECTS=-1 STUB_ITEMS=5 STUB_LISTED='1000\n1' run "$TMPD/cfg.json"; [[ "$out" == *"at most 1001 decisions"* ]] && ok "a listing over several pages adds up its page counts" || bad "multi-page listing: $out"
 
 run "$TMPD/cfg.json" --run-id r1
-[[ $rc -eq 0 && "$out" == *"done."* && "$out" == *"report orphaned-review: R1"* && $(cat "$INVOKES") == 2 ]] && ok "invokes until done and prints reports" || bad "done ($rc): $out"
-grep -q '"action":"start","runId":"r1"' "$AWS_LOG" && grep -q '"action":"continue","runId":"r1"' "$AWS_LOG" &&
+[[ $rc -eq 0 && "$out" == *"done."* && "$out" == *"report orphaned-review: R1"* && $(wc -l < "$INVOKES") == 2 ]] && ok "invokes until done and prints reports" || bad "done ($rc): $out"
+grep -q '"action":"start","runId":"r1","shard":0' "$AWS_LOG" && grep -q '"action":"continue","runId":"r1","shard":0' "$AWS_LOG" &&
   ok "starts, then continues the same run" || bad "actions"
 STUB_RUN_EXISTS=1 run "$TMPD/cfg.json" --run-id r1
 [[ $rc -eq 0 && "$out" == *"resuming run r1 at phase views"* ]] && ! grep -q '"action":"start"' "$AWS_LOG" && ! grep -q 'dynamodb scan' "$AWS_LOG" &&
   ok "resumes an existing run without the fresh-table check" || bad "resume ($rc)"
 STUB_INVOKE=stopped run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"STOPPED in phase identity: claimed twice"* ]] && ok "a stopped run exits 1 with its reason" || bad "stopped ($rc)"
-STUB_INVOKE=error run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"boom"* && "$out" == *"giving up"* && $(cat "$INVOKES") == 4 ]] && ok "retries a failing runner, then gives up" || bad "error ($rc)"
+STUB_INVOKE=error run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"boom"* && "$out" == *"giving up"* && $(wc -l < "$INVOKES") == 4 ]] && ok "retries a failing start, then gives up" || bad "error ($rc)"
+STUB_INVOKE=later-error run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"shard 0 failed (4 in a row): shard boom"* && "$out" == *"giving up"* && $(wc -l < "$INVOKES") == 5 ]] && ok "retries a failing shard each round, then gives up" || bad "shard error ($rc): $out"
+cfg dev '.rebuild.shards = 3'
+run "$TMPD/cfg.json" --run-id r3
+[[ $rc -eq 0 && "$out" == *"3 shard(s)"* ]] && for i in 0 1 2; do grep -q "\"action\":\"continue\",\"runId\":\"r3\",\"shard\":$i" "$AWS_LOG" || false; done &&
+  ok "invokes every shard of the run" || bad "shards ($rc): $out"
+cfg dev '.rebuild.shards = 0'
+run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"rebuild.shards"* ]] && ok "a bad shard count exits 2" || bad "shard count ($rc)"
 
 # ---- smoke-rebuild.sh: refusals happen before any deploy.
 srun() { : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }

@@ -20,7 +20,14 @@ import { decisionObjectKey, processingKeys, reviewKey } from '../src/processing/
 import type { Decision } from '../src/processing/model.js';
 import { targetKeyOf } from '../src/processing/merge.js';
 import { compareInventories } from '../src/rebuild/compare.js';
-import { RESERVE_MS, rebuildStep, type RebuildDeps, type RunSummary } from '../src/rebuild/run.js';
+import {
+  decisionKeyOfOccurrenceObject,
+  ownerOf,
+  RESERVE_MS,
+  rebuildStep,
+  type RebuildDeps,
+  type RunSummary,
+} from '../src/rebuild/run.js';
 import type { SourceRecord } from '../src/store/types.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
@@ -125,29 +132,39 @@ async function process(obs: NormalizedObservation) {
 const decisionOf = (o: { sourceId: string; observationId: string; instance: string }) =>
   store.decisions.get(`${o.sourceId}|${o.observationId}|${o.instance}`)!.decision as Decision;
 
-/** Run the rebuild to the end like scripts/rebuild.sh: invoke again until done or stopped. */
-async function rebuild(callsPerInvocation = 1_000_000, runId = 'run-1'): Promise<RunSummary> {
-  let action: 'start' | 'continue' = 'start';
-  for (let i = 0; i < 5_000; i++) {
-    let calls = 0;
-    const d: RebuildDeps = {
-      store: rb,
-      log: silentLog,
-      now: () => new Date('2026-10-18T09:00:00.000Z'),
-      remainingMs: () => (calls++ < callsPerInvocation ? RESERVE_MS + 1 : 0),
-      targetTable: 'muster-dev-inventory-g2',
-    };
-    let s: RunSummary;
-    try {
-      s = await rebuildStep(d, { action, runId });
-    } catch (err) {
-      // A lost response or a transient failure: the script invokes again, and the run resumes.
-      if ((err as Error).message !== 'simulated lost response') throw err;
-      action = 'continue';
-      continue;
+/**
+ * Run the rebuild to the end like scripts/rebuild.sh: start it on shard 0, then invoke every
+ * shard, round after round, until the run is done or stopped. `order` picks the shards of each
+ * round (all of them, in order, by default), so a test can interleave them.
+ */
+async function rebuild(
+  callsPerInvocation = 1_000_000,
+  runId = 'run-1',
+  shards = 1,
+  order: (round: number) => number[] = () => [...Array(shards).keys()],
+): Promise<RunSummary> {
+  for (let round = 0; round < 5_000; round++) {
+    for (const shard of rb.runs.has(runId) ? order(round) : [0]) {
+      let calls = 0;
+      const d: RebuildDeps = {
+        store: rb,
+        log: silentLog,
+        now: () => new Date('2026-10-18T09:00:00.000Z'),
+        remainingMs: () => (calls++ < callsPerInvocation ? RESERVE_MS + 1 : 0),
+        targetTable: 'muster-dev-inventory-g2',
+        shards,
+      };
+      const action = rb.runs.has(runId) ? 'continue' : 'start';
+      let s: RunSummary;
+      try {
+        s = await rebuildStep(d, { action, runId, shard });
+      } catch (err) {
+        // A lost response or a transient failure: the script invokes again, and the run resumes.
+        if ((err as Error).message !== 'simulated lost response') throw err;
+        continue;
+      }
+      if (s.done || s.stopped) return s;
     }
-    action = 'continue';
-    if (s.done || s.stopped) return s;
   }
   throw new Error('rebuild did not finish');
 }
@@ -338,6 +355,130 @@ describe('repair rebuild: acceptance', () => {
   });
 });
 
+describe('repair rebuild in shards (ADR-0018 section 8)', () => {
+  it('gives the same result in four shards as in one, with every shard taking a part', async () => {
+    await deployment();
+    const s = await rebuild(1_000_000, 'run-4', 4);
+    expect(s.done).toBe(true);
+    expect(compareInventories(inventoryItems(store), rb.targetItems()).equal).toBe(true);
+    expect(s.counts).toMatchObject({
+      decisions: 13,
+      decisionsListed: 13,
+      tableDecisions: 13,
+      assets: 9,
+      undecided: 1,
+      todos: 1,
+    });
+    // Every shard worked on the run and finished it.
+    const finished = [...rb.shardStates.values()].filter((x) => x.phase === 'publish');
+    expect(finished.map((x) => x.shard).sort()).toEqual([0, 1, 2, 3]);
+  });
+
+  it('gives the same result with shards interleaved, out of time almost at once', async () => {
+    await deployment();
+    // Each round invokes the shards in a different order, each running out of time quickly.
+    const s = await rebuild(3, 'run-x', 3, (round) =>
+      [0, 1, 2].map((i) => (i + round) % 3).reverse(),
+    );
+    expect(s.done).toBe(true);
+    expect(compareInventories(inventoryItems(store), rb.targetItems()).equal).toBe(true);
+  });
+
+  it('merges two shards meeting on one claim, instead of one overwriting the other', async () => {
+    await process(observe('cmdb', { identifiers: { 'vm-id': 'vm-0001' } }));
+    // Before the first claim write lands, another shard writes the same claim with another
+    // spelling: the first write's compare-and-swap fails, and it merges and retries.
+    let raced = false;
+    rb.beforeHolderWrite = async (key) => {
+      if (raced || key.sk !== 'CLAIM') return;
+      raced = true;
+      const held = await rb.getHolder(key);
+      const asset = [...store.heads.keys()][0]!;
+      rb.beforeHolderWrite = undefined;
+      await rb.putHolder(key, { assetId: asset, raws: ['zz-other'], version: 1 }, held);
+    };
+    const s = await rebuild(1_000_000, 'run-c', 2);
+    expect(s.done).toBe(true);
+    expect(rb.holderConflicts).toBeGreaterThan(0);
+    const claim = rb.targetItems().find((i) => i.sk === 'CLAIM')!;
+    // Both spellings land: the racing shard's, and the one whose first write lost the race.
+    expect(claim.raws).toEqual(['vm-0001', 'zz-other']);
+  });
+
+  it('binds a run to its number of shards', async () => {
+    await process(observe('cmdb'));
+    const d = (shards: number): RebuildDeps => ({
+      store: rb,
+      log: silentLog,
+      now: () => new Date('2026-10-18T09:00:00.000Z'),
+      remainingMs: () => 0,
+      targetTable: 'muster-dev-inventory-g2',
+      shards,
+    });
+    await rebuildStep(d(2), { action: 'start', runId: 'r' });
+    await expect(rebuildStep(d(3), { action: 'continue', runId: 'r', shard: 1 })).rejects.toThrow(
+      /has 2 shards, but this deployment runs 3/,
+    );
+    await expect(rebuildStep(d(2), { action: 'continue', runId: 'r', shard: 2 })).rejects.toThrow(
+      /shard must be/,
+    );
+    await expect(rebuildStep(d(0), { action: 'status', runId: 'r' })).rejects.toThrow(
+      /shards must be/,
+    );
+    await expect(rebuildStep(d(2), { action: 'start', runId: 's', shard: 1 })).rejects.toThrow(
+      /started by shard 0/,
+    );
+    // A shard that waits for the others says so.
+    const waiting = await rebuildStep(
+      { ...d(2), remainingMs: () => RESERVE_MS + 1 },
+      { action: 'continue', runId: 'r', shard: 1 },
+    );
+    expect(waiting).toMatchObject({ phase: 'config', shardFinished: true });
+  });
+
+  it('a stop on any shard stops the run for every shard', async () => {
+    await process(observe('cmdb', { identifiers: { 'vm-id': 'vm-0001' } }));
+    await process(observe('hv', { identifiers: { 'vm-id': 'vm-0002' } }));
+    const key = [...store.decisionObjects.keys()].find((x) => x.startsWith('decisions/auto/hv/'))!;
+    store.decisions.clear();
+    store.decisionObjects.set(key, `${store.decisionObjects.get(key)!}\n`);
+    const s = await rebuild(1_000_000, 'run-s', 3);
+    expect(s.stopped).toMatchObject({
+      phase: 'archive-decisions',
+      reason: expect.stringContaining('not canonical JSON'),
+    });
+    for (const shard of [0, 1, 2]) {
+      const again = await rebuildStep(
+        {
+          store: rb,
+          log: silentLog,
+          now: () => new Date(),
+          remainingMs: () => RESERVE_MS + 1,
+          targetTable: 'muster-dev-inventory-g2',
+          shards: 3,
+        },
+        { action: 'continue', runId: 'run-s', shard },
+      );
+      expect(again.stopped?.phase).toBe('archive-decisions');
+    }
+    expect(rb.target.size).toBe(0);
+  });
+
+  it('decides which shard owns a unit by hash, the same way every time', () => {
+    expect(ownerOf('observations/2026-10-17/cmdb/', 32)).toBe(
+      ownerOf('observations/2026-10-17/cmdb/', 32),
+    );
+    const owners = new Set(
+      Array.from({ length: 200 }, (_, i) => ownerOf(`observations/2026-10-17/s${i}/`, 8)),
+    );
+    expect(owners.size).toBe(8);
+    expect(decisionKeyOfOccurrenceObject('observations/2026-10-17/a%2Fb/o%23/01J.json')).toBe(
+      'decisions/auto/a%2Fb/o%23/01J.json',
+    );
+    expect(decisionKeyOfOccurrenceObject('observations/2026-10-17/a/b.json')).toBeUndefined();
+  });
+});
+
 describe('repair rebuild: conditions that stop the run', () => {
   async function oneAsset() {
     const occ = await process(
@@ -353,15 +494,26 @@ describe('repair rebuild: conditions that stop the run', () => {
       store.decisionObjects.get(key)!.replace('"rule":"new"', '"rule":"other"'),
     );
     const s = await rebuild();
-    expect(s.stopped).toEqual({
+    expect(s.stopped).toMatchObject({
       phase: 'table-decisions',
       reason: expect.stringContaining('differs from its archive copy'),
     });
     expect(rb.target.size).toBe(0);
-    // A stopped run stays stopped.
-    expect((await rebuild(1_000_000, 'run-1').catch((e: Error) => e.message)) as string).toMatch(
-      /already exists/,
-    );
+    // A stopped run stays stopped, and cannot be started again.
+    expect((await rebuild(1_000_000, 'run-1')).stopped?.phase).toBe('table-decisions');
+    await expect(
+      rebuildStep(
+        {
+          store: rb,
+          log: silentLog,
+          now: () => new Date(),
+          remainingMs: () => RESERVE_MS + 1,
+          targetTable: 'muster-dev-inventory-g2',
+          shards: 1,
+        },
+        { action: 'start', runId: 'run-1' },
+      ),
+    ).rejects.toThrow(/already exists/);
   });
 
   it('a table decision with no archive copy', async () => {
@@ -385,7 +537,7 @@ describe('repair rebuild: conditions that stop the run', () => {
     const item = store.observations.get(`${occ.sourceId}|${occ.observationId}`)!;
     (item.observation as NormalizedObservation).attributes.cpuCount = 3;
     const s = await rebuild();
-    expect(s.stopped).toEqual({
+    expect(s.stopped).toMatchObject({
       phase: 'archive-decisions',
       reason: expect.stringContaining("does not match its decision's digest"),
     });
@@ -412,8 +564,9 @@ describe('repair rebuild: conditions that stop the run', () => {
     rb.invalidObjects.clear();
     rb.objects.delete(archive);
     store.objects.delete(archive);
+    // With its archive gone the occurrence is not enumerated, and the listing finds its decision.
     expect((await rebuild(1_000_000, 'e')).stopped?.reason).toMatch(
-      /neither the hot table nor the archive/,
+      /1 decision archives are listed but 0 were found/,
     );
   });
 
@@ -436,7 +589,7 @@ describe('repair rebuild: conditions that stop the run', () => {
     };
     rb.getObservationItem = async (o) => (folding ? undefined : realHot(o));
     const s = await rebuild();
-    expect(s.stopped).toEqual({
+    expect(s.stopped).toMatchObject({
       phase: 'views',
       reason: expect.stringContaining("does not match its decision's digest"),
     });
@@ -479,12 +632,11 @@ describe('repair rebuild: conditions that stop the run', () => {
     store.decisionObjects.set(key, `${body}\n`);
     expect((await rebuild(1_000_000, 'a')).stopped?.reason).toMatch(/not canonical JSON/);
     store.decisionObjects.delete(key);
+    // At another key, no occurrence leads to it, and the listing finds it.
     store.decisionObjects.set(`${key.slice(0, -5)}x.json`, body);
     expect((await rebuild(1_000_000, 'b')).stopped?.reason).toMatch(
-      /holds the decision of another occurrence/,
+      /1 decision archives are listed but 0 were found/,
     );
-    rb.invalidObjects.add(`${key.slice(0, -5)}x.json`);
-    expect((await rebuild(1_000_000, 'c')).stopped?.reason).toMatch(/is invalid/);
   });
 
   it('two decisions claiming one strong identifier for different assets', async () => {
@@ -506,7 +658,7 @@ describe('repair rebuild: conditions that stop the run', () => {
     // vm-0002's decision is untouched; add a third, again on vm-0001, for the original asset.
     await process(observe('hv', { identifiers: { 'vm-id': 'vm-0001' } }));
     const s = await rebuild();
-    expect(s.stopped).toEqual({
+    expect(s.stopped).toMatchObject({
       phase: 'identity',
       reason: expect.stringContaining('is claimed by'),
     });
@@ -540,7 +692,7 @@ describe('repair rebuild: conditions that stop the run', () => {
     store.pointers = undefined;
     expect((await rebuild(1_000_000, 'c')).stopped?.reason).toMatch(/pointer is missing/);
     store.pointers = { schemaRevision: '1', registryVersion: '01H00000000000000000000000' };
-    expect((await rebuild(1_000_000, 'd')).stopped).toEqual({
+    expect((await rebuild(1_000_000, 'd')).stopped).toMatchObject({
       phase: 'archive-decisions',
       reason: expect.stringContaining('before version'),
     });
@@ -554,7 +706,7 @@ describe('repair rebuild: conditions that stop the run', () => {
       return realPublish(p);
     };
     const s = await rebuild();
-    expect(s.stopped).toEqual({
+    expect(s.stopped).toMatchObject({
       phase: 'publish',
       reason: expect.stringContaining('changed during the rebuild'),
     });
@@ -579,6 +731,7 @@ describe('repair rebuild: requests and checkpoints', () => {
     now: () => new Date('2026-10-18T09:00:00.000Z'),
     remainingMs: () => RESERVE_MS + 1,
     targetTable: 'muster-dev-inventory-g2',
+    shards: 1,
   });
 
   it('refuses bad run ids, a second start, and continuing an unknown run', async () => {

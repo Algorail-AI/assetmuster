@@ -48,6 +48,10 @@ const isConditionFailure = (err: unknown) =>
   (err as { name?: string }).name === 'ConditionalCheckFailedException';
 
 const runKey = (runId: string) => ({ pk: `REBUILD#${runId}`, sk: 'RUN' });
+const shardKey = (runId: string, shard: number) => ({
+  pk: `REBUILD#${runId}`,
+  sk: `SHARD#${String(shard).padStart(3, '0')}`,
+});
 
 export class DynamoRebuildStore implements RebuildStore {
   /** The pipeline's own reads, pointed at the target table: schema, registry, views, items. */
@@ -81,7 +85,7 @@ export class DynamoRebuildStore implements RebuildStore {
 
   // ----- Observations table
 
-  async scanObservations(cursor?: Cursor) {
+  async scanObservations(cursor?: Cursor, segment?: { segment: number; of: number }) {
     const names = Object.fromEntries(SCAN_ATTRIBUTES.map((a, i) => [`#a${i}`, a]));
     const r = await this.doc.send(
       new ScanCommand({
@@ -90,6 +94,9 @@ export class DynamoRebuildStore implements RebuildStore {
         Select: 'SPECIFIC_ATTRIBUTES',
         ProjectionExpression: Object.keys(names).join(', '),
         ExpressionAttributeNames: names,
+        ...(segment && segment.of > 1
+          ? { Segment: segment.segment, TotalSegments: segment.of }
+          : {}),
         ...(cursor ? { ExclusiveStartKey: cursor } : {}),
       }),
     );
@@ -126,6 +133,65 @@ export class DynamoRebuildStore implements RebuildStore {
 
   readObject(key: string) {
     return readBoundedObject(this.s3, this.t.evidenceBucket, key);
+  }
+
+  /** The common prefixes one level under `prefix`, after `startAfter`, every page of them. */
+  private async prefixes(prefix: string, startAfter: string | undefined, max: number) {
+    const out: string[] = [];
+    let token: string | undefined;
+    do {
+      const r = await this.s3.send(
+        new ListObjectsV2Command({
+          Bucket: this.t.evidenceBucket,
+          Prefix: prefix,
+          Delimiter: '/',
+          ...(token ? { ContinuationToken: token } : startAfter ? { StartAfter: startAfter } : {}),
+        }),
+      );
+      for (const p of r.CommonPrefixes ?? []) if (p.Prefix) out.push(p.Prefix);
+      token = r.IsTruncated ? r.NextContinuationToken : undefined;
+    } while (token && out.length < max);
+    return out;
+  }
+
+  /**
+   * Units after `after`, in key order: the rest of its day's sources, then each following day's.
+   * Starting after `<prefix without its slash>0` skips every key under that prefix, since `/` is
+   * the character just before `0`, and nothing else.
+   */
+  async nextUnits(after: string | undefined, max: number) {
+    const past = (prefix: string) => `${prefix.slice(0, -1)}0`;
+    const units: string[] = [];
+    let day: string | undefined;
+    if (after) {
+      day = after.slice(0, after.indexOf('/', 'observations/'.length) + 1);
+      units.push(...(await this.prefixes(day, past(after), max)));
+    }
+    while (units.length < max) {
+      const days = await this.prefixes('observations/', day ? past(day) : undefined, 1);
+      if (days.length === 0) break;
+      for (const d of days) {
+        day = d;
+        units.push(...(await this.prefixes(d, undefined, max)));
+        if (units.length >= max) break;
+      }
+    }
+    return units.slice(0, max);
+  }
+
+  async listUnitKeys(unit: string, startAfter: string | undefined, max: number) {
+    const r = await this.s3.send(
+      new ListObjectsV2Command({
+        Bucket: this.t.evidenceBucket,
+        Prefix: unit,
+        MaxKeys: max,
+        ...(startAfter ? { StartAfter: startAfter } : {}),
+      }),
+    );
+    return {
+      keys: (r.Contents ?? []).map((c) => c.Key!).filter((k) => !!k),
+      more: r.IsTruncated === true,
+    };
   }
 
   // ----- Control table
@@ -174,12 +240,40 @@ export class DynamoRebuildStore implements RebuildStore {
     return Object.fromEntries(Object.entries(item).filter(([k]) => k !== 'pk' && k !== 'sk'));
   }
 
-  async putRun(runId: string, run: Record<string, unknown>) {
+  async putRun(runId: string, run: Record<string, unknown>, expectedPhase?: string) {
+    try {
+      await this.doc.send(
+        new PutCommand({
+          TableName: this.t.control,
+          // The key last, so nothing in the checkpoint can move it.
+          Item: measured({ kind: 'rebuild-run', ...run, ...runKey(runId) }),
+          ...(expectedPhase !== undefined
+            ? {
+                ConditionExpression: 'phase = :p',
+                ExpressionAttributeValues: { ':p': expectedPhase },
+              }
+            : {}),
+          ReturnValues: 'NONE',
+        }),
+      );
+      return 'ok' as const;
+    } catch (err) {
+      if (isConditionFailure(err)) return 'conflict' as const;
+      throw err;
+    }
+  }
+
+  async getShard(runId: string, shard: number) {
+    const item = await this.get(this.t.control, shardKey(runId, shard));
+    if (!item) return undefined;
+    return Object.fromEntries(Object.entries(item).filter(([k]) => k !== 'pk' && k !== 'sk'));
+  }
+
+  async putShard(runId: string, shard: number, state: Record<string, unknown>) {
     await this.doc.send(
       new PutCommand({
         TableName: this.t.control,
-        // The key last, so nothing in the checkpoint can move it.
-        Item: measured({ kind: 'rebuild-run', ...run, ...runKey(runId) }),
+        Item: measured({ kind: 'rebuild-shard', ...state, ...shardKey(runId, shard) }),
         ReturnValues: 'NONE',
       }),
     );
@@ -211,14 +305,42 @@ export class DynamoRebuildStore implements RebuildStore {
     return item ? toHolder(item) : undefined;
   }
 
-  async putHolder(key: { pk: string; sk: string }, h: HolderRecord) {
-    await this.put({
-      ...key,
-      assetId: h.assetId,
-      ...(h.version !== undefined ? { version: h.version } : {}),
-      raws: h.raws,
-      ...(h.rawOverflow ? { rawOverflow: true } : {}),
-    });
+  async putHolder(
+    key: { pk: string; sk: string },
+    h: HolderRecord,
+    read: HolderRecord | undefined,
+  ) {
+    // Compare-and-swap on everything the merge read: absent, or the same holder and spellings.
+    const condition = read
+      ? {
+          ConditionExpression: `assetId = :a AND raws = :r AND ${read.rawOverflow ? 'rawOverflow = :t' : 'attribute_not_exists(rawOverflow)'}`,
+          ExpressionAttributeValues: {
+            ':a': read.assetId,
+            ':r': read.raws,
+            ...(read.rawOverflow ? { ':t': true } : {}),
+          },
+        }
+      : { ConditionExpression: 'attribute_not_exists(pk)' };
+    try {
+      await this.doc.send(
+        new PutCommand({
+          TableName: this.t.target,
+          Item: measured({
+            ...key,
+            assetId: h.assetId,
+            ...(h.version !== undefined ? { version: h.version } : {}),
+            raws: h.raws,
+            ...(h.rawOverflow ? { rawOverflow: true } : {}),
+          }),
+          ...condition,
+          ReturnValues: 'NONE',
+        }),
+      );
+      return 'ok' as const;
+    } catch (err) {
+      if (isConditionFailure(err)) return 'conflict' as const;
+      throw err;
+    }
   }
 
   async putTypeListing(assetType: string, assetId: string) {

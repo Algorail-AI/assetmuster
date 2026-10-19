@@ -371,12 +371,18 @@ export class ProcessingStack extends Stack {
         MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
         MUSTER_REBUILD_TARGET_TABLE: target,
         MUSTER_REBUILD_LIVE_TABLE: liveInventory,
+        MUSTER_REBUILD_SHARDS: String(config.rebuild.shards),
         NODE_OPTIONS: '--enable-source-maps',
         ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
       },
-      // One runner at a time; each invocation stops well inside Lambda's 15 minutes and
-      // checkpoints, and scripts/rebuild.sh invokes it again until the run is done.
-      { timeout: Duration.minutes(15), memorySize: 1024, reservedConcurrentExecutions: 1 },
+      // One invocation per shard at a time (ADR-0018 section 8); each stops well inside Lambda's
+      // 15 minutes and checkpoints, and scripts/rebuild.sh invokes the shards again until the run
+      // is done.
+      {
+        timeout: Duration.minutes(15),
+        memorySize: 1024,
+        reservedConcurrentExecutions: config.rebuild.shards,
+      },
       trust,
     );
     const keys = (prefixes: string[]) => ({

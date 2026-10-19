@@ -20,8 +20,10 @@
 #   3. Estimates the cost (about $3.50 per million decisions, section 14), from an upper bound on
 #      the archived decisions (the evidence bucket's object count). Above
 #      rebuild.confirmAboveUsd (default $100) it stops unless you pass --confirm.
-#   4. Invokes the runner until the run is done or stopped. Each invocation works for about 12
-#      minutes and checkpoints; a failed invocation is retried, and the run resumes.
+#   4. Starts the run, then invokes every shard (rebuild.shards, default 32) at once, round after
+#      round, until the run is done or stopped (ADR-0018 section 8). Each invocation works for
+#      about 12 minutes and checkpoints; the last shard to finish a phase moves the run to the
+#      next. A failed invocation is retried in the next round, and the run resumes.
 #
 # Afterwards, compare the rebuilt table with the live one:
 #   pnpm --filter @muster/backend exec tsx src/rebuild/compare-cli.ts <region> <live> <target>
@@ -65,6 +67,9 @@ ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
 REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
 ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
 LIMIT=$(jq -r '.rebuild.confirmAboveUsd // 100' "$CONFIG")
+SHARDS=$(jq -r '.rebuild.shards // 32' "$CONFIG")
+[[ "$SHARDS" =~ ^[0-9]+$ && $SHARDS -ge 1 && $SHARDS -le 256 ]] || die "rebuild.shards must be 1 to 256"
+MAX_FAILURES=4
 [[ $(jq -r '.rebuild.enabled // false' "$CONFIG") == true ]] ||
   die "$CONFIG does not have rebuild.enabled; deploy with it (and processing.paused) first"
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "no AWS credentials"
@@ -155,37 +160,74 @@ else
   fi
 fi
 
-# ---- 4. Invoke until the run is done or stopped.
-failures=0
-while :; do
-  payload=$(jq -cn --arg a "$ACTION" --arg r "$RUN_ID" '{action: $a, runId: $r}')
+# ---- 4. Start the run, then invoke every shard, round after round, until it is done or stopped.
+# invoke SHARD ACTION: one synchronous invocation; its answer lands in $TMP/out.SHARD.json.
+invoke() {
+  local payload meta
+  payload=$(jq -cn --arg a "$2" --arg r "$RUN_ID" --argjson s "$1" '{action: $a, runId: $r, shard: $s}')
   meta=$(aws lambda invoke --region "$REGION" --function-name "$FUNCTION" --cli-read-timeout 960 \
-    --cli-binary-format raw-in-base64-out --payload "$payload" "$TMP/out.json" --output json 2>"$TMP/err")
-  rc=$?
-  if [[ $rc -ne 0 ]] || jq -e '.FunctionError' <<<"$meta" >/dev/null 2>&1; then
-    failures=$((failures + 1))
-    detail=$( (jq -r '.errorMessage // empty' "$TMP/out.json" 2>/dev/null; head -c 300 "$TMP/err") | head -3)
-    echo "rebuild: invocation failed ($failures in a row): ${detail:-unknown error}" >&2
-    [[ $failures -lt 4 ]] || { echo "rebuild: giving up; re-run with --run-id $RUN_ID to resume" >&2; exit 1; }
-    sleep $((failures * 15))
-    # A failed start may still have written the checkpoint; resuming is always safe.
-    aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --consistent-read --key "$run_key" \
-      --output json 2>/dev/null | jq -e .Item >/dev/null 2>&1 && ACTION=continue
-    continue
-  fi
-  failures=0
-  ACTION=continue
-  echo "rebuild: phase $(jq -r .phase "$TMP/out.json"), counts $(jq -c .counts "$TMP/out.json")"
-  if jq -e '.stopped' "$TMP/out.json" >/dev/null; then
-    echo "rebuild: STOPPED in phase $(jq -r .stopped.phase "$TMP/out.json"): $(jq -r .stopped.reason "$TMP/out.json")" >&2
-    jq -r '.reports[] | "rebuild: report \(.kind): \(.detail)"' "$TMP/out.json"
+    --cli-binary-format raw-in-base64-out --payload "$payload" "$TMP/out.$1.json" --output json 2>"$TMP/err.$1") || return 1
+  ! jq -e '.FunctionError' <<<"$meta" >/dev/null 2>&1
+}
+failure() { (jq -r '.errorMessage // empty' "$TMP/out.$1.json" 2>/dev/null; head -c 300 "$TMP/err.$1" 2>/dev/null) | head -3; }
+# finish FILE: report a stopped or finished run and exit; return if it goes on.
+finish() {
+  if jq -e '.stopped' "$1" >/dev/null; then
+    echo "rebuild: STOPPED in phase $(jq -r .stopped.phase "$1"): $(jq -r .stopped.reason "$1")" >&2
+    jq -r '.reports[] | "rebuild: report \(.kind): \(.detail)"' "$1"
     exit 1
   fi
-  if jq -e '.done' "$TMP/out.json" >/dev/null; then
-    jq -r '.reports[] | "rebuild: report \(.kind): \(.detail)"' "$TMP/out.json"
-    n=$(jq -r .reportCount "$TMP/out.json")
+  if jq -e '.done' "$1" >/dev/null; then
+    jq -r '.reports[] | "rebuild: report \(.kind): \(.detail)"' "$1"
+    n=$(jq -r .reportCount "$1")
     [[ "$n" -gt 0 ]] && echo "rebuild: $n report(s) need a look; they did not stop the run"
     echo "rebuild: done. $TARGET holds the rebuilt inventory; compare it with the live table before switching."
     exit 0
   fi
+}
+
+failures=0
+while [[ "$ACTION" == start ]]; do
+  if invoke 0 start; then
+    ACTION=continue
+    finish "$TMP/out.0.json"
+    break
+  fi
+  failures=$((failures + 1))
+  echo "rebuild: starting failed ($failures in a row): $(failure 0)" >&2
+  [[ $failures -lt $MAX_FAILURES ]] || { echo "rebuild: giving up; re-run with --run-id $RUN_ID to resume" >&2; exit 1; }
+  sleep $((failures * 15))
+  # A failed start may still have written the checkpoint; resuming is always safe.
+  aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --consistent-read --key "$run_key" \
+    --output json 2>/dev/null | jq -e .Item >/dev/null 2>&1 && ACTION=continue
+done
+
+declare -a fails
+for ((i = 0; i < SHARDS; i++)); do fails[i]=0; done
+echo "rebuild: $SHARDS shard(s)"
+while :; do
+  for ((i = 0; i < SHARDS; i++)); do
+    rm -f "$TMP/out.$i.json" "$TMP/err.$i"
+    (invoke "$i" continue; echo $? > "$TMP/rc.$i") &
+  done
+  wait
+  answer=""
+  worst=0
+  for ((i = 0; i < SHARDS; i++)); do
+    if [[ "$(cat "$TMP/rc.$i" 2>/dev/null)" == 0 ]]; then
+      fails[i]=0
+      answer="$TMP/out.$i.json"
+      finish "$answer"
+    else
+      fails[i]=$((fails[i] + 1))
+      [[ ${fails[i]} -gt $worst ]] && worst=${fails[i]}
+      echo "rebuild: shard $i failed ($((fails[i])) in a row): $(failure "$i")" >&2
+    fi
+  done
+  [[ $worst -lt $MAX_FAILURES ]] || { echo "rebuild: giving up; re-run with --run-id $RUN_ID to resume" >&2; exit 1; }
+  if [[ -n "$answer" ]]; then
+    waiting=$(cat "$TMP"/out.*.json 2>/dev/null | jq -s '[.[] | select(.shardFinished == true)] | length')
+    echo "rebuild: phase $(jq -r .phase "$answer"), $waiting of $SHARDS shards finished their part, counts $(jq -c .counts "$answer")"
+  fi
+  [[ $worst -gt 0 ]] && sleep $((worst * 15))
 done

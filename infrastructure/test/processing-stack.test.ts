@@ -225,18 +225,28 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
     template.hasOutput('Paused', { Value: 'true' });
   });
 
-  it('runs one rebuild at a time, for up to 15 minutes, into the target generation', () => {
+  it('runs one invocation per shard at a time, for up to 15 minutes, into the target generation', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
       FunctionName: 'muster-dev-rebuild',
       Timeout: 900,
-      ReservedConcurrentExecutions: 1,
+      ReservedConcurrentExecutions: 32,
       Environment: {
         Variables: {
           MUSTER_REBUILD_TARGET_TABLE: 'muster-dev-inventory-g2',
           MUSTER_REBUILD_LIVE_TABLE: 'muster-dev-inventory-g1',
+          MUSTER_REBUILD_SHARDS: '32',
         },
       },
     });
+    const four = buildApp(parseConfig({ ...config, rebuild: { ...config.rebuild, shards: 4 } }));
+    Template.fromStack(four.processing!).hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'muster-dev-rebuild',
+      ReservedConcurrentExecutions: 4,
+    });
+    for (const bad of [0, 257, 1.5])
+      expect(() => parseConfig({ ...config, rebuild: { ...config.rebuild, shards: bad } })).toThrow(
+        /rebuild.shards/,
+      );
     template.hasOutput('RebuildTargetTable', { Value: 'muster-dev-inventory-g2' });
     // The storage stack holds both generations while the rebuild runs.
     const tables = Object.values(
