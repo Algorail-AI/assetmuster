@@ -6,6 +6,7 @@
  *
  * Prints a JSON summary. Exit codes: 0 equal, 1 different, 2 usage or read failure.
  */
+import { basename } from 'node:path';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { ScanCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { documentClient } from '../store/dynamo.js';
@@ -54,7 +55,7 @@ export async function main(
 }
 
 /* v8 ignore start: process wiring, exercised by the smoke test */
-if (process.argv[1]?.endsWith('compare-cli.ts')) {
+if (basename(process.argv[1] ?? '') === 'compare-cli.ts') {
   const args = process.argv.slice(2);
   const doc = documentClient(new DynamoDBClient({ region: args[0] }));
   void main(args, (t) => scanAll(doc, t), console.log).then((code) => process.exit(code));

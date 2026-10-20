@@ -1,4 +1,4 @@
-.PHONY: install setup lint format typecheck test web synth test-hooks portability validate-config json-schema check-json-schema audit smoke smoke-quick ci
+.PHONY: install setup lint format typecheck test web synth test-hooks portability validate-config json-schema check-json-schema audit smoke smoke-quick smoke-restore seed-dev ci
 
 install:
 	pnpm install --frozen-lockfile
@@ -78,6 +78,14 @@ audit:
 #   rebuild into a fresh table, compare, restore (about 30 minutes; it deploys twice).
 smoke-quick:
 	bash scripts/smoke-dev.sh
+
+# The evidence restore's whole cycle (ADR-0018). Separate from smoke: it pauses ingestion for one
+# to two hours.
+smoke-restore:
+	bash scripts/smoke-restore.sh
+
+seed-dev:
+	bash scripts/seed-dev.sh
 
 smoke: smoke-quick
 	@cfg=$${MUSTER_CONFIG:-infrastructure/config/dev.json}; \

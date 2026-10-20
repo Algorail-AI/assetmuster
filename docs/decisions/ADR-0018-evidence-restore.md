@@ -272,6 +272,18 @@ runs with ingestion back on. A smaller deployment scales down in proportion: 1,0
 hourly source is under an hour in all. These are estimates; the implementing PR measures dev and
 reports the rate per shard.
 
+**Measured in R3b** (2026-10-20, `make smoke-restore` on dev's synthetic data set, 21,462
+occurrences, 4 shards): the evidence pass ran at **about 20 occurrences a second per shard**
+(271 seconds), and the inventory stage took 519 seconds. That is roughly a twelfth of the rate the
+estimate above assumes (16 requests in flight at 30 ms each, about 240 occurrences a second per
+shard). Taken at face value, the year-one example's evidence pass would take about five days at 32
+shards, not 12 hours. Two cautions: the dev set is small (each shard handled about 16 units of a
+few hundred objects, so listing and per-page waits weigh more than they would at scale), and the
+runner's logs go with its function, so this run cannot say where the time went. The rate scales
+with `rebuild.shards` until S3 or the tables push back: 32 shards at this rate make about 1,300 S3
+reads a second, far below S3's per-prefix limits. Until the evidence pass is profiled at a larger
+scale, size `rebuild.shards` from the measured rate, not the estimate.
+
 `restore.sh` prints its estimate before writing anything, from the bucket's object count, and
 above `rebuild.confirmAboveUsd` requires `--confirm`.
 
@@ -352,11 +364,47 @@ the runner holding no grant on a live table in the observations stage:
   the copy writes nothing into a table that is not empty unless it holds this run's own started
   marker. Either way a live or retained control table is refused before any write.
 
-Not in R3a, by design, and R3b's: `scripts/restore.sh` (the freeze, the estimate, the
-point-in-time recovery into a scratch table, warm throughput, driving the stages, keeping the
-originals retained through the switch, refusing the inventory-stage deploy until the run's status
-shows the observations stage finished, and FIPS endpoints for the control copy when
-`fipsEndpoints` is set), `make smoke-restore`, and the measured rate per shard.
+**As built in R3b** (`scripts/restore.sh`, `make smoke-restore`, `make seed-dev`):
+- **One script drives the procedure.** It builds each stage's configuration from the
+  deployment's own, so no operator edits one, shows each deploy's change preview and asks before
+  it, and records each finished step so a re-run with the same run id resumes. A resumed run
+  refuses a configuration that changed since it started, so its generations cannot move.
+- **The stage order is enforced.** The inventory-stage deploy happens only once the runner's own
+  status says the run is waiting for that stage, and the switch only once the run is done. The
+  switch keeps the originals retained; removing them is the operator's later, separate deploy.
+- **The freeze is quiet before the boundary.** After the freeze deploy the script waits out the
+  worker's and the functions' timeouts, and only then records the recovery boundary the
+  point-in-time copy must pass, so every change made before the freeze is in the copy. When the
+  observations table survived, it then waits (bounded) for the archiver to confirm the
+  observations, whose copies are already in S3, and counts the decisions the worker committed but
+  never copied: those are not in the evidence, so the restore decides those occurrences again
+  (section 4). It does not wait for them, since the paused worker cannot copy them.
+- **Nothing is frozen for a restore that cannot finish.** Every stage's configuration is checked
+  with the deployment's own validator, and the control table's point-in-time recovery checked,
+  before the freeze deploy. A deployment already under a maintenance pause is refused, so the
+  switch never lifts a pause the operator set.
+- **Resume reconciles with what is deployed.** An inventory-stage or switch deploy that went
+  through without its step being recorded is recognised (the deployed stage, or the fresh
+  inventory live with the runner gone) and deployed again to finish, instead of refused.
+- **The control copy's source** is a point-in-time recovery of the control table from a moment
+  after the freeze, into a scratch table, or a table the operator recovered (`--control-source`)
+  when the control table itself is gone. The scratch table is tagged with its run, since no stack
+  owns it, and every exit that leaves it behind says so.
+- **Warm throughput is not the default** (the maintainer chose this on 2026-10-20). The script
+  pre-warms the fresh observations table and its indexes only when its estimate says a cold table
+  would add more than an hour, after printing the one-time cost, which counts toward
+  `rebuild.confirmAboveUsd` (billed at the region's rate for
+  one write capacity unit per unit of increase, per table and index). It pre-warms with
+  `UpdateTable` after the deploy, so the table's template never carries a warm-throughput
+  setting a later deploy would have to remove.
+- **FIPS.** With `fipsEndpoints` set, every AWS call the script and the control copy make uses
+  the FIPS endpoints.
+- **The smoke** stops before the switch and keeps ingestion paused through the inventory stage
+  too, so nothing lands in tables it discards; it compares the restored observations (except
+  `archivedAt`, and live items already expired by the cutoff) and inventory with the live ones,
+  and measures the evidence pass's rate per shard on the permanent synthetic data set
+  (`make seed-dev`, about 21,000 observations; the maintainer chose to keep it in dev).
+  The first run's rate is in section 8: about 20 occurrences a second per shard.
 
 ## Alternatives considered
 

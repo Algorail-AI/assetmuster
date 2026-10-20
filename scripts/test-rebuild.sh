@@ -15,6 +15,9 @@ cat > "$TMPD/bin/aws" <<'EOF'
 echo "$*" >> "$AWS_LOG"
 case "$*" in
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
+  *RebuildMode*) echo "${STUB_MODE:-None}" ;;
+  *RestoreStage*) echo "${STUB_STAGE:-None}" ;;
+  *RestoreControlTable*) echo "muster-dev-control-g2" ;;
   *RebuildFunctionName*) echo "${STUB_FUNCTION-muster-dev-rebuild}" ;;
   *WorkerFunctionName*) echo "muster-dev-processworker" ;;
   *RebuildTargetTable*) echo "muster-dev-inventory-g2" ;;
@@ -42,6 +45,9 @@ case "$*" in
     case "${STUB_INVOKE:-done}" in
       done) if [[ $n -lt 2 ]]; then echo '{"phase":"identity","done":false,"counts":{},"reports":[],"reportCount":0}' > "$out"
             else echo '{"phase":"done","done":true,"counts":{"assets":3},"reports":[{"kind":"orphaned-review","detail":"R1"}],"reportCount":1}' > "$out"; fi
+            echo '{"StatusCode":200}' ;;
+      awaiting) if [[ $n -lt 2 ]]; then echo '{"phase":"config","done":false,"counts":{},"reports":[],"reportCount":0}' > "$out"
+            else echo '{"phase":"identity","done":false,"awaiting":"inventory","counts":{},"reports":[{"kind":"parked-without-review","detail":"P1"}],"reportCount":1}' > "$out"; fi
             echo '{"StatusCode":200}' ;;
       stopped) echo '{"phase":"identity","done":false,"stopped":{"phase":"identity","reason":"claimed twice"},"counts":{},"reports":[],"reportCount":0}' > "$out"
             echo '{"StatusCode":200}' ;;
@@ -109,6 +115,20 @@ STUB_SHARDS=3 run "$TMPD/cfg.json" --run-id r3
   ok "invokes every shard of the run" || bad "shards ($rc): $out"
 cfg dev '.rebuild.shards = 0'
 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"rebuild.shards"* ]] && ok "a bad shard count exits 2" || bad "shard count ($rc)"
+
+# ---- Restore mode (ADR-0018): the checkpoint is in the fresh control copy; a finished stage exits 3.
+cfg dev '.rebuild.mode = "restore" | .rebuild.restore = {stage: "observations"}'
+STUB_MODE=restore STUB_STAGE=observations STUB_ITEMS=50000000 STUB_INVOKE=awaiting run "$TMPD/cfg.json" --run-id rs1
+[[ $rc -eq 3 && "$out" == *"deploy the restore's inventory stage"* && "$out" == *"report parked-without-review: P1"* ]] &&
+  ok "a restore stage that is finished exits 3 and names the next stage" || bad "restore awaiting ($rc): $out"
+grep -q 'get-item.*--table-name muster-dev-control-g2' "$AWS_LOG" && ! grep -q 'get-item.*--table-name muster-dev-control ' "$AWS_LOG" &&
+  ok "a restore reads its checkpoint from the fresh control copy" || bad "restore checkpoint table"
+[[ "$out" != *"--confirm"* ]] && ! grep -q NumberOfObjects "$AWS_LOG" && ok "a restore leaves the estimate to restore.sh" || bad "restore estimate"
+STUB_MODE=repair run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"in repair mode"* && ! -f "$INVOKES" ]] && ok "a mode that disagrees with the deployed runner exits 2" || bad "restore mode mismatch ($rc)"
+STUB_MODE=restore STUB_STAGE=inventory run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"in the inventory stage"* && ! -f "$INVOKES" ]] && ok "a stage that disagrees with the deployed runner exits 2" || bad "restore stage mismatch ($rc)"
+cfg dev '.rebuild.mode = "restore" | .rebuild.restore = {stage: "inventory"}'
+STUB_MODE=restore STUB_STAGE=inventory STUB_TARGET_COUNT=1 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"needs a fresh inventory generation"* && ! -f "$INVOKES" ]] && ok "a restore into a non-empty target is refused" || bad "restore target ($rc)"
+cfg dev
 
 # ---- smoke-rebuild.sh: refusals happen before any deploy.
 srun() { : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }
