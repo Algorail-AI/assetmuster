@@ -19,6 +19,8 @@ import type {
   RebuildHead,
   RebuildPublish,
   RebuildStore,
+  RestoreItem,
+  RestoreStore,
   ScannedItem,
 } from '../src/rebuild/ports.js';
 import { ownerOf } from '../src/rebuild/run.js';
@@ -380,6 +382,67 @@ export class FakeRebuildStore implements RebuildStore {
   /** The target's items, for comparison. */
   targetItems(): Item[] {
     return [...this.target.values()].map((i) => structuredClone(i));
+  }
+}
+
+/**
+ * An evidence restore's store (ADR-0018): `fresh` is the processing fake standing for the fresh
+ * observations and control generations, sharing the original's evidence maps (the bucket
+ * survives). Each restore write is kept as the raw item written and also applied to `fresh`, so
+ * the worker and the inventory stage read it as they would the real tables.
+ */
+export class FakeRestoreStore extends FakeRebuildStore implements RestoreStore {
+  /** The fresh observations table's items, as written. */
+  observationItems = new Map<string, RestoreItem>();
+  /** The fresh control table's items in document form: the copy, the marker, written reviews. */
+  controlItems = new Map<string, RestoreItem>();
+  /** When set, the next observations write applies and then throws, like a lost response. */
+  loseNextWrite = false;
+  writes = 0;
+
+  constructor(readonly fresh: FakeProcessingStore) {
+    super(fresh);
+  }
+
+  async putObservationsItem(item: RestoreItem, o: OccurrenceId) {
+    if (this.observationItems.has(k(item))) return 'exists' as const;
+    this.observationItems.set(k(item), structuredClone(item));
+    this.writes++;
+    const occ = `${o.sourceId}|${o.observationId}|${o.instance}`;
+    if (item.pk.startsWith('SRC#'))
+      this.fresh.observations.set(`${o.sourceId}|${o.observationId}`, {
+        observation: structuredClone(item.observation),
+        receivedAt: item.receivedAt,
+        instance: item.instance,
+        hotUntil: item.hotUntil,
+      });
+    else if (item.pk.startsWith('TODO#')) this.fresh.todos.set(occ, String(item.receivedAt));
+    else
+      this.fresh.decisions.set(occ, {
+        decision: structuredClone(item.decision),
+        archivedAt: String(item.archivedAt),
+        ttl: Number(item.ttl),
+      });
+    if (this.loseNextWrite) {
+      this.loseNextWrite = false;
+      throw new Error('simulated lost response');
+    }
+    return 'written' as const;
+  }
+  async getObservationsItem(key: { pk: string; sk: string }) {
+    const it = this.observationItems.get(k(key));
+    return it ? structuredClone(it) : undefined;
+  }
+  async putReview(item: RestoreItem) {
+    if (this.controlItems.has(k(item))) return 'exists' as const;
+    this.controlItems.set(k(item), structuredClone(item));
+    const { pk, sk, ...review } = structuredClone(item);
+    this.fresh.reviews.set(`${pk}|${sk}`, review);
+    return 'written' as const;
+  }
+  async getControlItem(key: { pk: string; sk: string }) {
+    const it = this.controlItems.get(k(key));
+    return it ? structuredClone(it) : undefined;
   }
 }
 
