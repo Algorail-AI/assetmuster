@@ -164,6 +164,11 @@ STUB_OCCURRENCES=8500000 run "$TMPD/cfg.json" --run-id r4s --yes
 [[ $rc -eq 2 && "$out" == *"no more than 32 work at once"* && "$out" == *"about 355 minutes"* ]] &&
   ok "more than 32 shards are estimated as 32, and the script says so" || bad "shards over 32: $(grep 'restore:' <<<"$out" | head -3)"
 fresh_state
+cfg '.rebuild.shards = "a[$(touch '"$TMPD"'/ran)]"'
+run "$TMPD/cfg.json" --run-id r4x --yes
+[[ $rc -eq 2 && "$out" == *"rebuild.shards must be a whole number"* && ! -e "$TMPD/ran" && -z "$(deploys)" ]] &&
+  ok "a shard count that is not a number is refused before anything runs" || bad "shards not a number ($rc)"
+fresh_state
 cfg '.rebuild.shards = 32'
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes
 [[ $rc -eq 2 && "$out" == *"--confirm"* && "$(deploys)" == "freeze.json " ]] && ok "an estimate above the limit needs --confirm before the fresh tables" || bad "estimate ($rc)"

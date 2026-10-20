@@ -152,6 +152,8 @@ NEW_OBS_TABLE=$(named observations "$OBS_NEW")
 NEW_CTL_TABLE=$(named control "$CTL_NEW")
 SCRATCH="$PREFIX-$ENVIRONMENT-control-pitr-$RUN_ID"
 SHARDS=$(jq -r '.rebuild.shards // 32' "$BASE")
+# The deployment's own bound, before any use: shell arithmetic would run a crafted value.
+[[ $SHARDS =~ ^[1-9][0-9]{0,2}$ ]] && ((SHARDS <= 256)) || die "rebuild.shards must be a whole number from 1 to 256"
 
 # ---- The stage configurations (ADR-0018 section 5, procedure steps 1, 2, 4 and 6).
 restore_block() { # restore_block STAGE
