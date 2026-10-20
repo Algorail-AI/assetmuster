@@ -32,8 +32,13 @@
 # Re-running with the same --run-id resumes a run; a stopped run stays stopped (start a new one
 # into a fresh table after fixing the cause).
 #
+# An evidence restore (ADR-0018) runs through scripts/restore.sh, which deploys each stage and
+# calls this script once per stage. In restore mode the run's checkpoint is in the fresh control
+# copy, restore.sh makes the estimate, and a stage whose phases are finished exits with 3.
+#
 # Exit codes: 0 the run is done, 1 it stopped for an operator or failed, 2 usage, setup, or a
-# safety refusal (nothing was changed).
+# safety refusal (nothing was changed), 3 a restore finished this stage's phases and waits for
+# the other stage's deploy.
 set -uo pipefail
 
 QUIESCE_SECONDS=900
@@ -94,12 +99,24 @@ DEPLOYED=$(output processing RebuildShards) || die "cannot read RebuildShards"
   die "the deployed runner has $DEPLOYED shards but $CONFIG says $SHARDS; deploy $CONFIG first"
 OBS_TABLE=$(output storage ObservationsTableName) || die "cannot read ObservationsTableName"
 BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
-CONTROL=$(output storage ControlTableName) || die "cannot read ControlTableName"
+MODE=$(output processing RebuildMode 2>/dev/null) || MODE=""
+[[ -z "$MODE" || "$MODE" == None ]] && MODE=repair
+[[ "$MODE" == $(jq -r '.rebuild.mode // "repair"' "$CONFIG") ]] ||
+  die "the deployed runner is in $MODE mode but $CONFIG says $(jq -r '.rebuild.mode // "repair"' "$CONFIG"); deploy $CONFIG first"
+if [[ "$MODE" == restore ]]; then
+  # A restore keeps its checkpoint in the fresh control copy, which is not live in its first stage.
+  CONTROL=$(output processing RestoreControlTable) || die "cannot read RestoreControlTable"
+  STAGE=$(output processing RestoreStage) || die "cannot read RestoreStage"
+  [[ "$STAGE" == $(jq -r '.rebuild.restore.stage' "$CONFIG") ]] ||
+    die "the deployed runner is in the $STAGE stage but $CONFIG names another; deploy $CONFIG first"
+else
+  CONTROL=$(output storage ControlTableName) || die "cannot read ControlTableName"
+fi
 [[ $(output processing Paused) == true ]] || die "the deployed pipeline is not paused (processing.paused)"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-echo "rebuild: $PREFIX-$ENVIRONMENT, run $RUN_ID, into $TARGET"
+echo "rebuild: $PREFIX-$ENVIRONMENT, $MODE run $RUN_ID, into $TARGET"
 
 # ---- 1. Quiesced: no worker can start, and none started before the pause is still running.
 mapping=$(aws lambda list-event-source-mappings --region "$REGION" --function-name "$WORKER" \
@@ -135,6 +152,12 @@ if jq -e .Item <<<"$existing" >/dev/null 2>&1; then
   [[ "$started" == "$SHARDS" ]] ||
     die "run $RUN_ID was started with ${started:-an unknown number of} shards, not $SHARDS; deploy with rebuild.shards $started to resume it"
   echo "rebuild: resuming run $RUN_ID at phase $(jq -r '.Item.phase.S' <<<"$existing")"
+elif [[ "$MODE" == restore ]]; then
+  # scripts/restore.sh made the estimate, and the control copy, before this.
+  ACTION=start
+  count=$(aws dynamodb scan --region "$REGION" --table-name "$TARGET" --select COUNT --limit 1 \
+    --query Count --output text) || die "cannot read $TARGET"
+  [[ "$count" == 0 ]] || die "$TARGET is not empty; a new restore needs a fresh inventory generation"
 else
   ACTION=start
   count=$(aws dynamodb scan --region "$REGION" --table-name "$TARGET" --select COUNT --limit 1 \
@@ -186,6 +209,11 @@ finish() {
     echo "rebuild: STOPPED in phase $(jq -r .stopped.phase "$1"): $(jq -r .stopped.reason "$1")" >&2
     jq -r '.reports[] | "rebuild: report \(.kind): \(.detail)"' "$1"
     exit 1
+  fi
+  if jq -e '.awaiting' "$1" >/dev/null; then
+    jq -r '.reports[] | "rebuild: report \(.kind): \(.detail)"' "$1"
+    echo "rebuild: this stage is finished at phase $(jq -r .phase "$1"); deploy the restore's $(jq -r .awaiting "$1") stage to go on"
+    exit 3
   fi
   if jq -e '.done' "$1" >/dev/null; then
     jq -r '.reports[] | "rebuild: report \(.kind): \(.detail)"' "$1"

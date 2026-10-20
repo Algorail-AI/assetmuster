@@ -9,6 +9,11 @@ says otherwise, and has a matching `test-*.sh` that `make test-hooks` executes.
 | `check-portability.sh` | INV-P1: refuses partition, region, account, and endpoint literals in shipped code. |
 | `check-dco.sh` | CI: every commit in a range carries `Signed-off-by`. |
 | `smoke-dev.sh` | **Network.** End-to-end smoke test of a deployed environment (`make smoke`). Refuses non-dev environments (unless `SMOKE_CONFIRM`) and the wrong account. Leaves two disabled `smoke-test-*` sources and a few observations; always deletes its collector and its temporary sign-in users. |
+| `seed-dev.sh` | **Network.** Loads the permanent synthetic dev data set (`make seed-dev`): 16 `seed-*` sources, about 21,000 invented observations through the real ingest API. Repeatable (fixed observation ids). Dev/test only unless `SEED_CONFIRM`; always deletes its temporary collector. |
+| `rebuild.sh` | **Network.** Runs a repair rebuild (ADR-0017 section 13), or one stage of an evidence restore for `restore.sh`. |
+| `smoke-rebuild.sh` | **Network, deploys.** The repair rebuild's whole cycle, part of `make smoke`. |
+| `restore.sh` | **Network, deploys.** Runs an evidence restore (ADR-0018): builds each stage's configuration, previews and asks before each deploy, resumable by run id. |
+| `smoke-restore.sh` | **Network, deploys.** The evidence restore's whole cycle up to the switch, then discarded (`make smoke-restore`); measures the rate per shard. Dev/test only, `removalPolicy` destroy only. |
 | `totp.mjs` | Prints the current authenticator (TOTP) code for a secret read from standard input. The smoke test uses it to enroll temporary users. No dependencies. |
 | `verify-archiver-iam.sh` | **Network.** Proves the deployed archiver role (ADR-0011) can make its one housekeeping update and is refused evidence updates, other partitions, read-back, and overwriting S3 writes. Copies the role's policies onto a temporary role it deletes afterwards. Dev/test only unless `VERIFY_CONFIRM`. |
 | `claude-hooks/guard-git-push.sh` | Agent guard: no pushes to `main`, no bare `--force`. |

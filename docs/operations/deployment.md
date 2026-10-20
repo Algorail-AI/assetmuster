@@ -381,8 +381,8 @@ source views, identifier claims, type listings) into a fresh table, from the rec
 and the observations they were decided from. Use it when the alarms say an asset needs repair, or
 after a fix to how assets are assembled. The observations and control tables are never changed,
 and the live inventory table is never written: the rebuild fills a new *generation*, and you
-switch to it only after checking it. (Recovery after losing tables is a different procedure,
-ADR-0018, not built yet.)
+switch to it only after checking it. (Recovery after losing tables is a different procedure:
+see [Restoring from the evidence](#restoring-from-the-evidence).)
 
 The rebuild runs as a Lambda function that exists only while `rebuild.enabled` is set. Its role
 trusts only Lambda acting for that one function, and nothing in Muster may invoke it: only your
@@ -448,6 +448,68 @@ read the inventory table's name through a CloudFormation export; they now use it
 so a switch can never be blocked by an export still in use. Deploy those two stacks first, then
 everything: `pnpm -s cdk deploy <prefix>-<env>-ingestion <prefix>-<env>-processing --exclusively`,
 then `pnpm -s cdk deploy --all`.
+
+## Restoring from the evidence
+
+An **evidence restore** (ADR-0018) rebuilds all three tables (observations, control and
+inventory) into fresh generations from the evidence bucket, after a table was lost or damaged.
+The evidence bucket holds every occurrence and every decision, so nothing the pipeline decided is
+lost; open reviews come from a point-in-time recovery of the control table.
+
+Run it with your deployment configuration as it is now (processing on, no rebuild):
+
+```bash
+scripts/restore.sh infrastructure/config/dev.json --run-id restore-2026-10-20
+```
+
+The script builds every stage's configuration itself; you never edit one by hand. Before each
+deploy it shows the change preview and asks. Its steps, each skipped once done, so re-running with
+the same `--run-id` resumes:
+
+1. **Freeze.** Pauses ingestion (collectors get `503` and retry), administration, and the worker.
+   If the observations table survived, it waits until the archiver has copied every observation
+   and decision to the bucket, so the restore misses nothing.
+2. **Fresh tables.** Prints the estimate (about $11.40 per million occurrences, from ADR-0018
+   section 8; above `rebuild.confirmAboveUsd` it needs `--confirm`) and deploys fresh generations
+   of all three tables with the runner in its observations stage. It pre-warms the fresh
+   observations table only when its estimate says a new table's 4,000 writes a second would add
+   more than an hour, and prints the one-time cost first.
+3. **Control copy.** A point-in-time recovery of the control table, from a moment after the
+   freeze, into a scratch table `<prefix>-<env>-control-pitr-<run id>`, copied into the fresh
+   control table. If the control table itself was lost, recover it yourself (from a backup or a
+   deleted table's recovery point) and pass `--control-source <that table>`.
+4. **Observations stage.** The runner puts every hot observation, still-hot decision and to-do
+   back from the evidence (`scripts/rebuild.sh`, which waits out the 15-minute quiesce first).
+5. **Inventory stage.** Deployed only once the run shows the observations stage finished. The
+   fresh observations and control tables go live and ingestion resumes; configuration stays
+   frozen. The original tables are kept as retained generations, so no deploy can delete them.
+6. **Inventory phases.** The runner rebuilds the inventory and verifies that every occurrence
+   ended with exactly one decision or one to-do.
+7. **Switch.** The fresh inventory goes live and everything resumes. The script leaves the
+   switched configuration in its state folder and asks before writing it over your file (it never
+   does under `--yes`); commit it. Then it offers to delete the scratch table.
+
+Afterwards, check the inventory, then remove the original generations from `retainedGenerations`
+(under `removalPolicy: destroy` that deletes those tables). A stop works as in a repair rebuild:
+fix the cause, then re-run with the same `--run-id`. The state folder is
+`~/.muster-restore/<prefix>-<env>-<run id>/` (or `$MUSTER_RESTORE_STATE`). With `fipsEndpoints`
+set, every AWS call the script and the control copy make uses the FIPS endpoints.
+
+**`make smoke-restore`** runs the whole cycle in dev or test and throws it away
+(`scripts/smoke-restore.sh`): the restore up to the end of its inventory stage, with ingestion kept
+paused throughout (so nothing lands in tables it discards), a comparison of the restored
+observations and inventory with the live ones, the measured rate per shard, and then your
+configuration deployed again, checking the fresh tables, the scratch table and the runner are
+gone. It never makes the switch. It takes one to two hours and pauses dev's ingestion for that
+long, so it is separate from `make smoke`. Afterwards the worker and the archiver read the live
+stream again from its oldest record (up to 24 hours back); they treat what they already handled
+as repeats.
+
+**Synthetic data.** `make seed-dev` (`scripts/seed-dev.sh`) loads the permanent dev data set:
+16 sources (`seed-01` to `seed-16`) reporting about 2,500 invented assets of all six example asset
+types, four rounds each, about 21,000 observations, through the real ingest API with a temporary
+collector it deletes again. Running it again changes nothing: the observation ids are fixed, so
+they come back as duplicates. It needs the example schema active and ingestion open.
 
 ## Partition notes
 

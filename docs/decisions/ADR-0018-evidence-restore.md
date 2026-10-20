@@ -352,11 +352,32 @@ the runner holding no grant on a live table in the observations stage:
   the copy writes nothing into a table that is not empty unless it holds this run's own started
   marker. Either way a live or retained control table is refused before any write.
 
-Not in R3a, by design, and R3b's: `scripts/restore.sh` (the freeze, the estimate, the
-point-in-time recovery into a scratch table, warm throughput, driving the stages, keeping the
-originals retained through the switch, refusing the inventory-stage deploy until the run's status
-shows the observations stage finished, and FIPS endpoints for the control copy when
-`fipsEndpoints` is set), `make smoke-restore`, and the measured rate per shard.
+**As built in R3b** (`scripts/restore.sh`, `make smoke-restore`, `make seed-dev`):
+- **One script drives the procedure.** It builds each stage's configuration from the
+  deployment's own, so no operator edits one, shows each deploy's change preview and asks before
+  it, and records each finished step so a re-run with the same run id resumes. A resumed run
+  refuses a configuration that changed since it started, so its generations cannot move.
+- **The stage order is enforced.** The inventory-stage deploy happens only once the runner's own
+  status says the run is waiting for that stage, and the switch only once the run is done. The
+  switch keeps the originals retained; removing them is the operator's later, separate deploy.
+- **Nothing archived is missed.** When the observations table survived, the freeze waits until
+  the archiver has confirmed every observation and decision (no pending entry but to-dos).
+- **The control copy's source** is a point-in-time recovery of the control table from a moment
+  after the freeze, into a scratch table, or a table the operator recovered (`--control-source`)
+  when the control table itself is gone.
+- **Warm throughput is not the default** (the maintainer chose this on 2026-10-20). The script
+  pre-warms the fresh observations table and its indexes only when its estimate says a cold table
+  would add more than an hour, after printing the one-time cost (billed at the region's rate for
+  one write capacity unit per unit of increase, per table and index). It pre-warms with
+  `UpdateTable` after the deploy, so the table's template never carries a warm-throughput
+  setting a later deploy would have to remove.
+- **FIPS.** With `fipsEndpoints` set, every AWS call the script and the control copy make uses
+  the FIPS endpoints.
+- **The smoke** stops before the switch and keeps ingestion paused through the inventory stage
+  too, so nothing lands in tables it discards; it compares the restored observations (except
+  `archivedAt`, and live items already expired by the cutoff) and inventory with the live ones,
+  and measures the evidence pass's rate per shard on the permanent synthetic data set
+  (`make seed-dev`, about 21,000 observations; the maintainer chose to keep it in dev).
 
 ## Alternatives considered
 
