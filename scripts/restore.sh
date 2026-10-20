@@ -56,10 +56,11 @@ DOLLARS_PER_MILLION=11.40
 DOLLARS_PER_WARM_WRITE_UNIT=${MUSTER_WARM_WRITE_UNIT_PRICE:-0.00065}
 COLD_WRITE_UNITS=4000
 MAX_WARM_WRITE_UNITS=40000
-# ADR-0018 section 8: 16 requests in flight per shard, 30 ms each, two reads per occurrence, and
-# about 10 write units per restored occurrence (its item and its bySourceTime entry).
-IN_FLIGHT=16
-REQUEST_SECONDS=0.03
+# ADR-0018 section 8, as measured by make smoke-restore: about 20 occurrences a second per shard,
+# and about 10 write units per restored occurrence (its item and its bySourceTime entry). No more
+# than 32 shards work at once, the most rebuild.sh invokes together (its PARALLEL).
+OCCURRENCES_PER_SHARD_SECOND=20
+AT_ONCE=32
 WRITE_UNITS_PER_OCCURRENCE=10
 DRAIN_SECONDS=${MUSTER_RESTORE_DRAIN_SECONDS:-1800}
 # The worker's timeout (2 minutes) and a margin: after this, no request or worker that started
@@ -298,16 +299,20 @@ if ! done_step fresh; then
   objects=$(aws s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix observations/ \
     --query 'length(Contents || `[]`)' --output text) || fail "cannot count the occurrence archives"
   occurrences=$(awk '{ n += $1 } END { print n + 0 }' <<<"$objects")
-  read -r cost cold warm units < <(awk -v n="$occurrences" -v s="$SHARDS" -v f="$IN_FLIGHT" -v r="$REQUEST_SECONDS" \
+  ((SHARDS > AT_ONCE)) &&
+    echo "restore: rebuild.shards is $SHARDS, but no more than $AT_ONCE work at once; more than $AT_ONCE adds no speed"
+  read -r cost cold warm units < <(awk -v n="$occurrences" -v s="$SHARDS" -v a="$AT_ONCE" -v r="$OCCURRENCES_PER_SHARD_SECOND" \
     -v w="$WRITE_UNITS_PER_OCCURRENCE" -v c="$COLD_WRITE_UNITS" -v m="$MAX_WARM_WRITE_UNITS" -v p="$DOLLARS_PER_MILLION" 'BEGIN {
-      rate = s * f / r / 2                      # occurrences a second the reads allow
+      if (s > a) s = a
+      rate = s * r                              # occurrences a second the shards manage
       need = rate * w; if (need > m) need = m   # write units a second that keep up with them
       need = int((need + 999) / 1000) * 1000
       reads = n / rate
       cold = n * w / c; if (cold < reads) cold = reads
       warm = n * w / need; if (warm < reads) warm = reads
       printf "%.2f %d %d %d\n", n * p / 1000000, cold, warm, need }')
-  echo "restore: $occurrences occurrences; estimated cost \$$cost; evidence pass about $(((cold + 59) / 60)) minutes with cold tables"
+  echo "restore: $occurrences occurrences; estimated cost \$$cost; evidence pass about $(((cold + 59) / 60)) minutes with cold tables" \
+    "(ingestion stays paused for it)"
   warm_cost=0
   rm -f "$STATE/warm"
   if ((cold - warm > 3600)); then

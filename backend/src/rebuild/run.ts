@@ -143,6 +143,11 @@ export interface RunState {
   /** A restore: the latest schema revision any occurrence names. */
   maxSchemaRevision?: number;
   counts: Record<string, number>;
+  /**
+   * Milliseconds the shards spent working, by phase, not waiting between invocations or for each
+   * other: the sum over the shards and the slowest one (ADR-0018 section 8's measured rate).
+   */
+  activeMs?: Record<string, { total: number; slowest: number }>;
   reports: Report[];
   reportCount: number;
   stopped?: { phase: Phase; reason: string; shard?: number };
@@ -157,6 +162,8 @@ export interface ShardState {
   /** Phase-specific position, opaque outside this module. */
   cursor?: Record<string, unknown>;
   counts: Record<string, number>;
+  /** Milliseconds this shard has spent working on the phase, over all its invocations. */
+  activeMs?: number;
   reports: Report[];
   reportCount: number;
   /** Configuration: what shard 0 read, for the run to take when the phase ends. */
@@ -222,6 +229,7 @@ export interface RunSummary {
   awaiting?: Stage;
   stopped?: { phase: Phase; reason: string; shard?: number };
   counts: Record<string, number>;
+  activeMs?: RunState['activeMs'];
   reports: Report[];
   reportCount: number;
 }
@@ -382,7 +390,9 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
       if (!state.finished) {
         const phase = run.phase as WorkPhase;
         const mine = SHARDED.has(phase) || shard === 0;
+        const began = deps.now().getTime();
         const finished = mine ? await PHASE_RUNNERS[phase](deps, run, state) : true;
+        if (mine) state.activeMs = (state.activeMs ?? 0) + (deps.now().getTime() - began);
         if (finished) {
           state.finished = true;
           delete state.cursor;
@@ -440,6 +450,7 @@ function summary(r: RunState, deps?: RebuildDeps): RunSummary {
     done: r.phase === 'done',
     ...(r.stopped ? { stopped: r.stopped } : {}),
     counts: r.counts,
+    ...(r.activeMs ? { activeMs: r.activeMs } : {}),
     reports: r.reports,
     reportCount: r.reportCount,
   };
@@ -515,6 +526,11 @@ async function advance(
   }
   const run: RunState = structuredClone(read);
   const before = run.phase as WorkPhase;
+  const active = shards.map((s) => s.activeMs ?? 0);
+  run.activeMs = {
+    ...run.activeMs,
+    [before]: { total: active.reduce((a, b) => a + b, 0), slowest: Math.max(...active) },
+  };
   for (const s of shards) {
     for (const [k, v] of Object.entries(s.counts)) run.counts[k] = (run.counts[k] ?? 0) + v;
     run.reportCount += s.reportCount;

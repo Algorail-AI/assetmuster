@@ -375,6 +375,9 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
       (x) => x.phase === 'publish' || x.phase === 'done',
     );
     expect(finished.map((x) => x.shard).sort()).toEqual([0, 1, 2, 3]);
+    // Every phase has its working time, even on a clock that stands still.
+    expect(Object.keys(s.activeMs ?? {})).toContain('identity');
+    expect(s.activeMs?.identity).toEqual({ total: 0, slowest: 0 });
   });
 
   it('gives the same result with shards interleaved, out of time almost at once', async () => {
@@ -643,6 +646,12 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
       if (s.done || s.stopped) {
         expect(s.stopped).toBeUndefined();
         expect(s.counts.undecided).toBe(120);
+        // Working time, by phase: at least the two passes' listings, at most the clock's time.
+        const phases = Object.values(s.activeMs ?? {});
+        const total = phases.reduce((a, p) => a + p.total, 0);
+        expect(total).toBeGreaterThanOrEqual(240_000);
+        expect(total).toBeLessThanOrEqual(clock);
+        for (const p of phases) expect(p.slowest).toBe(p.total);
         break;
       }
     }

@@ -204,8 +204,8 @@ starts, every write is idempotent, a **stop** needs an operator and nothing is e
 
    Alongside the pass, and finishing before phase 3, list `decisions/auto/` by source and confirm
    every decision object has its occurrence object. One without stops the restore: its identity
-   cannot be applied without its evidence. This listing cannot be split finely, but it is not on
-   the critical path.
+   cannot be applied without its evidence. This listing cannot be split finely, and it runs on one
+   shard before that shard's own share, so at scale it is on the critical path (section 8).
 3. **Control.** The control copy of section 3, setting aside open reviews of occurrences the
    evidence pass found undecided; then a review written for every parked decision whose review is
    missing, under the same conditional, compare-on-retry rule.
@@ -277,12 +277,28 @@ occurrences, 4 shards): the evidence pass ran at **about 20 occurrences a second
 (271 seconds), and the inventory stage took 519 seconds. That is roughly a twelfth of the rate the
 estimate above assumes (16 requests in flight at 30 ms each, about 240 occurrences a second per
 shard). Taken at face value, the year-one example's evidence pass would take about five days at 32
-shards, not 12 hours. Two cautions: the dev set is small (each shard handled about 16 units of a
-few hundred objects, so listing and per-page waits weigh more than they would at scale), and the
-runner's logs go with its function, so this run cannot say where the time went. The rate scales
-with `rebuild.shards` until S3 or the tables push back: 32 shards at this rate make about 1,300 S3
-reads a second, far below S3's per-prefix limits. Until the evidence pass is profiled at a larger
-scale, size `rebuild.shards` from the measured rate, not the estimate.
+shards, not 12 hours, all of it with ingestion paused. What the rate is and is not:
+
+- **It is wall-clock time for the stage**, from the runner's first round to the stage's end, so it
+  includes cold starts, the wait at each round for every shard to return, and uneven shares. The
+  dev set is small (each shard handled about 16 units of a few hundred objects), so these weigh
+  more than they would at scale. The runner now records each phase's working time, the sum over
+  its shards and the slowest one (`activeMs` in the run's checkpoint), and `make smoke-restore`
+  prints them, so the next run can tell working time from waiting.
+- **The 240 a second assumed every one of the 16 slots kept an S3 read in flight.** Each
+  occurrence in fact waits in turn on its S3 read, a query for its source's registration (not
+  cached between occurrences), its decision read, and two conditional writes. Caching the
+  registrations is the clearest speed-up. Batching the writes is not, since a batch write cannot
+  carry the condition each write depends on.
+- **More shards help only up to 32.** `rebuild.sh` invokes at most 32 at once from the operator's
+  machine, so a larger `rebuild.shards` runs in turns and adds no speed.
+- **One shard also lists every decision archive** (the orphan check of section 5's evidence pass) before its
+  own share. At the year-one example that is about 260,000 list requests one after another,
+  several hours on that shard alone.
+
+`restore.sh` now estimates from the measured rate, with at most 32 shards counted. Profiling the
+evidence pass at a larger scale, and speeding it up, are open before any production-sized
+deployment relies on this procedure.
 
 `restore.sh` prints its estimate before writing anything, from the bucket's object count, and
 above `rebuild.confirmAboveUsd` requires `--confirm`.
@@ -404,7 +420,8 @@ the runner holding no grant on a live table in the observations stage:
   `archivedAt`, and live items already expired by the cutoff) and inventory with the live ones,
   and measures the evidence pass's rate per shard on the permanent synthetic data set
   (`make seed-dev`, about 21,000 observations; the maintainer chose to keep it in dev).
-  The first run's rate is in section 8: about 20 occurrences a second per shard.
+  The first run's rate is in section 8: about 20 occurrences a second per shard, and what it
+  does and does not show.
 
 ## Alternatives considered
 
@@ -427,7 +444,8 @@ the runner holding no grant on a live table in the observations stage:
   derived ID needs its own conflict rule. Not worth it for a 15-minute window.
 - **Enumerate decisions by listing**, instead of a read at each occurrence's deterministic key.
   Decision keys are grouped by source, so listing cannot be split finely enough to be fast; it is
-  kept only for the orphan check alongside the evidence pass, which is not on the critical path.
+  kept only for the orphan check alongside the evidence pass. It runs on one shard before that
+  shard's own share, so at scale it is on the critical path (section 8).
 - **DynamoDB import from S3** into new tables. Cheaper per gigabyte, but it creates the tables
   itself, outside the stack, from export-format files Muster does not write.
 
