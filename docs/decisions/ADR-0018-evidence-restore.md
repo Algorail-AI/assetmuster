@@ -255,7 +255,8 @@ shards can meet on one claim or lookup, so they become compare-and-swap writes o
 version, retried on conflict, instead of PR 1c's plain puts; a claim held by another asset still
 stops the run. The runner's reserved concurrency becomes `rebuild.shards`.
 
-**Estimate**, at the ADR-0017 example after a year (about 290 million occurrences, 260 million
+**Original estimate**, superseded for time by the rate measured below (its costs stand, since
+they count requests and writes, not hours), at the ADR-0017 example after a year (about 290 million occurrences, 260 million
 decisions), with 32 shards, 16 requests in flight each (about 500 at once, so roughly 15,000 S3
 requests a second at 30 ms each), and tables warmed to 40,000 write units a second:
 
@@ -267,10 +268,10 @@ requests a second at 30 ms each), and tables warmed to 40,000 write units a seco
 | Lambda, 32 shards | | | Under $100 |
 | **Total** | | **About a day and a half** | **About $3,300** |
 
-**Ingestion is paused** for phases 1 to 3, about **12 hours** at this scale. The inventory stage
-runs with ingestion back on. A smaller deployment scales down in proportion: 1,000 assets with one
-hourly source is under an hour in all. These are estimates; the implementing PR measures dev and
-reports the rate per shard.
+**Ingestion is paused** for phases 1 to 3. This estimate put that at about 12 hours at this scale;
+at the rate measured below, the evidence pass alone takes about five days. The inventory stage
+runs with ingestion back on. A smaller deployment scales down in proportion. These were estimates;
+the implementing PR measured dev and reports the rate per shard.
 
 **Measured in R3b** (2026-10-20, `make smoke-restore` on dev's synthetic data set, 21,462
 occurrences, 4 shards): the evidence pass ran at **about 20 occurrences a second per shard**
@@ -452,8 +453,11 @@ the runner holding no grant on a live table in the observations stage:
 ## Consequences
 
 **Product decisions**, each accepted by the maintainer on 2026-10-19 as recommended:
-- ingestion stays paused until the hot items are back, about 12 hours at the example scale, so
-  duplicates are refused throughout (resuming early and accepting duplicates was declined);
+- ingestion stays paused until the hot items are back, so duplicates are refused throughout
+  (resuming early and accepting duplicates was declined). This was accepted when the pause was
+  estimated at about 12 hours at the example scale; the rate measured in R3b puts it nearer five
+  days (section 8), so the decision is to be revisited before a deployment that size relies on
+  this procedure;
 - decisions lost within the recovery point are decided again and may come out differently, and an
   asset that only a lost decision created comes back with a new ID;
 - `make smoke-restore` is a separate target, because it pauses ingestion.

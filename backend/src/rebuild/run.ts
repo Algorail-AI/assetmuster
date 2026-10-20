@@ -376,6 +376,8 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
     return { ...summary(run, deps), busy: true };
   }
   let state = saved;
+  // The phase runner at work and when it began, so a failed attempt's time is kept too.
+  let working: { phase: Phase; began: number } | undefined;
   try {
     // The run as it is now that the shard is held: another shard may have moved it meanwhile.
     run = checkRun(await deps.store.getRun(run.runId), run.runId);
@@ -390,9 +392,11 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
       if (!state.finished) {
         const phase = run.phase as WorkPhase;
         const mine = SHARDED.has(phase) || shard === 0;
-        const began = deps.now().getTime();
+        if (mine) working = { phase, began: deps.now().getTime() };
         const finished = mine ? await PHASE_RUNNERS[phase](deps, run, state) : true;
-        if (mine) state.activeMs = (state.activeMs ?? 0) + (deps.now().getTime() - began);
+        if (working)
+          state.activeMs = (state.activeMs ?? 0) + (deps.now().getTime() - working.began);
+        working = undefined;
         if (finished) {
           state.finished = true;
           delete state.cursor;
@@ -415,7 +419,13 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
       return { ...summary(run, deps), busy: true };
     }
     if (!(err instanceof StopRun)) {
-      // A failed invocation releases the shard too, so the retry need not wait for the lease.
+      // A failed invocation releases the shard too, so the retry need not wait for the lease. Its
+      // progress is lost with it, but not the time it worked.
+      if (working && saved.phase === working.phase)
+        saved = {
+          ...saved,
+          activeMs: (saved.activeMs ?? 0) + (deps.now().getTime() - working.began),
+        };
       await release();
       throw err;
     }

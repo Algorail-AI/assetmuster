@@ -546,9 +546,14 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
     await deployment();
     const realRead = rb.readObject.bind(rb);
     let reads = 0;
+    let clock = 0;
     rb.readObject = async (key) => {
-      // Fail once, in the middle of a page of decision reads, after some were counted.
-      if (key.startsWith('decisions/auto/') && ++reads === 4) throw new Error('throttled');
+      // Fail once, in the middle of a page of decision reads, after some were counted; the failed
+      // attempt works for two minutes first.
+      if (key.startsWith('decisions/auto/') && ++reads === 4) {
+        clock += 120_000;
+        throw new Error('throttled');
+      }
       return realRead(key);
     };
     let failures = 0;
@@ -559,7 +564,7 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
           {
             store: rb,
             log: silentLog,
-            now: () => new Date('2026-10-18T09:00:00.000Z'),
+            now: () => new Date(Date.UTC(2026, 9, 18) + clock),
             remainingMs: () => RESERVE_MS + 1,
             targetTable: 'muster-dev-inventory-g2',
             shards: 1,
@@ -576,6 +581,9 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
     expect(s?.done).toBe(true);
     // Exactly once each, wherever the failure fell.
     expect(s?.counts).toMatchObject({ tableDecisions: 13, decisions: 13, decisionsListed: 13 });
+    // The failed attempt's work is lost, but not its time.
+    const worked = Object.values(s?.activeMs ?? {}).reduce((a, p) => a + p.total, 0);
+    expect(worked).toBe(120_000);
   });
 
   it('releases the shard when reading the run fails just after claiming it', async () => {
