@@ -4,10 +4,12 @@
  * created the fresh table and before the restore run starts:
  *
  *   pnpm --filter @muster/backend exec tsx src/rebuild/control-copy-cli.ts \
- *     <region> <source-table> <fresh-table> <evidence-bucket> <run-id>
+ *     <region> <deployment-config.json> <source-table> <evidence-bucket> <run-id>
  *
  * The source is a point-in-time recovery of the control table, or the live table when it survived
- * (its writes frozen). The fresh table must be a later control generation (`…-control-g<N>`).
+ * (its writes frozen). The destination is never typed: it is the fresh control generation the
+ * deployment configuration names for a restore's observations stage, which must be neither the
+ * live nor a retained generation.
  * Prints the copy's report as JSON. Exit codes: 0 copied, 1 refused, 2 usage or AWS failure.
  */
 import {
@@ -16,12 +18,12 @@ import {
   PutItemCommand,
   ScanCommand,
 } from '@aws-sdk/client-dynamodb';
+import { readFileSync } from 'node:fs';
 import { S3Client } from '@aws-sdk/client-s3';
 import { readBoundedObject } from '../store/bounded-object.js';
 import { copyControl, CopyRefused, type AttrMap, type ControlCopyPorts } from './control-copy.js';
 
 const TABLE = /^[A-Za-z0-9_.-]{3,255}$/;
-const FRESH = /-control-g[0-9]+$/;
 const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -79,28 +81,70 @@ export function dynamoPorts(
   };
 }
 
+/**
+ * The fresh control table a deployment configuration names for a restore's observations stage:
+ * `<prefix>-<env>-control-g<N>`, with N neither the live nor a retained control generation. The
+ * deployment's own validation refuses the same; this repeats it so the copy cannot be pointed
+ * anywhere else. Throws with the reason.
+ */
+export function freshControlTable(configText: string): string {
+  const c = JSON.parse(configText) as {
+    namePrefix?: unknown;
+    environment?: unknown;
+    control?: { tableGeneration?: unknown; retainedGenerations?: unknown };
+    rebuild?: {
+      enabled?: unknown;
+      mode?: unknown;
+      restore?: { stage?: unknown; controlGeneration?: unknown };
+    };
+  };
+  if (typeof c.namePrefix !== 'string' || typeof c.environment !== 'string')
+    throw new Error('the configuration names no namePrefix or environment');
+  const r = c.rebuild;
+  if (r?.enabled !== true || r.mode !== 'restore' || r.restore?.stage !== 'observations')
+    throw new Error("the configuration is not a restore's observations stage");
+  const generation = r.restore.controlGeneration;
+  if (!Number.isInteger(generation) || (generation as number) < 2)
+    throw new Error('rebuild.restore.controlGeneration must be a generation after 1');
+  const live = c.control?.tableGeneration ?? 1;
+  const retained = c.control?.retainedGenerations ?? [];
+  if (!Array.isArray(retained) || generation === live || retained.includes(generation))
+    throw new Error(`control generation ${String(generation)} is live or retained, not fresh`);
+  return `${c.namePrefix}-${c.environment}-control-g${String(generation)}`;
+}
+
 export async function main(
   args: string[],
   ports: (source: string, fresh: string, bucket: string) => ControlCopyPorts,
   print: (line: string) => void,
+  readFile: (path: string) => string,
 ): Promise<number> {
-  const [, source, fresh, bucket, runId] = args;
+  const [, configPath, source, bucket, runId] = args;
   if (
     args.length !== 5 ||
+    !configPath ||
     !TABLE.test(source ?? '') ||
-    !TABLE.test(fresh ?? '') ||
     !BUCKET.test(bucket ?? '') ||
     !RUN_ID.test(runId ?? '')
   ) {
-    print('usage: control-copy-cli.ts <region> <source-table> <fresh-table> <bucket> <run-id>');
+    print(
+      'usage: control-copy-cli.ts <region> <deployment-config.json> <source-table> <bucket> <run-id>',
+    );
     return 2;
   }
-  if (!FRESH.test(fresh!) || source === fresh) {
-    print('control copy: the fresh table must be a later control generation, not the source');
+  let fresh: string;
+  try {
+    fresh = freshControlTable(readFile(configPath));
+  } catch (err) {
+    print(`control copy: ${(err as Error).message}`);
+    return 2;
+  }
+  if (source === fresh) {
+    print('control copy: the source is the fresh control table');
     return 2;
   }
   try {
-    const report = await copyControl(ports(source!, fresh!, bucket!), runId!);
+    const report = await copyControl(ports(source!, fresh, bucket!), runId!);
     print(JSON.stringify(report, null, 2));
     return 0;
   } catch (err) {
@@ -122,6 +166,7 @@ if (process.argv[1]?.endsWith('control-copy-cli.ts')) {
     args,
     (src, fresh, bucket) => dynamoPorts(ddb, s3, src, fresh, bucket),
     console.log,
+    (path) => readFileSync(path, 'utf8'),
   ).then((code) => process.exit(code));
 }
 /* v8 ignore stop */

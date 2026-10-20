@@ -332,8 +332,9 @@ the runner holding no grant on a live table in the observations stage:
 - **The schema pointer is checked like the registry's.** The evidence pass stops when any
   occurrence names a schema revision later than the copy's active one, even if that revision's
   item is in the copy: publishing under the older revision would silently drop fields.
-- **Verify** confirms: exactly the to-dos the restore wrote are there (only the restore writes
-  to-dos received before the cutoff, so their count is a check of membership; to-dos ingested
+- **Verify** confirms: exactly the to-dos the restore wrote are there (each to-do received
+  before the cutoff is checked against the evidence, its occurrence archive present and its
+  decision archive absent, and their count must equal the undecided occurrences; to-dos ingested
   since are counted apart), no decision item is there that the restore did not write (one may
   have expired since, its ordinary end, with its decision in S3), no to-do has a decision item,
   every assigned decision has its ledger entry, every asset folded was published, and the
@@ -346,9 +347,10 @@ the runner holding no grant on a live table in the observations stage:
   stage, so no restore deploy can delete them under `removalPolicy` destroy. The final switch
   deploy turns the rebuild off, so configuration no longer sees a restore there; keeping the
   originals retained through it is `restore.sh`'s job.
-- **The control copy writes nothing into a table that is not empty**, unless it holds this run's
-  own started marker, so a live or retained control table given by mistake is refused before any
-  write.
+- **The control copy's destination is never typed.** It is the fresh control generation the
+  deployment configuration names for the observations stage, refused when live or retained; and
+  the copy writes nothing into a table that is not empty unless it holds this run's own started
+  marker. Either way a live or retained control table is refused before any write.
 
 Not in R3a, by design, and R3b's: `scripts/restore.sh` (the freeze, the estimate, the
 point-in-time recovery into a scratch table, warm throughput, driving the stages, keeping the

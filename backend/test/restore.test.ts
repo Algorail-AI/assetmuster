@@ -839,6 +839,22 @@ describe('evidence restore: stops', () => {
     );
   });
 
+  it('checks each restored to-do against the evidence, so a planted one does not count', async () => {
+    const occ = ingest(observe('cmdb'));
+    const { fresh, rs } = freshTables();
+    await copy(rs, controlSnapshot(store));
+    const s = await restore(rs, {
+      between: () => {
+        fresh.todos.delete(okey(occ));
+        fresh.todos.set(
+          'cmdb|planted|01JINSTPLANT00000000000000',
+          '2026-10-17T11:59:00.000000000Z',
+        );
+      },
+    });
+    expect(s.stopped?.reason).toMatch(/TODO#cmdb#planted .* occurrence archive .* is missing/);
+  });
+
   it('accepts a decision item that expired between the stages, and to-dos ingested since', async () => {
     const decided = await process(observe('cmdb'));
     const { fresh, rs } = freshTables();

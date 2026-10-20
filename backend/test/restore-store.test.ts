@@ -169,78 +169,81 @@ describe('control-copy-cli', () => {
     decisionArchived: async () => false,
     now: () => new Date('2026-10-18T09:00:00.000Z'),
   };
-  const args = ['us-east-1', 'm-dev-control-recovery-r1', 'm-dev-control-g2', 'bucket-1', 'r1'];
-
-  it('copies, printing the report', async () => {
+  const restoring = (over: Record<string, unknown> = {}, restore: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      namePrefix: 'm',
+      environment: 'dev',
+      ...over,
+      rebuild: {
+        enabled: true,
+        mode: 'restore',
+        restore: { stage: 'observations', controlGeneration: 2, ...restore },
+      },
+    });
+  const args = ['us-east-1', 'cfg.json', 'm-dev-control-recovery-r1', 'bucket-1', 'r1'];
+  const run = (a: string[], config: string, ports: ControlCopyPorts = ok) => {
     const out: string[] = [];
-    expect(
-      await main(
-        args,
-        () => ok,
-        (l) => out.push(l),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(out[0]!)).toMatchObject({ runId: 'r1', copied: 0 });
+    const used: string[] = [];
+    return main(
+      a,
+      (_src, fresh) => {
+        used.push(fresh);
+        return ports;
+      },
+      (l) => out.push(l),
+      () => config,
+    ).then((code) => ({ code, out, used }));
+  };
+
+  it('copies into the fresh control generation the configuration names, printing the report', async () => {
+    const r = await run(args, restoring());
+    expect(r.code).toBe(0);
+    expect(r.used).toEqual(['m-dev-control-g2']);
+    expect(JSON.parse(r.out[0]!)).toMatchObject({ runId: 'r1', copied: 0 });
   });
 
-  it('refuses bad arguments and a fresh table that is not a later control generation', async () => {
-    const out: string[] = [];
-    expect(
-      await main(
-        args.slice(1),
-        () => ok,
-        (l) => out.push(l),
-      ),
-    ).toBe(2);
-    expect(
-      await main(
-        [...args.slice(0, 4), 'bad id'],
-        () => ok,
-        (l) => out.push(l),
-      ),
-    ).toBe(2);
-    expect(
-      await main(
-        [args[0]!, args[1]!, 'm-dev-control', 'bucket-1', 'r1'],
-        () => ok,
-        (l) => out.push(l),
-      ),
-    ).toBe(2);
-    expect(
-      await main(
-        [args[0]!, 'm-dev-control-g2', 'm-dev-control-g2', 'bucket-1', 'r1'],
-        () => ok,
-        (l) => out.push(l),
-      ),
-    ).toBe(2);
-    expect(out.at(-1)).toMatch(/later control generation/);
+  it('refuses bad arguments, and any destination that is not a fresh restore generation', async () => {
+    expect((await run(args.slice(1), restoring())).code).toBe(2);
+    expect((await run([...args.slice(0, 4), 'bad id'], restoring())).code).toBe(2);
+    for (const [config, reason] of [
+      [restoring({ control: { tableGeneration: 2 } }), /live or retained/],
+      [
+        restoring({ control: { tableGeneration: 3, retainedGenerations: [2] } }),
+        /live or retained/,
+      ],
+      [restoring({}, { stage: 'inventory' }), /not a restore's observations stage/],
+      [
+        JSON.stringify({ namePrefix: 'm', environment: 'dev' }),
+        /not a restore's observations stage/,
+      ],
+      [restoring({}, { controlGeneration: 1 }), /generation after 1/],
+      [restoring({ namePrefix: 7 }), /no namePrefix/],
+      ['{', /JSON/],
+    ] as const) {
+      const r = await run(args, config);
+      expect(r.code, config).toBe(2);
+      expect(r.out.at(-1), config).toMatch(reason);
+      expect(r.used, config).toEqual([]);
+    }
+    const same = await run([args[0]!, args[1]!, 'm-dev-control-g2', 'bucket-1', 'r1'], restoring());
+    expect(same).toMatchObject({ code: 2, used: [] });
+    expect(same.out.at(-1)).toMatch(/source is the fresh control table/);
   });
 
   it('exits 1 on a refusal and 2 on a failure', async () => {
-    const out: string[] = [];
     const refusing = { ...ok, scanSource: async () => ({ items: [{ pk: { S: 'x' } }] }) };
-    expect(
-      await main(
-        args,
-        () => refusing,
-        (l) => out.push(l),
-      ),
-    ).toBe(1);
-    expect(out.at(-1)).toMatch(/refused: an item has no string key/);
+    const r = await run(args, restoring(), refusing);
+    expect(r.code).toBe(1);
+    expect(r.out.at(-1)).toMatch(/refused: an item has no string key/);
     const failing = {
       ...ok,
       scanSource: async () => {
         throw new Error('AccessDenied');
       },
     };
-    expect(
-      await main(
-        args,
-        () => failing,
-        (l) => out.push(l),
-      ),
-    ).toBe(2);
-    expect(out.at(-1)).toMatch(/failed: AccessDenied/);
+    const f = await run(args, restoring(), failing);
+    expect(f.code).toBe(2);
+    expect(f.out.at(-1)).toMatch(/failed: AccessDenied/);
   });
 
   it('scans and reads strongly, puts only where absent, and asks S3 for decision archives', async () => {

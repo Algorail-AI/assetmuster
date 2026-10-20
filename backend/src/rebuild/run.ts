@@ -1100,6 +1100,7 @@ const verifyRestore: Runner = async (deps, run, s) => {
           typeof item.receivedAt === 'string' &&
           byteCompare(item.receivedAt.slice(0, 23), run.cutoff.slice(0, 23)) <= 0;
         bump(s, restored ? 'verifiedTodos' : 'newTodos');
+        if (restored) await checkRestoredTodo(deps, item.pk, item.sk, item.receivedAt as string);
         const key = { pk: `DECAUTO#${item.pk.slice('TODO#'.length)}`, sk: item.sk };
         if (await deps.store.decisionItemExists(key))
           throw new StopRun(`${item.pk} / ${item.sk} is a to-do whose occurrence has a decision`);
@@ -1112,10 +1113,37 @@ const verifyRestore: Runner = async (deps, run, s) => {
   return true;
 };
 
+/** A key component back from its encoding, which escapes only `%` and `#`. */
+const decodeComponent = (v: string) => v.replace(/%2[35]/g, (m) => (m === '%23' ? '#' : '%'));
+
+/**
+ * A to-do received before the cutoff must be one the restore wrote: its occurrence's archive is
+ * in the evidence and its decision's is not. With the count equal to the undecided occurrences,
+ * whose to-do keys are distinct, this makes the to-dos exactly the undecided occurrences.
+ */
+async function checkRestoredTodo(deps: RebuildDeps, pk: string, sk: string, receivedAt: string) {
+  const parts = pk.slice('TODO#'.length).split('#');
+  if (parts.length !== 2) throw new StopRun(`${pk} / ${sk} is not a to-do key`);
+  const occ = {
+    sourceId: decodeComponent(parts[0]!),
+    observationId: decodeComponent(parts[1]!),
+    instance: sk,
+  };
+  const decision = await deps.store.readObject(decisionObjectKey(occ));
+  if (decision.kind !== 'missing')
+    throw new StopRun(`${pk} / ${sk} is a to-do whose decision archive is ${decision.kind}`);
+  const key = evidenceKeys.occurrence(occ.sourceId, receivedAt, occ.observationId, occ.instance);
+  const evidence = await deps.store.readObject(key);
+  if (evidence.kind !== 'found')
+    throw new StopRun(
+      `${pk} / ${sk} is a to-do whose occurrence archive ${key} is ${evidence.kind}`,
+    );
+}
+
 /**
  * Every occurrence ends with exactly one of a decision or a to-do: exactly the to-dos the restore
- * wrote are there (each key is one undecided occurrence's, and only the restore writes to-dos
- * received before the cutoff), and no decision item is there that the restore did not write. A
+ * wrote are there (each was checked against the evidence as one undecided occurrence's, and the
+ * count matches), and no decision item is there that the restore did not write. A
  * decision item may have expired since, which is its ordinary end: its decision is in S3. Every
  * assigned decision has its ledger entry, and every asset listed was published.
  */
