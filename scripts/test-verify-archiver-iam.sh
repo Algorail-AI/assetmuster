@@ -34,7 +34,12 @@ case "$*" in
   *AdminRoleName*) echo "muster-dev-adminrole" ;;
   *ReadRoleName*) echo "None" ;;
   *WorkerRoleName*) echo "None" ;;
-  *RebuildRoleName*|*RebuildFunctionName*|*RebuildTargetTable*) echo "None" ;;
+  *RebuildRoleName*) echo "${STUB_REBUILD_ROLE:-None}" ;;
+  *RebuildFunctionName*) echo "${STUB_REBUILD_ROLE:+muster-dev-rebuild}" ;;
+  *RebuildTargetTable*) echo "${STUB_REBUILD_ROLE:+muster-dev-inventory-g2}" ;;
+  *RestoreStage*) echo "${STUB_RESTORE_STAGE:-None}" ;;
+  *RestoreObservationsTable*) echo "${STUB_RESTORE_OBS:-muster-dev-observations-g2}" ;;
+  *RestoreControlTable*) echo "muster-dev-control-g2" ;;
   *) exit 0 ;;
 esac
 EOF
@@ -90,5 +95,20 @@ out=$(STUB_TX_REPEAT="ConditionalCheckFailed, None" bash "$SCRIPT" "$TMPD/cfg.js
 grep -q "^ok   ingest: the repeat is refused by its condition, not by IAM" <<<"$out" &&
   ok "a repeat cancelled by its condition passes the transaction check" ||
   bad "a conditional cancellation was not accepted"
+
+# A restore's observations stage is probed against its fresh tables, never with fresh = live.
+: > "$AWS_LOG"; rm -f "$TX_COUNT"
+out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "put-item --region example-region-1 --table-name muster-dev-observations-g2" "$AWS_LOG" &&
+  grep -q "^ok   restore: to-do put in the fresh observations table" <<<"$out" &&
+  ! grep -q "^ok   rebuild: standalone head put in the target" <<<"$out" &&
+  ok "the restore observations stage is probed on the fresh tables" || bad "restore observations stage probes"
+grep -q "delete-item --region example-region-1 --table-name muster-dev-control-g2" "$AWS_LOG" &&
+  ok "cleanup removes restore probe items from the fresh tables" || bad "restore cleanup"
+: > "$AWS_LOG"
+out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations STUB_RESTORE_OBS=muster-dev-observations \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"fresh tables are the live ones"* ]] && ok "fresh tables equal to live ones are refused" ||
+  bad "fresh = live (rc=$rc)"
 
 [[ $fails -eq 0 ]] && echo "PASS verify-archiver-iam" || { echo "FAIL verify-archiver-iam ($fails)"; exit 1; }

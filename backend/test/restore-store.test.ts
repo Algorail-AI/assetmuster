@@ -42,8 +42,6 @@ function store(answer?: (cmd: Sent) => unknown) {
   return { store: s, sent: c.sent };
 }
 
-const occ = { sourceId: 's', observationId: 'o', instance: 'i' };
-
 describe('DynamoRebuildStore: restore writes', () => {
   it('puts an observations item only where its key is absent, returning nothing', async () => {
     const { store: s, sent } = store();

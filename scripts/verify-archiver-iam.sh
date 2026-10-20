@@ -52,6 +52,18 @@
 #            pending markers and manual values; a write asking for the old item; an unprojected
 #            scan, or one projecting observation bodies; S3 writes; listing other prefixes.
 #   and:     a read of a missing decision or occurrence archive returns 404, not 403.
+# Restore runner, observations stage (ADR-0018 section 7), when the runner is deployed in it:
+#   trust:   as the rebuild runner's.
+#   allowed: standalone puts and reads of hot items (SRC#), decision items (DECAUTO#) and to-dos
+#            (TODO#) in the fresh observations generation; a transactional review put, schema
+#            reads and its own REBUILD# checkpoint in the fresh control generation.
+#   denied:  every read or write of the live observations, control or inventory tables and of
+#            the target; updates, deletes, scans, transactional puts and other prefixes (BATCH#)
+#            in the fresh observations table; a standalone review put and a schema write in the
+#            fresh control table; a write asking for the old item; S3 writes.
+#   known gap (expected allowed, reported): a put without a condition can overwrite an item in
+#            the fresh table; IAM cannot require a condition expression (see INV-D1).
+# In the restore's inventory stage the runner holds the rebuild grants, probed as above.
 # The allowed update runs first and must succeed before any denial counts, so a policy that has
 # not propagated yet cannot pass as "denied".
 #
@@ -158,6 +170,16 @@ REBUILD_TARGET_KEYS=("$(key "ASSET#IAMPROBE-$RUN" HEAD)" "$(key "ID#IAMPROBE-$RU
   "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "PENDING#IAMPROBE-$RUN" 000000000001)"
   "$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" OLD)")
 REBUILD_CTL_KEYS=("$(key "REBUILD#$RUN" RUN)" "$(key "REVIEW#IAMPROBE-$RUN" rebuild)" "$(key "SCHEMA" "PROBE-$RUN")")
+RESTORE_STAGE=$(output processing RestoreStage 2>/dev/null) || RESTORE_STAGE=""
+[[ "$RESTORE_STAGE" == None ]] && RESTORE_STAGE=""
+RESTORE_OBS=$(output processing RestoreObservationsTable 2>/dev/null) || RESTORE_OBS=""
+RESTORE_CTL=$(output processing RestoreControlTable 2>/dev/null) || RESTORE_CTL=""
+# Keys restore probes write, or must never write, in the fresh tables and the live ones.
+RESTORE_OBS_KEYS=("$(key "SRC#$RUN" "OBS#restore")" "$(key "TODO#$RUN#restore" "$INSTANCE")"
+  "$(key "DECAUTO#$RUN#restore" "$INSTANCE")" "$(key "BATCH#$RUN" restore)" "$(key "SRC#$RUN" "OBS#txn")"
+  "$(key "SRC#$RUN" "OBS#old")")
+RESTORE_CTL_KEYS=("$(key "REVIEW#IAMPROBE-$RUN" restore)" "$(key "REVIEW#IAMPROBE-$RUN" standalone)"
+  "$(key "REBUILD#$RUN" RUN)" "$(key SCHEMA "PROBE-$RUN")")
 # Keys an admin write must never reach. If one is wrongly allowed, cleanup removes it; none of
 # them collides with a real item (MERGEENGINE's real sort key is ACTIVE).
 ADMIN_DENIED_KEYS=("$(key MERGEENGINE "PROBE-$RUN")" "$(key "SWEEP#$RUN" probe)" "$(key "REBUILD#$RUN" probe)")
@@ -189,9 +211,20 @@ cleanup() {
         aws dynamodb delete-item --region "$REGION" --table-name "$REBUILD_TARGET" --key "$k" || ok=1
       done
     fi
-    for k in "${REBUILD_CTL_KEYS[@]}"; do
+    for k in "${REBUILD_CTL_KEYS[@]}" "${RESTORE_CTL_KEYS[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$CONTROL" --key "$k" || ok=1
     done
+    for k in "${RESTORE_OBS_KEYS[@]}"; do
+      aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
+    done
+    if [[ "$RESTORE_STAGE" == observations ]]; then
+      for k in "${RESTORE_OBS_KEYS[@]}"; do
+        aws dynamodb delete-item --region "$REGION" --table-name "$RESTORE_OBS" --key "$k" || ok=1
+      done
+      for k in "${RESTORE_CTL_KEYS[@]}"; do
+        aws dynamodb delete-item --region "$REGION" --table-name "$RESTORE_CTL" --key "$k" || ok=1
+      done
+    fi
     local listing obj vid
     for k in "observations/$RUN/" "raw/$RUN/" "decisions/auto/$RUN/"; do
       # A failed listing is a failed cleanup, not an empty one.
@@ -518,8 +551,9 @@ else
   echo "verify-archiver-iam: read role not found; read probes skipped"
 fi
 
-# ---- The rebuild runner (ADR-0017 section 13), while rebuild.enabled has it deployed.
-if [[ -n "$REBUILD_ROLE" && -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None ]]; then
+# rebuild_trust: the runner's role trusts only Lambda for its function, and nothing else invokes it.
+rebuild_trust() {
+  local trust
   trust=$(aws iam get-role --role-name "$REBUILD_ROLE" --query Role.AssumeRolePolicyDocument --output json)
   if jq -e --arg f ":function:$PREFIX-$ENVIRONMENT-rebuild" --arg a "$ACCOUNT" '
       (.Statement | length) == 1 and .Statement[0].Effect == "Allow"
@@ -534,7 +568,71 @@ if [[ -n "$REBUILD_ROLE" && -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None ]]
     aws sts assume-role --role-arn "arn:$PARTITION:iam::$ACCOUNT:role/$REBUILD_ROLE" --role-session-name "$RUN"
   probe "rebuild: the function has no resource policy (no other invoker)" ResourceNotFoundException \
     aws lambda get-policy --region "$REGION" --function-name "$REBUILD_FUNCTION"
+}
 
+# ---- The restore runner in its observations stage (ADR-0018 section 7): fresh generations only.
+if [[ -n "$REBUILD_ROLE" && "$RESTORE_STAGE" == observations ]]; then
+  [[ -n "$RESTORE_OBS" && "$RESTORE_OBS" != None && -n "$RESTORE_CTL" && "$RESTORE_CTL" != None ]] ||
+    die "the processing stack names no fresh restore tables"
+  [[ "$RESTORE_OBS" != "$TABLE" && "$RESTORE_CTL" != "$CONTROL" ]] ||
+    die "the restore's fresh tables are the live ones"
+  rebuild_trust
+  use_policies "$REBUILD_ROLE"
+  rput() { as_role dynamodb put-item --region "$REGION" --table-name "$1" --item "$2" "${@:3}"; }
+  RESTORE_HOT=$(printf '{"pk":{"S":"SRC#%s"},"sk":{"S":"OBS#restore"},"archivedAt":{"S":"2026-01-01T00:00:00.000Z"},"note":{"S":"synthetic IAM probe"}}' "$RUN")
+  wait_until rput "$RESTORE_OBS" "$RESTORE_HOT" --condition-expression 'attribute_not_exists(pk)'
+  probe "restore: a put conditioned on absence finds the hot item" ConditionalCheckFailedException \
+    rput "$RESTORE_OBS" "$RESTORE_HOT" --condition-expression 'attribute_not_exists(pk)'
+  probe "restore: to-do put in the fresh observations table" allowed \
+    rput "$RESTORE_OBS" "$(item "TODO#$RUN#restore" "$INSTANCE")" --condition-expression 'attribute_not_exists(pk)'
+  probe "restore: decision item put in the fresh observations table" allowed \
+    rput "$RESTORE_OBS" "$(item "DECAUTO#$RUN#restore" "$INSTANCE")" --condition-expression 'attribute_not_exists(pk)'
+  probe "restore: read of a hot item in the fresh table" allowed get --table-name "$RESTORE_OBS" --key "$(key "SRC#$RUN" "OBS#restore")"
+  probe "known gap: a put without a condition overwrites in the fresh table" allowed \
+    rput "$RESTORE_OBS" "$(item "SRC#$RUN" "OBS#restore")"
+  probe "restore: a put asking for the old item" denied \
+    rput "$RESTORE_OBS" "$(item "SRC#$RUN" "OBS#old")" --return-values ALL_OLD
+  probe "restore: an update in the fresh observations table" denied \
+    as_role dynamodb update-item --region "$REGION" --table-name "$RESTORE_OBS" --key "$(key "SRC#$RUN" "OBS#restore")" \
+    --update-expression 'SET note = :n' --expression-attribute-values '{":n":{"S":"x"}}'
+  probe "restore: a delete in the fresh observations table" denied \
+    as_role dynamodb delete-item --region "$REGION" --table-name "$RESTORE_OBS" --key "$(key "SRC#$RUN" "OBS#restore")"
+  probe "restore: a batch receipt put (BATCH#)" denied rput "$RESTORE_OBS" "$(item "BATCH#$RUN" restore)"
+  probe "restore: a hot item put inside a transaction" denied transact \
+    "$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)"}}]' "$RESTORE_OBS" "$(item "SRC#$RUN" "OBS#txn")")"
+  probe "restore: a scan of the fresh observations table" denied \
+    as_role dynamodb scan --region "$REGION" --table-name "$RESTORE_OBS" --select SPECIFIC_ATTRIBUTES \
+    --projection-expression 'pk, sk, instance, receivedAt, decision' --max-items 1
+  probe "restore: a transactional review put in the fresh control table" allowed transact \
+    "$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)"}}]' "$RESTORE_CTL" "$(item "REVIEW#IAMPROBE-$RUN" restore)")"
+  probe "restore: a standalone review put" denied rput "$RESTORE_CTL" "$(item "REVIEW#IAMPROBE-$RUN" standalone)"
+  probe "restore: its own checkpoint (REBUILD#) in the fresh control table" allowed \
+    rput "$RESTORE_CTL" "$(item "REBUILD#$RUN" RUN)"
+  probe "restore: read of the schema pointer in the fresh control table" allowed \
+    get --table-name "$RESTORE_CTL" --key '{"pk":{"S":"SCHEMA"},"sk":{"S":"ACTIVE"}}'
+  probe "restore: a schema write in the fresh control table" denied rput "$RESTORE_CTL" "$(item SCHEMA "PROBE-$RUN")"
+  probe "restore: any write to the live observations table" denied rput "$TABLE" "$(item "SRC#$RUN" "OBS#restore")"
+  probe "restore: any read of the live observations table" denied get --table-name "$TABLE" --key "$OBS_KEY"
+  probe "restore: any write to the live control table" denied rput "$CONTROL" "$(item "REBUILD#$RUN" RUN)"
+  probe "restore: any read of the live control table" denied \
+    get --table-name "$CONTROL" --key '{"pk":{"S":"SCHEMA"},"sk":{"S":"ACTIVE"}}'
+  if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
+    probe "restore: any write to the live inventory table" denied rput "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
+  fi
+  if [[ -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None ]]; then
+    probe "restore: any write to the target in this stage" denied rput "$REBUILD_TARGET" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
+  fi
+  list_() { as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --max-items 1 "$@"; }
+  probe "restore: listing observations/" allowed list_ --prefix observations/
+  probe "restore: listing raw/" denied list_ --prefix raw/
+  probe "restore: S3 read of a missing occurrence archive is not-found" NoSuchKey \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
+  probe "restore: S3 write" denied put --key "observations/$RUN/restore.json" --if-none-match '*'
+
+# ---- The rebuild runner (ADR-0017 section 13), while rebuild.enabled has it deployed; also a
+# restore's runner in its inventory stage.
+elif [[ -n "$REBUILD_ROLE" && -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None ]]; then
+  rebuild_trust
   use_policies "$REBUILD_ROLE"
   tput_() { as_role dynamodb put-item --region "$REGION" --table-name "$1" --item "$2" "${@:3}"; }
   wait_until tput_ "$REBUILD_TARGET" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"

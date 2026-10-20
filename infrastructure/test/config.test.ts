@@ -149,11 +149,13 @@ describe('deployment config', () => {
       targetGeneration: 2,
       confirmAboveUsd: 100,
       shards: 32,
+      mode: 'repair',
     });
     expect(parseConfig(valid).rebuild).toEqual({
       enabled: false,
       confirmAboveUsd: 100,
       shards: 32,
+      mode: 'repair',
     });
     expect(parseConfig(valid).processing.paused).toBe(false);
     const bad = (extra: Record<string, unknown>) => () => parseConfig({ ...valid, ...extra });

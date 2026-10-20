@@ -13,7 +13,12 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import type { Construct } from 'constructs';
-import { inventoryTableName, type DeploymentConfig } from './config.js';
+import {
+  controlTableName,
+  inventoryTableName,
+  observationsTableName,
+  type DeploymentConfig,
+} from './config.js';
 import { musterFunction } from './function.js';
 import type { StorageStack } from './storage-stack.js';
 import { liveObservationsStream, liveTables, type TableRef } from './tables.js';
@@ -335,6 +340,14 @@ export class ProcessingStack extends Stack {
    * rebuild.enabled is set, so deploying with it off removes the function and its role. The role
    * trusts only the Lambda service acting for this one function, and nothing in Muster may invoke
    * it or pass its role: only the operator's own deployment credentials can run a rebuild.
+   *
+   * In an evidence restore (ADR-0018 sections 5 and 7) the same runner works in two stages. In
+   * the observations stage it is given the fresh observations and control generations as its
+   * tables, and its grants are the restore's own: standalone puts of hot items, decision items
+   * and to-dos into the fresh observations table, transactional review puts and its run's
+   * checkpoint in the fresh control table, reads of both, and nothing at all on a live table or
+   * the target. In the inventory stage the fresh generations are live and its grants are the
+   * repair rebuild's.
    */
   private rebuildRunner(
     props: ProcessingStackProps,
@@ -347,7 +360,17 @@ export class ProcessingStack extends Stack {
     const functionName = `${config.namePrefix}-${config.environment}-rebuild`;
     const target = inventoryTableName(config, config.rebuild.targetGeneration!);
     const targetArn = tableArn(target);
-    const { observations, control } = tables;
+    const restore = config.rebuild.mode === 'restore' ? config.rebuild.restore : undefined;
+    const observationsStage = restore?.stage === 'observations';
+    const ref = (tableName: string): TableRef => ({ tableName, tableArn: tableArn(tableName) });
+    // The tables the runner reads: the live ones, or in a restore's observations stage the fresh
+    // generations it fills (configuration refuses a live or retained one there).
+    const observations = observationsStage
+      ? ref(observationsTableName(config, restore.observationsGeneration))
+      : tables.observations;
+    const control = observationsStage
+      ? ref(controlTableName(config, restore.controlGeneration))
+      : tables.control;
     const trust = new iam.ServicePrincipal('lambda.amazonaws.com').withConditions({
       StringEquals: { 'aws:SourceAccount': this.account },
       ArnEquals: {
@@ -372,6 +395,18 @@ export class ProcessingStack extends Stack {
         MUSTER_REBUILD_TARGET_TABLE: target,
         MUSTER_REBUILD_LIVE_TABLE: liveInventory,
         MUSTER_REBUILD_SHARDS: String(config.rebuild.shards),
+        ...(restore
+          ? {
+              MUSTER_REBUILD_MODE: 'restore',
+              MUSTER_REBUILD_STAGE: restore.stage,
+              ...(observationsStage
+                ? {
+                    MUSTER_RESTORE_LIVE_OBSERVATIONS_TABLE: tables.observations.tableName,
+                    MUSTER_RESTORE_LIVE_CONTROL_TABLE: tables.control.tableName,
+                  }
+                : {}),
+            }
+          : {}),
         NODE_OPTIONS: '--enable-source-maps',
         ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
       },
@@ -400,46 +435,74 @@ export class ProcessingStack extends Stack {
         new iam.PolicyStatement({ sid, actions, resources: [resource], conditions }),
       );
 
-    // ----- The fresh target table: the only table it writes.
-    grant(
-      'TargetReads',
-      ['dynamodb:GetItem', 'dynamodb:Query'],
-      targetArn,
-      keys(['ASSET#*', 'ID#*', 'TYPE#*']),
-    );
-    grant('TargetWrites', ['dynamodb:PutItem', 'dynamodb:UpdateItem'], targetArn, {
-      ...keys(['ASSET#*', 'ID#*', 'TYPE#*']),
-      ...noReturn,
-    });
-    grant('TargetChecks', ['dynamodb:ConditionCheckItem'], targetArn, {
-      ...keys(['ASSET#*']),
-      ...noReturn,
-    });
+    if (observationsStage) {
+      // ----- A restore's observations stage: the fresh generations only.
+      const restoreKeys = ['SRC#*', 'DECAUTO#*', 'TODO#*'];
+      grant('RestoreObsReads', ['dynamodb:GetItem'], observations.tableArn, keys(restoreKeys));
+      grant('RestoreObsPuts', ['dynamodb:PutItem'], observations.tableArn, {
+        ...keys(restoreKeys),
+        ...noReturn,
+        // Standalone puts: never part of a transaction.
+        Null: { 'dynamodb:LeadingKeys': 'false', 'dynamodb:EnclosingOperation': 'true' },
+      });
+      grant(
+        'RestoreCtlReads',
+        ['dynamodb:GetItem'],
+        control.tableArn,
+        keys(['SCHEMA', 'SOURCEREGISTRY', 'REVIEW#*', 'REBUILD#*']),
+      );
+      grant('RestoreCtlQueries', ['dynamodb:Query'], control.tableArn, keys(['SOURCE#*']));
+      grant('RestoreCtlReviewPut', ['dynamodb:PutItem'], control.tableArn, {
+        ...keys(['REVIEW#*']),
+        StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
+        ...noReturn,
+      });
+      grant('RestoreCtlRunWrite', ['dynamodb:PutItem'], control.tableArn, {
+        ...keys(['REBUILD#*']),
+        ...noReturn,
+      });
+    } else {
+      // ----- The fresh target table: the only table it writes.
+      grant(
+        'TargetReads',
+        ['dynamodb:GetItem', 'dynamodb:Query'],
+        targetArn,
+        keys(['ASSET#*', 'ID#*', 'TYPE#*']),
+      );
+      grant('TargetWrites', ['dynamodb:PutItem', 'dynamodb:UpdateItem'], targetArn, {
+        ...keys(['ASSET#*', 'ID#*', 'TYPE#*']),
+        ...noReturn,
+      });
+      grant('TargetChecks', ['dynamodb:ConditionCheckItem'], targetArn, {
+        ...keys(['ASSET#*']),
+        ...noReturn,
+      });
 
-    // ----- Observations table: read-only. The scan is the one way to enumerate decisions, so
-    // it is limited to the attributes the rebuild needs; observation bodies are read by key.
-    grant('ObsScan', ['dynamodb:Scan'], observations.tableArn, {
-      'ForAllValues:StringEquals': { 'dynamodb:Attributes': REBUILD_SCAN_ATTRIBUTES },
-      StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
-    });
-    grant('ObsReads', ['dynamodb:GetItem'], observations.tableArn, keys(['SRC#*', 'DECAUTO#*']));
+      // ----- Observations table: read-only. The scan is the one way to enumerate decisions, so
+      // it is limited to the attributes the rebuild needs; observation bodies are read by key.
+      grant('ObsScan', ['dynamodb:Scan'], observations.tableArn, {
+        'ForAllValues:StringEquals': { 'dynamodb:Attributes': REBUILD_SCAN_ATTRIBUTES },
+        StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+      });
+      grant('ObsReads', ['dynamodb:GetItem'], observations.tableArn, keys(['SRC#*', 'DECAUTO#*']));
 
-    // ----- Control table: configuration, reviews (verified, never written), and its own run.
-    grant(
-      'CtlReads',
-      ['dynamodb:GetItem'],
-      control.tableArn,
-      keys(['SCHEMA', 'SOURCEREGISTRY', 'REVIEW#*', 'REBUILD#*']),
-    );
-    grant('CtlQueries', ['dynamodb:Query'], control.tableArn, keys(['SOURCE#*', 'REVIEW#*']));
-    grant('CtlChecks', ['dynamodb:ConditionCheckItem'], control.tableArn, {
-      ...keys(['SCHEMA', 'SOURCEREGISTRY']),
-      ...noReturn,
-    });
-    grant('CtlRunWrite', ['dynamodb:PutItem'], control.tableArn, {
-      ...keys(['REBUILD#*']),
-      ...noReturn,
-    });
+      // ----- Control table: configuration, reviews (verified, never written), and its own run.
+      grant(
+        'CtlReads',
+        ['dynamodb:GetItem'],
+        control.tableArn,
+        keys(['SCHEMA', 'SOURCEREGISTRY', 'REVIEW#*', 'REBUILD#*']),
+      );
+      grant('CtlQueries', ['dynamodb:Query'], control.tableArn, keys(['SOURCE#*', 'REVIEW#*']));
+      grant('CtlChecks', ['dynamodb:ConditionCheckItem'], control.tableArn, {
+        ...keys(['SCHEMA', 'SOURCEREGISTRY']),
+        ...noReturn,
+      });
+      grant('CtlRunWrite', ['dynamodb:PutItem'], control.tableArn, {
+        ...keys(['REBUILD#*']),
+        ...noReturn,
+      });
+    }
 
     // ----- Evidence bucket: read and list decisions and occurrence archives. No writes.
     fn.addToRolePolicy(
@@ -479,6 +542,12 @@ export class ProcessingStack extends Stack {
     new CfnOutput(this, 'RebuildRoleName', { value: fn.role!.roleName });
     new CfnOutput(this, 'RebuildTargetTable', { value: target });
     new CfnOutput(this, 'RebuildShards', { value: String(config.rebuild.shards) });
+    new CfnOutput(this, 'RebuildMode', { value: config.rebuild.mode });
+    if (restore) {
+      new CfnOutput(this, 'RestoreStage', { value: restore.stage });
+      new CfnOutput(this, 'RestoreObservationsTable', { value: observations.tableName });
+      new CfnOutput(this, 'RestoreControlTable', { value: control.tableName });
+    }
     return fn;
   }
 }
