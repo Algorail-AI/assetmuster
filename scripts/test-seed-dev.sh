@@ -38,7 +38,7 @@ reply() { if [[ -n "$out" ]]; then printf '%s' "$2" > "$out"; printf '%s' "$1"; 
 case "$method $url" in
   "GET "*/iam/v1/schema) reply 200 '{"assetTypes":[{"name":"virtual-system"},{"name":"physical-system"},{"name":"cloud-resource"},{"name":"network-device"},{"name":"container"},{"name":"specialized-equipment"}]}' ;;
   "PUT "*/iam/v1/sources/*) reply 200 '{}' ;;
-  "POST "*/iam/v1/collectors) reply 201 '{"credentials":{"clientId":"c1","clientSecret":"s1"}}' ;;
+  "POST "*/iam/v1/collectors) [[ -n "${STUB_NO_SECRET:-}" ]] && reply 201 '{}' || reply 201 '{"credentials":{"clientId":"c1","clientSecret":"s1"}}' ;;
   "DELETE "*/iam/v1/collectors/*) reply 204 '' ;;
   *oauth2/token) reply 200 '{"access_token":"t1"}' ;;
   "POST "*/v1/observations/batch)
@@ -71,6 +71,8 @@ jq -s '[.[][].assetType] | unique' "$TMPD"/batches/*.json | jq -e 'length == 6' 
 cp -r "$TMPD/batches" "$TMPD/first"
 run
 diff -rq "$TMPD/first" "$TMPD/batches" >/dev/null && ok "a second run sends exactly the same observations" || bad "not repeatable"
+STUB_NO_SECRET=1 run; [[ $rc -eq 2 && "$out" == *"without credentials"* ]] && grep -q 'DELETE .*/collectors/' "$CURL_LOG" &&
+  ok "a collector registered without usable credentials is still deleted" || bad "no secret ($rc)"
 STUB_REJECT=1 run; [[ $rc -eq 1 && "$out" == *"rejected"* ]] && grep -q 'DELETE .*/collectors/' "$CURL_LOG" &&
   ok "rejected observations fail the run, and the collector is still deleted" || bad "rejections ($rc)"
 if command -v pnpm >/dev/null && [[ -f "$HERE/../config/example-schema.yaml" && -d "$HERE/../node_modules" ]]; then

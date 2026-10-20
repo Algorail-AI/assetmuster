@@ -45,11 +45,18 @@ ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
 if [[ "$ENVIRONMENT" != dev && "$ENVIRONMENT" != test && "${SEED_CONFIRM:-}" != "$ENVIRONMENT" ]]; then
   die "refusing to seed '$ENVIRONMENT'; set SEED_CONFIRM=$ENVIRONMENT if you mean it"
 fi
+[[ $(jq -r '.fipsEndpoints // false' "$CONFIG") == true ]] && export AWS_USE_FIPS_ENDPOINT=true
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "no AWS credentials"
 [[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG is for $ACCOUNT"
-# curl signs admin calls with these; a profile or SSO login is turned into them once.
+# curl signs admin calls with these; a profile or SSO login is turned into them once. Read as
+# data, never run as shell code.
 if [[ -z "${AWS_ACCESS_KEY_ID:-}" ]]; then
-  eval "$(aws configure export-credentials --format env 2>/dev/null)" || die "cannot read your AWS credentials"
+  creds=$(aws configure export-credentials --format process 2>/dev/null) || die "cannot read your AWS credentials"
+  AWS_ACCESS_KEY_ID=$(jq -er .AccessKeyId <<<"$creds") || die "cannot read your AWS credentials"
+  AWS_SECRET_ACCESS_KEY=$(jq -er .SecretAccessKey <<<"$creds") || die "cannot read your AWS credentials"
+  AWS_SESSION_TOKEN=$(jq -r '.SessionToken // empty' <<<"$creds")
+  export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+  unset creds
 fi
 
 output() {
@@ -64,6 +71,7 @@ TMP=$(mktemp -d)
 COLLECTOR="seed-$(date -u +%Y%m%d%H%M%S)"
 CLIENT_ID=""
 CLIENT_SECRET=""
+REGISTERED=0 # 1 once the collector may exist: it is deleted on every exit after that
 
 # HTTP helpers. Each writes the response body to $TMP/body and prints the status code.
 # Credentials go to curl through a config file on a pipe, never on its command line.
@@ -94,7 +102,7 @@ refresh_token() { # sets TOKEN, a collector token renewed after 10 of its 15 min
 
 cleanup() {
   local status=$?
-  if [[ -n "$CLIENT_ID" ]]; then
+  if [[ $REGISTERED -eq 1 ]]; then
     code=$(admin DELETE "/v1/collectors/$COLLECTOR")
     [[ "$code" == 204 || "$code" == 404 ]] ||
       echo "seed-dev: could not delete collector $COLLECTOR (HTTP $code); delete it: DELETE /v1/collectors/$COLLECTOR" >&2
@@ -211,6 +219,7 @@ for row in "${SOURCES[@]}"; do
 done
 echo "seed-dev: sources ${ids[0]} to ${ids[-1]} ready"
 
+REGISTERED=1
 code=$(admin POST /v1/collectors "$(jq -cn --arg c "$COLLECTOR" '{collectorId: $c, displayName: "Seed data loader", sourceIds: $ARGS.positional}' --args "${ids[@]}")")
 [[ "$code" == 201 ]] || die "cannot register the collector (HTTP $code): $(head -c 300 "$TMP/body")"
 CLIENT_ID=$(jq -r '.credentials.clientId // empty' "$TMP/body")
