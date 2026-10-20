@@ -19,6 +19,7 @@ import {
   ScanCommand,
 } from '@aws-sdk/client-dynamodb';
 import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { S3Client } from '@aws-sdk/client-s3';
 import { readBoundedObject } from '../store/bounded-object.js';
 import { copyControl, CopyRefused, type AttrMap, type ControlCopyPorts } from './control-copy.js';
@@ -164,7 +165,7 @@ export async function main(
 }
 
 /* v8 ignore start: process wiring, exercised by the restore smoke test */
-if (process.argv[1]?.endsWith('control-copy-cli.ts')) {
+if (basename(process.argv[1] ?? '') === 'control-copy-cli.ts') {
   const args = process.argv.slice(2);
   const ddb = new DynamoDBClient({ region: args[0] });
   const s3 = new S3Client({ region: args[0] });

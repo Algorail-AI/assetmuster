@@ -9,11 +9,15 @@
 #                      [--yes] [--hold-ingestion] [--until inventory]
 #
 # The configuration is the deployment's own, as it is before the restore: processing on, no
-# rebuild. This script builds every stage's configuration from it, shows each deploy's change
+# rebuild, no maintenance pause. Every stage's configuration is validated before the first deploy,
+# and point-in-time recovery of the control table checked, so nothing is frozen for a restore
+# that cannot finish. This script builds every stage's configuration from it, shows each deploy's change
 # preview, and asks before each deploy. The steps (each is skipped once done, so re-running with
 # the same --run-id resumes):
-#   1. Freeze: pause ingestion, administration and the worker. If the observations table
-#      survived, wait until the archiver has confirmed every observation and decision.
+#   1. Freeze: pause ingestion, administration and the worker, and wait out their timeouts. If
+#      the observations table survived, wait (up to 30 minutes) for the archiver to confirm the
+#      observations, and count the decisions the worker committed but never copied to S3: the
+#      restore decides those occurrences again (ADR-0018 section 4).
 #   2. Fresh tables: estimate the cost and time, deploy fresh generations of all three tables
 #      and the runner in its observations stage, and pre-warm the fresh observations table when
 #      the estimate says a cold table would add more than an hour.
@@ -57,7 +61,10 @@ MAX_WARM_WRITE_UNITS=40000
 IN_FLIGHT=16
 REQUEST_SECONDS=0.03
 WRITE_UNITS_PER_OCCURRENCE=10
-DRAIN_SECONDS=${MUSTER_RESTORE_DRAIN_SECONDS:-5400}
+DRAIN_SECONDS=${MUSTER_RESTORE_DRAIN_SECONDS:-1800}
+# The worker's timeout (2 minutes) and a margin: after this, no request or worker that started
+# before the freeze can still be writing.
+QUIET_SECONDS=150
 
 die() {
   echo "restore: $*" >&2
@@ -66,7 +73,13 @@ die() {
 fail() {
   echo "restore: $*" >&2
   echo "restore: fix the cause, then re-run with --run-id $RUN_ID to resume" >&2
+  scratch_note
   exit 1
+}
+scratch_note() { # the scratch table holds a full copy of the control data: never forget it
+  [[ -n "${STATE:-}" && -f "$STATE/scratch-created" ]] &&
+    echo "restore: the scratch table $(cat "$STATE/scratch-created") still exists; delete it once the restore is finished" >&2
+  return 0
 }
 usage() { sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'; }
 
@@ -105,6 +118,9 @@ ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
   die "$CONFIG enables a rebuild; name the deployment's configuration as it is before the restore"
 [[ $(jq -r '.processing.paused // false' "$CONFIG") != true ]] ||
   die "$CONFIG pauses processing; name the deployment's configuration as it is before the restore"
+# The switch reopens ingestion and administration, so a deliberate pause must be lifted by hand.
+[[ $(jq -r '(.maintenance.ingestion // false) or (.maintenance.configuration // false)' "$CONFIG") != true ]] ||
+  die "$CONFIG has a maintenance pause on; lift it (or finish that work) before a restore, which reopens both at the switch"
 [[ $(jq -r '.fipsEndpoints // false' "$CONFIG") == true ]] && export AWS_USE_FIPS_ENDPOINT=true
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "no AWS credentials"
 [[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG is for $ACCOUNT"
@@ -162,6 +178,10 @@ jq --argjson o "$OBS_NEW" --argjson c "$CTL_NEW" --argjson ol "$OBS_LIVE" --argj
 for f in freeze observations inventory switch; do
   jq -e . "$STATE/$f.json" >/dev/null || die "cannot build the $f configuration"
 done
+# Every stage's configuration must deploy before the first one does: a stage refused half-way
+# would leave the deployment frozen. (Too many retained generations is the usual cause.)
+(cd "$ROOT/infrastructure" && pnpm -s exec tsx bin/check-config.ts "$STATE"/{freeze,observations,inventory,switch}.json) \
+  > "$STATE/check.log" 2>&1 || die "a stage's configuration is not valid: $(grep -v ': valid$' "$STATE/check.log" | head -3)"
 
 output() {
   aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-$1" \
@@ -193,6 +213,15 @@ table_status() { # prints the table's status, "missing", or fails
     return 1
   fi
 }
+wait_until() { # wait_until WHAT SECONDS COMMAND...: poll every 30 seconds until COMMAND succeeds
+  local what=$1 limit=$2 deadline=$((SECONDS + $2))
+  shift 2
+  until "$@"; do
+    ((SECONDS < deadline)) || fail "gave up waiting $((limit / 60)) minutes for $what"
+    echo "restore: waiting for $what"
+    sleep 30
+  done
+}
 run_status() { # the run's summary from the deployed runner, as JSON
   local fn
   fn=$(output processing RebuildFunctionName) && [[ -n "$fn" && "$fn" != None ]] || return 1
@@ -208,12 +237,23 @@ if [[ $(jq -r '.web.hosting // false' "$BASE") == true && ! -f "$ROOT/frontend/d
 fi
 echo "restore: observations g$OBS_LIVE -> g$OBS_NEW, control g$CTL_LIVE -> g$CTL_NEW, inventory g$INV_LIVE -> g$INV_NEW"
 
+# The control copy needs point-in-time recovery of the control table, unless the operator brings
+# a recovered table: check before anything is frozen.
+if [[ -z "$CONTROL_SOURCE" ]] && ! done_step copied; then
+  pitr=$(aws dynamodb describe-continuous-backups --region "$REGION" --table-name "$LIVE_CTL_TABLE" \
+    --query 'ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus' --output text 2>&1) ||
+    die "cannot read $LIVE_CTL_TABLE's point-in-time recovery; if the table is lost, recover it yourself and pass --control-source"
+  [[ "$pitr" == ENABLED ]] ||
+    die "$LIVE_CTL_TABLE has no point-in-time recovery ($pitr); recover the control table yourself and pass --control-source"
+fi
+
 # ---- 1. Freeze.
 if ! done_step freeze; then
   deploy freeze
+  # Requests and workers that started before the freeze finish within their timeouts. Only then
+  # is the recovery boundary set: every change made before it is in the copy.
+  sleep "$QUIET_SECONDS"
   date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/frozen-at"
-  # Requests already inside the ingest and admin functions finish within their timeouts.
-  sleep 60
   mark freeze
 fi
 if ! done_step drained; then
@@ -221,20 +261,33 @@ if ! done_step drained; then
   if [[ "$status" == missing ]]; then
     echo "restore: $LIVE_OBS_TABLE is gone; restoring from the evidence alone"
   else
-    # Everything not yet confirmed in S3 would be missing from the restore: wait for the archiver.
+    pending() { # pending SHARD-LETTER: entries still pending archival in those shards
+      local n
+      n=$(aws dynamodb scan --region "$REGION" --table-name "$LIVE_OBS_TABLE" --index-name byArchivePending \
+        --select COUNT --filter-expression 'begins_with(archivePending, :s)' \
+        --expression-attribute-values "$(jq -cn --arg s "$1" '{":s": {S: $s}}')" --query Count --output text) || return 1
+      awk '{ n += $1 } END { print n + 0 }' <<<"$n"
+    }
+    # Every acknowledged observation is already in S3; the archiver only confirms it. Waiting for
+    # it keeps the restored table in step with the live one, and shows an archiver in trouble.
     deadline=$((SECONDS + DRAIN_SECONDS))
     while :; do
-      pending=$(aws dynamodb scan --region "$REGION" --table-name "$LIVE_OBS_TABLE" --index-name byArchivePending \
-        --select COUNT --filter-expression 'NOT begins_with(archivePending, :t)' \
-        --expression-attribute-values '{":t":{"S":"T"}}' --query Count --output text) ||
-        fail "cannot count the observations still pending archival"
-      pending=$(awk '{ n += $1 } END { print n + 0 }' <<<"$pending")
-      [[ "$pending" == 0 ]] && break
-      ((SECONDS < deadline)) || fail "$pending items are still pending archival after $((DRAIN_SECONDS / 60)) minutes; check the archiver"
-      echo "restore: waiting for the archiver: $pending items pending"
+      p=$(pending P) || fail "cannot count the observations pending archival"
+      [[ "$p" == 0 ]] && { echo "restore: the archiver has confirmed every observation"; break; }
+      if ((SECONDS >= deadline)); then
+        echo "restore: WARNING: $p observations are still unconfirmed after $((DRAIN_SECONDS / 60)) minutes; their copies are in S3, so the restore still has them, but check the archiver" >&2
+        break
+      fi
+      echo "restore: waiting for the archiver: $p observations pending"
       sleep 60
     done
-    echo "restore: the archiver has confirmed every observation and decision"
+    # The worker copies each decision to S3 itself, after it commits, and it is paused now. A
+    # decision it committed but did not copy is not in the evidence: the restore decides that
+    # occurrence again, and the result may differ (ADR-0018 section 4).
+    d=$(pending D) || fail "cannot count the decisions pending archival"
+    [[ "$d" == 0 ]] && echo "restore: every decision is in S3" ||
+      echo "restore: WARNING: $d decisions committed but not copied to S3; the restore decides those occurrences again (ADR-0018 section 4)" >&2
+    echo "$d" > "$STATE/uncopied-decisions"
   fi
   mark drained
 fi
@@ -255,16 +308,21 @@ if ! done_step fresh; then
       warm = n * w / need; if (warm < reads) warm = reads
       printf "%.2f %d %d %d\n", n * p / 1000000, cold, warm, need }')
   echo "restore: $occurrences occurrences; estimated cost \$$cost; evidence pass about $(((cold + 59) / 60)) minutes with cold tables"
-  limit=$(jq -r '.rebuild.confirmAboveUsd // 100' "$BASE")
-  if awk -v e="$cost" -v l="$limit" 'BEGIN { exit !(e > l) }' && [[ $CONFIRM -ne 1 ]]; then
-    die "the estimate is above rebuild.confirmAboveUsd (\$$limit); re-run with --confirm to proceed"
-  fi
+  warm_cost=0
+  rm -f "$STATE/warm"
   if ((cold - warm > 3600)); then
+    warm_cost=$(awk -v u="$units" -v c="$COLD_WRITE_UNITS" -v p="$DOLLARS_PER_WARM_WRITE_UNIT" 'BEGIN { printf "%.2f", 4 * (u - c) * p }')
     echo "$units" > "$STATE/warm"
     echo "restore: pre-warming the fresh observations table and its 3 indexes to $units write units a second saves about $(((cold - warm) / 3600)) hours," \
-      "for a one-time \$$(awk -v u="$units" -v c="$COLD_WRITE_UNITS" -v p="$DOLLARS_PER_WARM_WRITE_UNIT" 'BEGIN { printf "%.2f", 4 * (u - c) * p }')"
+      "for a one-time \$$warm_cost"
   else
     echo "restore: no pre-warming: a cold table adds less than an hour"
+  fi
+  total=$(awk -v a="$cost" -v b="$warm_cost" 'BEGIN { printf "%.2f", a + b }')
+  limit=$(jq -r '.rebuild.confirmAboveUsd // 100' "$BASE")
+  if awk -v e="$total" -v l="$limit" 'BEGIN { exit !(e > l) }' && [[ $CONFIRM -ne 1 ]]; then
+    rm -f "$STATE/warm"
+    die "the estimate (\$$total with pre-warming) is above rebuild.confirmAboveUsd (\$$limit); re-run with --confirm to proceed"
   fi
   deploy observations
   mark fresh
@@ -278,7 +336,7 @@ if [[ -f "$STATE/warm" ]] && ! done_step warmed; then
   }
   # One change at a time: a table being updated refuses the next update.
   for index in "" bySourceTime byAsset byArchivePending; do
-    until settled; do echo "restore: waiting for pre-warming to settle"; sleep 30; done
+    wait_until "pre-warming to settle" 10800 settled
     if [[ -z "$index" ]]; then
       aws dynamodb update-table --region "$REGION" --table-name "$NEW_OBS_TABLE" \
         --warm-throughput "WriteUnitsPerSecond=$units" >/dev/null || fail "cannot pre-warm $NEW_OBS_TABLE"
@@ -289,7 +347,7 @@ if [[ -f "$STATE/warm" ]] && ! done_step warmed; then
     fi
     sleep 5
   done
-  until settled; do echo "restore: waiting for pre-warming to settle"; sleep 30; done
+  wait_until "pre-warming to settle" 10800 settled
   mark warmed
 fi
 
@@ -302,28 +360,36 @@ if ! done_step copied; then
     if [[ "$status" == missing ]]; then
       frozen=$(date -u -d "$(cat "$STATE/frozen-at")" +%s) || fail "cannot read when the freeze was deployed"
       # Recover from a moment after the freeze, so the copy holds every configuration change.
-      while :; do
+      past_freeze() {
+        local latest at
         latest=$(aws dynamodb describe-continuous-backups --region "$REGION" --table-name "$LIVE_CTL_TABLE" \
           --query 'ContinuousBackupsDescription.PointInTimeRecoveryDescription.LatestRestorableDateTime' --output text) ||
-          fail "cannot read $LIVE_CTL_TABLE's point-in-time recovery (is it enabled? see --control-source)"
+          fail "cannot read $LIVE_CTL_TABLE's point-in-time recovery"
         [[ "$latest" =~ ^[0-9.]+$ ]] && latest="@${latest%%.*}"
-        (($(date -u -d "$latest" +%s) > frozen)) && break
-        echo "restore: waiting for point-in-time recovery to pass the freeze"
-        sleep 60
-      done
+        at=$(date -u -d "$latest" +%s 2>/dev/null) || fail "$LIVE_CTL_TABLE reports no restorable time ($latest)"
+        ((at > frozen))
+      }
+      wait_until "point-in-time recovery to pass the freeze" 1800 past_freeze
       sse=()
       key=$(aws dynamodb describe-table --region "$REGION" --table-name "$LIVE_CTL_TABLE" \
         --query 'Table.SSEDescription.KMSMasterKeyArn' --output text) || fail "cannot read $LIVE_CTL_TABLE's encryption"
       [[ -n "$key" && "$key" != None ]] && sse=(--sse-specification-override "Enabled=true,SSEType=KMS,KMSMasterKeyId=$key")
+      # Tagged, since no stack owns it: it is a full copy of the control data until deleted.
       aws dynamodb restore-table-to-point-in-time --region "$REGION" --source-table-name "$LIVE_CTL_TABLE" \
         --target-table-name "$SCRATCH" --use-latest-restorable-time --billing-mode-override PAY_PER_REQUEST \
+        --tags "Key=muster:prefix,Value=$PREFIX" "Key=muster:environment,Value=$ENVIRONMENT" \
+        "Key=muster:restore-run,Value=$RUN_ID" "Key=muster:purpose,Value=restore-control-copy-source" \
         "${sse[@]}" >/dev/null || fail "cannot recover $LIVE_CTL_TABLE into $SCRATCH"
       echo "restore: recovering $LIVE_CTL_TABLE into $SCRATCH"
     fi
-    until [[ $(table_status "$SCRATCH") == ACTIVE ]]; do
-      echo "restore: waiting for the recovery of $SCRATCH"
-      sleep 30
-    done
+    echo "$SCRATCH" > "$STATE/scratch-created"
+    scratch_active() {
+      local s
+      s=$(table_status "$SCRATCH") || fail "cannot read $SCRATCH"
+      [[ "$s" == ACTIVE ]]
+    }
+    # A recovery takes longer the larger the table; the control table is small.
+    wait_until "the recovery of $SCRATCH" 21600 scratch_active
   fi
   [[ "$source" != "$NEW_CTL_TABLE" ]] || die "--control-source is the fresh control table"
   BUCKET=$(output storage EvidenceBucketName) || fail "cannot read EvidenceBucketName"
@@ -345,8 +411,11 @@ fi
 # ---- 5. The inventory stage, only once the run is waiting for it.
 if ! done_step inventory-deployed; then
   summary=$(run_status) || fail "cannot read run $RUN_ID's status"
-  jq -e '(.stopped | not) and .awaiting == "inventory"' <<<"$summary" >/dev/null ||
-    fail "run $RUN_ID is not waiting for the inventory stage: $(jq -c '{phase, awaiting, stopped}' <<<"$summary")"
+  jq -e '.stopped | not' <<<"$summary" >/dev/null || fail "run $RUN_ID stopped: $(jq -c .stopped <<<"$summary")"
+  # An earlier inventory deploy that went through (or part of the way) is finished, not refused.
+  deployed=$(output processing RestoreStage 2>/dev/null) || deployed=""
+  [[ "$deployed" == inventory ]] || jq -e '.awaiting == "inventory"' <<<"$summary" >/dev/null ||
+    fail "run $RUN_ID is not waiting for the inventory stage: $(jq -c '{phase, awaiting}' <<<"$summary")"
   deploy inventory
   mark inventory-deployed
 fi
@@ -359,13 +428,21 @@ if ! done_step inventory-stage; then
 fi
 if [[ "$UNTIL" == inventory ]]; then
   echo "restore: the inventory stage is done; stopping before the switch, as --until asked"
+  scratch_note
   exit 0
 fi
 
 # ---- 7. The switch.
 if ! done_step switched; then
-  summary=$(run_status) || fail "cannot read run $RUN_ID's status"
-  jq -e '.done == true' <<<"$summary" >/dev/null || fail "run $RUN_ID is not done: $(jq -c '{phase, stopped}' <<<"$summary")"
+  if summary=$(run_status); then
+    jq -e '.done == true' <<<"$summary" >/dev/null || fail "run $RUN_ID is not done: $(jq -c '{phase, stopped}' <<<"$summary")"
+  else
+    # The runner goes with the switch deploy: if it is gone and the fresh inventory is live, an
+    # earlier switch went through (or part of the way); deploying it again finishes it.
+    live=$(output storage InventoryTableName 2>/dev/null) || live=""
+    [[ "$live" == "$PREFIX-$ENVIRONMENT-inventory-g$INV_NEW" ]] || fail "cannot read run $RUN_ID's status"
+    echo "restore: the switch was deployed before; deploying it again to finish"
+  fi
   deploy switch
   mark switched
 fi
@@ -377,7 +454,9 @@ else
   echo "restore: copy $STATE/switch.json over $CONFIG yourself before the next deploy"
 fi
 if [[ -z "$CONTROL_SOURCE" && $(table_status "$SCRATCH") != missing ]] && ask "delete the scratch table $SCRATCH?"; then
-  aws dynamodb delete-table --region "$REGION" --table-name "$SCRATCH" >/dev/null && echo "restore: $SCRATCH deleted"
+  aws dynamodb delete-table --region "$REGION" --table-name "$SCRATCH" >/dev/null && echo "restore: $SCRATCH deleted" &&
+    rm -f "$STATE/scratch-created"
 fi
+scratch_note
 echo "restore: done. The original tables are kept as retained generations; once you have checked the"
 echo "restore: result, remove them from retainedGenerations (with removalPolicy destroy that deletes them)."

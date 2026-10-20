@@ -27,7 +27,9 @@ count() { local n; n=$(($(cat "$STUBS/$1" 2>/dev/null || echo 0) + 1)); echo "$n
 case "$*" in
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
   *EvidenceBucketName*) echo "muster-dev-evidence" ;;
-  *RebuildFunctionName*) echo "muster-dev-rebuild" ;;
+  *RebuildFunctionName*) [[ -n "${STUB_RUNNER_GONE:-}" ]] && echo None || echo "muster-dev-rebuild" ;;
+  *RestoreStage*) echo "${STUB_DEPLOYED_STAGE:-None}" ;;
+  *InventoryTableName*) echo "${STUB_LIVE_INVENTORY:-muster-dev-inventory-g1}" ;;
   *"describe-table"*"control-pitr"*)
     if [[ $(count scratch) -le 1 ]]; then echo "An error occurred (ResourceNotFoundException)" >&2; exit 254; fi
     echo ACTIVE ;;
@@ -36,7 +38,9 @@ case "$*" in
     echo ACTIVE ;;
   *"describe-table"*KMSMasterKeyArn*) echo None ;;
   *"describe-table"*WarmThroughput*) echo ACTIVE ;;
+  *"scan"*byArchivePending*'"S":"D"'*) echo "${STUB_UNCOPIED:-0}" ;;
   *"scan"*byArchivePending*) [[ $(count drain) -le ${STUB_PENDING_ROUNDS:-0} ]] && echo 5 || echo 0 ;;
+  *describe-continuous-backups*PointInTimeRecoveryStatus*) echo "${STUB_PITR:-ENABLED}" ;;
   *"s3api list-objects-v2"*) echo "${STUB_OCCURRENCES:-1000}" ;;
   *describe-continuous-backups*) echo "$(( $(date +%s) + 600 ))" ;;
   *"lambda invoke"*)
@@ -55,9 +59,10 @@ cat > "$TMPD/bin/pnpm" <<'EOF'
 #!/usr/bin/env bash
 echo "PNPM ${MUSTER_CONFIG:+$(basename "$MUSTER_CONFIG") }$*" >> "$AWS_LOG"
 [[ "$*" == *control-copy-cli.ts* ]] && { echo '{"copied":3}'; exit "${STUB_COPY_RC:-0}"; }
+[[ "$*" == *check-config.ts* ]] && { echo "x.json: retainedGenerations must be a list of at most 5 generations"; exit "${STUB_CHECK_RC:-0}"; }
 exit 0
 EOF
-printf '#!/usr/bin/env bash\nexit 0\n' > "$TMPD/bin/sleep"
+printf '#!/usr/bin/env bash\necho "SLEEP $*" >> "$AWS_LOG"\nexit 0\n' > "$TMPD/bin/sleep"
 chmod +x "$TMPD/bin/"* "$TMPD/tree/scripts/rebuild.sh"
 export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" STUBS="$TMPD/stubs" MUSTER_RESTORE_STATE="$TMPD/state"
 cfg() { # cfg [jq-edit]
@@ -80,12 +85,21 @@ run "$TMPD/cfg.json" --until switch; [[ $rc -eq 2 ]] && ok "--until takes only i
 run "$TMPD/cfg.json" --control-source 'a b'; [[ $rc -eq 2 ]] && ok "a bad --control-source exits 2" || bad "control source ($rc)"
 cfg '.rebuild.enabled = true'
 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"enables a rebuild"* && ! -s "$AWS_LOG" ]] && ok "a configuration with a rebuild is refused" || bad "rebuild on ($rc)"
+cfg '.maintenance = {configuration: true}'
+run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"maintenance pause on"* && ! -s "$AWS_LOG" ]] && ok "a deliberate maintenance pause is refused, not silently lifted" || bad "maintenance ($rc)"
 cfg '.processing.paused = true'
 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"pauses processing"* ]] && ok "a paused configuration is refused" || bad "paused ($rc)"
 cfg
 STUB_ACCOUNT=999999999999 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"account 999999999999"* ]] && ok "another account is refused" || bad "account ($rc)"
 fresh_state
 run "$TMPD/cfg.json" --run-id r0; [[ $rc -eq 2 && "$out" == *"pass --yes"* && "$(deploys)" == "" ]] && ok "without a terminal or --yes, nothing is deployed" || bad "no tty ($rc): $out"
+
+fresh_state
+STUB_CHECK_RC=1 run "$TMPD/cfg.json" --run-id rc --yes
+[[ $rc -eq 2 && "$out" == *"not valid"* && "$out" == *"at most 5"* && "$(deploys)" == "" ]] && ok "an invalid stage configuration is refused before anything is frozen" || bad "check config ($rc)"
+fresh_state
+STUB_PITR=DISABLED run "$TMPD/cfg.json" --run-id rp --yes
+[[ $rc -eq 2 && "$out" == *"no point-in-time recovery"* && "$(deploys)" == "" ]] && ok "no point-in-time recovery is refused before anything is frozen" || bad "pitr ($rc)"
 
 # ---- The whole run.
 fresh_state
@@ -107,6 +121,9 @@ jq -e '.inventory == {tableGeneration: 2, retainedGenerations: [1]} and .observa
   ok "switch: everything fresh live, originals retained, nothing paused" || bad "switch config: $(jq -c . "$S/switch.json")"
 grep -q 'restore-table-to-point-in-time --region example-region-1 --source-table-name muster-dev-control --target-table-name muster-dev-control-pitr-r1' "$AWS_LOG" &&
   ok "recovers the control table into a scratch table" || bad "point-in-time recovery"
+grep -q 'restore-table-to-point-in-time.*Key=muster:restore-run,Value=r1' "$AWS_LOG" && ok "tags the scratch table with its run" || bad "scratch tags"
+awk '/cdk deploy/ && /freeze.json/ { d = NR } /^SLEEP 150$/ && d { print "ok"; exit }' "$AWS_LOG" | grep -q ok && [[ -f "$S/frozen-at" ]] &&
+  ok "waits out the functions' timeouts after the freeze" || bad "quiet wait"
 grep -q "control-copy-cli.ts example-region-1 $S/observations.json muster-dev-control-pitr-r1 muster-dev-evidence r1" "$AWS_LOG" &&
   ok "copies from the scratch table with the observations-stage configuration" || bad "control copy: $(grep control-copy "$AWS_LOG")"
 [[ $(grep -c '^REBUILD' "$AWS_LOG") == 2 ]] && grep -q '^REBUILD observations .*--run-id r1 --confirm' "$AWS_LOG" && grep -q '^REBUILD inventory ' "$AWS_LOG" &&
@@ -131,6 +148,12 @@ STUB_STATUS=evidence run "$TMPD/cfg.json" --run-id r3 --yes
 [[ $rc -eq 1 && "$out" == *"not waiting for the inventory stage"* && "$(deploys)" != *inventory* ]] &&
   ok "the inventory stage is not deployed until the run waits for it" || bad "stage guard ($rc): $(deploys)"
 fresh_state
+cfg '.rebuild.shards = 32'
+# $22.80 for the restore alone, under the $100 limit; $116.40 with pre-warming, over it.
+STUB_OCCURRENCES=2000000 run "$TMPD/cfg.json" --run-id r4w --yes
+[[ $rc -eq 2 && "$out" == *"(\$116.40 with pre-warming)"* && "$(deploys)" == "freeze.json " ]] && ok "pre-warming counts toward the limit" || bad "warm total ($rc): $out"
+cfg; fresh_state
+fresh_state
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes
 [[ $rc -eq 2 && "$out" == *"--confirm"* && "$(deploys)" == "freeze.json " ]] && ok "an estimate above the limit needs --confirm before the fresh tables" || bad "estimate ($rc)"
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes --confirm --until inventory
@@ -138,7 +161,12 @@ STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes --confirm --unt
   ok "a large restore pre-warms the table and its 3 indexes, one at a time" || bad "warm ($rc): $(grep -c update-table "$AWS_LOG")"
 fresh_state
 STUB_PENDING_ROUNDS=2 run "$TMPD/cfg.json" --run-id r5 --yes --until inventory
-[[ $rc -eq 0 && $(grep -c 'waiting for the archiver' <<<"$out") == 2 ]] && ok "waits for the archiver before the restore" || bad "drain ($rc)"
+[[ $rc -eq 0 && $(grep -c 'waiting for the archiver' <<<"$out") == 2 && "$out" == *"scratch table muster-dev-control-pitr-r5 still exists"* ]] &&
+  ok "waits for the archiver, and --until says the scratch table is still there" || bad "drain ($rc)"
+fresh_state
+MUSTER_RESTORE_DRAIN_SECONDS=0 STUB_PENDING_ROUNDS=99 STUB_UNCOPIED=7 run "$TMPD/cfg.json" --run-id r5b --yes --until inventory
+[[ $rc -eq 0 && "$out" == *"observations are still unconfirmed"* && "$out" == *"7 decisions committed but not copied"* ]] &&
+  ok "an unconfirmed backlog and uncopied decisions are reported, and the restore goes on" || bad "drain warnings ($rc): $out"
 fresh_state
 STUB_OBS_GONE=1 run "$TMPD/cfg.json" --run-id r6 --yes --until inventory --control-source muster-dev-control-recovered
 [[ $rc -eq 0 && "$out" == *"from the evidence alone"* ]] && ! grep -q 'byArchivePending' "$AWS_LOG" && ! grep -q restore-table "$AWS_LOG" &&
@@ -151,6 +179,19 @@ fresh_state
 STUB_COPY_RC=1 run "$TMPD/cfg.json" --run-id r8 --yes
 [[ $rc -eq 1 && "$out" == *"control copy failed or was refused"* && "$(deploys)" == "freeze.json observations.json " ]] &&
   ok "a refused control copy stops before the runner" || bad "copy refused ($rc)"
+
+# Resume after a deploy went through but its step was not recorded.
+fresh_state
+run "$TMPD/cfg.json" --run-id r9 --yes --until inventory
+sed -i '/^inventory-deployed$/,$d' "$(state r9)/steps"
+STUB_STATUS=evidence STUB_DEPLOYED_STAGE=inventory run "$TMPD/cfg.json" --run-id r9 --yes --until inventory
+[[ $rc -eq 0 && "$(deploys)" == "inventory.json " ]] && ok "an inventory stage already deployed is finished on resume, not refused" || bad "inventory resume ($rc): $out"
+STUB_RUNNER_GONE=1 STUB_LIVE_INVENTORY=muster-dev-inventory-g2 run "$TMPD/cfg.json" --run-id r9 --yes
+[[ $rc -eq 0 && "$out" == *"deploying it again to finish"* && "$(deploys)" == "switch.json " ]] && ok "a switch already deployed is finished on resume" || bad "switch resume ($rc): $out"
+fresh_state
+run "$TMPD/cfg.json" --run-id r10 --yes --until inventory
+STUB_RUNNER_GONE=1 run "$TMPD/cfg.json" --run-id r10 --yes
+[[ $rc -eq 1 && "$(deploys)" == "" ]] && ok "without the runner and without the switch, nothing is deployed" || bad "switch guard ($rc)"
 
 # ---- smoke-restore.sh: refusals happen before any deploy.
 srun() { : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }

@@ -1,11 +1,15 @@
 /**
  * The smoke test's comparison of a restored observations table with the live one (ADR-0018).
  */
+import { spawnSync } from 'node:child_process';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { Item } from '../src/rebuild/compare.js';
 import { main } from '../src/rebuild/restore-compare-cli.js';
 import { compareObservations } from '../src/rebuild/restore-compare.js';
 
+const HERE = dirname(fileURLToPath(import.meta.url));
 const CUTOFF = '2026-10-20T12:00:00.000Z';
 const AT = Math.floor(Date.parse(CUTOFF) / 1000);
 
@@ -76,6 +80,25 @@ describe('compareObservations', () => {
     );
   });
 
+  it('leaves out, on both sides, items that expired between the cutoff and the comparison', () => {
+    const soon = hot('soon', { ttl: AT + 60 });
+    const later = AT + 120;
+    const at = new Date(later * 1000).toISOString();
+    // DynamoDB deleted it from the live table only; the other way round must pass too.
+    const r = compareObservations(live, [...live, soon].map(restoredFrom), CUTOFF, at);
+    expect(r).toMatchObject({ equal: true, items: { live: 4, restored: 4 } });
+    expect(compareObservations([...live, soon], live.map(restoredFrom), CUTOFF, at).equal).toBe(
+      true,
+    );
+    // Before it expires, it must be on both sides.
+    expect(compareObservations([...live, soon], live.map(restoredFrom), CUTOFF).equal).toBe(false);
+  });
+
+  it('counts a restored item that had expired by the cutoff as a difference', () => {
+    const r = compareObservations([], [restoredFrom(hot('old', { ttl: AT }))], CUTOFF);
+    expect(r.differences).toEqual(['restored, but expired by the cutoff: SRC#seed-01 / OBS#old']);
+  });
+
   it("compares a to-do's every attribute", () => {
     const r = compareObservations(
       [todo('o2')],
@@ -108,8 +131,32 @@ describe('compareObservations', () => {
     expect(r.differences).toHaveLength(50);
   });
 
-  it('refuses a cutoff that is not a time', () => {
+  it('refuses a cutoff or comparison time that is not a time', () => {
     expect(() => compareObservations([], [], 'yesterday')).toThrow('not a time');
+    expect(() => compareObservations([], [], CUTOFF, 'soon')).toThrow('not a time');
+  });
+});
+
+describe('the compare commands, run as commands', () => {
+  // Each CLI runs only as its own entry point: importing one module must not start another.
+  const run = (cli: string) =>
+    spawnSync(
+      resolve(HERE, '../../node_modules/.bin/tsx'),
+      [resolve(HERE, `../src/rebuild/${cli}`), 'r'],
+      {
+        encoding: 'utf8',
+        timeout: 60_000,
+      },
+    );
+
+  it.each([
+    ['restore-compare-cli.ts', 'usage: restore-compare-cli.ts'],
+    ['compare-cli.ts', 'usage: compare-cli.ts'],
+  ])('%s prints its own usage and exits 2', (cli, usage) => {
+    const r = run(cli);
+    expect(r.status).toBe(2);
+    expect(r.stdout.trim()).toBe(r.stdout.trim().split('\n')[0]);
+    expect(r.stdout).toContain(usage);
   });
 });
 

@@ -5,7 +5,10 @@
  *
  * What the restore puts back: every hot observation item, every decision item still hot, and every
  * to-do. So batch receipts are left out, and so is any live item whose `ttl` is at or before the
- * cutoff: it has expired, and DynamoDB simply has not deleted it yet. The one documented
+ * cutoff: it has expired, and DynamoDB simply has not deleted it yet. An item that expires between
+ * the cutoff and the comparison may already be gone from either table, so items whose `ttl` is at
+ * or before the comparison time are left out on both sides; a restored item that had expired by
+ * the cutoff is still a difference, since the restore must never write one. The one documented
  * difference is `archivedAt`, which a restored item carries as the cutoff instead of the time the
  * archiver confirmed it. A live item still pending archival cannot be compared (its archive may
  * not exist yet), so it is a difference: wait for the archiver before comparing.
@@ -18,7 +21,7 @@ export interface ObservationsComparison {
   /** At most 50, each naming the item and how it differs. */
   differences: string[];
   differenceCount: number;
-  /** Live items left out because they expired by the cutoff. */
+  /** Live items left out because they expired by the comparison time. */
   expired: number;
   items: { live: number; restored: number };
 }
@@ -30,14 +33,23 @@ const keyOf = (i: { pk: string; sk: string }) => `${i.pk} / ${i.sk}`;
 const omit = (item: Record<string, unknown>, keys: string[]) =>
   Object.fromEntries(Object.entries(item).filter(([k]) => !keys.includes(k)));
 
-/** Compare by content, with `cutoff` the restore run's cutoff (ISO 8601). */
+/**
+ * Compare by content, with `cutoff` the restore run's cutoff and `at` the time of the comparison
+ * (both ISO 8601; `at` defaults to the cutoff).
+ */
 export function compareObservations(
   live: Item[],
   restored: Item[],
   cutoff: string,
+  at: string = cutoff,
 ): ObservationsComparison {
-  const cutoffSeconds = Math.floor(Date.parse(cutoff) / 1000);
-  if (!Number.isFinite(cutoffSeconds)) throw new Error(`the cutoff ${cutoff} is not a time`);
+  const seconds = (t: string, name: string) => {
+    const s = Math.floor(Date.parse(t) / 1000);
+    if (!Number.isFinite(s)) throw new Error(`the ${name} ${t} is not a time`);
+    return s;
+  };
+  const cutoffSeconds = seconds(cutoff, 'cutoff');
+  const atSeconds = Math.max(cutoffSeconds, seconds(at, 'comparison time'));
   const differences: string[] = [];
   let count = 0;
   const note = (d: string) => {
@@ -52,9 +64,15 @@ export function compareObservations(
         if (side === 'restored') note(`restored, but not an item a restore writes: ${keyOf(item)}`);
         continue;
       }
-      if (side === 'live' && typeof item.ttl === 'number' && item.ttl <= cutoffSeconds) {
-        expired++;
-        continue;
+      if (typeof item.ttl === 'number') {
+        if (side === 'restored' && item.ttl <= cutoffSeconds) {
+          note(`restored, but expired by the cutoff: ${keyOf(item)}`);
+          continue;
+        }
+        if (item.ttl <= atSeconds) {
+          if (side === 'live') expired++;
+          continue;
+        }
       }
       const todo = item.pk.startsWith('TODO#');
       if (side === 'live' && !todo && item.archivePending !== undefined) {

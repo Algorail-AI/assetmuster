@@ -8,6 +8,7 @@
  * The cutoff is the restore run's (its checkpoint's `cutoff`). Prints a JSON summary. Exit codes:
  * 0 equal, 1 different, 2 usage or read failure.
  */
+import { basename } from 'node:path';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { documentClient } from '../store/dynamo.js';
 import type { Item } from './compare.js';
@@ -21,6 +22,7 @@ export async function main(
   args: string[],
   scan: (table: string) => Promise<Item[]>,
   print: (line: string) => void,
+  now: () => Date = () => new Date(),
 ): Promise<number> {
   const [, live, restored, cutoff] = args;
   if (
@@ -41,13 +43,13 @@ export async function main(
     print(`restore-compare: cannot read the tables: ${(err as Error).message}`);
     return 2;
   }
-  const result = compareObservations(a, b, cutoff!);
+  const result = compareObservations(a, b, cutoff!, now().toISOString());
   print(JSON.stringify(result, null, 2));
   return result.equal ? 0 : 1;
 }
 
 /* v8 ignore start: process wiring, exercised by the smoke test */
-if (process.argv[1]?.endsWith('restore-compare-cli.ts')) {
+if (basename(process.argv[1] ?? '') === 'restore-compare-cli.ts') {
   const args = process.argv.slice(2);
   const doc = documentClient(new DynamoDBClient({ region: args[0] }));
   void main(args, (t) => scanAll(doc, t), console.log).then((code) => process.exit(code));

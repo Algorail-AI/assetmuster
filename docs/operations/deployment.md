@@ -456,27 +456,33 @@ inventory) into fresh generations from the evidence bucket, after a table was lo
 The evidence bucket holds every occurrence and every decision, so nothing the pipeline decided is
 lost; open reviews come from a point-in-time recovery of the control table.
 
-Run it with your deployment configuration as it is now (processing on, no rebuild):
+Run it with your deployment configuration as it is now (processing on, no rebuild, no maintenance
+pause; lift a pause first, since the restore reopens ingestion and administration at the switch):
 
 ```bash
 scripts/restore.sh infrastructure/config/dev.json --run-id restore-2026-10-20
 ```
 
-The script builds every stage's configuration itself; you never edit one by hand. Before each
-deploy it shows the change preview and asks. Its steps, each skipped once done, so re-running with
+The script builds every stage's configuration itself; you never edit one by hand. Before freezing
+anything it checks every stage's configuration with the deployment's own validator, and that the
+control table has point-in-time recovery. Before each deploy it shows the change preview and asks. Its steps, each skipped once done, so re-running with
 the same `--run-id` resumes:
 
-1. **Freeze.** Pauses ingestion (collectors get `503` and retry), administration, and the worker.
-   If the observations table survived, it waits until the archiver has copied every observation
-   and decision to the bucket, so the restore misses nothing.
+1. **Freeze.** Pauses ingestion (collectors get `503` and retry), administration, and the worker,
+   and waits out their timeouts. If the observations table survived, it waits up to 30 minutes
+   for the archiver to confirm the observations (their copies are already in the bucket), and
+   counts the decisions the worker committed but never copied to the bucket: the restore decides
+   those occurrences again, and the result may differ (ADR-0018 section 4).
 2. **Fresh tables.** Prints the estimate (about $11.40 per million occurrences, from ADR-0018
-   section 8; above `rebuild.confirmAboveUsd` it needs `--confirm`) and deploys fresh generations
+   section 8, plus any pre-warming; above `rebuild.confirmAboveUsd` it needs `--confirm`) and deploys fresh generations
    of all three tables with the runner in its observations stage. It pre-warms the fresh
    observations table only when its estimate says a new table's 4,000 writes a second would add
    more than an hour, and prints the one-time cost first.
 3. **Control copy.** A point-in-time recovery of the control table, from a moment after the
-   freeze, into a scratch table `<prefix>-<env>-control-pitr-<run id>`, copied into the fresh
-   control table. If the control table itself was lost, recover it yourself (from a backup or a
+   freeze, into a scratch table `<prefix>-<env>-control-pitr-<run id>` (tagged with the run),
+   copied into the fresh control table. No stack owns the scratch table: it holds a full copy of
+   the control data until you delete it, and the script reminds you whenever it stops with it
+   still there. If the control table itself was lost, recover it yourself (from a backup or a
    deleted table's recovery point) and pass `--control-source <that table>`.
 4. **Observations stage.** The runner puts every hot observation, still-hot decision and to-do
    back from the evidence (`scripts/rebuild.sh`, which waits out the 15-minute quiesce first).

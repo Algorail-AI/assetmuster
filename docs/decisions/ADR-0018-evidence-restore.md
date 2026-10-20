@@ -360,14 +360,28 @@ the runner holding no grant on a live table in the observations stage:
 - **The stage order is enforced.** The inventory-stage deploy happens only once the runner's own
   status says the run is waiting for that stage, and the switch only once the run is done. The
   switch keeps the originals retained; removing them is the operator's later, separate deploy.
-- **Nothing archived is missed.** When the observations table survived, the freeze waits until
-  the archiver has confirmed every observation and decision (no pending entry but to-dos).
+- **The freeze is quiet before the boundary.** After the freeze deploy the script waits out the
+  worker's and the functions' timeouts, and only then records the recovery boundary the
+  point-in-time copy must pass, so every change made before the freeze is in the copy. When the
+  observations table survived, it then waits (bounded) for the archiver to confirm the
+  observations, whose copies are already in S3, and counts the decisions the worker committed but
+  never copied: those are not in the evidence, so the restore decides those occurrences again
+  (section 4). It does not wait for them, since the paused worker cannot copy them.
+- **Nothing is frozen for a restore that cannot finish.** Every stage's configuration is checked
+  with the deployment's own validator, and the control table's point-in-time recovery checked,
+  before the freeze deploy. A deployment already under a maintenance pause is refused, so the
+  switch never lifts a pause the operator set.
+- **Resume reconciles with what is deployed.** An inventory-stage or switch deploy that went
+  through without its step being recorded is recognised (the deployed stage, or the fresh
+  inventory live with the runner gone) and deployed again to finish, instead of refused.
 - **The control copy's source** is a point-in-time recovery of the control table from a moment
   after the freeze, into a scratch table, or a table the operator recovered (`--control-source`)
-  when the control table itself is gone.
+  when the control table itself is gone. The scratch table is tagged with its run, since no stack
+  owns it, and every exit that leaves it behind says so.
 - **Warm throughput is not the default** (the maintainer chose this on 2026-10-20). The script
   pre-warms the fresh observations table and its indexes only when its estimate says a cold table
-  would add more than an hour, after printing the one-time cost (billed at the region's rate for
+  would add more than an hour, after printing the one-time cost, which counts toward
+  `rebuild.confirmAboveUsd` (billed at the region's rate for
   one write capacity unit per unit of increase, per table and index). It pre-warms with
   `UpdateTable` after the deploy, so the table's template never carries a warm-throughput
   setting a later deploy would have to remove.
