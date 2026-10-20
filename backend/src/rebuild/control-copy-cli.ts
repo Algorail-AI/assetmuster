@@ -108,7 +108,13 @@ export function freshControlTable(configText: string): string {
     throw new Error('rebuild.restore.controlGeneration must be a generation after 1');
   const live = c.control?.tableGeneration ?? 1;
   const retained = c.control?.retainedGenerations ?? [];
-  if (!Array.isArray(retained) || generation === live || retained.includes(generation))
+  if (
+    !Number.isInteger(live) ||
+    !Array.isArray(retained) ||
+    !retained.every((g) => Number.isInteger(g))
+  )
+    throw new Error('control.tableGeneration and control.retainedGenerations must be integers');
+  if (generation === live || retained.includes(generation))
     throw new Error(`control generation ${String(generation)} is live or retained, not fresh`);
   return `${c.namePrefix}-${c.environment}-control-g${String(generation)}`;
 }

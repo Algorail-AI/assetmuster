@@ -855,6 +855,22 @@ describe('evidence restore: stops', () => {
     expect(s.stopped?.reason).toMatch(/TODO#cmdb#planted .* occurrence archive .* is missing/);
   });
 
+  it('refuses a to-do moved back past the cutoff in place of a restored one', async () => {
+    const occ = ingest(observe('cmdb'));
+    const { fresh, rs } = freshTables();
+    await copy(rs, controlSnapshot(store));
+    const s = await restore(rs, {
+      between: () => {
+        // Ingested after the cutoff on the same day, its to-do's receivedAt then backdated.
+        fresh.todos.delete(okey(occ));
+        const late = { ...observe('hv'), receivedAt: '2026-10-18T10:00:00.000000000Z' };
+        const o = fresh.ingest(late, '01JINSTLATE000000000000000');
+        fresh.todos.set(okey(o), '2026-10-18T08:00:00.000000000Z');
+      },
+    });
+    expect(s.stopped?.reason).toMatch(/receivedAt differs from its occurrence archive/);
+  });
+
   it('accepts a decision item that expired between the stages, and to-dos ingested since', async () => {
     const decided = await process(observe('cmdb'));
     const { fresh, rs } = freshTables();

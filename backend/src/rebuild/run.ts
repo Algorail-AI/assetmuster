@@ -1138,6 +1138,18 @@ async function checkRestoredTodo(deps: RebuildDeps, pk: string, sk: string, rece
     throw new StopRun(
       `${pk} / ${sk} is a to-do whose occurrence archive ${key} is ${evidence.kind}`,
     );
+  // The archive's own receivedAt, not only its day, is the to-do's: a to-do moved back past the
+  // cutoff cannot stand in for a restored one.
+  let archived: unknown;
+  try {
+    archived = (JSON.parse(evidence.body) as { receivedAt?: unknown }).receivedAt;
+  } catch {
+    archived = undefined;
+  }
+  if (archived !== receivedAt)
+    throw new StopRun(
+      `${pk} / ${sk} is a to-do whose receivedAt differs from its occurrence archive`,
+    );
 }
 
 /**

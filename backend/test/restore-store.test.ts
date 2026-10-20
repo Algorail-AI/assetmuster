@@ -218,6 +218,11 @@ describe('control-copy-cli', () => {
       ],
       [restoring({}, { controlGeneration: 1 }), /generation after 1/],
       [restoring({ namePrefix: 7 }), /no namePrefix/],
+      [restoring({ control: { tableGeneration: '2' } }), /must be integers/],
+      [
+        restoring({ control: { tableGeneration: 3, retainedGenerations: ['2'] } }),
+        /must be integers/,
+      ],
       ['{', /JSON/],
     ] as const) {
       const r = await run(args, config);
