@@ -272,6 +272,18 @@ runs with ingestion back on. A smaller deployment scales down in proportion: 1,0
 hourly source is under an hour in all. These are estimates; the implementing PR measures dev and
 reports the rate per shard.
 
+**Measured in R3b** (2026-10-20, `make smoke-restore` on dev's synthetic data set, 21,462
+occurrences, 4 shards): the evidence pass ran at **about 20 occurrences a second per shard**
+(271 seconds), and the inventory stage took 519 seconds. That is roughly a twelfth of the rate the
+estimate above assumes (16 requests in flight at 30 ms each, about 240 occurrences a second per
+shard). Taken at face value, the year-one example's evidence pass would take about five days at 32
+shards, not 12 hours. Two cautions: the dev set is small (each shard handled about 16 units of a
+few hundred objects, so listing and per-page waits weigh more than they would at scale), and the
+runner's logs go with its function, so this run cannot say where the time went. The rate scales
+with `rebuild.shards` until S3 or the tables push back: 32 shards at this rate make about 1,300 S3
+reads a second, far below S3's per-prefix limits. Until the evidence pass is profiled at a larger
+scale, size `rebuild.shards` from the measured rate, not the estimate.
+
 `restore.sh` prints its estimate before writing anything, from the bucket's object count, and
 above `rebuild.confirmAboveUsd` requires `--confirm`.
 
@@ -392,6 +404,7 @@ the runner holding no grant on a live table in the observations stage:
   `archivedAt`, and live items already expired by the cutoff) and inventory with the live ones,
   and measures the evidence pass's rate per shard on the permanent synthetic data set
   (`make seed-dev`, about 21,000 observations; the maintainer chose to keep it in dev).
+  The first run's rate is in section 8: about 20 occurrences a second per shard.
 
 ## Alternatives considered
 

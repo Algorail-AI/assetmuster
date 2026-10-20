@@ -507,7 +507,9 @@ paused throughout (so nothing lands in tables it discards), a comparison of the 
 observations and inventory with the live ones, the measured rate per shard, and then your
 configuration deployed again, checking the fresh tables, the scratch table and the runner are
 gone. It never makes the switch. It takes one to two hours and pauses dev's ingestion for that
-long, so it is separate from `make smoke`. Afterwards the worker and the archiver read the live
+long, so it is separate from `make smoke`. Its first run measured about 20 occurrences a second
+per shard in the evidence pass (ADR-0018 section 8), well below the estimate: size
+`rebuild.shards` for a real restore from the measured rate. Afterwards the worker and the archiver read the live
 stream again from its oldest record (up to 24 hours back); they treat what they already handled
 as repeats.
 
