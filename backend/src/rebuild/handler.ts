@@ -3,6 +3,10 @@
  * operator's deployment credentials: `{"action": "start" | "continue" | "status", "runId": "…",
  * "shard": n}`. Each invocation works as one shard until about three minutes are left,
  * checkpoints, and returns where the run stands.
+ *
+ * In restore mode (ADR-0018) the deployment names its stage, and the observations and control
+ * tables it is given are the fresh generations; in the observations stage they must not be the
+ * live ones.
  */
 import { S3Client } from '@aws-sdk/client-s3';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
@@ -10,8 +14,8 @@ import type { Context } from 'aws-lambda';
 import { loadConfig } from '../config.js';
 import { createLogger, type Logger } from '../logging.js';
 import { documentClient } from '../store/dynamo.js';
-import type { RebuildStore } from './ports.js';
-import { rebuildStep, type RebuildRequest, type RunSummary } from './run.js';
+import type { RebuildStore, RestoreStore } from './ports.js';
+import { rebuildStep, type RebuildRequest, type RunSummary, type Stage } from './run.js';
 import { DynamoRebuildStore } from './store.js';
 
 export interface RebuildHandlerDeps {
@@ -20,6 +24,8 @@ export interface RebuildHandlerDeps {
   shards: number;
   now: () => Date;
   log?: Logger;
+  /** Restore mode: the stage, the fresh generations, and the store's restore writes. */
+  restore?: { stage: Stage; observationsTable: string; controlTable: string; store: RestoreStore };
 }
 
 function parseRequest(event: unknown): RebuildRequest {
@@ -52,9 +58,36 @@ export function createRebuildHandler(deps: RebuildHandlerDeps) {
         remainingMs: () => context.getRemainingTimeInMillis(),
         targetTable: deps.targetTable,
         shards: deps.shards,
+        ...(deps.restore ? { restore: deps.restore } : {}),
       },
       parseRequest(event),
     );
+}
+
+/**
+ * The restore stage this deployment runs, or undefined for a repair rebuild. In the observations
+ * stage the tables it was given must not be the live ones (configuration refuses this too).
+ */
+export function restoreStage(
+  env: Record<string, string | undefined>,
+  tables: { observationsTable: string; controlTable: string },
+): Stage | undefined {
+  const mode = env.MUSTER_REBUILD_MODE ?? 'repair';
+  const stage = env.MUSTER_REBUILD_STAGE;
+  if (mode !== 'repair' && mode !== 'restore')
+    throw new Error('MUSTER_REBUILD_MODE must be repair or restore');
+  if (mode === 'repair') return undefined;
+  if (stage !== 'observations' && stage !== 'inventory')
+    throw new Error('MUSTER_REBUILD_STAGE must be observations or inventory in restore mode');
+  if (stage === 'observations') {
+    const liveObservations = env.MUSTER_RESTORE_LIVE_OBSERVATIONS_TABLE;
+    const liveControl = env.MUSTER_RESTORE_LIVE_CONTROL_TABLE;
+    if (!liveObservations || !liveControl)
+      throw new Error('the restore observations stage needs the live table names to refuse them');
+    if (tables.observationsTable === liveObservations || tables.controlTable === liveControl)
+      throw new Error('the restore observations stage was given a live table');
+  }
+  return stage;
 }
 
 function fromEnvironment() {
@@ -65,16 +98,28 @@ function fromEnvironment() {
   const shards = Number(process.env.MUSTER_REBUILD_SHARDS ?? '1');
   // Configuration already refuses this; a rebuild into the live table would corrupt it.
   if (target === live) throw new Error('the rebuild target is the live inventory table');
+  const stage = restoreStage(process.env, config);
+  const store = new DynamoRebuildStore(documentClient(new DynamoDBClient({})), new S3Client({}), {
+    observations: config.observationsTable,
+    control: config.controlTable,
+    evidenceBucket: config.evidenceBucket,
+    target,
+  });
   return createRebuildHandler({
-    store: new DynamoRebuildStore(documentClient(new DynamoDBClient({})), new S3Client({}), {
-      observations: config.observationsTable,
-      control: config.controlTable,
-      evidenceBucket: config.evidenceBucket,
-      target,
-    }),
+    store,
     targetTable: target,
     shards,
     now: () => new Date(),
+    ...(stage
+      ? {
+          restore: {
+            stage,
+            observationsTable: config.observationsTable,
+            controlTable: config.controlTable,
+            store,
+          },
+        }
+      : {}),
   });
 }
 

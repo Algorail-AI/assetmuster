@@ -21,6 +21,15 @@
  * **report** is recorded and the run carries on: a review without its parked decision, a parked
  * decision without its review, a to-do that already has a decision.
  *
+ * An **evidence restore** (ADR-0018 section 5) runs the same machinery in restore mode, against
+ * fresh generations of all three tables, in two stages. The observations stage (configuration,
+ * then the evidence pass) puts every hot occurrence, still-hot decision and to-do back into the
+ * fresh observations table from the S3 evidence, and the missing reviews into the fresh control
+ * copy; it holds no grant on any live table. The inventory stage, deployed once the fresh
+ * observations and control tables are live, runs identity, views and publish into the fresh
+ * inventory table, then verifies the result. A runner deployed in one stage does nothing in the
+ * other's phases.
+ *
  * Not in this version, by design, because the pieces they rebuild do not exist yet: steward
  * decisions (Phase 3), belief history (the change log, section 8), findings, the `MERGEENGINE`
  * marker, and the schema compatibility check of section 5. Guards are not written: an absent
@@ -29,9 +38,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJson } from '@muster/shared';
 import type { Logger } from '../logging.js';
-import { evidenceKeys } from '../keys.js';
+import { todoShard } from '../archive/shard.js';
+import { evidenceKeys, observationKeys } from '../keys.js';
 import { estimateItemBytes } from '../store/item-size.js';
 import { evidenceDigestOf } from '../processing/decide.js';
+import { measured } from '../processing/store.js';
 import {
   decisionObjectKey,
   identifierPk,
@@ -40,7 +51,7 @@ import {
   shardOf,
   type OccurrenceId,
 } from '../processing/keys.js';
-import { loadOccurrence } from '../processing/load.js';
+import { loadOccurrence, readArchivedOccurrence } from '../processing/load.js';
 import { blockedEnvelope, mergeRecord, targetKeyOf } from '../processing/merge.js';
 import {
   MAX_CURRENT_RECORD_BYTES,
@@ -53,7 +64,7 @@ import {
 import { byteCompare, mergeRaws } from '../processing/resolve.js';
 import { validateDecision, ValidationFailure } from '../processing/validate.js';
 import { applyOccurrence, emptyView } from '../processing/views.js';
-import type { Cursor, LedgerEntry, RebuildStore } from './ports.js';
+import type { Cursor, LedgerEntry, RebuildStore, RestoreItem, RestoreStore } from './ports.js';
 
 export const PHASES = [
   'config',
@@ -65,17 +76,38 @@ export const PHASES = [
   'publish',
   'done',
 ] as const;
-export type Phase = (typeof PHASES)[number];
+/** An evidence restore's phases (ADR-0018 section 5): two stages, each its own deployment. */
+export const RESTORE_PHASES = [
+  'config',
+  'evidence',
+  'identity',
+  'views',
+  'publish',
+  'verify',
+  'done',
+] as const;
+export type Phase = (typeof PHASES)[number] | (typeof RESTORE_PHASES)[number];
 type WorkPhase = Exclude<Phase, 'done'>;
+export type Mode = 'repair' | 'restore';
+export type Stage = 'observations' | 'inventory';
+
+const phasesOf = (mode: Mode | undefined): readonly Phase[] =>
+  mode === 'restore' ? RESTORE_PHASES : PHASES;
 
 /** Phases every shard works on; the others run on shard 0 alone. */
 const SHARDED = new Set<Phase>([
   'table-decisions',
   'archive-decisions',
+  'evidence',
   'identity',
   'views',
   'publish',
+  'verify',
 ]);
+
+/** A restore phase's stage: the observations stage writes observations, the other inventory. */
+export const stageOf = (phase: Phase): Stage =>
+  phase === 'config' || phase === 'evidence' ? 'observations' : 'inventory';
 
 export interface Report {
   kind: 'missing-review' | 'orphaned-review' | 'todo-with-decision';
@@ -85,7 +117,12 @@ export interface Report {
 /** The run's checkpoint, kept in the control table as `REBUILD#<runId>` / `RUN`. */
 export interface RunState {
   runId: string;
+  /** `restore` for an evidence restore; absent for a repair rebuild. */
+  mode?: 'restore';
   targetTable: string;
+  /** A restore's fresh observations and control generations, which it is bound to. */
+  observationsTable?: string;
+  controlTable?: string;
   /** How many shards work on the run, fixed when it starts. */
   shards: number;
   /** No decision can commit after this time: the pipeline was quiesced before the run began. */
@@ -103,6 +140,8 @@ export interface RunState {
   assetTypes: string[];
   /** The latest frozen registry version any occurrence names. */
   maxRegistryVersion?: string;
+  /** A restore: the latest schema revision any occurrence names. */
+  maxSchemaRevision?: number;
   counts: Record<string, number>;
   reports: Report[];
   reportCount: number;
@@ -126,6 +165,8 @@ export interface ShardState {
   assetTypes?: string[];
   /** Archive decisions: the latest frozen registry version its occurrences name. */
   maxRegistryVersion?: string;
+  /** Evidence: the latest schema revision its occurrences name. */
+  maxSchemaRevision?: number;
   /** Incremented on every write: a claim writes back exactly the checkpoint it read. */
   seq: number;
   /**
@@ -147,6 +188,16 @@ export interface RebuildDeps {
   shards: number;
   /** Waits between retries; real time unless a test replaces it. */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Present in restore mode: the stage this deployment runs, the fresh observations and control
+   * generations (which `store` reads), and their writes. A run is bound to both tables.
+   */
+  restore?: {
+    stage: Stage;
+    observationsTable: string;
+    controlTable: string;
+    store: RestoreStore;
+  };
 }
 
 export interface RebuildRequest {
@@ -158,6 +209,7 @@ export interface RebuildRequest {
 
 export interface RunSummary {
   runId: string;
+  mode: Mode;
   targetTable: string;
   shards: number;
   phase: Phase;
@@ -166,6 +218,8 @@ export interface RunSummary {
   shardFinished?: boolean;
   /** Another invocation of this shard is running; this one did nothing. */
   busy?: boolean;
+  /** A restore whose current phase belongs to the other stage: deploy that stage to go on. */
+  awaiting?: Stage;
   stopped?: { phase: Phase; reason: string; shard?: number };
   counts: Record<string, number>;
   reports: Report[];
@@ -215,9 +269,18 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
   if (req.action === 'start') {
     if (existing !== undefined) throw new Error(`run ${req.runId} already exists; continue it`);
     if (shard !== 0) throw new Error('a run is started by shard 0');
+    if (deps.restore && deps.restore.stage !== 'observations')
+      throw new Error('a restore is started by a runner deployed in its observations stage');
     const now = deps.now().toISOString();
     run = {
       runId: req.runId,
+      ...(deps.restore
+        ? {
+            mode: 'restore' as const,
+            observationsTable: deps.restore.observationsTable,
+            controlTable: deps.restore.controlTable,
+          }
+        : {}),
       targetTable: deps.targetTable,
       shards: deps.shards,
       cutoff: now,
@@ -241,8 +304,23 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
       throw new Error(
         `run ${req.runId} has ${run.shards} shards, but this deployment runs ${deps.shards}`,
       );
+    const mode: Mode = deps.restore ? 'restore' : 'repair';
+    if ((run.mode ?? 'repair') !== mode)
+      throw new Error(
+        `run ${req.runId} is a ${run.mode ?? 'repair'}, but this runner is a ${mode}`,
+      );
+    if (
+      deps.restore &&
+      (run.observationsTable !== deps.restore.observationsTable ||
+        run.controlTable !== deps.restore.controlTable)
+    )
+      throw new Error(
+        `run ${req.runId} restores into ${run.observationsTable} and ${run.controlTable}, but this deployment's are ${deps.restore.observationsTable} and ${deps.restore.controlTable}`,
+      );
   }
-  if (req.action === 'status' || run.stopped || run.phase === 'done') return summary(run);
+  if (req.action === 'status' || run.stopped || run.phase === 'done') return summary(run, deps);
+  // A restore phase of the other stage: nothing for this deployment to do.
+  if (awaiting(run, deps)) return summary(run, deps);
 
   const log = deps.log.child({ runId: run.runId, shard });
   // One invocation per shard at a time: claim the shard until this invocation's deadline, by
@@ -287,7 +365,7 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
   } catch (err) {
     if (!(err instanceof LeaseLost)) throw err;
     log.info('another invocation holds this shard; nothing to do');
-    return { ...summary(run), busy: true };
+    return { ...summary(run, deps), busy: true };
   }
   let state = saved;
   try {
@@ -295,7 +373,12 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
     run = checkRun(await deps.store.getRun(run.runId), run.runId);
     state = shardFor(saved, run);
     if (state !== saved) await write(state, false);
-    while (run.phase !== 'done' && !run.stopped && deps.remainingMs() > RESERVE_MS) {
+    while (
+      run.phase !== 'done' &&
+      !run.stopped &&
+      !awaiting(run, deps) &&
+      deps.remainingMs() > RESERVE_MS
+    ) {
       if (!state.finished) {
         const phase = run.phase as WorkPhase;
         const mine = SHARDED.has(phase) || shard === 0;
@@ -319,7 +402,7 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
   } catch (err) {
     if (err instanceof LeaseLost) {
       log.warn('this shard was taken over; stopping without writing');
-      return { ...summary(run), busy: true };
+      return { ...summary(run, deps), busy: true };
     }
     if (!(err instanceof StopRun)) {
       // A failed invocation releases the shard too, so the retry need not wait for the lease.
@@ -331,14 +414,26 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
   }
   await release();
   return {
-    ...summary(run),
-    ...(run.phase !== 'done' && !run.stopped ? { shardFinished: saved.finished } : {}),
+    ...summary(run, deps),
+    ...(run.phase !== 'done' && !run.stopped && !awaiting(run, deps)
+      ? { shardFinished: saved.finished }
+      : {}),
   };
 }
 
-function summary(r: RunState): RunSummary {
+/** The stage a restore waits for, when its current phase is not this deployment's stage. */
+function awaiting(run: RunState, deps: RebuildDeps): Stage | undefined {
+  if (!deps.restore || run.phase === 'done') return undefined;
+  const stage = stageOf(run.phase);
+  return stage === deps.restore.stage ? undefined : stage;
+}
+
+function summary(r: RunState, deps?: RebuildDeps): RunSummary {
+  const waiting = deps && !r.stopped ? awaiting(r, deps) : undefined;
   return {
     runId: r.runId,
+    mode: r.mode ?? 'repair',
+    ...(waiting ? { awaiting: waiting } : {}),
     targetTable: r.targetTable,
     shards: r.shards,
     phase: r.phase,
@@ -360,7 +455,8 @@ function checkRun(raw: unknown, runId: string): RunState {
     typeof s.targetTable !== 'string' ||
     typeof s.cutoff !== 'string' ||
     !Number.isInteger(s.shards) ||
-    !PHASES.includes(s.phase as Phase) ||
+    (s.mode !== undefined && s.mode !== 'restore') ||
+    !phasesOf(s.mode).includes(s.phase as Phase) ||
     !Array.isArray(s.assetTypes) ||
     typeof s.counts !== 'object' ||
     !Array.isArray(s.reports)
@@ -377,7 +473,7 @@ function checkShard(raw: unknown, runId: string, shard: number): ShardState | un
     typeof raw !== 'object' ||
     raw === null ||
     s.shard !== shard ||
-    !PHASES.includes(s.phase as Phase) ||
+    ![...PHASES, ...RESTORE_PHASES].includes(s.phase as Phase) ||
     typeof s.finished !== 'boolean' ||
     typeof s.counts !== 'object' ||
     !Array.isArray(s.reports) ||
@@ -426,7 +522,8 @@ async function advance(
   }
   try {
     await PHASE_ENDS[before]?.(run, shards);
-    run.phase = PHASES[PHASES.indexOf(before) + 1]!;
+    const phases = phasesOf(run.mode);
+    run.phase = phases[phases.indexOf(before) + 1]!;
     if (run.phase === 'done') run.finishedAt = deps.now().toISOString();
   } catch (err) {
     if (!(err instanceof StopRun)) throw err;
@@ -494,7 +591,15 @@ type PhaseEnd = (run: RunState, shards: ShardState[]) => Promise<void> | void;
 
 // ----- Phase 1: configuration (shard 0)
 
-const config: Runner = async (deps, _run, s) => {
+const config: Runner = async (deps, run, s) => {
+  // A restore reads its configuration from the fresh control copy, made before the run.
+  if (
+    deps.restore &&
+    !(await deps.restore.store.getControlItem({ pk: `REBUILD#${run.runId}`, sk: 'CONTROLCOPY' }))
+  )
+    throw new StopRun(
+      `${deps.restore.controlTable} holds no control copy for run ${run.runId}; copy the control table first`,
+    );
   const pointers = await deps.store.getPointers();
   if (!pointers) throw new StopRun('the active schema or source registry pointer is missing');
   if (!(await deps.store.getSchemaRevision(pointers.schemaRevision)))
@@ -589,15 +694,16 @@ async function verifiedDecision(
   return verify(deps, key, r.body);
 }
 
-async function verify(
-  deps: RebuildDeps,
+/** An archived decision, parsed and validated, at the key its occurrence derives; or stop. */
+function parseDecision(
   key: string,
   body: string,
-): Promise<{ decision: Decision; occurrence: Occurrence }> {
+): { decision: Decision; occ: OccurrenceId; parsed: unknown } {
   let decision: Decision;
   let occ: OccurrenceId;
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(body);
+    parsed = JSON.parse(body);
     if (canonicalJson(parsed) !== body) throw new ValidationFailure('it is not canonical JSON');
     occ = occurrenceOf(parsed);
     decision = validateDecision(parsed, occ);
@@ -606,6 +712,15 @@ async function verify(
   }
   if (decisionObjectKey(occ) !== key)
     throw new StopRun(`decision archive ${key} holds the decision of another occurrence`);
+  return { decision, occ, parsed };
+}
+
+async function verify(
+  deps: RebuildDeps,
+  key: string,
+  body: string,
+): Promise<{ decision: Decision; occurrence: Occurrence }> {
+  const { decision, occ } = parseDecision(key, body);
   let occurrence: Occurrence;
   try {
     occurrence = await loadOccurrence(deps.store, occ, decision.receivedAt);
@@ -632,22 +747,21 @@ export function decisionKeyOfOccurrenceObject(objectKey: string): string | undef
 const dayOf = (unit: string) => unit.slice('observations/'.length, 'observations/'.length + 10);
 
 /**
- * Run `each` over the decided occurrences of this shard's units, a page at a time, from the
- * checkpoint. A unit is one day's occurrence archives of one source
- * (`observations/<date>/<source>/`), owned by one shard; units dated after the cutoff are
- * skipped, since nothing in them was decided before it (ADR-0018 section 8). Each occurrence's
- * decision is read at its deterministic key; an occurrence without one is undecided, and skipped.
- * With `counting`, undecided occurrences are counted and the decision archive listing is one more
- * unit, counted by the shard owning it.
+ * Run `each` over the occurrence archives of this shard's units, a page at a time, from the
+ * checkpoint, with the key of each one's decision archive. A unit is one day's occurrence
+ * archives of one source (`observations/<date>/<source>/`), owned by one shard (ADR-0018 section
+ * 8). With `allDays` false, units dated after the cutoff are skipped, since nothing in them was
+ * decided before it. With `listing`, the decision archive listing is one more unit, counted by the
+ * shard owning it.
  */
-async function overDecidedOccurrences(
+async function overOccurrences(
   deps: RebuildDeps,
   run: RunState,
   s: ShardState,
-  each: (key: string, decision: Decision, occurrence: Occurrence) => Promise<void>,
-  counting = false,
+  each: (objectKey: string, decisionKey: string) => Promise<void>,
+  opts: { listing: boolean; allDays: boolean },
 ): Promise<boolean> {
-  if (counting && ownerOf(DECISION_LISTING, run.shards) === s.shard && !s.cursor?.listed) {
+  if (opts.listing && ownerOf(DECISION_LISTING, run.shards) === s.shard && !s.cursor?.listed) {
     let after = s.cursor?.listAfter as string | undefined;
     for (;;) {
       const page = await deps.store.listDecisionKeys(after, 1000);
@@ -667,29 +781,13 @@ async function overDecidedOccurrences(
     units ??= await deps.store.nextUnits(unit, 100);
     if (units.length === 0) return true;
     for (const u of units) {
-      if (dayOf(u) <= cutoffDay && ownerOf(u, run.shards) === s.shard) {
+      if ((opts.allDays || dayOf(u) <= cutoffDay) && ownerOf(u, run.shards) === s.shard) {
         for (;;) {
           const page = await deps.store.listUnitKeys(u, after, KEYS_PER_PAGE);
           await inParallel(page.keys, IN_FLIGHT, async (objectKey) => {
             const key = decisionKeyOfOccurrenceObject(objectKey);
             if (!key) throw new StopRun(`${objectKey} is not an occurrence archive key`);
-            const r = await deps.store.readObject(key);
-            if (r.kind === 'missing') {
-              if (counting) bump(s, 'undecided');
-              return;
-            }
-            if (r.kind !== 'found') throw new StopRun(`decision archive ${key} is ${r.kind}`);
-            const { decision, occurrence } = await verify(deps, key, r.body);
-            // The occurrence enumerated is the one the decision names, on the day it names.
-            const named = evidenceKeys.occurrence(
-              decision.sourceId,
-              decision.receivedAt,
-              decision.observationId,
-              decision.instance,
-            );
-            if (named !== objectKey)
-              throw new StopRun(`decision archive ${key} names ${named}, not ${objectKey}`);
-            await each(key, decision, occurrence);
+            await each(objectKey, key);
           });
           if (page.keys.length) after = page.keys.at(-1);
           if (!page.more) break;
@@ -706,6 +804,49 @@ async function overDecidedOccurrences(
     }
     units = undefined;
   }
+}
+
+/** The occurrence enumerated must be the one the decision names, on the day it names. */
+function checkNamed(key: string, decision: Decision, objectKey: string) {
+  const named = evidenceKeys.occurrence(
+    decision.sourceId,
+    decision.receivedAt,
+    decision.observationId,
+    decision.instance,
+  );
+  if (named !== objectKey)
+    throw new StopRun(`decision archive ${key} names ${named}, not ${objectKey}`);
+}
+
+/**
+ * Run `each` over the decided occurrences of this shard's units, each decision verified against
+ * its evidence; an occurrence without a decision is undecided, and skipped. With `counting`,
+ * undecided occurrences are counted and the decision archive listing is counted too.
+ */
+async function overDecidedOccurrences(
+  deps: RebuildDeps,
+  run: RunState,
+  s: ShardState,
+  each: (key: string, decision: Decision, occurrence: Occurrence) => Promise<void>,
+  counting = false,
+): Promise<boolean> {
+  return overOccurrences(
+    deps,
+    run,
+    s,
+    async (objectKey, key) => {
+      const r = await deps.store.readObject(key);
+      if (r.kind === 'missing') {
+        if (counting) bump(s, 'undecided');
+        return;
+      }
+      if (r.kind !== 'found') throw new StopRun(`decision archive ${key} is ${r.kind}`);
+      const { decision, occurrence } = await verify(deps, key, r.body);
+      checkNamed(key, decision, objectKey);
+      await each(key, decision, occurrence);
+    },
+    { listing: counting, allDays: false },
+  );
 }
 
 const archiveDecisions: Runner = async (deps, run, s) =>
@@ -749,8 +890,292 @@ const archiveDecisionsEnd: PhaseEnd = (run, shards) => {
       run.maxRegistryVersion = s.maxRegistryVersion;
   if (run.maxRegistryVersion && byteCompare(run.maxRegistryVersion, run.registryVersion!) > 0)
     throw new StopRun(
-      `the source registry is at ${run.registryVersion}, before version ${run.maxRegistryVersion} that the evidence names`,
+      `the source registry is at ${run.registryVersion}, before version ${run.maxRegistryVersion} that the evidence names` +
+        (run.mode === 'restore'
+          ? '; the control copy is behind the evidence, so choose a later recovery point'
+          : ''),
     );
+};
+
+// ----- Restore phase 2: the evidence pass (ADR-0018 section 5)
+
+/** Epoch seconds of a run's cutoff: an item whose `hotUntil` is later is still hot. */
+const cutoffSeconds = (run: RunState) => Math.floor(Date.parse(run.cutoff) / 1000);
+
+/**
+ * Put one item into a fresh generation where its key is absent. A key already present is read
+ * back: identical content is an earlier attempt's write; anything else stops the restore.
+ */
+async function restorePut(
+  s: ShardState,
+  item: RestoreItem,
+  put: () => Promise<'written' | 'exists'>,
+  read: () => Promise<RestoreItem | undefined>,
+) {
+  if ((await put()) === 'written') return;
+  const there = await read();
+  if (!there || canonicalJson(there) !== canonicalJson(item))
+    throw new StopRun(`${item.pk} / ${item.sk} already holds different content`);
+  bump(s, 'alreadyWritten');
+}
+
+/**
+ * One pass over every occurrence archive. Each is validated at its frozen rules, with ingestion's
+ * identifier checks, and its decision read at the deterministic key; then the occurrence's items
+ * go back into the fresh observations table: its hot item while it is still hot, its to-do when
+ * it is undecided, and its decision item while the decision is still hot; and a parked decision's
+ * review into the fresh control copy when the copy lacks it. Ingestion is paused, so an
+ * occurrence received after the run began means the freeze did not hold, and stops the restore.
+ */
+const evidence: Runner = async (deps, run, s) => {
+  const restore = deps.restore!;
+  const cutoff = cutoffSeconds(run);
+  const observationsPut = (item: RestoreItem, occ: OccurrenceId) =>
+    restorePut(
+      s,
+      item,
+      () => restore.store.putObservationsItem(measured(item), occ),
+      () => restore.store.getObservationsItem({ pk: item.pk, sk: item.sk }),
+    );
+  return overOccurrences(
+    deps,
+    run,
+    s,
+    async (objectKey, decisionKey) => {
+      let read: Awaited<ReturnType<typeof readArchivedOccurrence>>;
+      try {
+        read = await readArchivedOccurrence(deps.store, objectKey);
+      } catch (err) {
+        if (err instanceof ValidationFailure)
+          throw new StopRun(
+            `occurrence archive ${objectKey} is unusable: ${err.message}. If it names a schema revision or registry version the control copy lacks, choose a later recovery point`,
+          );
+        throw err;
+      }
+      const { occ, occurrence } = read;
+      if (byteCompare(occurrence.receivedAt.slice(0, 23), run.cutoff.slice(0, 23)) > 0)
+        throw new StopRun(
+          `occurrence archive ${objectKey} was received after the restore began; ingestion was not paused`,
+        );
+      const r = await deps.store.readObject(decisionKey);
+      if (r.kind !== 'found' && r.kind !== 'missing')
+        throw new StopRun(`decision archive ${decisionKey} is ${r.kind}`);
+      let decision: Decision | undefined;
+      let archived: unknown;
+      if (r.kind === 'found') {
+        ({ decision, parsed: archived } = parseDecision(decisionKey, r.body));
+        checkNamed(decisionKey, decision, objectKey);
+        if (evidenceDigestOf(occurrence) !== decision.evidenceDigest)
+          throw new StopRun(`the evidence of ${decisionKey} does not match its decision's digest`);
+      }
+      bump(s, 'occurrences');
+      const version = String(occurrence.observation.sourceRegistryVersion);
+      if (!s.maxRegistryVersion || byteCompare(version, s.maxRegistryVersion) > 0)
+        s.maxRegistryVersion = version;
+      const revision = Number(occurrence.observation.schemaRevision);
+      if (s.maxSchemaRevision === undefined || revision > s.maxSchemaRevision)
+        s.maxSchemaRevision = revision;
+      const obs = occurrence.observation;
+      if (occurrence.hotUntil > cutoff) {
+        // The item exactly as ingestion wrote it, marked archived: its object exists.
+        await observationsPut(
+          {
+            ...observationKeys.observation(occ.sourceId, occ.observationId),
+            sourceId: occ.sourceId,
+            observationId: occ.observationId,
+            observedAt: obs.observedAt,
+            receivedAt: occurrence.receivedAt,
+            assetType: obs.assetType,
+            instance: occ.instance,
+            hotUntil: occurrence.hotUntil,
+            observation: obs,
+            archivedAt: run.cutoff,
+            ttl: occurrence.hotUntil,
+          },
+          occ,
+        );
+        bump(s, 'hotItems');
+      }
+      if (!decision) {
+        await observationsPut(
+          {
+            ...observationKeys.todo(occ.sourceId, occ.observationId, occ.instance),
+            receivedAt: occurrence.receivedAt,
+            archivePending: todoShard(occ.sourceId, occ.observationId, occ.instance),
+          },
+          occ,
+        );
+        bump(s, 'undecided');
+        return;
+      }
+      bump(s, 'decisions');
+      bump(s, decision.kind === 'assigned' ? 'assigned' : 'parked');
+      if (decision.hotUntil > cutoff) {
+        await observationsPut(
+          {
+            ...processingKeys.decision(occ),
+            receivedAt: decision.receivedAt,
+            // The decision exactly as archived, which is exactly as it committed.
+            decision: archived,
+            archivedAt: run.cutoff,
+            ttl: decision.hotUntil,
+          },
+          occ,
+        );
+        bump(s, 'decisionItems');
+      }
+      if (decision.kind === 'parked') {
+        const { pk, sk, reviewId } = reviewKey(decision);
+        // A review in the control copy, whatever its state, is the review: it is kept.
+        if (await restore.store.getControlItem({ pk, sk })) return;
+        const review: RestoreItem = {
+          pk,
+          sk,
+          kind: 'review',
+          reviewId,
+          status: 'open',
+          createdAt: decision.decidedAt,
+          updatedAt: decision.decidedAt,
+          occurrence: {
+            sourceId: occ.sourceId,
+            observationId: occ.observationId,
+            instance: occ.instance,
+            receivedAt: decision.receivedAt,
+          },
+          parked: decision.parked,
+        };
+        await restorePut(
+          s,
+          review,
+          () => restore.store.putReview(measured(review)),
+          () => restore.store.getControlItem({ pk, sk }),
+        );
+        bump(s, 'reviewsWritten');
+      }
+    },
+    { listing: true, allDays: true },
+  );
+};
+
+/**
+ * The evidence pass's closing checks: the repair's (every decision found, the registry at or after
+ * every version the evidence names), and the active schema at or after every revision the
+ * evidence names, since a control copy behind the evidence would publish under older rules.
+ */
+const evidenceEnd: PhaseEnd = async (run, shards) => {
+  await archiveDecisionsEnd(run, shards);
+  for (const s of shards)
+    if (
+      s.maxSchemaRevision !== undefined &&
+      (run.maxSchemaRevision === undefined || s.maxSchemaRevision > run.maxSchemaRevision)
+    )
+      run.maxSchemaRevision = s.maxSchemaRevision;
+  if (run.maxSchemaRevision !== undefined && run.maxSchemaRevision > Number(run.schemaRevision))
+    throw new StopRun(
+      `the active schema is revision ${run.schemaRevision}, before revision ${run.maxSchemaRevision} that the evidence names; the control copy is behind the evidence, so choose a later recovery point`,
+    );
+};
+
+// ----- Restore phase 5: verify
+
+/**
+ * Scan this shard's segment of the fresh observations table, now live: no to-do may have a
+ * decision item. To-dos received up to the cutoff are the restore's own (ingestion was paused
+ * until after it), and are counted apart from those ingested since. Shard 0 also confirms the
+ * pointers are still the ones the run started with.
+ */
+const verifyRestore: Runner = async (deps, run, s) => {
+  if (s.shard === 0 && !s.cursor) {
+    const now = await deps.store.getPointers();
+    if (now?.schemaRevision !== run.schemaRevision || now?.registryVersion !== run.registryVersion)
+      throw new StopRun('the active schema or source registry changed during the restore');
+  }
+  let cursor = s.cursor?.scan as Cursor | undefined;
+  do {
+    const page = await deps.store.scanObservations(cursor, { segment: s.shard, of: run.shards });
+    await inParallel(page.items, IN_FLIGHT, async (item) => {
+      if (item.pk.startsWith('DECAUTO#')) bump(s, 'verifiedDecisionItems');
+      else if (item.pk.startsWith('TODO#')) {
+        const restored =
+          typeof item.receivedAt === 'string' &&
+          byteCompare(item.receivedAt.slice(0, 23), run.cutoff.slice(0, 23)) <= 0;
+        bump(s, restored ? 'verifiedTodos' : 'newTodos');
+        if (restored) await checkRestoredTodo(deps, item.pk, item.sk, item.receivedAt as string);
+        const key = { pk: `DECAUTO#${item.pk.slice('TODO#'.length)}`, sk: item.sk };
+        if (await deps.store.decisionItemExists(key))
+          throw new StopRun(`${item.pk} / ${item.sk} is a to-do whose occurrence has a decision`);
+      }
+    });
+    cursor = page.cursor;
+    s.cursor = cursor ? { scan: cursor } : { scanned: true };
+    if (cursor && !budgetLeft(deps)) return false;
+  } while (cursor);
+  return true;
+};
+
+/** A key component back from its encoding, which escapes only `%` and `#`. */
+const decodeComponent = (v: string) => v.replace(/%2[35]/g, (m) => (m === '%23' ? '#' : '%'));
+
+/**
+ * A to-do received before the cutoff must be one the restore wrote: its occurrence's archive is
+ * in the evidence and its decision's is not. With the count equal to the undecided occurrences,
+ * whose to-do keys are distinct, this makes the to-dos exactly the undecided occurrences.
+ */
+async function checkRestoredTodo(deps: RebuildDeps, pk: string, sk: string, receivedAt: string) {
+  const parts = pk.slice('TODO#'.length).split('#');
+  if (parts.length !== 2) throw new StopRun(`${pk} / ${sk} is not a to-do key`);
+  const occ = {
+    sourceId: decodeComponent(parts[0]!),
+    observationId: decodeComponent(parts[1]!),
+    instance: sk,
+  };
+  const decision = await deps.store.readObject(decisionObjectKey(occ));
+  if (decision.kind !== 'missing')
+    throw new StopRun(`${pk} / ${sk} is a to-do whose decision archive is ${decision.kind}`);
+  const key = evidenceKeys.occurrence(occ.sourceId, receivedAt, occ.observationId, occ.instance);
+  const evidence = await deps.store.readObject(key);
+  if (evidence.kind !== 'found')
+    throw new StopRun(
+      `${pk} / ${sk} is a to-do whose occurrence archive ${key} is ${evidence.kind}`,
+    );
+  // The archive's own receivedAt, not only its day, is the to-do's: a to-do moved back past the
+  // cutoff cannot stand in for a restored one.
+  let archived: unknown;
+  try {
+    archived = (JSON.parse(evidence.body) as { receivedAt?: unknown }).receivedAt;
+  } catch {
+    archived = undefined;
+  }
+  if (archived !== receivedAt)
+    throw new StopRun(
+      `${pk} / ${sk} is a to-do whose receivedAt differs from its occurrence archive`,
+    );
+}
+
+/**
+ * Every occurrence ends with exactly one of a decision or a to-do: exactly the to-dos the restore
+ * wrote are there (each was checked against the evidence as one undecided occurrence's, and the
+ * count matches), and no decision item is there that the restore did not write. A
+ * decision item may have expired since, which is its ordinary end: its decision is in S3. Every
+ * assigned decision has its ledger entry, and every asset listed was published.
+ */
+const verifyEnd: PhaseEnd = (run) => {
+  const c = (name: string) => run.counts[name] ?? 0;
+  const problems: string[] = [];
+  if (c('verifiedTodos') !== c('undecided'))
+    problems.push(
+      `${c('undecided')} to-dos were written but ${c('verifiedTodos')} received before the restore are there`,
+    );
+  if (c('verifiedDecisionItems') > c('decisionItems'))
+    problems.push(
+      `${c('decisionItems')} decision items were written but ${c('verifiedDecisionItems')} are there`,
+    );
+  if (c('ledgerEntries') !== c('assigned'))
+    problems.push(`${c('assigned')} assigned decisions have ${c('ledgerEntries')} ledger entries`);
+  const published = c('published') + c('blocked') + c('alreadyPublished');
+  if (published !== c('assets'))
+    problems.push(`${c('assets')} assets were folded but ${published} were published`);
+  if (problems.length) throw new StopRun(`the restore does not verify: ${problems.join('; ')}`);
 };
 
 // ----- Phase 5: open reviews have parked decisions (shard 0)
@@ -1081,13 +1506,17 @@ const PHASE_RUNNERS: Record<WorkPhase, Runner> = {
   'table-decisions': tableDecisions,
   'archive-decisions': archiveDecisions,
   reviews,
+  evidence,
   identity,
   views,
   publish,
+  verify: verifyRestore,
 };
 
 const PHASE_ENDS: Partial<Record<WorkPhase, PhaseEnd>> = {
   config: configEnd,
   'archive-decisions': archiveDecisionsEnd,
+  evidence: evidenceEnd,
   identity: identityEnd,
+  verify: verifyEnd,
 };

@@ -149,6 +149,13 @@ export interface DeploymentConfig {
      * least 100 unreserved.
      */
     shards: number;
+    /**
+     * `repair` (the default) regenerates the inventory from intact tables; `restore` is an
+     * evidence restore after losing tables (ADR-0018 section 5), with `restore` set.
+     */
+    mode: 'repair' | 'restore';
+    /** An evidence restore's stage and fresh generations. Only with mode `restore`. */
+    restore?: RestoreConfig;
   };
   /** The archiver (ADR-0011): confirms each observation's S3 copy before it may expire. */
   archive: {
@@ -159,6 +166,25 @@ export interface DeploymentConfig {
     /** Minutes one sweep run may spend confirming, 1 to 12 (inside Lambda's 15-minute limit). */
     sweepTimeBudgetMinutes: number;
   };
+}
+
+/**
+ * An evidence restore (ADR-0018 section 5). In the `observations` stage the runner fills fresh
+ * observations and control generations that are neither live nor retained, with ingestion paused.
+ * In the `inventory` stage those generations are live, the originals retained, and the runner
+ * fills the fresh inventory generation (rebuild.targetGeneration) and writes no observation or
+ * control item.
+ */
+export interface RestoreConfig {
+  stage: 'observations' | 'inventory';
+  observationsGeneration: number;
+  controlGeneration: number;
+  /**
+   * The generations being replaced: live in the observations stage, and required among the
+   * retained generations in the inventory stage, so no restore deploy can delete them.
+   */
+  originalObservationsGeneration: number;
+  originalControlGeneration: number;
 }
 
 /** A table's live generation and the earlier ones kept until an operator has verified a switch. */
@@ -320,6 +346,102 @@ function generations(value: unknown, table: string): TableGenerations {
   return { tableGeneration, retainedGenerations };
 }
 
+function restoreSection(value: unknown): RestoreConfig {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    fail('rebuild.restore must be an object');
+  const v = value as Record<string, unknown>;
+  if (v.stage !== 'observations' && v.stage !== 'inventory')
+    fail("rebuild.restore.stage must be 'observations' or 'inventory'");
+  return {
+    stage: v.stage,
+    observationsGeneration: requireRange(
+      v.observationsGeneration,
+      'rebuild.restore.observationsGeneration',
+      1,
+      999_999,
+    ),
+    controlGeneration: requireRange(
+      v.controlGeneration,
+      'rebuild.restore.controlGeneration',
+      1,
+      999_999,
+    ),
+    originalObservationsGeneration: requireRange(
+      v.originalObservationsGeneration,
+      'rebuild.restore.originalObservationsGeneration',
+      1,
+      999_999,
+    ),
+    originalControlGeneration: requireRange(
+      v.originalControlGeneration,
+      'rebuild.restore.originalControlGeneration',
+      1,
+      999_999,
+    ),
+  };
+}
+
+/**
+ * An evidence restore's rules (ADR-0018 sections 5 and 7). Its observations stage writes the
+ * generations it names, so they must be fresh: never live, never retained. Its inventory stage
+ * runs once they are live, and only while the originals are retained, so a mistaken switch never
+ * deletes them under removalPolicy destroy.
+ */
+function checkRestore(config: DeploymentConfig) {
+  const { mode, restore, enabled } = config.rebuild;
+  if (mode === 'repair') {
+    if (restore !== undefined) fail("rebuild.restore is set but rebuild.mode is not 'restore'");
+    return;
+  }
+  if (!enabled) fail("rebuild.mode 'restore' needs rebuild.enabled");
+  if (restore === undefined) fail("rebuild.mode 'restore' needs rebuild.restore");
+  if (!config.maintenance.configuration)
+    fail(
+      'an evidence restore needs maintenance.configuration: configuration stays frozen until the switch',
+    );
+  const tables = [
+    [
+      'observations',
+      'Observations',
+      restore.observationsGeneration,
+      restore.originalObservationsGeneration,
+      config.observations,
+    ],
+    [
+      'control',
+      'Control',
+      restore.controlGeneration,
+      restore.originalControlGeneration,
+      config.control,
+    ],
+  ] as const;
+  for (const [table, Table, generation, original, live] of tables) {
+    if (restore.stage === 'observations') {
+      if (generation === live.tableGeneration || live.retainedGenerations.includes(generation))
+        fail(
+          `rebuild.restore.${table}Generation must be a fresh generation in the observations stage, not the live or a retained one`,
+        );
+      if (original !== live.tableGeneration)
+        fail(
+          `rebuild.restore.original${Table}Generation must be the live ${table}.tableGeneration in the observations stage`,
+        );
+    } else {
+      if (generation !== live.tableGeneration)
+        fail(
+          `rebuild.restore.${table}Generation must be the live ${table}.tableGeneration in the inventory stage`,
+        );
+      if (!live.retainedGenerations.includes(original))
+        fail(
+          `the restore's inventory stage needs ${table}.retainedGenerations to include the original generation ${original}`,
+        );
+    }
+  }
+  if (restore.stage === 'observations' && !config.maintenance.ingestion)
+    fail(
+      "the restore's observations stage needs maintenance.ingestion: duplicates must be refused",
+    );
+}
+
 /** Validate an untyped object into a DeploymentConfig, failing loudly on anything off. */
 export function parseConfig(raw: unknown): DeploymentConfig {
   if (typeof raw !== 'object' || raw === null) fail('must be a JSON object');
@@ -425,6 +547,11 @@ export function parseConfig(raw: unknown): DeploymentConfig {
         requireRange(v, 'rebuild.confirmAboveUsd', 0, 1_000_000),
       ),
       shards: opt(reb.shards, 32, (v) => requireRange(v, 'rebuild.shards', 1, 256)),
+      mode: opt(reb.mode, 'repair' as const, (v) => {
+        if (v !== 'repair' && v !== 'restore') fail("rebuild.mode must be 'repair' or 'restore'");
+        return v;
+      }),
+      ...(reb.restore === undefined ? {} : { restore: restoreSection(reb.restore) }),
     },
     archive: {
       sweepIntervalMinutes: opt(arc.sweepIntervalMinutes, 60, (v) =>
@@ -474,6 +601,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   } else if (config.rebuild.targetGeneration !== undefined) {
     fail('rebuild.targetGeneration is set but rebuild.enabled is not');
   }
+  checkRestore(config);
   // ADR-0011's one-time conversion was removed with ADR-0017, which requires a fresh deployment.
   if (arc.legacyConversion === true) {
     fail(

@@ -48,6 +48,23 @@ export async function loadOccurrence(
     throw new ValidationFailure('the occurrence receivedAt is not a canonical timestamp');
 
   const key = evidenceKeys.occurrence(occ.sourceId, receivedAt, occ.observationId, occ.instance);
+  const body = await readArchiveBody(store, key);
+  // The key's date comes from receivedAt; the object must say the same receivedAt.
+  if (body.receivedAt !== receivedAt)
+    throw new ValidationFailure(`archive object ${key} names another receivedAt`);
+  return validateLoaded(store, occ, {
+    observation: body.observation,
+    receivedAt: body.receivedAt,
+    instance: body.instance,
+    hotUntil: body.hotUntil,
+  });
+}
+
+/** An archive object's body: bounded, UTF-8, canonical JSON, format 2. */
+async function readArchiveBody(
+  store: Pick<ProcessingStore, 'readObject'>,
+  key: string,
+): Promise<Record<string, unknown>> {
   const r = await store.readObject(key);
   if (r.kind === 'missing')
     throw new ValidationFailure('the occurrence is in neither the hot table nor the archive');
@@ -65,15 +82,43 @@ export async function loadOccurrence(
   }
   if (body.format !== ARCHIVE_FORMAT)
     throw new ValidationFailure(`archive object ${key} is not format ${ARCHIVE_FORMAT}`);
-  // The key's date comes from receivedAt; the object must say the same receivedAt.
-  if (body.receivedAt !== receivedAt)
-    throw new ValidationFailure(`archive object ${key} names another receivedAt`);
-  return validateLoaded(store, occ, {
+  return body;
+}
+
+/**
+ * The occurrence archived at `key`, read with no decision to name it (ADR-0018 section 5, the
+ * evidence pass): the occurrence is taken from the object itself, and the object must sit at
+ * exactly the key that occurrence derives, or it is evidence at the wrong key. Then the same
+ * validation as every other stored observation, with ingestion's identifier checks.
+ */
+export async function readArchivedOccurrence(
+  store: FrozenReads & Pick<ProcessingStore, 'readObject'>,
+  key: string,
+): Promise<{ occ: OccurrenceId; occurrence: Occurrence }> {
+  const body = await readArchiveBody(store, key);
+  const obs = body.observation as { sourceId?: unknown; observationId?: unknown } | null;
+  const { instance, receivedAt } = body;
+  if (
+    typeof obs !== 'object' ||
+    obs === null ||
+    typeof obs.sourceId !== 'string' ||
+    typeof obs.observationId !== 'string' ||
+    typeof instance !== 'string' ||
+    typeof receivedAt !== 'string'
+  )
+    throw new ValidationFailure(`archive object ${key} does not name its occurrence`);
+  if (!TIMESTAMP.test(receivedAt))
+    throw new ValidationFailure(`archive object ${key} has a receivedAt that is not canonical`);
+  const occ = { sourceId: obs.sourceId, observationId: obs.observationId, instance };
+  if (evidenceKeys.occurrence(occ.sourceId, receivedAt, occ.observationId, instance) !== key)
+    throw new ValidationFailure(`archive object ${key} holds an occurrence of another key`);
+  const occurrence = await validateLoaded(store, occ, {
     observation: body.observation,
-    receivedAt: body.receivedAt,
-    instance: body.instance,
+    receivedAt,
+    instance,
     hotUntil: body.hotUntil,
   });
+  return { occ, occurrence };
 }
 
 /** Validate an occurrence item, from the hot table or an archive object, against its frozen rules. */

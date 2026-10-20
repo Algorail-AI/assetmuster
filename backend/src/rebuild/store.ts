@@ -4,6 +4,10 @@
  * bucket, a scan of the observations table limited to keys and decisions, and writes to the fresh
  * target table and the run's checkpoint only. Items are written in exactly the worker's shapes,
  * so the worker carries on from a rebuilt table as if it had built it.
+ *
+ * In an evidence restore (ADR-0018) the observations and control tables named here are the fresh
+ * generations, and the store also makes the restore's writes: puts conditioned on an absent key,
+ * never an overwrite.
  */
 import { ListObjectsV2Command, type S3Client } from '@aws-sdk/client-s3';
 import {
@@ -27,11 +31,14 @@ import type {
   RebuildHead,
   RebuildPublish,
   RebuildStore,
+  RestoreItem,
+  RestoreStore,
   ReviewItem,
   ScannedItem,
 } from './ports.js';
 
 export interface RebuildTables {
+  /** The live observations and control tables; in a restore, the fresh generations. */
   observations: string;
   control: string;
   evidenceBucket: string;
@@ -53,7 +60,7 @@ const shardKey = (runId: string, shard: number) => ({
   sk: `SHARD#${String(shard).padStart(3, '0')}`,
 });
 
-export class DynamoRebuildStore implements RebuildStore {
+export class DynamoRebuildStore implements RebuildStore, RestoreStore {
   /** The pipeline's own reads, pointed at the target table: schema, registry, views, items. */
   private readonly reads: DynamoProcessingStore;
 
@@ -312,6 +319,59 @@ export class DynamoRebuildStore implements RebuildStore {
       if (isConditionFailure(err)) return 'lost' as const;
       throw err;
     }
+  }
+
+  // ----- Restore writes (ADR-0018 section 5): fresh generations only, never an overwrite
+
+  async putObservationsItem(item: RestoreItem): Promise<'written' | 'exists'> {
+    try {
+      await this.doc.send(
+        new PutCommand({
+          TableName: this.t.observations,
+          Item: item,
+          ConditionExpression: 'attribute_not_exists(pk)',
+          ReturnValues: 'NONE',
+        }),
+      );
+      return 'written';
+    } catch (err) {
+      if (isConditionFailure(err)) return 'exists';
+      throw err;
+    }
+  }
+
+  async getObservationsItem(key: { pk: string; sk: string }) {
+    return (await this.get(this.t.observations, key)) as RestoreItem | undefined;
+  }
+
+  async putReview(item: RestoreItem): Promise<'written' | 'exists'> {
+    try {
+      // A transaction of one, as the worker writes reviews: the role allows no other review put.
+      await this.doc.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Put: {
+                TableName: this.t.control,
+                Item: item,
+                ConditionExpression: 'attribute_not_exists(pk)',
+              },
+            },
+          ],
+        }),
+      );
+      return 'written';
+    } catch (err) {
+      if (isCancel(err)) {
+        const reasons = (err as { CancellationReasons?: { Code?: string }[] }).CancellationReasons;
+        if (reasons?.[0]?.Code === 'ConditionalCheckFailed') return 'exists';
+      }
+      throw err;
+    }
+  }
+
+  async getControlItem(key: { pk: string; sk: string }) {
+    return (await this.get(this.t.control, key)) as RestoreItem | undefined;
   }
 
   // ----- Target table

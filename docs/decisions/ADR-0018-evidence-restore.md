@@ -302,6 +302,62 @@ ingestion, so it is separate from `make smoke`.
 - **The decision-archive sweep** must exist before the 15-minute recovery point holds outside dev.
 - **The to-do sweep** must exist before a restore whose inventory stage takes longer than a day.
 
+### 11. As built (R3a, 2026-10-20)
+
+The restore engine follows sections 3 to 7 with these differences, each a routine consequence of
+the runner holding no grant on a live table in the observations stage:
+
+- **The control copy comes first.** Section 5 ran it as phase 3, after the evidence pass, but
+  phase 1 needs configuration to read and the run needs somewhere to keep its checkpoint, and
+  the only control table the runner may touch is the fresh one. So `restore.sh` copies control
+  before the run starts, and the runner's configuration phase refuses to start without the
+  copy's marker (`REBUILD#<runId>` / `CONTROLCOPY`). The run's checkpoints live in the fresh
+  control generation throughout, which becomes live in the inventory stage.
+- **Which reviews are set aside.** The copy cannot wait for the evidence pass, so it sets aside
+  every open review whose occurrence has no decision archive at its deterministic key, which is
+  the evidence pass's own test for "undecided", plus any open review that names no occurrence.
+  If the evidence is bad, the evidence pass stops anyway and nothing goes live.
+- **Missing reviews are written in the evidence pass**, as each parked decision is read, under
+  the same conditional, compare-on-retry rule. A review already in the copy, in any state, is
+  kept.
+- **Grants beyond section 7's list**, all on the fresh control generation only: reads of the
+  schema and registry pointers and the source registrations (`SCHEMA`, `SOURCEREGISTRY`,
+  `SOURCE#`), and the run's own `REBUILD#` checkpoint. The observations-stage puts are standalone
+  by IAM condition (`dynamodb:EnclosingOperation` must be absent).
+- **`archivedAt` on a restored item is the run's cutoff**, so a retried write compares identical.
+  An item hot but not yet archive-confirmed when the tables were lost comes back marked archived,
+  which is correct because its object exists.
+- **Every day is enumerated**, not only those up to the cutoff, and an occurrence received after
+  the cutoff stops the restore: it means ingestion was not paused.
+- **The schema pointer is checked like the registry's.** The evidence pass stops when any
+  occurrence names a schema revision later than the copy's active one, even if that revision's
+  item is in the copy: publishing under the older revision would silently drop fields.
+- **Verify** confirms: exactly the to-dos the restore wrote are there (each to-do received
+  before the cutoff is checked against the evidence, its occurrence archive present and its
+  decision archive absent, and their count must equal the undecided occurrences; to-dos ingested
+  since are counted apart), no decision item is there that the restore did not write (one may
+  have expired since, its ordinary end, with its decision in S3), no to-do has a decision item,
+  every assigned decision has its ledger entry, every asset folded was published, and the
+  pointers are the ones the run started with.
+- **Stages are bound.** A run starts only in the observations stage; a runner deployed in one
+  stage answers `awaiting` for the other's phases and writes nothing; and a run is bound to its
+  mode and its fresh tables.
+- **The originals are named.** `rebuild.restore` names the generations being replaced:
+  configuration requires them live in the observations stage and retained in the inventory
+  stage, so no restore deploy can delete them under `removalPolicy` destroy. The final switch
+  deploy turns the rebuild off, so configuration no longer sees a restore there; keeping the
+  originals retained through it is `restore.sh`'s job.
+- **The control copy's destination is never typed.** It is the fresh control generation the
+  deployment configuration names for the observations stage, refused when live or retained; and
+  the copy writes nothing into a table that is not empty unless it holds this run's own started
+  marker. Either way a live or retained control table is refused before any write.
+
+Not in R3a, by design, and R3b's: `scripts/restore.sh` (the freeze, the estimate, the
+point-in-time recovery into a scratch table, warm throughput, driving the stages, keeping the
+originals retained through the switch, refusing the inventory-stage deploy until the run's status
+shows the observations stage finished, and FIPS endpoints for the control copy when
+`fipsEndpoints` is set), `make smoke-restore`, and the measured rate per shard.
+
 ## Alternatives considered
 
 - **Restore table backups in place.** Rejected in ADR-0017 section 10: backups are not
@@ -357,11 +413,12 @@ keys in code and checked on retry. The control copy runs with the operator's cre
 worker gains read access to occurrence objects. No role gains S3 writes. INV-D1 is unchanged: a
 restored item is a new item in a new table, carrying the archived evidence unchanged.
 
-**Delivery.** Three pull requests after this record is accepted (the maintainer chose three over
-one on 2026-10-19, so each gets a full review and a dev deploy): generations, name references and
-the pause switches; the worker's archive path with the full checks, and the sharded runner;
-restore mode, `restore.sh`, the acceptance test and `make smoke-restore`. All before any real data
-is loaded, as ADR-0017 requires.
+**Delivery.** Four pull requests after this record is accepted (the maintainer chose three over
+one on 2026-10-19, so each gets a full review and a dev deploy, and split the third in two on
+2026-10-20): generations, name references and the pause switches; the worker's archive path with
+the full checks, and the sharded runner; restore mode, its grants, the control copy and the
+acceptance test (R3a); `restore.sh`, `make smoke-restore` and the measured rate (R3b). All before
+any real data is loaded, as ADR-0017 requires.
 
 **Out of scope:** cross-region recovery, recovery of the evidence bucket itself (its versioning
 and the planned AWS Backup plan cover that), and steward state (Phase 3).

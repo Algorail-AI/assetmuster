@@ -171,3 +171,26 @@ export interface RebuildStore {
     assetId: string,
   ): Promise<(RebuildHead & { viewsVersion: number; rebuiltBy?: string }) | undefined>;
 }
+
+/** A table item as written: its key and every attribute. */
+export type RestoreItem = Record<string, unknown> & { pk: string; sk: string };
+
+/**
+ * What an evidence restore (ADR-0018 section 5) writes, besides the rebuild's own reads: items in
+ * the fresh observations and control generations, each only where its key is absent. A key that
+ * is present answers `exists`, and the runner reads it back and compares it with what it would
+ * have written. Nothing here can overwrite, update or delete.
+ */
+export interface RestoreStore {
+  /**
+   * Put a hot observation item, decision item or to-do into the fresh observations table, as a
+   * standalone put conditioned on the key being absent. `occ` names the occurrence it belongs to.
+   */
+  putObservationsItem(item: RestoreItem, occ: OccurrenceId): Promise<'written' | 'exists'>;
+  /** Strong read of one item of the fresh observations table. */
+  getObservationsItem(key: { pk: string; sk: string }): Promise<RestoreItem | undefined>;
+  /** Put a review into the fresh control table: a one-item transaction, conditioned on absence. */
+  putReview(item: RestoreItem): Promise<'written' | 'exists'>;
+  /** Strong read of one review or run item of the fresh control table. */
+  getControlItem(key: { pk: string; sk: string }): Promise<RestoreItem | undefined>;
+}

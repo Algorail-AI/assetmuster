@@ -120,8 +120,16 @@ export class StorageStack extends Stack {
       return t;
     };
     const live = config.observations.tableGeneration;
+    // An evidence restore's observations stage fills fresh generations of observations and
+    // control (ADR-0018 section 5); in its inventory stage they are the live ones.
+    const restoring =
+      config.rebuild.restore?.stage === 'observations' ? config.rebuild.restore : undefined;
     const observationTables = new Map<number, dynamodb.Table>();
-    for (const g of [live, ...config.observations.retainedGenerations])
+    for (const g of [
+      live,
+      ...config.observations.retainedGenerations,
+      ...(restoring ? [restoring.observationsGeneration] : []),
+    ])
       observationTables.set(g, observations(g));
     this.observationsTable = observationTables.get(live)!;
 
@@ -155,7 +163,11 @@ export class StorageStack extends Stack {
       return t;
     };
     const controlTables = new Map<number, dynamodb.Table>();
-    for (const g of [config.control.tableGeneration, ...config.control.retainedGenerations])
+    for (const g of [
+      config.control.tableGeneration,
+      ...config.control.retainedGenerations,
+      ...(restoring ? [restoring.controlGeneration] : []),
+    ])
       controlTables.set(g, control(g));
     this.controlTable = controlTables.get(config.control.tableGeneration)!;
 
