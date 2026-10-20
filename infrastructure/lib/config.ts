@@ -179,6 +179,12 @@ export interface RestoreConfig {
   stage: 'observations' | 'inventory';
   observationsGeneration: number;
   controlGeneration: number;
+  /**
+   * The generations being replaced: live in the observations stage, and required among the
+   * retained generations in the inventory stage, so no restore deploy can delete them.
+   */
+  originalObservationsGeneration: number;
+  originalControlGeneration: number;
 }
 
 /** A table's live generation and the earlier ones kept until an operator has verified a switch. */
@@ -360,6 +366,18 @@ function restoreSection(value: unknown): RestoreConfig {
       1,
       999_999,
     ),
+    originalObservationsGeneration: requireRange(
+      v.originalObservationsGeneration,
+      'rebuild.restore.originalObservationsGeneration',
+      1,
+      999_999,
+    ),
+    originalControlGeneration: requireRange(
+      v.originalControlGeneration,
+      'rebuild.restore.originalControlGeneration',
+      1,
+      999_999,
+    ),
   };
 }
 
@@ -382,23 +400,39 @@ function checkRestore(config: DeploymentConfig) {
       'an evidence restore needs maintenance.configuration: configuration stays frozen until the switch',
     );
   const tables = [
-    ['observations', restore.observationsGeneration, config.observations],
-    ['control', restore.controlGeneration, config.control],
+    [
+      'observations',
+      'Observations',
+      restore.observationsGeneration,
+      restore.originalObservationsGeneration,
+      config.observations,
+    ],
+    [
+      'control',
+      'Control',
+      restore.controlGeneration,
+      restore.originalControlGeneration,
+      config.control,
+    ],
   ] as const;
-  for (const [table, generation, live] of tables) {
+  for (const [table, Table, generation, original, live] of tables) {
     if (restore.stage === 'observations') {
       if (generation === live.tableGeneration || live.retainedGenerations.includes(generation))
         fail(
           `rebuild.restore.${table}Generation must be a fresh generation in the observations stage, not the live or a retained one`,
+        );
+      if (original !== live.tableGeneration)
+        fail(
+          `rebuild.restore.original${Table}Generation must be the live ${table}.tableGeneration in the observations stage`,
         );
     } else {
       if (generation !== live.tableGeneration)
         fail(
           `rebuild.restore.${table}Generation must be the live ${table}.tableGeneration in the inventory stage`,
         );
-      if (live.retainedGenerations.length === 0)
+      if (!live.retainedGenerations.includes(original))
         fail(
-          `the restore's inventory stage needs ${table}.retainedGenerations to keep the original table`,
+          `the restore's inventory stage needs ${table}.retainedGenerations to include the original generation ${original}`,
         );
     }
   }

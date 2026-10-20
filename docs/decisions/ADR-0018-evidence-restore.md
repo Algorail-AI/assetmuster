@@ -329,19 +329,32 @@ the runner holding no grant on a live table in the observations stage:
   which is correct because its object exists.
 - **Every day is enumerated**, not only those up to the cutoff, and an occurrence received after
   the cutoff stops the restore: it means ingestion was not paused.
-- **Verify** confirms: every to-do written is there (ingestion since the inventory stage adds
-  more), every decision item written is there, no to-do has a decision item, every assigned
-  decision has its ledger entry, every asset folded was published, and the pointers are the ones
-  the run started with.
+- **The schema pointer is checked like the registry's.** The evidence pass stops when any
+  occurrence names a schema revision later than the copy's active one, even if that revision's
+  item is in the copy: publishing under the older revision would silently drop fields.
+- **Verify** confirms: exactly the to-dos the restore wrote are there (only the restore writes
+  to-dos received before the cutoff, so their count is a check of membership; to-dos ingested
+  since are counted apart), no decision item is there that the restore did not write (one may
+  have expired since, its ordinary end, with its decision in S3), no to-do has a decision item,
+  every assigned decision has its ledger entry, every asset folded was published, and the
+  pointers are the ones the run started with.
 - **Stages are bound.** A run starts only in the observations stage; a runner deployed in one
   stage answers `awaiting` for the other's phases and writes nothing; and a run is bound to its
-  mode and its fresh tables. In the inventory stage configuration also requires the original
-  observations and control generations to be retained, so the switch can never delete them under
-  `removalPolicy` destroy.
+  mode and its fresh tables.
+- **The originals are named.** `rebuild.restore` names the generations being replaced:
+  configuration requires them live in the observations stage and retained in the inventory
+  stage, so no restore deploy can delete them under `removalPolicy` destroy. The final switch
+  deploy turns the rebuild off, so configuration no longer sees a restore there; keeping the
+  originals retained through it is `restore.sh`'s job.
+- **The control copy writes nothing into a table that is not empty**, unless it holds this run's
+  own started marker, so a live or retained control table given by mistake is refused before any
+  write.
 
-Not in R3a, by design: `scripts/restore.sh` (the freeze, the estimate, the point-in-time
-recovery into a scratch table, warm throughput, driving the stages), `make smoke-restore`, and
-the measured rate per shard. They are R3b.
+Not in R3a, by design, and R3b's: `scripts/restore.sh` (the freeze, the estimate, the
+point-in-time recovery into a scratch table, warm throughput, driving the stages, keeping the
+originals retained through the switch, refusing the inventory-stage deploy until the run's status
+shows the observations stage finished, and FIPS endpoints for the control copy when
+`fipsEndpoints` is set), `make smoke-restore`, and the measured rate per shard.
 
 ## Alternatives considered
 

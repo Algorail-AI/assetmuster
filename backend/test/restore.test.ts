@@ -74,11 +74,13 @@ let ids: number;
 let seq: number;
 let inst: number;
 let registry: string;
+let revision: string;
 
 beforeEach(() => {
   store = new FakeProcessingStore();
   compiled = store.addSchema(1, SCHEMA);
   registry = REGISTRY;
+  revision = '1';
   store.pointers = { schemaRevision: '1', registryVersion: REGISTRY };
   for (const s of ['cmdb', 'hv', 'scan']) store.registrations.set(s, source(s));
   ids = 0;
@@ -109,7 +111,7 @@ function observe(sourceId: string, over: Record<string, unknown> = {}): Normaliz
       attributes: { deviceName: 'web-01', hypervisor: 'hv-a', cpuCount: 2 },
       ...over,
     },
-    { receivedAt: `2026-10-17T11:${String(seq).padStart(2, '0')}:00Z`, schemaRevision: '1' },
+    { receivedAt: `2026-10-17T11:${String(seq).padStart(2, '0')}:00Z`, schemaRevision: revision },
   );
   if (!v.ok) throw new Error(JSON.stringify(v.problems));
   return v.observation!;
@@ -266,11 +268,18 @@ function stepDeps(rs: FakeRestoreStore, stage: Stage, shards: number, remaining:
  */
 async function restore(
   rs: FakeRestoreStore,
-  opts: { shards?: number; runId?: string; callsPerInvocation?: number } = {},
+  opts: {
+    shards?: number;
+    runId?: string;
+    callsPerInvocation?: number;
+    /** Runs between the stages: what happens while the inventory stage is deployed. */
+    between?: () => void;
+  } = {},
 ): Promise<RunSummary> {
   const { shards = 1, runId = 'r-1', callsPerInvocation = 1_000_000 } = opts;
   let last: RunSummary | undefined;
   for (const stage of ['observations', 'inventory'] as const) {
+    if (stage === 'inventory') opts.between?.();
     let next = false;
     for (let round = 0; round < 5_000 && !next; round++) {
       for (let shard = 0; shard < (rs.runs.has(runId) ? shards : 1); shard++) {
@@ -675,6 +684,22 @@ describe('evidence restore: stops', () => {
     await stopsWith(rs, /choose a later recovery point/);
   });
 
+  it('stops when the active schema in the control copy is behind the evidence', async () => {
+    await process(observe('cmdb'));
+    // Revision 2 is active and evidence names it, but the copy's pointer still names revision 1.
+    store.addSchema(2, SCHEMA);
+    store.pointers = { schemaRevision: '2', registryVersion: REGISTRY };
+    revision = '2';
+    ingest(observe('hv', { identifiers: { 'vm-id': 'vm-0007' } }));
+    store.pointers = { schemaRevision: '1', registryVersion: REGISTRY };
+    const { rs } = freshTables();
+    await copy(rs, controlSnapshot(store));
+    await stopsWith(
+      rs,
+      /active schema is revision 1, before revision 2 .* choose a later recovery point/,
+    );
+  });
+
   it('stops on a tampered occurrence object, and on one at the wrong key', async () => {
     const occ = await process(observe('cmdb'));
     const key = [...store.objects.keys()][0]!;
@@ -797,6 +822,40 @@ describe('evidence restore: stops', () => {
     await stopsWith(rs, /received after the restore began/);
   });
 
+  it('verifies by membership: a missing restored to-do is not hidden by one ingested since', async () => {
+    const occ = ingest(observe('cmdb'));
+    await process(observe('hv', { identifiers: { 'vm-id': 'vm-0007' } }));
+    const { fresh, rs } = freshTables();
+    await copy(rs, controlSnapshot(store));
+    const s = await restore(rs, {
+      between: () => {
+        // The restored to-do goes missing; ingestion, back on, adds another occurrence's.
+        fresh.todos.delete(okey(occ));
+        fresh.todos.set('cmdb|new|01JINSTNEW0000000000000000', '2026-10-18T10:00:00.000000000Z');
+      },
+    });
+    expect(s.stopped?.reason).toMatch(
+      /1 to-dos were written but 0 received before the restore are there/,
+    );
+  });
+
+  it('accepts a decision item that expired between the stages, and to-dos ingested since', async () => {
+    const decided = await process(observe('cmdb'));
+    const { fresh, rs } = freshTables();
+    await copy(rs, controlSnapshot(store));
+    const s = await restore(rs, {
+      between: () => {
+        // TTL removed the decision item; its decision is in S3.
+        fresh.decisions.delete(okey(decided));
+        fresh.todos.set('cmdb|new|01JINSTNEW0000000000000000', '2026-10-18T10:00:00.000000000Z');
+      },
+    });
+    expect(s.done).toBe(true);
+    expect(s.counts).toMatchObject({ decisionItems: 1, newTodos: 1 });
+    expect(s.counts.verifiedTodos ?? 0).toBe(0);
+    expect(s.counts.verifiedDecisionItems ?? 0).toBe(0);
+  });
+
   it('stops before anything is written when the control table was not copied', async () => {
     await process(observe('cmdb'));
     const { fresh, rs } = freshTables();
@@ -907,18 +966,29 @@ describe('control copy', () => {
     expect(again).toEqual(r);
   });
 
+  it('writes nothing into a table that is not empty, such as a live or retained one', async () => {
+    const a = item('SOURCE#a', 'V', { x: 1 });
+    const live = ports([a, item('SOURCE#b', 'V')]);
+    live.fresh.set('SCHEMA|ACTIVE', item('SCHEMA', 'ACTIVE'));
+    await expect(copyControl(live.ports, 'r-1')).rejects.toThrow(/fresh table is not empty/);
+    expect([...live.fresh.keys()]).toEqual(['SCHEMA|ACTIVE']);
+  });
+
   it('resumes after a partial copy, and refuses anything it did not copy itself', async () => {
     const a = item('SOURCE#a', 'V', { x: 1 });
+    // An interrupted copy of this run: its started marker and some items are there.
+    const started = (m: Map<string, AttrMap>) =>
+      m.set('REBUILD#r-1|CONTROLCOPY-STARTED', item('REBUILD#r-1', 'CONTROLCOPY-STARTED'));
     const t = ports([a, item('SOURCE#b', 'V')]);
-    t.fresh.set('SOURCE#a|V', a);
+    started(t.fresh).set('SOURCE#a|V', a);
     expect(await copyControl(t.ports, 'r-1')).toMatchObject({ copied: 2, alreadyCopied: 1 });
 
     const changed = ports([a]);
-    changed.fresh.set('SOURCE#a|V', item('SOURCE#a', 'V', { x: 2 }));
+    started(changed.fresh).set('SOURCE#a|V', item('SOURCE#a', 'V', { x: 2 }));
     await expect(copyControl(changed.ports, 'r-1')).rejects.toThrow(/with other content/);
 
     const extra = ports([a]);
-    extra.fresh.set('SOURCE#z|V', item('SOURCE#z', 'V'));
+    started(extra.fresh).set('SOURCE#z|V', item('SOURCE#z', 'V'));
     await expect(copyControl(extra.ports, 'r-1')).rejects.toThrow(/not in the source/);
 
     const own = ports([item('REBUILD#r-1', 'RUN')]);
@@ -950,6 +1020,7 @@ describe('control copy', () => {
     ]);
     expect([...t.fresh.keys()].sort()).toEqual([
       'REBUILD#r-1|CONTROLCOPY',
+      'REBUILD#r-1|CONTROLCOPY-STARTED',
       'REVIEW#2026-10|closed',
       'REVIEW#2026-10|kept',
     ]);

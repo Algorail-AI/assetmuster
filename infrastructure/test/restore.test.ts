@@ -40,7 +40,13 @@ const observationsStage = {
     enabled: true,
     targetGeneration: 2,
     mode: 'restore',
-    restore: { stage: 'observations', observationsGeneration: 2, controlGeneration: 2 },
+    restore: {
+      stage: 'observations',
+      observationsGeneration: 2,
+      controlGeneration: 2,
+      originalObservationsGeneration: 1,
+      originalControlGeneration: 1,
+    },
   },
 };
 
@@ -177,9 +183,47 @@ describe('restore configuration', () => {
     expect(() => parseConfig({ ...inventoryStage, observations: { tableGeneration: 1 } })).toThrow(
       /observationsGeneration must be the live observations.tableGeneration/,
     );
+    for (const retained of [[], [3]])
+      expect(() =>
+        parseConfig({
+          ...inventoryStage,
+          control: { tableGeneration: 2, retainedGenerations: retained },
+        }),
+      ).toThrow(/needs control.retainedGenerations to include the original generation 1/);
+  });
+
+  it('keeps exactly the replaced generations, also when an earlier one is already retained', () => {
+    // Generation 2 live after an earlier restore, generation 1 still retained; restoring into 3.
+    const restore = {
+      observationsGeneration: 3,
+      controlGeneration: 3,
+      originalObservationsGeneration: 2,
+      originalControlGeneration: 2,
+    };
+    const before = { tableGeneration: 2, retainedGenerations: [1] };
+    const obs = {
+      ...observationsStage,
+      observations: before,
+      control: before,
+      rebuild: { ...observationsStage.rebuild, restore: { stage: 'observations', ...restore } },
+    };
+    expect(parseConfig(obs).rebuild.restore?.originalControlGeneration).toBe(2);
+    const switched = (retainedGenerations: number[]) => ({
+      ...inventoryStage,
+      observations: { tableGeneration: 3, retainedGenerations },
+      control: { tableGeneration: 3, retainedGenerations },
+      rebuild: { ...inventoryStage.rebuild, restore: { stage: 'inventory', ...restore } },
+    });
+    expect(() => parseConfig(switched([1]))).toThrow(/include the original generation 2/);
+    expect(parseConfig(switched([1, 2])).rebuild.restore?.stage).toBe('inventory');
+    // The originals must be the live generations when the restore begins.
     expect(() =>
-      parseConfig({ ...inventoryStage, control: { tableGeneration: 2, retainedGenerations: [] } }),
-    ).toThrow(/needs control.retainedGenerations to keep the original table/);
+      parseConfig({
+        ...obs,
+        observations: { tableGeneration: 1 },
+        control: { tableGeneration: 1 },
+      }),
+    ).toThrow(/originalObservationsGeneration must be the live observations.tableGeneration/);
   });
 });
 

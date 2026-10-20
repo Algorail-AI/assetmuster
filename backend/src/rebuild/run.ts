@@ -140,6 +140,8 @@ export interface RunState {
   assetTypes: string[];
   /** The latest frozen registry version any occurrence names. */
   maxRegistryVersion?: string;
+  /** A restore: the latest schema revision any occurrence names. */
+  maxSchemaRevision?: number;
   counts: Record<string, number>;
   reports: Report[];
   reportCount: number;
@@ -163,6 +165,8 @@ export interface ShardState {
   assetTypes?: string[];
   /** Archive decisions: the latest frozen registry version its occurrences name. */
   maxRegistryVersion?: string;
+  /** Evidence: the latest schema revision its occurrences name. */
+  maxSchemaRevision?: number;
   /** Incremented on every write: a claim writes back exactly the checkpoint it read. */
   seq: number;
   /**
@@ -968,6 +972,9 @@ const evidence: Runner = async (deps, run, s) => {
       const version = String(occurrence.observation.sourceRegistryVersion);
       if (!s.maxRegistryVersion || byteCompare(version, s.maxRegistryVersion) > 0)
         s.maxRegistryVersion = version;
+      const revision = Number(occurrence.observation.schemaRevision);
+      if (s.maxSchemaRevision === undefined || revision > s.maxSchemaRevision)
+        s.maxSchemaRevision = revision;
       const obs = occurrence.observation;
       if (occurrence.hotUntil > cutoff) {
         // The item exactly as ingestion wrote it, marked archived: its object exists.
@@ -1050,14 +1057,32 @@ const evidence: Runner = async (deps, run, s) => {
   );
 };
 
-/** The evidence pass's closing checks are the repair's: every decision found, registry current. */
-const evidenceEnd: PhaseEnd = archiveDecisionsEnd;
+/**
+ * The evidence pass's closing checks: the repair's (every decision found, the registry at or after
+ * every version the evidence names), and the active schema at or after every revision the
+ * evidence names, since a control copy behind the evidence would publish under older rules.
+ */
+const evidenceEnd: PhaseEnd = async (run, shards) => {
+  await archiveDecisionsEnd(run, shards);
+  for (const s of shards)
+    if (
+      s.maxSchemaRevision !== undefined &&
+      (run.maxSchemaRevision === undefined || s.maxSchemaRevision > run.maxSchemaRevision)
+    )
+      run.maxSchemaRevision = s.maxSchemaRevision;
+  if (run.maxSchemaRevision !== undefined && run.maxSchemaRevision > Number(run.schemaRevision))
+    throw new StopRun(
+      `the active schema is revision ${run.schemaRevision}, before revision ${run.maxSchemaRevision} that the evidence names; the control copy is behind the evidence, so choose a later recovery point`,
+    );
+};
 
 // ----- Restore phase 5: verify
 
 /**
  * Scan this shard's segment of the fresh observations table, now live: no to-do may have a
- * decision item. Shard 0 also confirms the pointers are still the ones the run started with.
+ * decision item. To-dos received up to the cutoff are the restore's own (ingestion was paused
+ * until after it), and are counted apart from those ingested since. Shard 0 also confirms the
+ * pointers are still the ones the run started with.
  */
 const verifyRestore: Runner = async (deps, run, s) => {
   if (s.shard === 0 && !s.cursor) {
@@ -1071,7 +1096,10 @@ const verifyRestore: Runner = async (deps, run, s) => {
     await inParallel(page.items, IN_FLIGHT, async (item) => {
       if (item.pk.startsWith('DECAUTO#')) bump(s, 'verifiedDecisionItems');
       else if (item.pk.startsWith('TODO#')) {
-        bump(s, 'verifiedTodos');
+        const restored =
+          typeof item.receivedAt === 'string' &&
+          byteCompare(item.receivedAt.slice(0, 23), run.cutoff.slice(0, 23)) <= 0;
+        bump(s, restored ? 'verifiedTodos' : 'newTodos');
         const key = { pk: `DECAUTO#${item.pk.slice('TODO#'.length)}`, sk: item.sk };
         if (await deps.store.decisionItemExists(key))
           throw new StopRun(`${item.pk} / ${item.sk} is a to-do whose occurrence has a decision`);
@@ -1085,17 +1113,20 @@ const verifyRestore: Runner = async (deps, run, s) => {
 };
 
 /**
- * Every occurrence ends with exactly one of a decision or a to-do: the to-dos written are all
- * there (ingestion since the inventory stage began adds more), and every decision item written
- * is there (the worker is paused, so none is added). Every assigned decision has its ledger entry,
- * and every asset listed was published.
+ * Every occurrence ends with exactly one of a decision or a to-do: exactly the to-dos the restore
+ * wrote are there (each key is one undecided occurrence's, and only the restore writes to-dos
+ * received before the cutoff), and no decision item is there that the restore did not write. A
+ * decision item may have expired since, which is its ordinary end: its decision is in S3. Every
+ * assigned decision has its ledger entry, and every asset listed was published.
  */
 const verifyEnd: PhaseEnd = (run) => {
   const c = (name: string) => run.counts[name] ?? 0;
   const problems: string[] = [];
-  if (c('verifiedTodos') < c('undecided'))
-    problems.push(`${c('undecided')} to-dos were written but ${c('verifiedTodos')} are there`);
-  if (c('verifiedDecisionItems') !== c('decisionItems'))
+  if (c('verifiedTodos') !== c('undecided'))
+    problems.push(
+      `${c('undecided')} to-dos were written but ${c('verifiedTodos')} received before the restore are there`,
+    );
+  if (c('verifiedDecisionItems') > c('decisionItems'))
     problems.push(
       `${c('decisionItems')} decision items were written but ${c('verifiedDecisionItems')} are there`,
     );

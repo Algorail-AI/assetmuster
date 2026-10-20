@@ -9,7 +9,9 @@
  * key is absent, and every copied item is verified against its source by a canonical digest; a
  * second pass over the fresh table confirms it holds exactly what was copied. The copy finishes by
  * writing a marker, `REBUILD#<runId>` / `CONTROLCOPY`, which the restore's configuration phase
- * requires. Running it again for the same run repeats nothing once the marker exists.
+ * requires. Running it again for the same run repeats nothing once the marker exists. It writes
+ * nothing unless the destination is empty or holds this run's started marker, so it can never
+ * add items to a live or retained control table.
  *
  * It runs with the operator's credentials (scripts/restore.sh), never the rebuild runner's role.
  */
@@ -58,6 +60,7 @@ export class CopyRefused extends Error {}
 
 const MAX_LISTED = 50;
 export const MARKER_SK = 'CONTROLCOPY';
+const STARTED_SK = 'CONTROLCOPY-STARTED';
 
 /** An attribute value in one canonical form: sets sorted, binary as base64. */
 function normal(v: AttributeValue): unknown {
@@ -126,6 +129,25 @@ export async function copyControl(
     if (report === undefined) throw new CopyRefused(`${label(markerKey)} is malformed`);
     return JSON.parse(report) as ControlCopyReport;
   }
+  // Before the first write, the destination must be empty: a live or retained control table never
+  // is, so a mistaken destination is refused before anything is written to it. The started marker
+  // lets an interrupted copy resume into the items it wrote itself.
+  const startedKey = { pk: markerKey.pk, sk: STARTED_SK };
+  if (!(await ports.getFresh(startedKey))) {
+    const first = await ports.scanFresh();
+    if (first.items.length > 0 || first.cursor)
+      throw new CopyRefused(
+        'the fresh table is not empty and no copy for this run started there; it is not a fresh control generation',
+      );
+    const started: AttrMap = {
+      pk: { S: startedKey.pk },
+      sk: { S: startedKey.sk },
+      kind: { S: 'restore-control-copy-started' },
+      startedAt: { S: ports.now().toISOString() },
+    };
+    if ((await ports.putFresh(started)) === 'exists')
+      throw new CopyRefused(`${label(startedKey)} appeared while the copy started`);
+  }
 
   const copied = new Map<string, string>();
   const setAside: SetAside[] = [];
@@ -164,6 +186,7 @@ export async function copyControl(
     const page = await ports.scanFresh(cursor);
     for (const item of page.items) {
       const key = keyOf(item);
+      if (key.pk === startedKey.pk && key.sk === startedKey.sk) continue;
       const want = copied.get(label(key));
       if (want === undefined)
         throw new CopyRefused(`${label(key)} is in the fresh table but not in the source`);

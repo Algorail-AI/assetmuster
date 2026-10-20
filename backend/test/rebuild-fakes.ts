@@ -73,9 +73,9 @@ export class FakeRebuildStore implements RebuildStore {
         receivedAt: it.receivedAt,
       });
     }
-    for (const t of this.src.todos.keys()) {
+    for (const [t, receivedAt] of this.src.todos) {
       const o = occOf(t);
-      all.push(observationKeys.todo(o.sourceId, o.observationId, o.instance));
+      all.push({ ...observationKeys.todo(o.sourceId, o.observationId, o.instance), receivedAt });
     }
     for (const [key, d] of this.src.decisions) {
       const dec = d.decision as { receivedAt: string };
