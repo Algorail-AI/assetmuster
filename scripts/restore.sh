@@ -330,9 +330,12 @@ fi
 if [[ -f "$STATE/warm" ]] && ! done_step warmed; then
   units=$(cat "$STATE/warm")
   settled() { # the table and every index active, and every warm-throughput change applied
-    [[ $(aws dynamodb describe-table --region "$REGION" --table-name "$NEW_OBS_TABLE" --query \
+    local states
+    # A read that fails is not "still updating": it ends the wait instead of polling for hours.
+    states=$(aws dynamodb describe-table --region "$REGION" --table-name "$NEW_OBS_TABLE" --query \
       '[Table.TableStatus, Table.WarmThroughput.Status, Table.GlobalSecondaryIndexes[].IndexStatus, Table.GlobalSecondaryIndexes[].WarmThroughput.Status][]' \
-      --output text | tr '\t' '\n' | sort -u) == ACTIVE ]]
+      --output text) || fail "cannot read $NEW_OBS_TABLE while pre-warming it"
+    [[ $(tr '\t' '\n' <<<"$states" | sort -u) == ACTIVE ]]
   }
   # One change at a time: a table being updated refuses the next update.
   for index in "" bySourceTime byAsset byArchivePending; do
@@ -375,12 +378,16 @@ if ! done_step copied; then
         --query 'Table.SSEDescription.KMSMasterKeyArn' --output text) || fail "cannot read $LIVE_CTL_TABLE's encryption"
       [[ -n "$key" && "$key" != None ]] && sse=(--sse-specification-override "Enabled=true,SSEType=KMS,KMSMasterKeyId=$key")
       # Tagged, since no stack owns it: it is a full copy of the control data until deleted.
-      aws dynamodb restore-table-to-point-in-time --region "$REGION" --source-table-name "$LIVE_CTL_TABLE" \
+      arn=$(aws dynamodb restore-table-to-point-in-time --region "$REGION" --source-table-name "$LIVE_CTL_TABLE" \
         --target-table-name "$SCRATCH" --use-latest-restorable-time --billing-mode-override PAY_PER_REQUEST \
-        --tags "Key=muster:prefix,Value=$PREFIX" "Key=muster:environment,Value=$ENVIRONMENT" \
-        "Key=muster:restore-run,Value=$RUN_ID" "Key=muster:purpose,Value=restore-control-copy-source" \
-        "${sse[@]}" >/dev/null || fail "cannot recover $LIVE_CTL_TABLE into $SCRATCH"
+        "${sse[@]}" --query TableDescription.TableArn --output text) || fail "cannot recover $LIVE_CTL_TABLE into $SCRATCH"
+      echo "$SCRATCH" > "$STATE/scratch-created"
       echo "restore: recovering $LIVE_CTL_TABLE into $SCRATCH"
+      # The recovery itself takes no tags; they go on as soon as it exists.
+      aws dynamodb tag-resource --region "$REGION" --resource-arn "$arn" --tags \
+        "Key=muster:prefix,Value=$PREFIX" "Key=muster:environment,Value=$ENVIRONMENT" \
+        "Key=muster:restore-run,Value=$RUN_ID" "Key=muster:purpose,Value=restore-control-copy-source" ||
+        echo "restore: WARNING: could not tag $SCRATCH; it is still deleted at the end like any scratch table" >&2
     fi
     echo "$SCRATCH" > "$STATE/scratch-created"
     scratch_active() {

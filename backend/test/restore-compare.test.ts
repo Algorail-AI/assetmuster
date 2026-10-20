@@ -6,7 +6,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { Item } from '../src/rebuild/compare.js';
-import { main } from '../src/rebuild/restore-compare-cli.js';
+import { main as cliMain } from '../src/rebuild/restore-compare-cli.js';
 import { compareObservations } from '../src/rebuild/restore-compare.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -163,6 +163,9 @@ describe('the compare commands, run as commands', () => {
 describe('restore-compare-cli main', () => {
   const tables: Record<string, Item[]> = { live: [hot('o1')], fresh: [restoredFrom(hot('o1'))] };
   const scan = (t: string) => Promise.resolve(tables[t] ?? []);
+  // A fixed clock: on the real one, the fixtures would expire and the results change.
+  const main = (args: string[], s: typeof scan, print: (l: string) => void) =>
+    cliMain(args, s, print, () => new Date(CUTOFF));
 
   it('exits 0 for equal tables and prints the summary', async () => {
     const lines: string[] = [];

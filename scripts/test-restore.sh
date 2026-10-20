@@ -43,6 +43,7 @@ case "$*" in
   *describe-continuous-backups*PointInTimeRecoveryStatus*) echo "${STUB_PITR:-ENABLED}" ;;
   *"s3api list-objects-v2"*) echo "${STUB_OCCURRENCES:-1000}" ;;
   *describe-continuous-backups*) echo "$(( $(date +%s) + 600 ))" ;;
+  *restore-table-to-point-in-time*) echo "arn:example:dynamodb:example-region-1::table/muster-dev-control-pitr" ;;
   *"lambda invoke"*)
     for a in "$@"; do out=$a; done; out=${out%--output json}
     n=$(count status)
@@ -64,6 +65,7 @@ exit 0
 EOF
 printf '#!/usr/bin/env bash\necho "SLEEP $*" >> "$AWS_LOG"\nexit 0\n' > "$TMPD/bin/sleep"
 chmod +x "$TMPD/bin/"* "$TMPD/tree/scripts/rebuild.sh"
+REAL_AWS=$(command -v aws || true)
 export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" STUBS="$TMPD/stubs" MUSTER_RESTORE_STATE="$TMPD/state"
 cfg() { # cfg [jq-edit]
   jq -n '{namePrefix: "muster", environment: "dev", region: "example-region-1", account: "123456789012",
@@ -121,7 +123,8 @@ jq -e '.inventory == {tableGeneration: 2, retainedGenerations: [1]} and .observa
   ok "switch: everything fresh live, originals retained, nothing paused" || bad "switch config: $(jq -c . "$S/switch.json")"
 grep -q 'restore-table-to-point-in-time --region example-region-1 --source-table-name muster-dev-control --target-table-name muster-dev-control-pitr-r1' "$AWS_LOG" &&
   ok "recovers the control table into a scratch table" || bad "point-in-time recovery"
-grep -q 'restore-table-to-point-in-time.*Key=muster:restore-run,Value=r1' "$AWS_LOG" && ok "tags the scratch table with its run" || bad "scratch tags"
+grep -q 'tag-resource .*--resource-arn arn:example:dynamodb:example-region-1::table/muster-dev-control-pitr .*Key=muster:restore-run,Value=r1' "$AWS_LOG" &&
+  ok "tags the scratch table with its run, once it exists" || bad "scratch tags"
 awk '/cdk deploy/ && /freeze.json/ { d = NR } /^SLEEP 150$/ && d { print "ok"; exit }' "$AWS_LOG" | grep -q ok && [[ -f "$S/frozen-at" ]] &&
   ok "waits out the functions' timeouts after the freeze" || bad "quiet wait"
 grep -q "control-copy-cli.ts example-region-1 $S/observations.json muster-dev-control-pitr-r1 muster-dev-evidence r1" "$AWS_LOG" &&
@@ -192,6 +195,27 @@ fresh_state
 run "$TMPD/cfg.json" --run-id r10 --yes --until inventory
 STUB_RUNNER_GONE=1 run "$TMPD/cfg.json" --run-id r10 --yes
 [[ $rc -eq 1 && "$(deploys)" == "" ]] && ok "without the runner and without the switch, nothing is deployed" || bad "switch guard ($rc)"
+
+# The stubs accept any option, so check the real AWS CLI knows every one used with these commands.
+check_options() { # check_options SCRIPT: prints each option the real CLI does not know
+  local SOURCE=$1 cmd help opt bad_opts=""
+  for cmd in restore-table-to-point-in-time tag-resource update-table describe-continuous-backups; do
+    help=$("$REAL_AWS" dynamodb "$cmd" help 2>/dev/null | col -b 2>/dev/null)
+    [[ -n "$help" ]] || continue
+    for opt in $(awk -v c="dynamodb $cmd " 'index($0, c) { on = 1 } on { print; if ($0 !~ /\\$/) on = 0 }' "$SOURCE" |
+      grep -oE -- '--[a-z][a-z-]+' | sort -u); do
+      case "$opt" in --region|--query|--output|--arg|--argjson|--args) continue ;; esac  # jq inside $(...)
+      grep -q -- "$opt" <<<"$help" || bad_opts+=" $cmd $opt"
+    done
+  done
+  echo "$bad_opts"
+}
+if [[ -x "${REAL_AWS:-}" ]]; then
+  bad_opts=$(check_options "$HERE/restore.sh")
+  [[ -z "$bad_opts" ]] && ok "the AWS CLI accepts every option restore.sh passes" || bad "unknown AWS CLI options:$bad_opts"
+  printf 'aws dynamodb restore-table-to-point-in-time --target-table-name x \\\n  --tags "Key=a,Value=b"\n' > "$TMPD/bad.sh"
+  [[ "$(check_options "$TMPD/bad.sh")" == *"--tags"* ]] && ok "the option check catches an option on a continuation line" || bad "option check is blind"
+fi
 
 # ---- smoke-restore.sh: refusals happen before any deploy.
 srun() { : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }

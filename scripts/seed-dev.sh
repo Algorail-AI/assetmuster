@@ -68,7 +68,8 @@ API=${API%/}
 TOKEN_URL=$(output ingestion TokenUrl) || die "cannot read TokenUrl"
 SCOPE=$(output ingestion IngestScope) || die "cannot read IngestScope"
 TMP=$(mktemp -d)
-COLLECTOR="seed-$(date -u +%Y%m%d%H%M%S)"
+# Unique per run: a second run started in the same second must never share (and delete) it.
+COLLECTOR="seed-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
 CLIENT_ID=""
 CLIENT_SECRET=""
 REGISTERED=0 # 1 once the collector may exist: it is deleted on every exit after that
@@ -221,6 +222,9 @@ echo "seed-dev: sources ${ids[0]} to ${ids[-1]} ready"
 
 REGISTERED=1
 code=$(admin POST /v1/collectors "$(jq -cn --arg c "$COLLECTOR" '{collectorId: $c, displayName: "Seed data loader", sourceIds: $ARGS.positional}' --args "${ids[@]}")")
+# A definite refusal created nothing, so there is nothing of ours to delete; any other failure
+# may have created it, and the clean-up deletes it.
+[[ "$code" == 400 || "$code" == 409 ]] && REGISTERED=0
 [[ "$code" == 201 ]] || die "cannot register the collector (HTTP $code): $(head -c 300 "$TMP/body")"
 CLIENT_ID=$(jq -r '.credentials.clientId // empty' "$TMP/body")
 CLIENT_SECRET=$(jq -r '.credentials.clientSecret // empty' "$TMP/body")
