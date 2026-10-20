@@ -586,6 +586,49 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
     expect(worked).toBe(120_000);
   });
 
+  it('keeps the working time of an attempt whose checkpoint write failed', async () => {
+    await deployment();
+    let clock = 0;
+    const realList = rb.listUnitKeys.bind(rb);
+    rb.listUnitKeys = async (...args) => {
+      clock += 1_000;
+      return realList(...args);
+    };
+    const realPut = rb.putShard.bind(rb);
+    let failed = false;
+    rb.putShard = async (runId, shard, state, opts) => {
+      // The first checkpoint written after any work: the phase's progress is lost, its time not.
+      if (!failed && opts.claimSeq === undefined && (state as { activeMs?: number }).activeMs) {
+        failed = true;
+        throw new Error('throttled');
+      }
+      return realPut(runId, shard, state, opts);
+    };
+    let s: RunSummary | undefined;
+    for (let n = 0; n < 20 && !s?.done && !s?.stopped; n++) {
+      try {
+        s = await rebuildStep(
+          {
+            store: rb,
+            log: silentLog,
+            now: () => new Date(Date.UTC(2026, 9, 18) + clock),
+            remainingMs: () => RESERVE_MS + 1,
+            targetTable: 'muster-dev-inventory-g2',
+            shards: 1,
+          },
+          { action: rb.runs.has('r') ? 'continue' : 'start', runId: 'r' },
+        );
+      } catch (err) {
+        expect((err as Error).message).toBe('throttled');
+      }
+    }
+    expect(failed).toBe(true);
+    expect(s?.done).toBe(true);
+    // Every listing's second is counted once, the lost attempt's included.
+    const worked = Object.values(s?.activeMs ?? {}).reduce((a, p) => a + p.total, 0);
+    expect(worked).toBe(clock);
+  });
+
   it('releases the shard when reading the run fails just after claiming it', async () => {
     await process(observe('cmdb'));
     const d: RebuildDeps = {

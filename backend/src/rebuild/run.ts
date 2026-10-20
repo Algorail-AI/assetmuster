@@ -396,13 +396,14 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
         const finished = mine ? await PHASE_RUNNERS[phase](deps, run, state) : true;
         if (working)
           state.activeMs = (state.activeMs ?? 0) + (deps.now().getTime() - working.began);
-        working = undefined;
         if (finished) {
           state.finished = true;
           delete state.cursor;
           log.info('shard finished its part', { phase, counts: state.counts });
         }
         await write(state, false);
+        // Only now is the time in the checkpoint; until then a failure keeps it as below.
+        working = undefined;
         if (!finished) break;
       }
       // The last shard to finish merges every shard's results and moves the run on.
