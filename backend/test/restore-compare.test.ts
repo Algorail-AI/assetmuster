@@ -141,7 +141,7 @@ describe('the compare commands, run as commands', () => {
   // Each CLI runs only as its own entry point: importing one module must not start another.
   const run = (cli: string) =>
     spawnSync(
-      resolve(HERE, '../../node_modules/.bin/tsx'),
+      resolve(HERE, '../node_modules/.bin/tsx'),
       [resolve(HERE, `../src/rebuild/${cli}`), 'r'],
       {
         encoding: 'utf8',

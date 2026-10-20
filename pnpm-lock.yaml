@@ -70,6 +70,9 @@ importers:
       '@types/aws-lambda':
         specifier: ^8.10.150
         version: 8.10.163
+      tsx:
+        specifier: ^4.23.15
+        version: 4.23.15
 
   frontend:
     dependencies:
