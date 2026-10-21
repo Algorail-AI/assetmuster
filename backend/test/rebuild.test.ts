@@ -375,6 +375,9 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
       (x) => x.phase === 'publish' || x.phase === 'done',
     );
     expect(finished.map((x) => x.shard).sort()).toEqual([0, 1, 2, 3]);
+    // Every phase has its working time, even on a clock that stands still.
+    expect(Object.keys(s.activeMs ?? {})).toContain('identity');
+    expect(s.activeMs?.identity).toEqual({ total: 0, slowest: 0 });
   });
 
   it('gives the same result with shards interleaved, out of time almost at once', async () => {
@@ -543,9 +546,14 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
     await deployment();
     const realRead = rb.readObject.bind(rb);
     let reads = 0;
+    let clock = 0;
     rb.readObject = async (key) => {
-      // Fail once, in the middle of a page of decision reads, after some were counted.
-      if (key.startsWith('decisions/auto/') && ++reads === 4) throw new Error('throttled');
+      // Fail once, in the middle of a page of decision reads, after some were counted; the failed
+      // attempt works for two minutes first.
+      if (key.startsWith('decisions/auto/') && ++reads === 4) {
+        clock += 120_000;
+        throw new Error('throttled');
+      }
       return realRead(key);
     };
     let failures = 0;
@@ -556,7 +564,7 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
           {
             store: rb,
             log: silentLog,
-            now: () => new Date('2026-10-18T09:00:00.000Z'),
+            now: () => new Date(Date.UTC(2026, 9, 18) + clock),
             remainingMs: () => RESERVE_MS + 1,
             targetTable: 'muster-dev-inventory-g2',
             shards: 1,
@@ -573,6 +581,52 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
     expect(s?.done).toBe(true);
     // Exactly once each, wherever the failure fell.
     expect(s?.counts).toMatchObject({ tableDecisions: 13, decisions: 13, decisionsListed: 13 });
+    // The failed attempt's work is lost, but not its time.
+    const worked = Object.values(s?.activeMs ?? {}).reduce((a, p) => a + p.total, 0);
+    expect(worked).toBe(120_000);
+  });
+
+  it('keeps the working time of an attempt whose checkpoint write failed', async () => {
+    await deployment();
+    let clock = 0;
+    const realList = rb.listUnitKeys.bind(rb);
+    rb.listUnitKeys = async (...args) => {
+      clock += 1_000;
+      return realList(...args);
+    };
+    const realPut = rb.putShard.bind(rb);
+    let failed = false;
+    rb.putShard = async (runId, shard, state, opts) => {
+      // The first checkpoint written after any work: the phase's progress is lost, its time not.
+      if (!failed && opts.claimSeq === undefined && (state as { activeMs?: number }).activeMs) {
+        failed = true;
+        throw new Error('throttled');
+      }
+      return realPut(runId, shard, state, opts);
+    };
+    let s: RunSummary | undefined;
+    for (let n = 0; n < 20 && !s?.done && !s?.stopped; n++) {
+      try {
+        s = await rebuildStep(
+          {
+            store: rb,
+            log: silentLog,
+            now: () => new Date(Date.UTC(2026, 9, 18) + clock),
+            remainingMs: () => RESERVE_MS + 1,
+            targetTable: 'muster-dev-inventory-g2',
+            shards: 1,
+          },
+          { action: rb.runs.has('r') ? 'continue' : 'start', runId: 'r' },
+        );
+      } catch (err) {
+        expect((err as Error).message).toBe('throttled');
+      }
+    }
+    expect(failed).toBe(true);
+    expect(s?.done).toBe(true);
+    // Every listing's second is counted once, the lost attempt's included.
+    const worked = Object.values(s?.activeMs ?? {}).reduce((a, p) => a + p.total, 0);
+    expect(worked).toBe(clock);
   });
 
   it('releases the shard when reading the run fails just after claiming it', async () => {
@@ -643,6 +697,12 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
       if (s.done || s.stopped) {
         expect(s.stopped).toBeUndefined();
         expect(s.counts.undecided).toBe(120);
+        // Working time, by phase: at least the two passes' listings, at most the clock's time.
+        const phases = Object.values(s.activeMs ?? {});
+        const total = phases.reduce((a, p) => a + p.total, 0);
+        expect(total).toBeGreaterThanOrEqual(240_000);
+        expect(total).toBeLessThanOrEqual(clock);
+        for (const p of phases) expect(p.slowest).toBe(p.total);
         break;
       }
     }

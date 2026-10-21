@@ -143,6 +143,11 @@ export interface RunState {
   /** A restore: the latest schema revision any occurrence names. */
   maxSchemaRevision?: number;
   counts: Record<string, number>;
+  /**
+   * Milliseconds the shards spent working, by phase, not waiting between invocations or for each
+   * other: the sum over the shards and the slowest one (ADR-0018 section 8's measured rate).
+   */
+  activeMs?: Record<string, { total: number; slowest: number }>;
   reports: Report[];
   reportCount: number;
   stopped?: { phase: Phase; reason: string; shard?: number };
@@ -157,6 +162,8 @@ export interface ShardState {
   /** Phase-specific position, opaque outside this module. */
   cursor?: Record<string, unknown>;
   counts: Record<string, number>;
+  /** Milliseconds this shard has spent working on the phase, over all its invocations. */
+  activeMs?: number;
   reports: Report[];
   reportCount: number;
   /** Configuration: what shard 0 read, for the run to take when the phase ends. */
@@ -222,6 +229,7 @@ export interface RunSummary {
   awaiting?: Stage;
   stopped?: { phase: Phase; reason: string; shard?: number };
   counts: Record<string, number>;
+  activeMs?: RunState['activeMs'];
   reports: Report[];
   reportCount: number;
 }
@@ -368,6 +376,8 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
     return { ...summary(run, deps), busy: true };
   }
   let state = saved;
+  // The phase runner at work and when it began, so a failed attempt's time is kept too.
+  let working: { phase: Phase; began: number } | undefined;
   try {
     // The run as it is now that the shard is held: another shard may have moved it meanwhile.
     run = checkRun(await deps.store.getRun(run.runId), run.runId);
@@ -382,13 +392,18 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
       if (!state.finished) {
         const phase = run.phase as WorkPhase;
         const mine = SHARDED.has(phase) || shard === 0;
+        if (mine) working = { phase, began: deps.now().getTime() };
         const finished = mine ? await PHASE_RUNNERS[phase](deps, run, state) : true;
+        if (working)
+          state.activeMs = (state.activeMs ?? 0) + (deps.now().getTime() - working.began);
         if (finished) {
           state.finished = true;
           delete state.cursor;
           log.info('shard finished its part', { phase, counts: state.counts });
         }
         await write(state, false);
+        // Only now is the time in the checkpoint; until then a failure keeps it as below.
+        working = undefined;
         if (!finished) break;
       }
       // The last shard to finish merges every shard's results and moves the run on.
@@ -405,7 +420,13 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
       return { ...summary(run, deps), busy: true };
     }
     if (!(err instanceof StopRun)) {
-      // A failed invocation releases the shard too, so the retry need not wait for the lease.
+      // A failed invocation releases the shard too, so the retry need not wait for the lease. Its
+      // progress is lost with it, but not the time it worked.
+      if (working && saved.phase === working.phase)
+        saved = {
+          ...saved,
+          activeMs: (saved.activeMs ?? 0) + (deps.now().getTime() - working.began),
+        };
       await release();
       throw err;
     }
@@ -440,6 +461,7 @@ function summary(r: RunState, deps?: RebuildDeps): RunSummary {
     done: r.phase === 'done',
     ...(r.stopped ? { stopped: r.stopped } : {}),
     counts: r.counts,
+    ...(r.activeMs ? { activeMs: r.activeMs } : {}),
     reports: r.reports,
     reportCount: r.reportCount,
   };
@@ -515,6 +537,11 @@ async function advance(
   }
   const run: RunState = structuredClone(read);
   const before = run.phase as WorkPhase;
+  const active = shards.map((s) => s.activeMs ?? 0);
+  run.activeMs = {
+    ...run.activeMs,
+    [before]: { total: active.reduce((a, b) => a + b, 0), slowest: Math.max(...active) },
+  };
   for (const s of shards) {
     for (const [k, v] of Object.entries(s.counts)) run.counts[k] = (run.counts[k] ?? 0) + v;
     run.reportCount += s.reportCount;

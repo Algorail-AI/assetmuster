@@ -216,6 +216,11 @@ if [[ -n "$evidence" && "$evidence" -gt 0 && "$occurrences" -gt 0 ]]; then
   echo "rate: evidence pass $occurrences occurrences in ${evidence}s with $SHARDS shards:" \
     "$(awk -v n="$occurrences" -v t="$evidence" -v s="$SHARDS" 'BEGIN { printf "%.1f", n / t / s }') occurrences a second per shard"
   echo "rate: inventory stage ${inventory:-?}s"
+  # The runner's own record of the shards' working time, apart from waits between invocations.
+  jq -r --arg n "$occurrences" '.Item.activeMs.M // {} | to_entries[]
+    | (.value.M.total.N | tonumber / 1000) as $t | (.value.M.slowest.N | tonumber / 1000) as $s
+    | "rate: phase \(.key): shards worked \($t | floor)s in all, the slowest \($s | floor)s"
+      + (if .key == "evidence" and $t > 0 then ", \(($n | tonumber) / $t * 10 | floor / 10) occurrences a second per shard while working" else "" end)' <<<"$run"
   check "the rate was measured" ok
 else
   check "the rate was measured" failed "occurrences ${occurrences:-?}, evidence pass ${evidence:-?}s"

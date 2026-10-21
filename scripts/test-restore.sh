@@ -152,17 +152,30 @@ STUB_STATUS=evidence run "$TMPD/cfg.json" --run-id r3 --yes
   ok "the inventory stage is not deployed until the run waits for it" || bad "stage guard ($rc): $(deploys)"
 fresh_state
 cfg '.rebuild.shards = 32'
-# $22.80 for the restore alone, under the $100 limit; $116.40 with pre-warming, over it.
-STUB_OCCURRENCES=2000000 run "$TMPD/cfg.json" --run-id r4w --yes
-[[ $rc -eq 2 && "$out" == *"(\$116.40 with pre-warming)"* && "$(deploys)" == "freeze.json " ]] && ok "pre-warming counts toward the limit" || bad "warm total ($rc): $out"
-cfg; fresh_state
+# At the measured 20 a second per shard: $96.90 for the restore alone, under the $100 limit;
+# $104.70 with pre-warming to 7,000 write units, over it.
+STUB_OCCURRENCES=8500000 run "$TMPD/cfg.json" --run-id r4w --yes
+[[ $rc -eq 2 && "$out" == *"(\$104.70 with pre-warming)"* && "$(deploys)" == "freeze.json " ]] && ok "pre-warming counts toward the limit" || bad "warm total ($rc): $out"
+[[ "$out" == *"evidence pass about 355 minutes with cold tables"* && "$out" != *"adds no speed"* ]] &&
+  ok "estimates the evidence pass from the measured rate" || bad "estimate time: $(grep 'evidence pass' <<<"$out")"
 fresh_state
+cfg '.rebuild.shards = 64'
+STUB_OCCURRENCES=8500000 run "$TMPD/cfg.json" --run-id r4s --yes
+[[ $rc -eq 2 && "$out" == *"no more than 32 work at once"* && "$out" == *"about 355 minutes"* ]] &&
+  ok "more than 32 shards are estimated as 32, and the script says so" || bad "shards over 32: $(grep 'restore:' <<<"$out" | head -3)"
+fresh_state
+cfg '.rebuild.shards = "a[$(touch '"$TMPD"'/ran)]"'
+run "$TMPD/cfg.json" --run-id r4x --yes
+[[ $rc -eq 2 && "$out" == *"rebuild.shards must be a whole number"* && ! -e "$TMPD/ran" && -z "$(deploys)" ]] &&
+  ok "a shard count that is not a number is refused before anything runs" || bad "shards not a number ($rc)"
+fresh_state
+cfg '.rebuild.shards = 32'
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes
 [[ $rc -eq 2 && "$out" == *"--confirm"* && "$(deploys)" == "freeze.json " ]] && ok "an estimate above the limit needs --confirm before the fresh tables" || bad "estimate ($rc)"
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes --confirm --until inventory
 [[ $rc -eq 0 && "$out" == *"pre-warming the fresh observations table"* ]] && [[ $(grep -c 'update-table.*muster-dev-observations-g2' "$AWS_LOG") == 4 ]] &&
   ok "a large restore pre-warms the table and its 3 indexes, one at a time" || bad "warm ($rc): $(grep -c update-table "$AWS_LOG")"
-fresh_state
+cfg; fresh_state
 STUB_PENDING_ROUNDS=2 run "$TMPD/cfg.json" --run-id r5 --yes --until inventory
 [[ $rc -eq 0 && $(grep -c 'waiting for the archiver' <<<"$out") == 2 && "$out" == *"scratch table muster-dev-control-pitr-r5 still exists"* ]] &&
   ok "waits for the archiver, and --until says the scratch table is still there" || bad "drain ($rc)"
