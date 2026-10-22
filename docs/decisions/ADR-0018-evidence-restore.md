@@ -285,7 +285,9 @@ shards, not 12 hours, all of it with ingestion paused. What the rate is and is n
   dev set is small (each shard handled about 16 units of a few hundred objects), so these weigh
   more than they would at scale. The runner now records each phase's working time, the sum over
   its shards and the slowest one (`activeMs` in the run's checkpoint), and `make smoke-restore`
-  prints them, so the next run can tell working time from waiting.
+  prints them, so the next run can tell working time from waiting. It also records every phase's
+  requests by kind, how many and their summed time (`calls`), and prints them with how many of a
+  shard's 16 request slots were busy on average, so the time can be split by where it went.
 - **The 240 a second assumed every one of the 16 slots kept an S3 read in flight.** Each
   occurrence in fact waits in turn on its S3 read, a query for its source's registration (not
   cached between occurrences), its decision read, and two conditional writes. Caching the

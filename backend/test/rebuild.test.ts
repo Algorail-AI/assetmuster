@@ -28,6 +28,7 @@ import {
   type RebuildDeps,
   type RunSummary,
 } from '../src/rebuild/run.js';
+import type { CallTimes } from '../src/rebuild/timing.js';
 import type { SourceRecord } from '../src/store/types.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
@@ -627,6 +628,57 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
     // Every listing's second is counted once, the lost attempt's included.
     const worked = Object.values(s?.activeMs ?? {}).reduce((a, p) => a + p.total, 0);
     expect(worked).toBe(clock);
+  });
+
+  it('records each phase requests by method, summed over the shards, a failed attempt included', async () => {
+    await deployment();
+    let clock = 0;
+    const realRead = rb.readObject.bind(rb);
+    let reads = 0;
+    let failed = false;
+    rb.readObject = async (key) => {
+      reads++;
+      clock += 10; // each read takes 10 ms
+      if (!failed && key.startsWith('decisions/auto/') && reads > 3) {
+        failed = true;
+        throw new Error('throttled');
+      }
+      return realRead(key);
+    };
+    let s: RunSummary | undefined;
+    for (let n = 0; n < 40 && !s?.done && !s?.stopped; n++) {
+      for (const shard of rb.runs.has('r') ? [0, 1] : [0]) {
+        try {
+          s = await rebuildStep(
+            {
+              store: rb,
+              log: silentLog,
+              now: () => new Date(Date.UTC(2026, 9, 18) + clock),
+              remainingMs: () => RESERVE_MS + 1,
+              targetTable: 'muster-dev-inventory-g2',
+              shards: 2,
+            },
+            { action: rb.runs.has('r') ? 'continue' : 'start', runId: 'r', shard },
+          );
+        } catch (err) {
+          expect((err as Error).message).toBe('throttled');
+        }
+        if (s?.done) break;
+      }
+    }
+    expect(failed).toBe(true);
+    expect(s?.done).toBe(true);
+    const calls = rb.runs.get('r')?.calls as Record<string, CallTimes>;
+    // Every read is counted once in some phase, the failed one's included. Reads in flight together
+    // overlap, so each phase's time is at least its own reads' 10 ms each.
+    const counted = Object.values(calls).reduce((a, p) => a + (p.readObject?.n ?? 0), 0);
+    expect(counted).toBe(reads);
+    for (const p of Object.values(calls))
+      if (p.readObject) expect(p.readObject.ms).toBeGreaterThanOrEqual(10 * p.readObject.n);
+    // Phases that make no reads record their own requests, and nothing outside the runners is counted.
+    expect(calls.identity?.listUnitKeys?.n).toBeGreaterThan(0);
+    for (const p of Object.values(calls))
+      expect(p.putShard ?? p.getRun ?? p.getShard).toBeUndefined();
   });
 
   it('releases the shard when reading the run fails just after claiming it', async () => {
