@@ -245,6 +245,33 @@ describe('DynamoRebuildStore', () => {
     expect(await stub(() => ({})).store.listReviews('2026-10')).toEqual({ items: [] });
   });
 
+  it('asks for a registration found at exactly its version once, and any other answer every time', async () => {
+    // cmdb has copies at versions 000003 and 000005; the latest at or before the version answers.
+    const { store, sent } = stub((cmd) => {
+      const at = String(cmd.input.ExpressionAttributeValues?.[':b']).slice('V#'.length);
+      if (cmd.input.ExpressionAttributeValues?.[':pk'] !== 'SOURCE#cmdb') return { Items: [] };
+      const v = at >= '000005' ? '000005' : '000003';
+      return { Items: [{ record: { sourceId: 'cmdb', registryVersion: v } }] };
+    });
+    for (let i = 0; i < 3; i++)
+      expect(await store.getRegistration('cmdb', '000005')).toEqual({
+        sourceId: 'cmdb',
+        registryVersion: '000005',
+      });
+    // An older copy answering for a later version is not kept: that version could still be written.
+    expect((await store.getRegistration('cmdb', '000007'))?.registryVersion).toBe('000005');
+    await store.getRegistration('cmdb', '000007');
+    expect(await store.getRegistration('gone', '000005')).toBeUndefined();
+    expect(await store.getRegistration('gone', '000005')).toBeUndefined();
+    expect(sent.map((c) => c.input.ExpressionAttributeValues?.[':b'])).toEqual([
+      'V#000005',
+      'V#000007',
+      'V#000007',
+      'V#000005',
+      'V#000005',
+    ]);
+  });
+
   it('writes only the target table, in the worker shapes, returning nothing', async () => {
     const { store, sent } = stub();
     await store.putHolder(

@@ -152,10 +152,10 @@ STUB_STATUS=evidence run "$TMPD/cfg.json" --run-id r3 --yes
   ok "the inventory stage is not deployed until the run waits for it" || bad "stage guard ($rc): $(deploys)"
 fresh_state
 cfg '.rebuild.shards = 32'
-# At the measured 20 a second per shard: $96.90 for the restore alone, under the $100 limit;
-# $104.70 with pre-warming to 7,000 write units, over it.
+# At the measured 150 a second per shard: $96.90 for the restore alone, under the $100 limit;
+# $190.50 with pre-warming to 40,000 write units, over it.
 STUB_OCCURRENCES=8500000 run "$TMPD/cfg.json" --run-id r4w --yes
-[[ $rc -eq 2 && "$out" == *"(\$104.70 with pre-warming)"* && "$(deploys)" == "freeze.json " ]] && ok "pre-warming counts toward the limit" || bad "warm total ($rc): $out"
+[[ $rc -eq 2 && "$out" == *"(\$190.50 with pre-warming)"* && "$(deploys)" == "freeze.json " ]] && ok "pre-warming counts toward the limit" || bad "warm total ($rc): $out"
 [[ "$out" == *"evidence pass about 355 minutes with cold tables"* && "$out" != *"adds no speed"* ]] &&
   ok "estimates the evidence pass from the measured rate" || bad "estimate time: $(grep 'evidence pass' <<<"$out")"
 fresh_state

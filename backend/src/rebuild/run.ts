@@ -65,6 +65,7 @@ import { byteCompare, mergeRaws } from '../processing/resolve.js';
 import { validateDecision, ValidationFailure } from '../processing/validate.js';
 import { applyOccurrence, emptyView } from '../processing/views.js';
 import type { Cursor, LedgerEntry, RebuildStore, RestoreItem, RestoreStore } from './ports.js';
+import { addCalls, timed, type CallTimes } from './timing.js';
 
 export const PHASES = [
   'config',
@@ -148,6 +149,8 @@ export interface RunState {
    * other: the sum over the shards and the slowest one (ADR-0018 section 8's measured rate).
    */
   activeMs?: Record<string, { total: number; slowest: number }>;
+  /** The phase runners' requests, by phase, summed over the shards (section 8's profile). */
+  calls?: Record<string, CallTimes>;
   reports: Report[];
   reportCount: number;
   stopped?: { phase: Phase; reason: string; shard?: number };
@@ -164,6 +167,8 @@ export interface ShardState {
   counts: Record<string, number>;
   /** Milliseconds this shard has spent working on the phase, over all its invocations. */
   activeMs?: number;
+  /** The requests this shard's phase runner made, kept with its working time. */
+  calls?: CallTimes;
   reports: Report[];
   reportCount: number;
   /** Configuration: what shard 0 read, for the run to take when the phase ends. */
@@ -239,7 +244,7 @@ export const RESERVE_MS = 3 * 60_000;
 /** Archive keys read per page. */
 export const KEYS_PER_PAGE = 100;
 /** Requests one shard keeps in flight (ADR-0018 section 8). */
-export const IN_FLIGHT = 16;
+export const IN_FLIGHT = 32;
 /** Reports kept in a checkpoint; the count goes on. */
 export const MAX_REPORTS = 50;
 /** Most shards a run may have (rebuild.shards). */
@@ -393,7 +398,9 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
         const phase = run.phase as WorkPhase;
         const mine = SHARDED.has(phase) || shard === 0;
         if (mine) working = { phase, began: deps.now().getTime() };
-        const finished = mine ? await PHASE_RUNNERS[phase](deps, run, state) : true;
+        const finished = mine
+          ? await PHASE_RUNNERS[phase](profiled(deps, state), run, state)
+          : true;
         if (working)
           state.activeMs = (state.activeMs ?? 0) + (deps.now().getTime() - working.began);
         if (finished) {
@@ -426,6 +433,7 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
         saved = {
           ...saved,
           activeMs: (saved.activeMs ?? 0) + (deps.now().getTime() - working.began),
+          ...(state.calls ? { calls: state.calls } : {}),
         };
       await release();
       throw err;
@@ -464,6 +472,24 @@ function summary(r: RunState, deps?: RebuildDeps): RunSummary {
     ...(r.activeMs ? { activeMs: r.activeMs } : {}),
     reports: r.reports,
     reportCount: r.reportCount,
+  };
+}
+
+/**
+ * `deps` with the stores' requests timed into the shard's `calls`. The state started as a copy of
+ * the saved checkpoint, so its calls are the phase's so far, and a failed attempt's are kept with
+ * its time: they count requests made, not requests the phase needed.
+ */
+function profiled(deps: RebuildDeps, s: ShardState): RebuildDeps {
+  const now = () => deps.now().getTime();
+  const record = (method: string, ms: number) =>
+    addCalls((s.calls ??= {}), { [method]: { n: 1, ms } });
+  return {
+    ...deps,
+    store: timed(deps.store, now, record),
+    ...(deps.restore
+      ? { restore: { ...deps.restore, store: timed(deps.restore.store, now, record) } }
+      : {}),
   };
 }
 
@@ -542,6 +568,9 @@ async function advance(
     ...run.activeMs,
     [before]: { total: active.reduce((a, b) => a + b, 0), slowest: Math.max(...active) },
   };
+  const calls: CallTimes = {};
+  for (const s of shards) addCalls(calls, s.calls);
+  run.calls = { ...run.calls, [before]: calls };
   for (const s of shards) {
     for (const [k, v] of Object.entries(s.counts)) run.counts[k] = (run.counts[k] ?? 0) + v;
     run.reportCount += s.reportCount;
@@ -969,10 +998,17 @@ const evidence: Runner = async (deps, run, s) => {
     run,
     s,
     async (objectKey, decisionKey) => {
+      // Both archives are read at once; the decision is only looked at once the occurrence passed.
+      // Every way out waits for the decision read first, so its request is in the checkpoint too.
+      const decisionRead = deps.store.readObject(decisionKey).then(
+        (object) => ({ object }),
+        (error: unknown) => ({ error }),
+      );
       let read: Awaited<ReturnType<typeof readArchivedOccurrence>>;
       try {
         read = await readArchivedOccurrence(deps.store, objectKey);
       } catch (err) {
+        await decisionRead;
         if (err instanceof ValidationFailure)
           throw new StopRun(
             `occurrence archive ${objectKey} is unusable: ${err.message}. If it names a schema revision or registry version the control copy lacks, choose a later recovery point`,
@@ -980,11 +1016,13 @@ const evidence: Runner = async (deps, run, s) => {
         throw err;
       }
       const { occ, occurrence } = read;
+      const decided = await decisionRead;
       if (byteCompare(occurrence.receivedAt.slice(0, 23), run.cutoff.slice(0, 23)) > 0)
         throw new StopRun(
           `occurrence archive ${objectKey} was received after the restore began; ingestion was not paused`,
         );
-      const r = await deps.store.readObject(decisionKey);
+      if ('error' in decided) throw decided.error;
+      const r = decided.object;
       if (r.kind !== 'found' && r.kind !== 'missing')
         throw new StopRun(`decision archive ${decisionKey} is ${r.kind}`);
       let decision: Decision | undefined;

@@ -415,7 +415,7 @@ export class ProcessingStack extends Stack {
       // is done.
       {
         timeout: Duration.minutes(15),
-        memorySize: 1024,
+        memorySize: 2048,
         reservedConcurrentExecutions: config.rebuild.shards,
       },
       trust,

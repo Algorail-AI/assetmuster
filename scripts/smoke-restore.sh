@@ -221,6 +221,14 @@ if [[ -n "$evidence" && "$evidence" -gt 0 && "$occurrences" -gt 0 ]]; then
     | (.value.M.total.N | tonumber / 1000) as $t | (.value.M.slowest.N | tonumber / 1000) as $s
     | "rate: phase \(.key): shards worked \($t | floor)s in all, the slowest \($s | floor)s"
       + (if .key == "evidence" and $t > 0 then ", \(($n | tonumber) / $t * 10 | floor / 10) occurrences a second per shard while working" else "" end)' <<<"$run"
+  # Where the working time went: each phase's requests by kind, slowest in all first, and how many
+  # many requests a shard had in flight on average (their summed time over the working time).
+  jq -r '(.Item.activeMs.M // {}) as $active | .Item.calls.M // {} | to_entries[]
+    | .key as $phase | [.value.M | to_entries[] | {m: .key, n: (.value.M.n.N | tonumber), ms: (.value.M.ms.N | tonumber)}] as $c
+    | ($c | map(.ms) | add // 0) as $sum | (($active[$phase].M.total.N // "0") | tonumber) as $t
+    | "rate: phase \($phase) requests"
+      + (if $t > 0 then ", \($sum / $t * 10 | floor / 10) requests in flight on average" else "" end) + ":",
+      ($c | sort_by(-.ms)[] | "rate:   \(.m) \(.n) calls, \(.ms / .n * 10 | floor / 10) ms each, \(.ms / 1000 | floor)s in all")' <<<"$run"
   check "the rate was measured" ok
 else
   check "the rate was measured" failed "occurrences ${occurrences:-?}, evidence pass ${evidence:-?}s"
