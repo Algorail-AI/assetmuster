@@ -162,7 +162,8 @@ grep -q "^FAIL archiver: timed out" <<<"$out" && ! grep -q "want PreconditionFai
 fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="DECAUTO#" STUB_WORKER_ROLE=muster-dev-workerrole STUB_REBUILD_ROLE=muster-dev-rebuildrole \
   bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
-grep -q "^FAIL worker: timed out" <<<"$out" && grep -qE "^(ok|FAIL) +rebuild: its role trusts only Lambda" <<<"$out" &&
+grep -q "^FAIL worker: timed out" <<<"$out" && grep -q "^skip worker: decision put and to-do delete in one transaction" <<<"$out" &&
+  ! grep -q "^FAIL worker: decision put and to-do delete" <<<"$out" && grep -qE "^(ok|FAIL) +rebuild: its role trusts only Lambda" <<<"$out" &&
   ok "the trust check right after an unsettled role is made" || bad "trust after worker: $(grep -E 'trusts|worker: timed' <<<"$out" | head -2)"
 # Policies that take effect within the wait are probed as usual, with no timeout.
 fresh
