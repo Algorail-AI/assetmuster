@@ -145,6 +145,25 @@ out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_DE
 grep -q "^FAIL rebuild: timed out waiting for its policies" <<<"$out" && ! grep -q "want allowed" <<<"$out" &&
   grep -q "^skip rebuild: standalone head put in the target" <<<"$out" &&
   ok "a rebuild role still propagating is reported as a timeout, not a refusal" || bad "rebuild timeout: $(grep -E '^FAIL rebuild' <<<"$out" | head -2)"
+# A positive wait runs out too; checks that wait on their role (ingest's transaction) are skipped,
+# and so is a probe wanting a particular error, which can depend on a step that was skipped.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=3 STUB_DENY="transact-write-items" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL ingest: timed out waiting for its policies .*after 3s" <<<"$out" &&
+  grep -q "^skip ingest: observation and to-do committed in one transaction" <<<"$out" &&
+  grep -q "^skip ingest: the repeat is refused by its condition, not by IAM" <<<"$out" &&
+  ok "a positive wait times out, and the role's compound checks are skipped" || bad "ingest timeout: $(grep ingest <<<"$out" | head -3)"
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="SET #t = :e" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL archiver: timed out" <<<"$out" && ! grep -q "want PreconditionFailed" <<<"$out" &&
+  grep -q "^skip .*PreconditionFailed\|^skip .*second write" <<<"$out" &&
+  ok "a probe wanting a particular error is skipped while its role is unsettled" || bad "unsettled error probe: $(grep -iE 'precondition|second' <<<"$out" | head -2)"
+# The trust check right after an unsettled role (the worker here) is still made.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="DECAUTO#" STUB_WORKER_ROLE=muster-dev-workerrole STUB_REBUILD_ROLE=muster-dev-rebuildrole \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL worker: timed out" <<<"$out" && grep -qE "^(ok|FAIL) +rebuild: its role trusts only Lambda" <<<"$out" &&
+  ok "the trust check right after an unsettled role is made" || bad "trust after worker: $(grep -E 'trusts|worker: timed' <<<"$out" | head -2)"
 # Policies that take effect within the wait are probed as usual, with no timeout.
 fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=30 STUB_DENY="$ADMIN_PUT" STUB_DENY_TIMES=2 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)

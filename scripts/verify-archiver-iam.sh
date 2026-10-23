@@ -322,8 +322,9 @@ echo '{"synthetic":"IAM probe"}' > "$TMP/body.json"
 probe() {
   local name=$1 want=$2 out got
   shift 2
-  # An unsettled role: only an allow where a denial is wanted still counts (it fails closed).
-  if [[ -n "$UNSETTLED" && "$want" == allowed ]]; then
+  # An unsettled role: only an allow where a denial is wanted still counts (it fails closed). A
+  # probe wanting success or a particular error can depend on an earlier step that was skipped.
+  if [[ -n "$UNSETTLED" && "$want" != denied ]]; then
     skipped "$name"
     return 0
   fi
