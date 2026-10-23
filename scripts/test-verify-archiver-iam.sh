@@ -12,6 +12,11 @@ mkdir -p "$TMPD/bin"
 cat > "$TMPD/bin/aws" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$AWS_LOG"
+# STUB_DENY: any call whose arguments contain it is refused, as a policy not yet in effect would be.
+if [[ -n "${STUB_DENY:-}" && "$*" == *"$STUB_DENY"* ]]; then
+  echo "An error occurred (AccessDeniedException) when calling the operation: not authorized" >&2
+  exit 254
+fi
 case "$*" in
   *get-caller-identity*) echo "{\"Account\":\"${STUB_ACCOUNT:-123456789012}\",\"Arn\":\"${STUB_ARN:-arn:aws:sts::123456789012:assumed-role/r/s}\"}" ;;
   *ArchiverRoleName*) echo "${STUB_ROLE-muster-dev-archiverrole}" ;;
@@ -110,5 +115,21 @@ out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations S
   bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
 [[ $rc -eq 2 && "$out" == *"fresh tables are the live ones"* ]] && ok "fresh tables equal to live ones are refused" ||
   bad "fresh = live (rc=$rc)"
+
+# A role whose copied policies never take effect within the wait is reported once as a timeout,
+# and its other probes are skipped, not reported as wrong; the next role is probed as usual.
+: > "$AWS_LOG"; rm -f "$TX_COUNT"
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="--table-name muster-dev-control --item" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -ne 0 ]] && grep -q "^FAIL admin: timed out waiting for its policies .*still refused after 0s" <<<"$out" &&
+  grep -q "^skip admin: write to MERGEENGINE" <<<"$out" && ! grep -q "^FAIL admin: write to\|^ok   admin:" <<<"$out" &&
+  grep -q "^ok   ingest: observation and to-do committed" <<<"$out" && grep -q "failed, [1-9][0-9]* skipped$" <<<"$out" &&
+  ok "an unsettled role is one timeout failure, its probes skipped" || bad "admin timeout ($rc): $(grep -E '^(FAIL|skip) admin' <<<"$out" | head -3)"
+# The 2026-10-23 case: the rebuild's target put still refused when its probes began.
+: > "$AWS_LOG"; rm -f "$TX_COUNT"
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_DENY="--table-name muster-dev-inventory-g2" \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL rebuild: timed out waiting for its policies" <<<"$out" && ! grep -q "want allowed" <<<"$out" &&
+  grep -q "^skip rebuild: standalone head put in the target" <<<"$out" &&
+  ok "a rebuild role still propagating is reported as a timeout, not a refusal" || bad "rebuild timeout: $(grep -E '^FAIL rebuild' <<<"$out" | head -2)"
 
 [[ $fails -eq 0 ]] && echo "PASS verify-archiver-iam" || { echo "FAIL verify-archiver-iam ($fails)"; exit 1; }
