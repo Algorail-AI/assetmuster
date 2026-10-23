@@ -999,12 +999,16 @@ const evidence: Runner = async (deps, run, s) => {
     s,
     async (objectKey, decisionKey) => {
       // Both archives are read at once; the decision is only looked at once the occurrence passed.
-      const decisionRead = deps.store.readObject(decisionKey);
-      decisionRead.catch(() => undefined); // its failure is thrown where it is awaited
+      // Every way out waits for the decision read first, so its request is in the checkpoint too.
+      const decisionRead = deps.store.readObject(decisionKey).then(
+        (object) => ({ object }),
+        (error: unknown) => ({ error }),
+      );
       let read: Awaited<ReturnType<typeof readArchivedOccurrence>>;
       try {
         read = await readArchivedOccurrence(deps.store, objectKey);
       } catch (err) {
+        await decisionRead;
         if (err instanceof ValidationFailure)
           throw new StopRun(
             `occurrence archive ${objectKey} is unusable: ${err.message}. If it names a schema revision or registry version the control copy lacks, choose a later recovery point`,
@@ -1012,11 +1016,13 @@ const evidence: Runner = async (deps, run, s) => {
         throw err;
       }
       const { occ, occurrence } = read;
+      const decided = await decisionRead;
       if (byteCompare(occurrence.receivedAt.slice(0, 23), run.cutoff.slice(0, 23)) > 0)
         throw new StopRun(
           `occurrence archive ${objectKey} was received after the restore began; ingestion was not paused`,
         );
-      const r = await decisionRead;
+      if ('error' in decided) throw decided.error;
+      const r = decided.object;
       if (r.kind !== 'found' && r.kind !== 'missing')
         throw new StopRun(`decision archive ${decisionKey} is ${r.kind}`);
       let decision: Decision | undefined;

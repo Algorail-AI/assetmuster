@@ -65,9 +65,9 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
   /** The pipeline's own reads, pointed at the target table: schema, registry, views, items. */
   private readonly reads: DynamoProcessingStore;
   /**
-   * Registrations found, by source and registry version. The answer at a version cannot change:
-   * each version's copy is written once, and a later write takes a version after the registry's
-   * current one, which every occurrence's version is at or before. A miss is asked again.
+   * Registrations found at exactly the version asked for, by source and version: a version's copy
+   * is written once and never changes. Any other answer (the latest copy before the version, or
+   * none) is asked again, since a version ahead of the registry could still be written.
    */
   private readonly registrations = new Map<string, SourceRecord>();
 
@@ -228,7 +228,7 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
     const cached = this.registrations.get(key);
     if (cached) return cached;
     const found = await this.reads.getRegistration(sourceId, registryVersion);
-    if (found) this.registrations.set(key, found);
+    if (found?.registryVersion === registryVersion) this.registrations.set(key, found);
     return found;
   }
 

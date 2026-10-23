@@ -249,7 +249,9 @@ configuration beyond reviews.
 `rebuild.shards`, at most 256), invoked concurrently by `restore.sh` or `rebuild.sh`. Work splits
 into units well below source level: occurrence enumeration by (date, source) prefix, about 1,200
 units a year at the example scale; per-asset phases by the hash of the asset ID. Each shard keeps
-up to 32 requests in flight (16 until the profile below). A shard takes units by hash, the run's checkpoint holds one position
+up to 32 items of work in flight (16 until the profile below): the evidence pass starts both
+archive reads of an occurrence at once, so up to 64 requests. In a repair rebuild that is twice the
+earlier read load on the live tables, while ingestion runs. A shard takes units by hash, the run's checkpoint holds one position
 per shard, and a phase ends when every shard has finished it. Identity writes from different
 shards can meet on one claim or lookup, so they become compare-and-swap writes on the holder's
 version, retried on conflict, instead of PR 1c's plain puts; a claim held by another asset still
@@ -286,8 +288,8 @@ shards, not 12 hours, all of it with ingestion paused. What the rate is and is n
   more than they would at scale. The runner now records each phase's working time, the sum over
   its shards and the slowest one (`activeMs` in the run's checkpoint), and `make smoke-restore`
   prints them, so the next run can tell working time from waiting. It also records every phase's
-  requests by kind, how many and their summed time (`calls`), and prints them with how many of a
-  shard's 16 request slots were busy on average, so the time can be split by where it went.
+  requests by kind, how many and their summed time (`calls`), and prints them with how many requests
+  a shard had in flight on average, so the time can be split by where it went.
 - **The 240 a second assumed every one of the 16 slots kept an S3 read in flight.** Each
   occurrence in fact waits in turn on its S3 read, a query for its source's registration (not
   cached between occurrences), its decision read, and two conditional writes. Caching the
@@ -313,10 +315,10 @@ phase's requests by kind, and the shards' working time:
   about 70 ms each; 17% in the conditional puts; 8% in registration lookups, not cached between
   occurrences (schema revisions already were). Waiting for a page's slowest key mattered little:
   14 of 16 slots were busy on average.
-- **Registrations are kept** by source and version once found. The answer at a version cannot
-  change: each version's copy is written once, conditioned on absence, and the registry pointer
-  only moves forward, with every new version allocated as it moves, so a version an occurrence
-  names is always at or before the current one. A missing registration is asked again.
+- **Registrations are kept** by source and version once found at exactly that version, which an
+  occurrence's registration must be. A version's copy is written once, conditioned on absence, and
+  never changes. Any other answer is asked again, since evidence naming a version ahead of the
+  registry could otherwise keep an older answer for a version written later.
 - **More in flight needed more memory.** In run 2 every request took longer as more were in flight
   (puts 16 to 30 ms), the sign of a runner short of processor rather than of AWS slowing down; a
   Lambda's processor share grows with its memory. In run 3 the request times held while twice as

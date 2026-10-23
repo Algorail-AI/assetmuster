@@ -24,6 +24,7 @@ import { decisionObjectKey, reviewKey, type OccurrenceId } from '../src/processi
 import type { Decision } from '../src/processing/model.js';
 import { compareInventories, type Item } from '../src/rebuild/compare.js';
 import { copyControl, type AttrMap, type ControlCopyReport } from '../src/rebuild/control-copy.js';
+import type { CallTimes } from '../src/rebuild/timing.js';
 import {
   decisionKeyOfOccurrenceObject,
   RESERVE_MS,
@@ -929,6 +930,34 @@ describe('evidence restore: stops', () => {
     };
     // The occurrence's stop is reported; the decision's failure is neither thrown nor left unhandled.
     await stopsWith(rs, /occurrence archive .* is unusable/);
+  });
+
+  it('keeps the decision read of a failed attempt in the profile, with the occurrence read', async () => {
+    await deployment();
+    const { rs } = freshTables();
+    await copy(rs, controlSnapshot(store));
+    const realRead = rs.readObject.bind(rs);
+    let reads = 0;
+    let failed = false;
+    let slow: string | undefined;
+    rs.readObject = async (key) => {
+      reads++;
+      if (!slow && key.startsWith('decisions/auto/')) {
+        // The first decision read is still out, the last to end, when its occurrence read fails.
+        slow = key;
+        await new Promise((r) => setTimeout(r, 50));
+      } else if (!failed && decisionKeyOfOccurrenceObject(key) === slow) {
+        failed = true;
+        throw new Error('simulated lost response');
+      }
+      return realRead(key);
+    };
+    const s = await restore(rs);
+    expect(failed).toBe(true);
+    expect(s.done).toBe(true);
+    const calls = rs.runs.get('r-1')?.calls as Record<string, CallTimes>;
+    const counted = Object.values(calls).reduce((a, p) => a + (p.readObject?.n ?? 0), 0);
+    expect(counted).toBe(reads);
   });
 
   it('stops before anything is written when the control table was not copied', async () => {
