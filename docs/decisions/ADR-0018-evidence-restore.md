@@ -309,7 +309,7 @@ phase's requests by kind, and the shards' working time:
 |---|---|---|---|---|
 | 1 | none (as R3b) | 75 occurrences a second | 70 ms | 14 of 16 |
 | 2 | both archives of an occurrence read at once; registrations kept once found | 88 | 90 ms | 21 |
-| 3 | 32 requests in flight per shard; runner memory 1 GB to 2 GB; connections for all of them | 162 | 88 ms | 38 |
+| 3 | 32 items of work in flight per shard; runner memory 1 GB to 2 GB; connections for all of them | 162 | 88 ms | 38 |
 
 - **Where the time went** (run 1): 75% in S3 reads, two per occurrence one after the other at
   about 70 ms each; 17% in the conditional puts; 8% in registration lookups, not cached between
