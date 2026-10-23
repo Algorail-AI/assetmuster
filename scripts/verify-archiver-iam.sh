@@ -96,6 +96,11 @@ esac
 CONFIG=${1:-${MUSTER_CONFIG:-$ROOT/infrastructure/config/dev.json}}
 for tool in aws jq; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
+# How long a role's copied policies may take to take effect (see wait_until). Whole seconds only:
+# the value is used in arithmetic, where anything else could run commands or never time out.
+IAM_WAIT=${MUSTER_IAM_WAIT_SECONDS:-180}
+[[ "$IAM_WAIT" =~ ^[0-9]{1,5}$ ]] || die "MUSTER_IAM_WAIT_SECONDS must be a whole number of seconds"
+IAM_WAIT=$((10#$IAM_WAIT))
 PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
 REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
@@ -317,11 +322,19 @@ echo '{"synthetic":"IAM probe"}' > "$TMP/body.json"
 probe() {
   local name=$1 want=$2 out got
   shift 2
-  skipped "$name" && return 0
+  # An unsettled role: only an allow where a denial is wanted still counts (it fails closed).
+  if [[ -n "$UNSETTLED" && "$want" == allowed ]]; then
+    skipped "$name"
+    return 0
+  fi
   if out=$("$@" 2>&1); then got=allowed; else
     got=$(grep -oE '\((AccessDenied[A-Za-z]*|[A-Za-z]+)\)' <<<"$out" | head -1 | tr -d '()')
     [[ "$got" == AccessDenied* ]] && got=denied
     [[ -z "$got" ]] && got="error: ${out:0:200}"
+  fi
+  if [[ -n "$UNSETTLED" && "$got" != allowed ]]; then
+    skipped "$name"
+    return 0
   fi
   if [[ "$got" == "$want" ]]; then
     PASS=$((PASS + 1))
@@ -333,17 +346,23 @@ probe() {
 }
 # wait_until COMMAND...: retry an allowed probe until the copied policies have taken effect, so a
 # policy that has not propagated yet cannot pass as "denied". IAM usually takes seconds, sometimes
-# over a minute. Past IAM_WAIT seconds the role is unsettled: one failure says so, and its other
-# probes are skipped, since a refusal could still be IAM propagating rather than the policy.
-IAM_WAIT=${MUSTER_IAM_WAIT_SECONDS:-180}
+# over a minute. If it is still refused after IAM_WAIT seconds, the role is unsettled: one failure
+# says so with the error, and its probes cannot be trusted either way, except that an action still
+# allowed where it should be denied is a real finding and fails as usual (see probe). Any other
+# error is not IAM settling: the role's probes run and report it.
 wait_until() {
-  local waited=0
-  until "$@" >/dev/null 2>&1; do
+  local waited=0 out code
+  until out=$("$@" 2>&1); do
     if ((waited >= IAM_WAIT)); then
-      UNSETTLED=1
-      FAIL=$((FAIL + 1))
-      printf 'FAIL %-62s %s\n' "$LABEL: timed out waiting for its policies" \
-        "still refused after ${IAM_WAIT}s, so its probes were skipped; IAM may be slow, run again"
+      code=$(grep -oE '\((AccessDenied[A-Za-z]*|[A-Za-z]+)\)' <<<"$out" | head -1 | tr -d '()')
+      if [[ "$code" == AccessDenied* ]]; then
+        UNSETTLED=1
+        FAIL=$((FAIL + 1))
+        printf 'FAIL %-62s %s\n' "$LABEL: timed out waiting for its policies" \
+          "still $code after ${IAM_WAIT}s, so its probes were skipped; IAM may be slow, run again"
+      else
+        printf 'note %-62s %s\n' "$LABEL: its first allowed action failed" "${code:-${out:0:200}}"
+      fi
       return 1
     fi
     sleep 3
@@ -354,7 +373,7 @@ wait_until() {
 skipped() {
   [[ -n "$UNSETTLED" ]] || return 1
   SKIP=$((SKIP + 1))
-  printf 'skip %-62s %s\n' "$1" "not checked"
+  printf 'skip %-62s %s\n' "$1" "not checked: the role's policies had not taken effect"
 }
 update() { as_role dynamodb update-item --region "$REGION" --table-name "$TABLE" "$@"; }
 get() { as_role dynamodb get-item --region "$REGION" --consistent-read "$@"; }
@@ -584,6 +603,8 @@ fi
 # rebuild_trust: the runner's role trusts only Lambda for its function, and nothing else invokes it.
 rebuild_trust() {
   local trust
+  # Read with the caller's own credentials: nothing here waits on the previous role's policies.
+  UNSETTLED=""
   trust=$(aws iam get-role --role-name "$REBUILD_ROLE" --query Role.AssumeRolePolicyDocument --output json)
   if jq -e --arg f ":function:$PREFIX-$ENVIRONMENT-rebuild" --arg a "$ACCOUNT" '
       (.Statement | length) == 1 and .Statement[0].Effect == "Allow"

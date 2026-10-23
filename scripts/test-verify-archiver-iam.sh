@@ -12,10 +12,14 @@ mkdir -p "$TMPD/bin"
 cat > "$TMPD/bin/aws" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$AWS_LOG"
-# STUB_DENY: any call whose arguments contain it is refused, as a policy not yet in effect would be.
+# STUB_DENY: calls whose arguments contain it fail with STUB_DENY_CODE (AccessDeniedException, as a
+# policy not yet in effect would), the first STUB_DENY_TIMES of them or all.
 if [[ -n "${STUB_DENY:-}" && "$*" == *"$STUB_DENY"* ]]; then
-  echo "An error occurred (AccessDeniedException) when calling the operation: not authorized" >&2
-  exit 254
+  n=$(($(cat "$DENY_COUNT" 2>/dev/null || echo 0) + 1)); echo "$n" > "$DENY_COUNT"
+  if [[ -z "${STUB_DENY_TIMES:-}" || $n -le $STUB_DENY_TIMES ]]; then
+    echo "An error occurred (${STUB_DENY_CODE:-AccessDeniedException}) when calling the operation: refused" >&2
+    exit 254
+  fi
 fi
 case "$*" in
   *get-caller-identity*) echo "{\"Account\":\"${STUB_ACCOUNT:-123456789012}\",\"Arn\":\"${STUB_ARN:-arn:aws:sts::123456789012:assumed-role/r/s}\"}" ;;
@@ -38,7 +42,7 @@ case "$*" in
   *IngestRoleName*) echo "muster-dev-ingestrole" ;;
   *AdminRoleName*) echo "muster-dev-adminrole" ;;
   *ReadRoleName*) echo "None" ;;
-  *WorkerRoleName*) echo "None" ;;
+  *WorkerRoleName*) echo "${STUB_WORKER_ROLE:-None}" ;;
   *RebuildRoleName*) echo "${STUB_REBUILD_ROLE:-None}" ;;
   *RebuildFunctionName*) echo "${STUB_REBUILD_ROLE:+muster-dev-rebuild}" ;;
   *RebuildTargetTable*) echo "${STUB_REBUILD_ROLE:+muster-dev-inventory-g2}" ;;
@@ -49,7 +53,7 @@ case "$*" in
 esac
 EOF
 chmod +x "$TMPD/bin/aws"
-export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" TX_COUNT="$TMPD/tx.count"
+export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" TX_COUNT="$TMPD/tx.count" DENY_COUNT="$TMPD/deny.count"
 cfg() { printf '{"namePrefix":"muster","environment":"%s","region":"example-region-1","account":"123456789012"}\n' "$1" > "$TMPD/cfg.json"; }
 
 bash -n "$SCRIPT" && ok "parses" || bad "syntax error"
@@ -116,20 +120,51 @@ out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations S
 [[ $rc -eq 2 && "$out" == *"fresh tables are the live ones"* ]] && ok "fresh tables equal to live ones are refused" ||
   bad "fresh = live (rc=$rc)"
 
-# A role whose copied policies never take effect within the wait is reported once as a timeout,
-# and its other probes are skipped, not reported as wrong; the next role is probed as usual.
-: > "$AWS_LOG"; rm -f "$TX_COUNT"
-out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="--table-name muster-dev-control --item" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
-[[ $rc -ne 0 ]] && grep -q "^FAIL admin: timed out waiting for its policies .*still refused after 0s" <<<"$out" &&
-  grep -q "^skip admin: write to MERGEENGINE" <<<"$out" && ! grep -q "^FAIL admin: write to\|^ok   admin:" <<<"$out" &&
-  grep -q "^ok   ingest: observation and to-do committed" <<<"$out" && grep -q "failed, [1-9][0-9]* skipped$" <<<"$out" &&
-  ok "an unsettled role is one timeout failure, its probes skipped" || bad "admin timeout ($rc): $(grep -E '^(FAIL|skip) admin' <<<"$out" | head -3)"
+# A role whose copied policies never take effect within the wait is one timeout failure, with the
+# error. Its allowed probes are skipped, an action allowed where it should be denied still fails,
+# and the roles after it (here the rebuild runner, and its trust check) are probed as usual.
+fresh() { : > "$AWS_LOG"; rm -f "$TX_COUNT" "$DENY_COUNT"; }
+ADMIN_PUT="--table-name muster-dev-control --item"
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="$ADMIN_PUT" STUB_REBUILD_ROLE=muster-dev-rebuildrole \
+  STUB_WORKER_ROLE=muster-dev-workerrole bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -ne 0 ]] && grep -q "^FAIL admin: timed out waiting for its policies .*still AccessDeniedException after 0s" <<<"$out" &&
+  grep -q "^skip admin: an ordinary control-table write" <<<"$out" && grep -q "^skip admin: write to MERGEENGINE" <<<"$out" &&
+  ok "an unsettled role is one timeout failure, its allowed probes skipped" ||
+  bad "admin timeout ($rc): $(grep -E '^(FAIL|skip) admin' <<<"$out" | head -3)"
+grep -q "^FAIL admin: a transaction mixing an allowed key with SWEEP# .*got allowed, want denied" <<<"$out" &&
+  ok "an allow where a denial is wanted still fails while the role is unsettled" || bad "unsettled allow not reported"
+grep -qE "^(ok|FAIL) +rebuild: its role trusts only Lambda" <<<"$out" && grep -q "^ok   rebuild: standalone head put in the target" <<<"$out" &&
+  ! grep -q "^skip rebuild" <<<"$out" && grep -q "^ok   worker: decision put and to-do delete" <<<"$out" &&
+  ! grep -q "^skip worker" <<<"$out" && ok "the next roles and the trust check are probed after a timeout" ||
+  bad "later role after a timeout: $(grep -E '^(skip|FAIL) rebuild' <<<"$out" | head -2)"
 # The 2026-10-23 case: the rebuild's target put still refused when its probes began.
-: > "$AWS_LOG"; rm -f "$TX_COUNT"
+fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_DENY="--table-name muster-dev-inventory-g2" \
   bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
 grep -q "^FAIL rebuild: timed out waiting for its policies" <<<"$out" && ! grep -q "want allowed" <<<"$out" &&
   grep -q "^skip rebuild: standalone head put in the target" <<<"$out" &&
   ok "a rebuild role still propagating is reported as a timeout, not a refusal" || bad "rebuild timeout: $(grep -E '^FAIL rebuild' <<<"$out" | head -2)"
+# Policies that take effect within the wait are probed as usual, with no timeout.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=30 STUB_DENY="$ADMIN_PUT" STUB_DENY_TIMES=2 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+! grep -q "timed out" <<<"$out" && grep -q "^ok   admin: an ordinary control-table write" <<<"$out" && ! grep -q "^skip" <<<"$out" &&
+  ok "a role that settles within the wait is probed as usual" || bad "delayed settle: $(grep -E 'admin' <<<"$out" | head -2)"
+# An error that is not a refusal is not IAM settling: no skips, and the probes report it.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="$ADMIN_PUT" STUB_DENY_CODE=ValidationException bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^note admin: its first allowed action failed .*ValidationException" <<<"$out" && ! grep -q "^skip\|timed out" <<<"$out" &&
+  grep -q "^FAIL admin: an ordinary control-table write .*got ValidationException, want allowed" <<<"$out" &&
+  ok "an error other than a refusal is reported, not taken for a timeout" || bad "other error: $(grep admin <<<"$out" | head -2)"
+# The wait must be whole seconds, checked before anything is created; a leading zero is decimal.
+for bad_wait in 3m 1.5 -1 'PASS[$(touch '"$TMPD"'/ran)]'; do
+  fresh
+  out=$(MUSTER_IAM_WAIT_SECONDS="$bad_wait" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+  [[ $rc -eq 2 && "$out" == *"must be a whole number of seconds"* && ! -e "$TMPD/ran" ]] && ! grep -q create-role "$AWS_LOG" &&
+    ok "a wait of '$bad_wait' is refused before any change" || bad "wait '$bad_wait' ($rc)"
+done
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=08 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+[[ "$out" != *"whole number"* && "$out" == *"passed,"* ]] && ok "a wait of 08 is eight seconds" || bad "wait 08"
 
 [[ $fails -eq 0 ]] && echo "PASS verify-archiver-iam" || { echo "FAIL verify-archiver-iam ($fails)"; exit 1; }
