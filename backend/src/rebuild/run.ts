@@ -998,6 +998,9 @@ const evidence: Runner = async (deps, run, s) => {
     run,
     s,
     async (objectKey, decisionKey) => {
+      // Both archives are read at once; the decision is only looked at once the occurrence passed.
+      const decisionRead = deps.store.readObject(decisionKey);
+      decisionRead.catch(() => undefined); // its failure is thrown where it is awaited
       let read: Awaited<ReturnType<typeof readArchivedOccurrence>>;
       try {
         read = await readArchivedOccurrence(deps.store, objectKey);
@@ -1013,7 +1016,7 @@ const evidence: Runner = async (deps, run, s) => {
         throw new StopRun(
           `occurrence archive ${objectKey} was received after the restore began; ingestion was not paused`,
         );
-      const r = await deps.store.readObject(decisionKey);
+      const r = await decisionRead;
       if (r.kind !== 'found' && r.kind !== 'missing')
         throw new StopRun(`decision archive ${decisionKey} is ${r.kind}`);
       let decision: Decision | undefined;

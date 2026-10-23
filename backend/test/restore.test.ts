@@ -25,6 +25,7 @@ import type { Decision } from '../src/processing/model.js';
 import { compareInventories, type Item } from '../src/rebuild/compare.js';
 import { copyControl, type AttrMap, type ControlCopyReport } from '../src/rebuild/control-copy.js';
 import {
+  decisionKeyOfOccurrenceObject,
   RESERVE_MS,
   rebuildStep,
   type RebuildDeps,
@@ -886,6 +887,48 @@ describe('evidence restore: stops', () => {
     expect(s.counts).toMatchObject({ decisionItems: 1, newTodos: 1 });
     expect(s.counts.verifiedTodos ?? 0).toBe(0);
     expect(s.counts.verifiedDecisionItems ?? 0).toBe(0);
+  });
+
+  it('reads each occurrence and its decision at once, and still checks the occurrence first', async () => {
+    await deployment();
+    const { rs } = freshTables();
+    await copy(rs, controlSnapshot(store));
+    const events: string[] = [];
+    const realRead = rs.readObject.bind(rs);
+    rs.readObject = async (key) => {
+      events.push(`start ${key}`);
+      await new Promise((r) => setTimeout(r, 0));
+      const r = await realRead(key);
+      events.push(`end ${key}`);
+      return r;
+    };
+    const s = await restore(rs);
+    expect(s.done).toBe(true);
+    let paired = 0;
+    for (const e of events) {
+      if (!e.startsWith('start observations/')) continue;
+      const objectKey = e.slice('start '.length);
+      const decisionKey = decisionKeyOfOccurrenceObject(objectKey)!;
+      const decisionStart = events.indexOf(`start ${decisionKey}`);
+      // The evidence pass's own read of the pair; later phases read them apart.
+      if (decisionStart >= 0 && decisionStart < events.indexOf(`end ${objectKey}`)) paired++;
+    }
+    expect(paired).toBeGreaterThan(0);
+  });
+
+  it('stops on an unusable occurrence even when its decision read fails meanwhile', async () => {
+    const occ = await process(observe('cmdb'));
+    const key = [...store.objects.keys()].find((k) => k.startsWith('observations/'))!;
+    store.objects.set(key, store.objects.get(key)!.replace('"instance"', '"instancx"'));
+    const { rs } = freshTables();
+    await copy(rs, controlSnapshot(store));
+    const realRead = rs.readObject.bind(rs);
+    rs.readObject = async (k) => {
+      if (k === decisionObjectKey(occ)) throw new Error('throttled');
+      return realRead(k);
+    };
+    // The occurrence's stop is reported; the decision's failure is neither thrown nor left unhandled.
+    await stopsWith(rs, /occurrence archive .* is unusable/);
   });
 
   it('stops before anything is written when the control table was not copied', async () => {

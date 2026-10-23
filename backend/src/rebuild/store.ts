@@ -25,6 +25,7 @@ import { processingKeys, VIEW_PARTS, type OccurrenceId } from '../processing/key
 import type { HolderRecord, SourceView } from '../processing/model.js';
 import { DynamoProcessingStore, measured, toHolder, viewItem } from '../processing/store.js';
 import { readBoundedObject } from '../store/bounded-object.js';
+import type { SourceRecord } from '../store/types.js';
 import type {
   Cursor,
   LedgerEntry,
@@ -63,6 +64,12 @@ const shardKey = (runId: string, shard: number) => ({
 export class DynamoRebuildStore implements RebuildStore, RestoreStore {
   /** The pipeline's own reads, pointed at the target table: schema, registry, views, items. */
   private readonly reads: DynamoProcessingStore;
+  /**
+   * Registrations found, by source and registry version. The answer at a version cannot change:
+   * each version's copy is written once, and a later write takes a version after the registry's
+   * current one, which every occurrence's version is at or before. A miss is asked again.
+   */
+  private readonly registrations = new Map<string, SourceRecord>();
 
   constructor(
     private readonly doc: DynamoDBDocumentClient,
@@ -216,8 +223,13 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
     return this.reads.getPointers();
   }
 
-  getRegistration(sourceId: string, registryVersion: string) {
-    return this.reads.getRegistration(sourceId, registryVersion);
+  async getRegistration(sourceId: string, registryVersion: string) {
+    const key = `${sourceId}\n${registryVersion}`;
+    const cached = this.registrations.get(key);
+    if (cached) return cached;
+    const found = await this.reads.getRegistration(sourceId, registryVersion);
+    if (found) this.registrations.set(key, found);
+    return found;
   }
 
   async reviewExists(key: { pk: string; sk: string }) {
