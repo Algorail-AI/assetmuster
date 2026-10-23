@@ -507,11 +507,12 @@ paused throughout (so nothing lands in tables it discards), a comparison of the 
 observations and inventory with the live ones, the measured rate per shard, and then your
 configuration deployed again, checking the fresh tables, the scratch table and the runner are
 gone. It never makes the switch. It takes one to two hours and pauses dev's ingestion for that
-long, so it is separate from `make smoke`. Its first run measured about 20 occurrences a second
-per shard in the evidence pass (ADR-0018 section 8), well below the first estimate, and
-`restore.sh` now estimates from it. More than 32 shards add no speed, since `rebuild.sh` invokes at
-most 32 at once. It also prints the runner's own working time by phase, the sum over the shards
-and the slowest one, apart from the waits between invocations. Afterwards the worker and the archiver read the live
+long, so it is separate from `make smoke`. It prints the runner's own working time by phase, the
+sum over the shards and the slowest one, apart from the waits between invocations, and each
+phase's requests by kind: how many, how long each took, and how many were in flight on average.
+The latest runs measured about 160 occurrences a second per shard in the evidence pass while
+working (ADR-0018 section 8), and `restore.sh` estimates from 150. More than 32 shards add no
+speed, since `rebuild.sh` invokes at most 32 at once. Afterwards the worker and the archiver read the live
 stream again from its oldest record (up to 24 hours back); they treat what they already handled
 as repeats.
 

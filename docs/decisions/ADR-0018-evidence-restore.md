@@ -249,7 +249,7 @@ configuration beyond reviews.
 `rebuild.shards`, at most 256), invoked concurrently by `restore.sh` or `rebuild.sh`. Work splits
 into units well below source level: occurrence enumeration by (date, source) prefix, about 1,200
 units a year at the example scale; per-asset phases by the hash of the asset ID. Each shard keeps
-up to 16 requests in flight. A shard takes units by hash, the run's checkpoint holds one position
+up to 32 requests in flight (16 until the profile below). A shard takes units by hash, the run's checkpoint holds one position
 per shard, and a phase ends when every shard has finished it. Identity writes from different
 shards can meet on one claim or lookup, so they become compare-and-swap writes on the holder's
 version, retried on conflict, instead of PR 1c's plain puts; a claim held by another asset still
@@ -269,7 +269,7 @@ requests a second at 30 ms each), and tables warmed to 40,000 write units a seco
 | **Total** | | **About a day and a half** | **About $3,300** |
 
 **Ingestion is paused** for phases 1 to 3. This estimate put that at about 12 hours at this scale;
-at the rate measured below, the evidence pass alone takes about five days. The inventory stage
+at the rate first measured below it took about five days, and after the profile below about a day. The inventory stage
 runs with ingestion back on. A smaller deployment scales down in proportion. These were estimates;
 the implementing PR measured dev and reports the rate per shard.
 
@@ -299,9 +299,44 @@ shards, not 12 hours, all of it with ingestion paused. What the rate is and is n
   own share. At the year-one example that is about 260,000 list requests one after another,
   several hours on that shard alone.
 
-`restore.sh` now estimates from the measured rate, with at most 32 shards counted. Profiling the
-evidence pass at a larger scale, and speeding it up, are open before any production-sized
-deployment relies on this procedure.
+**Profiled** (2026-10-22 and 23, `make smoke-restore`, the same data set and 4 shards, each run
+13 of 13 checks with the restored tables equal to the live ones). The runner now records each
+phase's requests by kind, and the shards' working time:
+
+| Run | Change | Evidence pass, per shard while working | S3 read | Requests in flight |
+|---|---|---|---|---|
+| 1 | none (as R3b) | 75 occurrences a second | 70 ms | 14 of 16 |
+| 2 | both archives of an occurrence read at once; registrations kept once found | 88 | 90 ms | 21 |
+| 3 | 32 requests in flight per shard; runner memory 1 GB to 2 GB; connections for all of them | 162 | 88 ms | 38 |
+
+- **Where the time went** (run 1): 75% in S3 reads, two per occurrence one after the other at
+  about 70 ms each; 17% in the conditional puts; 8% in registration lookups, not cached between
+  occurrences (schema revisions already were). Waiting for a page's slowest key mattered little:
+  14 of 16 slots were busy on average.
+- **Registrations are kept** by source and version once found. The answer at a version cannot
+  change: each version's copy is written once, conditioned on absence, and the registry pointer
+  only moves forward, with every new version allocated as it moves, so a version an occurrence
+  names is always at or before the current one. A missing registration is asked again.
+- **More in flight needed more memory.** In run 2 every request took longer as more were in flight
+  (puts 16 to 30 ms), the sign of a runner short of processor rather than of AWS slowing down; a
+  Lambda's processor share grows with its memory. In run 3 the request times held while twice as
+  many ran, and the rate nearly doubled. Both changed together, so the run does not show which
+  mattered more; doubling the memory about halves the time, so the Lambda cost barely moves.
+- **What it means at the year-one example**: at 162 a second per shard and 32 shards, the
+  evidence pass's reads take about 16 hours, and its writes, at 10 write units an occurrence
+  against 40,000 warmed, about 20. Ahead of its own share, one shard also lists every decision
+  archive, about 260,000 list requests at about 120 ms each, some 8 hours. So ingestion would be
+  paused for about a day, not five. Splitting that listing across shards (by source prefix) is
+  the next speed-up; it is left to its own change, since this section's evidence pass relies on
+  the listing's count.
+- **The wall-clock rate** in dev rose from 23 to 48 occurrences a second per shard; the rest of
+  the wall-clock time is the rounds between invocations and cold starts, which do not grow with
+  the data.
+
+`restore.sh` estimates from 150 occurrences a second per shard, the working rate measured with
+some margin, with at most 32 shards counted. With the faster runner, a large restore pre-warms
+the fresh tables to the 40,000 write units it can use (a one-time charge of about $94 at the
+us-east-1 rate) instead of about 7,000.
 
 `restore.sh` prints its estimate before writing anything, from the bucket's object count, and
 above `rebuild.confirmAboveUsd` requires `--confirm`.
@@ -424,7 +459,7 @@ the runner holding no grant on a live table in the observations stage:
   and measures the evidence pass's rate per shard on the permanent synthetic data set
   (`make seed-dev`, about 21,000 observations; the maintainer chose to keep it in dev).
   The first run's rate is in section 8: about 20 occurrences a second per shard, and what it
-  does and does not show.
+  does and does not show; so is the profile that raised it to about 160 while working.
 
 ## Alternatives considered
 
@@ -457,9 +492,9 @@ the runner holding no grant on a live table in the observations stage:
 **Product decisions**, each accepted by the maintainer on 2026-10-19 as recommended:
 - ingestion stays paused until the hot items are back, so duplicates are refused throughout
   (resuming early and accepting duplicates was declined). This was accepted when the pause was
-  estimated at about 12 hours at the example scale; the rate measured in R3b puts it nearer five
-  days (section 8), so the decision is to be revisited before a deployment that size relies on
-  this procedure;
+  estimated at about 12 hours at the example scale; the rate measured in R3b put it nearer five
+  days, and the profile in section 8 brought it to about a day, so the decision is to be
+  revisited before a deployment that size relies on this procedure;
 - decisions lost within the recovery point are decided again and may come out differently, and an
   asset that only a lost decision created comes back with a new ID;
 - `make smoke-restore` is a separate target, because it pauses ingestion.

@@ -15,7 +15,7 @@ import { loadConfig } from '../config.js';
 import { createLogger, type Logger } from '../logging.js';
 import { documentClient } from '../store/dynamo.js';
 import type { RebuildStore, RestoreStore } from './ports.js';
-import { rebuildStep, type RebuildRequest, type RunSummary, type Stage } from './run.js';
+import { IN_FLIGHT, rebuildStep, type RebuildRequest, type RunSummary, type Stage } from './run.js';
 import { DynamoRebuildStore } from './store.js';
 
 export interface RebuildHandlerDeps {
@@ -99,12 +99,18 @@ function fromEnvironment() {
   // Configuration already refuses this; a rebuild into the live table would corrupt it.
   if (target === live) throw new Error('the rebuild target is the live inventory table');
   const stage = restoreStage(process.env, config);
-  const store = new DynamoRebuildStore(documentClient(new DynamoDBClient({})), new S3Client({}), {
-    observations: config.observationsTable,
-    control: config.controlTable,
-    evidenceBucket: config.evidenceBucket,
-    target,
-  });
+  // Room for every shard's requests in flight at once: two S3 reads per slot in the evidence pass.
+  const sockets = { requestHandler: { httpsAgent: { maxSockets: 4 * IN_FLIGHT } } };
+  const store = new DynamoRebuildStore(
+    documentClient(new DynamoDBClient(sockets)),
+    new S3Client(sockets),
+    {
+      observations: config.observationsTable,
+      control: config.controlTable,
+      evidenceBucket: config.evidenceBucket,
+      target,
+    },
+  );
   return createRebuildHandler({
     store,
     targetTable: target,

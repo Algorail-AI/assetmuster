@@ -244,7 +244,7 @@ export const RESERVE_MS = 3 * 60_000;
 /** Archive keys read per page. */
 export const KEYS_PER_PAGE = 100;
 /** Requests one shard keeps in flight (ADR-0018 section 8). */
-export const IN_FLIGHT = 16;
+export const IN_FLIGHT = 32;
 /** Reports kept in a checkpoint; the count goes on. */
 export const MAX_REPORTS = 50;
 /** Most shards a run may have (rebuild.shards). */

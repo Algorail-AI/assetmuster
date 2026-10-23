@@ -56,10 +56,10 @@ DOLLARS_PER_MILLION=11.40
 DOLLARS_PER_WARM_WRITE_UNIT=${MUSTER_WARM_WRITE_UNIT_PRICE:-0.00065}
 COLD_WRITE_UNITS=4000
 MAX_WARM_WRITE_UNITS=40000
-# ADR-0018 section 8, as measured by make smoke-restore: about 20 occurrences a second per shard,
-# and about 10 write units per restored occurrence (its item and its bySourceTime entry). No more
+# ADR-0018 section 8, as measured by make smoke-restore: about 160 occurrences a second per shard
+# while working (150 counted, for margin), and about 10 write units per restored occurrence (its item and its bySourceTime entry). No more
 # than 32 shards work at once, the most rebuild.sh invokes together (its PARALLEL).
-OCCURRENCES_PER_SHARD_SECOND=20
+OCCURRENCES_PER_SHARD_SECOND=150
 AT_ONCE=32
 WRITE_UNITS_PER_OCCURRENCE=10
 DRAIN_SECONDS=${MUSTER_RESTORE_DRAIN_SECONDS:-1800}
