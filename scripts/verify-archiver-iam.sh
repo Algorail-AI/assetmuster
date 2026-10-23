@@ -78,7 +78,10 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0
+UNSETTLED=""
+LABEL=""
 FAIL=0
+SKIP=0
 
 die() {
   echo "verify-archiver-iam: $*" >&2
@@ -93,6 +96,11 @@ esac
 CONFIG=${1:-${MUSTER_CONFIG:-$ROOT/infrastructure/config/dev.json}}
 for tool in aws jq; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
+# How long a role's copied policies may take to take effect (see wait_until). Whole seconds only:
+# the value is used in arithmetic, where anything else could run commands or never time out.
+IAM_WAIT=${MUSTER_IAM_WAIT_SECONDS:-180}
+[[ "$IAM_WAIT" =~ ^[0-9]{1,5}$ ]] || die "MUSTER_IAM_WAIT_SECONDS must be a whole number of seconds"
+IAM_WAIT=$((10#$IAM_WAIT))
 PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
 REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
@@ -270,9 +278,12 @@ aws iam create-role --role-name "$TEMP_ROLE" --assume-role-policy-document "file
   die "cannot create $TEMP_ROLE"
 ROLE_CREATED=1
 
-# use_policies ROLE: give the temporary role exactly ROLE's inline policies, then assume it.
+# use_policies ROLE LABEL: give the temporary role exactly ROLE's inline policies, then assume it.
+# LABEL names the role in a timeout (see wait_until).
 use_policies() {
   local source=$1 p creds=""
+  LABEL=$2
+  UNSETTLED=""
   [[ -z "$(aws iam list-attached-role-policies --role-name "$source" --query 'AttachedPolicies[].PolicyArn' --output text)" ]] ||
     die "$source has managed policies attached; this script copies inline policies only"
   for p in $(aws iam list-role-policies --role-name "$TEMP_ROLE" --query PolicyNames --output text); do
@@ -311,10 +322,20 @@ echo '{"synthetic":"IAM probe"}' > "$TMP/body.json"
 probe() {
   local name=$1 want=$2 out got
   shift 2
+  # An unsettled role: only an allow where a denial is wanted still counts (it fails closed). A
+  # probe wanting success or a particular error can depend on an earlier step that was skipped.
+  if [[ -n "$UNSETTLED" && "$want" != denied ]]; then
+    skipped "$name"
+    return 0
+  fi
   if out=$("$@" 2>&1); then got=allowed; else
     got=$(grep -oE '\((AccessDenied[A-Za-z]*|[A-Za-z]+)\)' <<<"$out" | head -1 | tr -d '()')
     [[ "$got" == AccessDenied* ]] && got=denied
     [[ -z "$got" ]] && got="error: ${out:0:200}"
+  fi
+  if [[ -n "$UNSETTLED" && "$got" != allowed ]]; then
+    skipped "$name"
+    return 0
   fi
   if [[ "$got" == "$want" ]]; then
     PASS=$((PASS + 1))
@@ -325,14 +346,42 @@ probe() {
   fi
 }
 # wait_until COMMAND...: retry an allowed probe until the copied policies have taken effect, so a
-# policy that has not propagated yet cannot pass as "denied".
-wait_until() { for _ in $(seq 1 20); do "$@" >/dev/null 2>&1 && return 0; sleep 3; done; return 1; }
+# policy that has not propagated yet cannot pass as "denied". IAM usually takes seconds, sometimes
+# over a minute. If it is still refused after IAM_WAIT seconds, the role is unsettled: one failure
+# says so with the error, and its probes cannot be trusted either way, except that an action still
+# allowed where it should be denied is a real finding and fails as usual (see probe). Any other
+# error is not IAM settling: the role's probes run and report it.
+wait_until() {
+  local waited=0 out code
+  until out=$("$@" 2>&1); do
+    if ((waited >= IAM_WAIT)); then
+      code=$(grep -oE '\((AccessDenied[A-Za-z]*|[A-Za-z]+)\)' <<<"$out" | head -1 | tr -d '()')
+      if [[ "$code" == AccessDenied* ]]; then
+        UNSETTLED=1
+        FAIL=$((FAIL + 1))
+        printf 'FAIL %-62s %s\n' "$LABEL: timed out waiting for its policies" \
+          "still $code after ${IAM_WAIT}s, so its probes were skipped; IAM may be slow, run again"
+      else
+        printf 'note %-62s %s\n' "$LABEL: its first allowed action failed" "${code:-${out:0:200}}"
+      fi
+      return 1
+    fi
+    sleep 3
+    waited=$((waited + 3))
+  done
+}
+# skipped NAME: true, after printing a skip, while the current role is unsettled.
+skipped() {
+  [[ -n "$UNSETTLED" ]] || return 1
+  SKIP=$((SKIP + 1))
+  printf 'skip %-62s %s\n' "$1" "not checked: the role's policies had not taken effect"
+}
 update() { as_role dynamodb update-item --region "$REGION" --table-name "$TABLE" "$@"; }
 get() { as_role dynamodb get-item --region "$REGION" --consistent-read "$@"; }
 put() { as_role s3api put-object --region "$REGION" --bucket "$BUCKET" --body "$TMP/body.json" "$@"; }
 
 # ---- The archiver role.
-use_policies "$ARCHIVER_ROLE"
+use_policies "$ARCHIVER_ROLE" archiver
 housekeeping() {
   update --key "$OBS_KEY" --update-expression 'SET #t = :e, archivedAt = :n REMOVE archivePending' \
     --condition-expression 'attribute_exists(pk) AND #i = :i' \
@@ -375,7 +424,7 @@ probe "query of a to-do shard (T00) of the pending index" denied query_shard T00
 probe "query of a decision shard (D00) of the pending index" denied query_shard D00
 
 # ---- The ingest role (ADR-0017 section 11).
-use_policies "$INGEST_ROLE"
+use_policies "$INGEST_ROLE" ingest
 transact() { as_role dynamodb transact-write-items --region "$REGION" --transact-items "$1" "${@:2}"; }
 item() { # item PK SK: a minimal observation-shaped item for TransactItems
   printf '{"pk":{"S":"%s"},"sk":{"S":"%s"},"note":{"S":"synthetic IAM probe"}}' "$1" "$2"
@@ -387,6 +436,7 @@ INGEST_TX=$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"a
   "$TABLE" "$PROBE_OBS" "$TABLE" "$(item "TODO#$RUN#ingest" "$INSTANCE")")
 # result NAME ok|failed [DETAIL]: record a check that is not a single allowed/denied command.
 result() {
+  skipped "$1" && return 0
   if [[ $2 == ok ]]; then
     PASS=$((PASS + 1))
     printf 'ok   %-62s ok\n' "$1"
@@ -435,7 +485,7 @@ probe "known gap: an unconditional transactional Put over an observation" allowe
 probe "ingest: read of a to-do" denied get --table-name "$TABLE" --key "$INGEST_TODO_KEY"
 
 # ---- The admin role: no writes to pipeline bookkeeping (ADR-0017 section 11).
-use_policies "$ADMIN_ROLE"
+use_policies "$ADMIN_ROLE" admin
 admin_put() { as_role dynamodb put-item --region "$REGION" --table-name "$CONTROL" --item "$1"; }
 wait_until admin_put "$(item "IAMPROBE#$RUN" probe)"
 probe "admin: an ordinary control-table write" allowed admin_put "$(item "IAMPROBE#$RUN" probe)"
@@ -448,7 +498,7 @@ probe "admin: a transaction mixing an allowed key with SWEEP#" denied \
 
 # ---- The processing worker (ADR-0017 section 11), while it is deployed.
 if [[ -n "$WORKER_ROLE" ]]; then
-  use_policies "$WORKER_ROLE"
+  use_policies "$WORKER_ROLE" worker
   put_tx() { # put_tx TABLE ITEM: a one-item transaction
     transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$1" "$2")"
   }
@@ -521,7 +571,7 @@ fi
 
 # ---- The read role: current records' own attributes and type listings only.
 if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
-  use_policies "$READ_ROLE"
+  use_policies "$READ_ROLE" read
   batch() { # batch KEY [projection]: one BatchGetItem as the read role
     local req
     if [[ -n "${2:-}" ]]; then
@@ -554,6 +604,8 @@ fi
 # rebuild_trust: the runner's role trusts only Lambda for its function, and nothing else invokes it.
 rebuild_trust() {
   local trust
+  # Read with the caller's own credentials: nothing here waits on the previous role's policies.
+  UNSETTLED=""
   trust=$(aws iam get-role --role-name "$REBUILD_ROLE" --query Role.AssumeRolePolicyDocument --output json)
   if jq -e --arg f ":function:$PREFIX-$ENVIRONMENT-rebuild" --arg a "$ACCOUNT" '
       (.Statement | length) == 1 and .Statement[0].Effect == "Allow"
@@ -577,7 +629,7 @@ if [[ -n "$REBUILD_ROLE" && "$RESTORE_STAGE" == observations ]]; then
   [[ "$RESTORE_OBS" != "$TABLE" && "$RESTORE_CTL" != "$CONTROL" ]] ||
     die "the restore's fresh tables are the live ones"
   rebuild_trust
-  use_policies "$REBUILD_ROLE"
+  use_policies "$REBUILD_ROLE" restore
   rput() { as_role dynamodb put-item --region "$REGION" --table-name "$1" --item "$2" "${@:3}"; }
   RESTORE_HOT=$(printf '{"pk":{"S":"SRC#%s"},"sk":{"S":"OBS#restore"},"archivedAt":{"S":"2026-01-01T00:00:00.000Z"},"note":{"S":"synthetic IAM probe"}}' "$RUN")
   wait_until rput "$RESTORE_OBS" "$RESTORE_HOT" --condition-expression 'attribute_not_exists(pk)'
@@ -633,7 +685,7 @@ if [[ -n "$REBUILD_ROLE" && "$RESTORE_STAGE" == observations ]]; then
 # restore's runner in its inventory stage.
 elif [[ -n "$REBUILD_ROLE" && -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None ]]; then
   rebuild_trust
-  use_policies "$REBUILD_ROLE"
+  use_policies "$REBUILD_ROLE" rebuild
   tput_() { as_role dynamodb put-item --region "$REGION" --table-name "$1" --item "$2" "${@:3}"; }
   wait_until tput_ "$REBUILD_TARGET" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
   probe "rebuild: standalone head put in the target" allowed tput_ "$REBUILD_TARGET" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
@@ -683,5 +735,5 @@ else
   echo "verify-archiver-iam: rebuild runner not deployed (rebuild.enabled is off); rebuild probes skipped"
 fi
 
-echo "verify-archiver-iam: $PASS passed, $FAIL failed"
+echo "verify-archiver-iam: $PASS passed, $FAIL failed, $SKIP skipped"
 [[ $FAIL -eq 0 ]]

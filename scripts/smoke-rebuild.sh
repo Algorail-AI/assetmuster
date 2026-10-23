@@ -206,7 +206,7 @@ if bash "$ROOT/scripts/verify-archiver-iam.sh" "$CONFIG" > "$TMP/iam.log" 2>&1; 
 else
   check "live IAM verification, rebuild probes included" failed "$(grep '^FAIL' "$TMP/iam.log" | head -5 | tr '\n' ' ')"
 fi
-grep -q 'rebuild: its role trusts only Lambda' "$TMP/iam.log" && check "the rebuild probes ran" ok ||
+grep -qE '^(ok|FAIL) +rebuild: its role trusts only Lambda' "$TMP/iam.log" && check "the rebuild probes ran" ok ||
   check "the rebuild probes ran" failed "the verifier did not see the runner"
 
 echo "--- rebuild into $TARGET (waits out the 15-minute quiesce)"
