@@ -28,3 +28,4 @@ issue that carries the detail.
 | [0016](ADR-0016-human-sign-in-and-roles.md) | Human sign-in and application roles for the administration routes | Accepted |
 | [0017](ADR-0017-processing-pipeline.md) | The processing pipeline: resolution, source views, merge, and repair rebuild | Accepted |
 | [0018](ADR-0018-evidence-restore.md) | Restoring from evidence after losing tables | Accepted |
+| [0019](ADR-0019-running-cost-and-daily-reporting.md) | Running cost: daily reporting by default, and the corrected cost model | Accepted |
