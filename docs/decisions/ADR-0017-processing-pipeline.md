@@ -1,6 +1,6 @@
 # ADR-0017: The processing pipeline: resolution, source views, merge, and repair rebuild
 
-**Status:** Accepted (2026-10-13)
+**Status:** Accepted (2026-10-13); section 14's figures corrected by ADR-0019 (2026-10-24)
 **Date:** 2026-10-03
 
 ## Context
@@ -1137,6 +1137,13 @@ simpler equivalent. Each is to be revisited when its dependency lands.
   until this rebuild, the to-do sweep and the change log exist.
 
 ### 14. Cost
+
+> **Corrected by ADR-0019 (2026-10-24).** This section's example reports every asset **hourly**,
+> which is not the planning basis: Muster plans for daily reporting, the requirements' default.
+> ADR-0019 section 2 has the per-observation model as the code runs today (about 89 write units,
+> not 104: `byFreshness`, `byHead`, `byProjectPending` and findings writes are not built yet),
+> measured dev figures, and monthly costs at daily and hourly reporting. The arithmetic below is
+> kept as the record of what was priced when this ADR was accepted.
 
 Prices are us-east-1 on-demand list prices, as used in ADR-0011:
 - DynamoDB: $0.625 per million write units, $0.125 per million read units, $0.25 per GB-month

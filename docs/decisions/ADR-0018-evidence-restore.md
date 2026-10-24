@@ -1,6 +1,6 @@
 # ADR-0018: Restoring from evidence after losing tables
 
-**Status:** Accepted (2026-10-19)
+**Status:** Accepted (2026-10-19); section 8's figures put in context by ADR-0019 (2026-10-24)
 **Date:** 2026-10-19
 
 ## Context
@@ -245,6 +245,16 @@ configuration beyond reviews.
 
 ### 8. Throughput, time and cost (question 4)
 
+> **In context (ADR-0019, 2026-10-24).** The "year-one example" below is ADR-0017's hourly one:
+> 10,000 assets, three sources, every hour. Its 290 million occurrences are 400 days of it (365
+> days is about 263 million). Muster plans for daily reporting, a twenty-fourth of that. At 2,000
+> assets with two sources, daily, a year's evidence is about 1.5 million occurrences: a restore of
+> about $17, with an evidence pass of about an hour against cold tables, and a decision listing
+> of minutes. The rates measured below come from dev's synthetic set of about 21,000 occurrences
+> and are planning inputs: at larger sizes the restore is limited by the fresh tables' write
+> capacity, as this section shows, and actual speed depends on item sizes and how evenly the work
+> divides between shards.
+
 **Parallel shards.** Both the restore and the repair rebuild run as **N shards** (default 32,
 `rebuild.shards`, at most 256), invoked concurrently by `restore.sh` or `rebuild.sh`. Work splits
 into units well below source level: occurrence enumeration by (date, source) prefix, about 1,200
@@ -328,9 +338,10 @@ phase's requests by kind, and the shards' working time:
   evidence pass's reads take about 16 hours, and its writes, at 10 write units an occurrence
   against 40,000 warmed, about 20. Ahead of its own share, one shard also lists every decision
   archive, about 260,000 list requests at about 120 ms each, some 8 hours. So ingestion would be
-  paused for about a day, not five. Splitting that listing across shards (by source prefix) is
-  the next speed-up; it is left to its own change, since this section's evidence pass relies on
-  the listing's count.
+  paused for about a day, not five. Splitting that listing across shards is the next speed-up,
+  deferred by ADR-0019 section 4 until a deployment holds about 30 million decision archives: at
+  daily reporting the listing takes minutes. Source prefixes alone would not split it well, since
+  a deployment may have only a few sources and collectors' observation ids often share a prefix.
 - **The wall-clock rate** in dev rose from 23 to 48 occurrences a second per shard; the rest of
   the wall-clock time is the rounds between invocations and cold starts, which do not grow with
   the data.
@@ -369,6 +380,10 @@ ingestion, so it is separate from `make smoke`.
   to copy them from a point-in-time recovery of the inventory table is decided with the change log.
 - **The decision-archive sweep** must exist before the 15-minute recovery point holds outside dev.
 - **The to-do sweep** must exist before a restore whose inventory stage takes longer than a day.
+- **The decision listing** (section 5) is split across shards when a deployment holds about 30
+  million decision archives, where it passes an hour (ADR-0019 section 4).
+- **Pre-warming** (section 8) becomes the operator's choice rather than automatic, so a small
+  deployment is not charged about $94 to save an hour (ADR-0019 section 4).
 
 ### 11. As built (R3a, 2026-10-20)
 

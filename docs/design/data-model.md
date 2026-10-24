@@ -490,17 +490,21 @@ their history.
 
 ## 9. Backup
 
-Point-in-time recovery is enabled on all three tables. AWS Backup takes a daily snapshot of all
-three tables and of the S3 evidence bucket, with retention set by deployment configuration.
+Point-in-time recovery is enabled on all three tables when `backups.pointInTimeRecovery` is set,
+as the example configuration does. A daily AWS Backup of the S3 evidence bucket is planned, not
+built: ADR-0019 section 3 requires it to bundle small objects, or use replication instead,
+because AWS Backup bills every object under 128 KB as 128 KB.
 
 The **minimum recovery set** is the S3 evidence bucket (observations, assignments, manual
 override events, audit copies) plus the control table (sources, schema versions, source registry
 versions, review decisions). From those, the rebuild command regenerates every projection: source
 views, current records, identifier claims and lookups, field indexes, and type listings, and
-restores each asset's current assignment and live manual overrides from their event history. The
-restore runbook covers the fast path (restore all three tables from backup) and the evidence-only
-path (restore control, replay evidence). The rebuild is tested against a synthetic deployment as
-part of the Phase 2 acceptance criteria, so the claim above is verified, not assumed.
+restores each asset's current assignment and live manual overrides from their event history.
+Table backups are never put back in place, because a backup is not transaction-consistent
+(ADR-0017 section 10): every recovery from lost tables is the evidence restore of ADR-0018, from
+the evidence and a recovered control table, and the deployment guide is its runbook. The rebuild
+and the restore are tested against a synthetic deployment, so the claim above is verified, not
+assumed.
 
 ## 10. What this design deliberately does not do
 

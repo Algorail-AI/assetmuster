@@ -26,6 +26,42 @@ already taken in your region. The `web` and `adminApi` settings are described un
 [People sign-in](#people-sign-in). The file is gitignored; the reference for every setting is
 `infrastructure/lib/config.ts`.
 
+## What it costs
+
+Muster has no servers. With nothing reporting it costs about $3 a month (CloudWatch metrics and
+alarms, and the hourly archive sweep), plus $0.02 for each person who signs in that month. The
+rest scales with **how many reports arrive**, because every report is stored and processed in
+full, even when nothing in it changed. Estimates at us-east-1 list prices, for a deployment 400
+days old (ADR-0019 section 2):
+
+| Deployment | Every asset reported daily | Every asset reported hourly |
+|---|---|---|
+| 2,000 assets, 2 sources each | about $20 a month | about $410 a month |
+| 10,000 assets, 3 sources each | about $130 a month | about $3,050 a month |
+
+These assume 5 KB reports sent in batches of 100, and one collector per source, each requesting one
+token per run; smaller reports cost less. Point-in-time recovery of the tables is included. A backup of
+the S3 evidence is **not built yet and not included** (ADR-0019 section 3).
+
+Collector tokens cost about $0.00225 each: collectors × runs a day × tokens per run × 30 ×
+$0.00225 a month. A token lasts fifteen minutes, so a collector should reuse it until it expires
+and only then request another (see the collector guide). Requesting one per request, or running
+a collector on every server, adds up: 2,000 collectors requesting one token a day cost about $135
+a month.
+
+What moves the bill:
+
+- **How often collectors report.** Schedule them daily, which meets the default 24-hour freshness
+  requirement, and record the schedule as the source's `expectedUpdateFrequencyHours`. Report
+  hourly only for the sources that need it. Muster does not schedule collectors; their owners do.
+- **`retention.observationHotDays`** (default 400): how long each report also stays in DynamoDB.
+  Storage there costs about $4.10 a month per million reports held. Every report stays in S3
+  regardless.
+- **`encryption.customerManagedKey`**: about $1 a month per key, plus its request charges.
+- **A restore from the evidence** (below): about $11.40 per million archived reports, once, plus
+  about $94 if the script pre-warms the fresh tables. At 2,000 assets daily, a year's evidence is
+  about 1.5 million reports: about $17.
+
 ## Deploy
 
 ```bash

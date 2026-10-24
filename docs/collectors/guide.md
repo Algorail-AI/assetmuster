@@ -50,6 +50,13 @@ pnpm muster-config validate-observations --schema your-schema.yaml your-observat
 
 The errors you see there are the same ones the API returns.
 
+**How often to report.** Once a day per asset, unless your source's registration says otherwise
+(`expectedUpdateFrequencyHours`). That meets Muster's default freshness requirement of one update
+every 24 hours. Muster stores and processes every report in full, even when nothing changed, so
+reporting hourly costs about 24 times as much as daily (see the cost section of
+[the deployment guide](../operations/deployment.md#what-it-costs)). Send each run's reports in
+batches rather than one request per asset.
+
 ## 4. Submit
 
 One observation:
