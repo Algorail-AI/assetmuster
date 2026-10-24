@@ -104,11 +104,12 @@ tables, no customer-managed key, and ten people signing in:
 - **The floor**, with nothing reporting, is about $3 a month: CloudWatch metrics and alarms, and
   the hourly archive sweep. Cognito Plus adds $0.02 for each person who signs in that month.
 - **Collector tokens** are billed separately, at about $0.00225 for each token a collector
-  requests (Cognito's client-credentials pricing). A token lasts fifteen minutes, and the
-  collector guide says to reuse it for that time. The table assumes a few collectors, each
-  requesting one token per daily run: cents a month. A collector that requested a token per
-  request, or one installed on each of 2,000 servers, would cost far more: 2,000 collectors
-  requesting one token a day add about $135 a month.
+  requests (Cognito's client-credentials pricing): collectors × runs a day × tokens per run × 30
+  × $0.00225 a month. A token lasts fifteen minutes; the collector guide says to reuse it until
+  it expires, then request another. The table assumes three collectors and one token per run:
+  about $0.20 a month daily and $4.86 hourly, already inside its totals. A collector that
+  requested a token per request, or one installed on each of 2,000 servers, would cost far more:
+  2,000 collectors requesting one token a day add about $135 a month.
 - **Storage** in the hot window costs about $4.10 a month per million observations held,
   including the `bySourceTime` copy and point-in-time recovery. At daily reporting, 2,000 assets
   with two sources hold about 1.6 million at 400 days.

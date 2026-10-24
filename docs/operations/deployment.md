@@ -39,14 +39,15 @@ days old (ADR-0019 section 2):
 | 2,000 assets, 2 sources each | about $20 a month | about $410 a month |
 | 10,000 assets, 3 sources each | about $130 a month | about $3,050 a month |
 
-These assume 5 KB reports sent in batches of 100, and a few collectors, each requesting one token
+These assume 5 KB reports sent in batches of 100, and three collectors, each requesting one token
 per run; smaller reports cost less. Point-in-time recovery of the tables is included. A backup of
 the S3 evidence is **not built yet and not included** (ADR-0019 section 3).
 
-Collector tokens cost about $0.00225 each. A token lasts fifteen minutes, so a collector should
-reuse it for the whole run (see the collector guide). Requesting one per request, or running a
-collector on every server, adds up: 2,000 collectors requesting one token a day cost about $135 a
-month.
+Collector tokens cost about $0.00225 each: collectors × runs a day × tokens per run × 30 ×
+$0.00225 a month. A token lasts fifteen minutes, so a collector should reuse it until it expires
+and only then request another (see the collector guide). Requesting one per request, or running
+a collector on every server, adds up: 2,000 collectors requesting one token a day cost about $135
+a month.
 
 What moves the bill:
 
