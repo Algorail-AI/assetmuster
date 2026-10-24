@@ -250,7 +250,10 @@ configuration beyond reviews.
 > days is about 263 million). Muster plans for daily reporting, a twenty-fourth of that. At 2,000
 > assets with two sources, daily, a year's evidence is about 1.5 million occurrences: a restore of
 > about $17, with an evidence pass of about an hour against cold tables, and a decision listing
-> of minutes. The measured rates below hold at any size.
+> of minutes. The rates measured below come from dev's synthetic set of about 21,000 occurrences
+> and are planning inputs: at larger sizes the restore is limited by the fresh tables' write
+> capacity, as this section shows, and actual speed depends on item sizes and how evenly the work
+> divides between shards.
 
 **Parallel shards.** Both the restore and the repair rebuild run as **N shards** (default 32,
 `rebuild.shards`, at most 256), invoked concurrently by `restore.sh` or `rebuild.sh`. Work splits

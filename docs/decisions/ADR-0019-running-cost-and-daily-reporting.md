@@ -45,8 +45,15 @@ The two agree once item size is allowed for: dev's observations are about 1 KB, 
 
 ### 2. The corrected cost model
 
-**Per typical observation, as the code runs today** (5 KB observation and current record; one
-strong and two weak identifiers; an existing asset; batches of 100; two sources per asset):
+**Per typical observation, as the code runs today.** DynamoDB bills a **write unit** for each KB
+written (twice that inside a transaction) and a **read unit** for each 4 KB read with a strongly
+consistent read. The steps are the pipeline of ADR-0017: the **head** is the small item that
+tracks an asset's state, the **claim**, **guards** and **holder queries** are the identity checks,
+the **ledger** lists an asset's decisions, a **source view** is one source's latest picture of an
+asset, **folding** updates that view and **merging** combines the views into the current record.
+Assumed: a 5 KB observation and current record, a decision of about 1.5 KB, source-view items of
+about 5, 1 and 1 KB, one strong and two weak identifiers, an existing asset, cached schema reads,
+no retries, batches of 100, and two sources per asset.
 
 | Step | Write units | Read units |
 |---|---|---|
@@ -96,6 +103,12 @@ tables, no customer-managed key, and ten people signing in:
 
 - **The floor**, with nothing reporting, is about $3 a month: CloudWatch metrics and alarms, and
   the hourly archive sweep. Cognito Plus adds $0.02 for each person who signs in that month.
+- **Collector tokens** are billed separately, at about $0.00225 for each token a collector
+  requests (Cognito's client-credentials pricing). A token lasts fifteen minutes, and the
+  collector guide says to reuse it for that time. The table assumes a few collectors, each
+  requesting one token per daily run: cents a month. A collector that requested a token per
+  request, or one installed on each of 2,000 servers, would cost far more: 2,000 collectors
+  requesting one token a day add about $135 a month.
 - **Storage** in the hot window costs about $4.10 a month per million observations held,
   including the `bySourceTime` copy and point-in-time recovery. At daily reporting, 2,000 assets
   with two sources hold about 1.6 million at 400 days.
