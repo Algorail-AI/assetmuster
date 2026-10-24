@@ -106,8 +106,9 @@ tables, no customer-managed key, and ten people signing in:
 - **Collector tokens** are billed separately, at about $0.00225 for each token a collector
   requests (Cognito's client-credentials pricing): collectors × runs a day × tokens per run × 30
   × $0.00225 a month. A token lasts fifteen minutes; the collector guide says to reuse it until
-  it expires, then request another. The table assumes three collectors and one token per run:
-  about $0.20 a month daily and $4.86 hourly, already inside its totals. A collector that
+  it expires, then request another. The table assumes one collector per source (two or three)
+  and one token per run: at most about $0.20 a month daily and $4.86 hourly, already inside its
+  totals. A collector that
   requested a token per request, or one installed on each of 2,000 servers, would cost far more:
   2,000 collectors requesting one token a day add about $135 a month.
 - **Storage** in the hot window costs about $4.10 a month per million observations held,

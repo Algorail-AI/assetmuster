@@ -39,8 +39,8 @@ days old (ADR-0019 section 2):
 | 2,000 assets, 2 sources each | about $20 a month | about $410 a month |
 | 10,000 assets, 3 sources each | about $130 a month | about $3,050 a month |
 
-These assume 5 KB reports sent in batches of 100, and three collectors, each requesting one token
-per run; smaller reports cost less. Point-in-time recovery of the tables is included. A backup of
+These assume 5 KB reports sent in batches of 100, and one collector per source, each requesting one
+token per run; smaller reports cost less. Point-in-time recovery of the tables is included. A backup of
 the S3 evidence is **not built yet and not included** (ADR-0019 section 3).
 
 Collector tokens cost about $0.00225 each: collectors × runs a day × tokens per run × 30 ×
