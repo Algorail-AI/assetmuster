@@ -53,7 +53,6 @@ const noReviews: ReviewStore = {
   listOpenReviews: async () => ({ items: [] }),
   getReview: async () => undefined,
   getReport: async () => undefined,
-  firstActivation: async () => undefined,
 };
 
 function fakeStore(

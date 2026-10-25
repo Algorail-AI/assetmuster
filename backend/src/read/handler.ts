@@ -23,6 +23,7 @@ import { documentClient } from '../store/dynamo.js';
 import {
   getReview,
   listReviews,
+  type IndexPosition,
   type ReviewStore,
   type StoredReport,
   type StoredReview,
@@ -49,7 +50,10 @@ export const CURRENT_ATTRIBUTES = [
   'mergeEngineVersion',
 ];
 
-/** Attributes of a review item: the only ones the read role may fetch from `REVIEW#` keys. */
+/**
+ * Attributes of a review item: the only ones the read role may fetch from `REVIEW#` keys and the
+ * `byStatus` index. They include both key pairs, the table's and the index's.
+ */
 export const REVIEW_ATTRIBUTES = [
   'pk',
   'sk',
@@ -180,37 +184,27 @@ export class DynamoReadStore implements ReadStore, ReviewStore {
     return compiled;
   }
 
-  async firstActivation() {
-    const r = await this.doc.send(
-      new GetCommand({
-        TableName: this.control,
-        Key: controlKeys.schemaVersion(1),
-        ProjectionExpression: 'activatedAt',
-      }),
-    );
-    return typeof r.Item?.activatedAt === 'string' ? r.Item.activatedAt : undefined;
-  }
-
-  async listOpenReviews(month: string, startAfter: string | undefined, limit: number) {
-    const pk = `REVIEW#${month}`;
+  async listOpenReviews(startAfter: IndexPosition | undefined, limit: number) {
     const r = await this.doc.send(
       new QueryCommand({
         TableName: this.control,
-        KeyConditionExpression: `${nameOf(REVIEW_ATTRIBUTES, 'pk')} = :pk`,
-        // Every item is open until steward decisions exist; the filter keeps the list right then.
-        FilterExpression: `${nameOf(REVIEW_ATTRIBUTES, 'status')} = :open`,
-        ExpressionAttributeValues: { ':pk': pk, ':open': 'open' },
+        IndexName: 'byStatus',
+        KeyConditionExpression: `${nameOf(REVIEW_ATTRIBUTES, 'status')} = :open`,
+        // Only review items are open today; the filter keeps the list right if another kind is.
+        FilterExpression: `${nameOf(REVIEW_ATTRIBUTES, 'kind')} = :review`,
+        ExpressionAttributeValues: { ':open': 'open', ':review': 'review' },
         ...projection(REVIEW_ATTRIBUTES),
         ScanIndexForward: false,
         Limit: limit,
-        ...(startAfter ? { ExclusiveStartKey: { pk, sk: startAfter } } : {}),
+        ...(startAfter ? { ExclusiveStartKey: { status: 'open', ...startAfter } } : {}),
       }),
     );
-    const last = r.LastEvaluatedKey?.sk;
-    return {
-      items: (r.Items ?? []) as StoredReview[],
-      ...(typeof last === 'string' ? { last } : {}),
-    };
+    const k = r.LastEvaluatedKey;
+    const last =
+      k && typeof k.updatedAt === 'string' && typeof k.pk === 'string' && typeof k.sk === 'string'
+        ? { updatedAt: k.updatedAt, pk: k.pk, sk: k.sk }
+        : undefined;
+    return { items: (r.Items ?? []) as StoredReview[], ...(last ? { last } : {}) };
   }
 
   async getReview(month: string, sk: string) {
@@ -240,12 +234,10 @@ export interface ReadHandlerDeps {
   store: ReadStore & ReviewStore;
   access: AccessConfig;
   log?: Logger;
-  now?: () => Date;
 }
 
 export function createHandler(deps: ReadHandlerDeps) {
   const baseLog = deps.log ?? createLogger({ service: 'read' });
-  const now = deps.now ?? (() => new Date());
   return async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
     const requestId = requestIdFrom(event);
     const access = checkAccess(event, deps.access);
@@ -267,14 +259,10 @@ export function createHandler(deps: ReadHandlerDeps) {
         result = await getAsset(deps.store, decoded(event.pathParameters?.assetId));
       } else if (access.route === 'GET /v1/review') {
         const q = event.queryStringParameters ?? {};
-        result = await listReviews(
-          deps.store,
-          {
-            ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
-            ...(q.limit !== undefined ? { limit: q.limit } : {}),
-          },
-          now(),
-        );
+        result = await listReviews(deps.store, {
+          ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
+          ...(q.limit !== undefined ? { limit: q.limit } : {}),
+        });
       } else if (access.route === 'GET /v1/review/{itemId}') {
         result = await getReview(deps.store, decoded(event.pathParameters?.itemId));
       } else {

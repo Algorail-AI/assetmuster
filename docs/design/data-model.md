@@ -399,7 +399,7 @@ GSIs: `byFreshness` (`freshnessStatus`, `lastObservedAt`) for the stale/expiring
 | Source registry version | `SOURCEREGISTRY` | `CURRENT` (the latest registry version, advanced in the same transaction as every source or collector write and only ever forward: a write that finds a newer committed version retries with a newer one, so history is append-only in version order and the registry at any version T, the latest history copy of each record at or before T, can never change after T is committed). Versions are ULIDs, unique per write and time-ordered. Each source record carries the version it was written under, and ingestion freezes that value, so an observation's frozen version always matches the configuration that validated it |
 | Export profile | `EXPORT#<name>` | `PROFILE` |
 | Export job | `EXPORTJOB#<jobId>` | `META` |
-| Review item | `REVIEW#<yyyy-mm>` | `<ts>#<reviewId>`. A GSI on `status` arrives with steward decisions (Phase 3); until then every item is open, and the read-only queue walks the month partitions newest first |
+| Review item | `REVIEW#<yyyy-mm>` | `<ts>#<reviewId>` with GSI on `status` (`byStatus`, sorted by `updatedAt`) |
 | Finding | `FINDING#<assetId>` | `<kind>#<field>` |
 | Audit event | `AUDIT#<yyyy-mm-dd>` | `<ts>#<eventId>` |
 
@@ -473,7 +473,7 @@ repair sweep) and gets its own decision record.
 | A7 | Did we already receive observation X from source S | observations `SRC#s` / `OBS#x` conditional put |
 | A8 | Which asset does observation X from source S belong to, and did that change | observations `OBS#s#x` / `ASSIGN#` |
 | A9 | Stale / expiring assets | inventory GSI `byFreshness` |
-| A10 | Open review items | today: `REVIEW#<yyyy-mm>` partitions, newest month first, back to schema version 1's activation; with steward decisions, a control GSI on `status` |
+| A10 | Open review items | control GSI `byStatus`, partition `open`, review items only |
 | A11 | Rebuild every projection after a rules change | batch job over observations (hot copy, then S3 archive if the window is exceeded) |
 | A12 | Audit trail for a day | control `AUDIT#date` |
 | A13 | Source stopped reporting, or stopped reporting a field | control `HEALTH#id` / `STATUS`; findings |

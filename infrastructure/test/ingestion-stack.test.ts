@@ -349,23 +349,44 @@ describe('ingestion stack', () => {
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SCHEMA'] },
       Null: { 'dynamodb:LeadingKeys': 'false' },
     });
-    // Review items only, in the control table, with a projection of their own attributes.
+    // One review item by key, in the control table, with a projection of its own attributes.
     const reviews = st.find((s) => s.Sid === 'ReadReviews') as unknown as {
-      Action: string[];
+      Action: string;
       Resource: unknown;
       Condition: Record<string, Record<string, unknown>>;
     };
-    expect([...reviews.Action].sort()).toEqual(['dynamodb:GetItem', 'dynamodb:Query']);
+    expect(reviews.Action).toBe('dynamodb:GetItem');
     expect(JSON.stringify(reviews.Resource)).toContain('-control');
+    expect(JSON.stringify(reviews.Resource)).not.toContain('index');
     expect(reviews.Condition).toEqual({
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['REVIEW#*'] },
       Null: { 'dynamodb:LeadingKeys': 'false' },
       'ForAllValues:StringEquals': { 'dynamodb:Attributes': expect.any(Array) },
       StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
     });
-    expect(reviews.Condition['ForAllValues:StringEquals']!['dynamodb:Attributes']).toContain(
-      'parked',
-    );
+    const reviewAttributes = reviews.Condition['ForAllValues:StringEquals']![
+      'dynamodb:Attributes'
+    ] as string[];
+    // Both key pairs, the table's and the index's, as DynamoDB requires, and the review's body.
+    for (const a of ['pk', 'sk', 'status', 'updatedAt', 'kind', 'parked'])
+      expect(reviewAttributes).toContain(a);
+    // The queue: only the byStatus index's open partition, never enabled or disabled (sources and
+    // collectors), with the same attributes and a mandatory projection.
+    const queue = st.find((s) => s.Sid === 'ListOpenReviews') as unknown as {
+      Action: string;
+      Resource: unknown;
+      Condition: Record<string, Record<string, unknown>>;
+    };
+    expect(queue.Action).toBe('dynamodb:Query');
+    expect(JSON.stringify(queue.Resource)).toMatch(/-control\/index\/byStatus/);
+    expect(queue.Condition).toEqual({
+      'ForAllValues:StringEquals': {
+        'dynamodb:LeadingKeys': ['open'],
+        'dynamodb:Attributes': reviewAttributes,
+      },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+      StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+    });
     // Reports one at a time at their observation keys: no query, and never the decisions,
     // to-dos, assignments or receipts that share the table, nor the archive housekeeping.
     const reports = st.find((s) => s.Sid === 'ReadReports') as unknown as {

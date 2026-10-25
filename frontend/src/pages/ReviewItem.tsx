@@ -75,10 +75,14 @@ function ItemBody({ detail, schema }: { detail: ReviewDetail; schema: SchemaSumm
             <ul className="caption">
               {item.rules.map((r) => (
                 <li key={r.rule}>
-                  Rule <span className="mono">{r.rule}</span> found{' '}
-                  {r.truncated ? 'more than ' : ''}
-                  {r.count} {r.count === 1 ? 'asset' : 'assets'}
-                  {r.ambiguousRaw ? ', one of them with too many spellings to compare' : ''}
+                  Rule <span className="mono">{r.rule}</span>{' '}
+                  {r.truncated
+                    ? 'could not be checked: one of its identifiers is shared by more assets than Muster compares at once'
+                    : `found ${r.count} ${r.count === 1 ? 'asset' : 'assets'}${
+                        r.ambiguousRaw
+                          ? ', and could not check others whose recorded spellings of the identifier were incomplete'
+                          : ''
+                      }`}
                 </li>
               ))}
             </ul>

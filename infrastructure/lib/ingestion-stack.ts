@@ -257,11 +257,12 @@ export class IngestionStack extends Stack {
         },
       }),
     );
-    // The review queue: review items only, never sources, collectors or other control items.
+    // The review queue: one review item by key, never sources, collectors or other control
+    // items. Strict StringEquals on dynamodb:Select, never IfExists: an unprojected read must fail.
     this.readFunction.addToRolePolicy(
       new iam.PolicyStatement({
         sid: 'ReadReviews',
-        actions: ['dynamodb:GetItem', 'dynamodb:Query'],
+        actions: ['dynamodb:GetItem'],
         resources: [tables.control.tableArn],
         conditions: {
           'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['REVIEW#*'] },
@@ -271,8 +272,31 @@ export class IngestionStack extends Stack {
         },
       }),
     );
-    // A held-back report, one item at a time at its observation key (SRC#): never decisions,
-    // to-dos, assignments or batch receipts, and no query, so no listing of a source's reports.
+    // The queue itself: the byStatus index's `open` partition (on an index, the leading key is the
+    // index's partition key), never `enabled` or `disabled`, which list sources and collectors.
+    // Same attribute list and strict Select as above.
+    this.readFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ListOpenReviews',
+        actions: ['dynamodb:Query'],
+        resources: [`${tables.control.tableArn}/index/byStatus`],
+        conditions: {
+          'ForAllValues:StringEquals': {
+            'dynamodb:LeadingKeys': ['open'],
+            'dynamodb:Attributes': REVIEW_ITEM_ATTRIBUTES,
+          },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+        },
+      }),
+    );
+    // Reports, one item at a time at their observation keys (SRC#), for the review item page:
+    // never decisions, to-dos, assignments or batch receipts, and no query, so no listing of a
+    // source's reports. IAM cannot tell a held-back report from any other, so this reaches any
+    // report still in the table, unmasked, by key; the code asks only for a review item's own
+    // report and masks it (accepted 2026-10-25; ADR-0015). Like the review statement above,
+    // the strict StringEquals on dynamodb:Select is load-bearing: with IfExists an unprojected
+    // GetItem would pass and return the whole item. Never loosen it.
     this.readFunction.addToRolePolicy(
       new iam.PolicyStatement({
         sid: 'ReadReports',

@@ -337,8 +337,9 @@ paths:
         carries its `itemId`, the source and observation, when it arrived, the reason
         (`ambiguous`, `other-asset-type`, `holder-overflow`, `ambiguous-raw`, `source-limit`,
         `retired-asset-type`), and the candidate count (`candidateCountIsMinimum` when more
-        assets share an identifier than were read). Cursor-paged, no totals; after many empty
-        months a page can come back empty with a `nextCursor` to continue from.
+        assets share an identifier than were read). Newest first by when the item was set aside.
+        Cursor-paged, no totals; if many open items of other kinds ever share the index, a page
+        can come back empty with a `nextCursor` to continue from.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, auditor]
       parameters:
@@ -350,8 +351,8 @@ paths:
             schema: { type: integer, minimum: 1, maximum: 100, default: 25 },
           }
       responses:
-        '200': { description: 'Items, and nextCursor when the walk has more to read' }
-        '400': { description: Bad limit, or a cursor from another list }
+        '200': { description: 'Items, and nextCursor when another page may exist' }
+        '400': { description: Bad limit, or a cursor that is not one }
   /v1/review/{itemId}:
     parameters:
       - { in: path, name: itemId, required: true, schema: { type: string } }

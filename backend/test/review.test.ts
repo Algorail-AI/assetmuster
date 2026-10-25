@@ -7,7 +7,8 @@ import {
   getReview,
   itemIdOf,
   listReviews,
-  MAX_MONTH_QUERIES,
+  MAX_INDEX_QUERIES,
+  type IndexPosition,
   type ReviewStore,
   type StoredReport,
   type StoredReview,
@@ -44,7 +45,6 @@ const schema = compileSchema({
   ],
 });
 
-const NOW = new Date('2026-10-25T12:00:00.000Z');
 const asset = (n: number) => `01JASSET${String(n).padStart(18, '0')}`;
 const rid = (n: number) => `R${n.toString(16).padStart(32, '0')}`;
 
@@ -55,6 +55,7 @@ function review(receivedAt: string, n: number, over: Partial<StoredReview> = {})
     reviewId: rid(n),
     status: 'open',
     createdAt: receivedAt,
+    updatedAt: receivedAt,
     occurrence: { sourceId: 'cmdb', observationId: `obs-${n}`, instance: `i-${n}`, receivedAt },
     parked: {
       reason: 'ambiguous',
@@ -122,30 +123,38 @@ function current(n: number, assetType = 'server') {
   };
 }
 
+/** An item in the control table, as the byStatus index sees it: any kind, any status. */
+type ControlItem = StoredReview & { kind?: string };
+
 /**
- * Review items by month, behaving like a DynamoDB query with a filter: `limit` counts the items
- * read, before the open-only filter, and `last` is the last one read when the month has more.
+ * The byStatus index's `open` partition, behaving like a DynamoDB query with a filter: newest
+ * `updatedAt` first, `limit` counts the open items read before other kinds are dropped, and
+ * `last` is the last one read when more remain.
  */
 function fakeStore(
-  items: StoredReview[],
+  items: ControlItem[],
   opts: {
-    activated?: string;
     reports?: Record<string, StoredReport>;
     records?: Record<string, Record<string, unknown>>;
   } = {},
-): ReadStore & ReviewStore & { queries: { month: string; after?: string; limit: number }[] } {
-  const queries: { month: string; after?: string; limit: number }[] = [];
+): ReadStore & ReviewStore & { queries: { after?: IndexPosition; limit: number }[] } {
+  const queries: { after?: IndexPosition; limit: number }[] = [];
+  const order = (i: ControlItem) => `${i.updatedAt}|${i.pk}|${i.sk}`;
   return {
     queries,
-    async listOpenReviews(month, after, limit) {
-      queries.push({ month, ...(after ? { after } : {}), limit });
-      const sorted = items
-        .filter((i) => i.pk === `REVIEW#${month}` && (!after || i.sk < after))
-        .sort((a, b) => (a.sk < b.sk ? 1 : -1));
-      const read = sorted.slice(0, limit);
+    async listOpenReviews(after, limit) {
+      queries.push({ ...(after ? { after } : {}), limit });
+      const from = after ? `${after.updatedAt}|${after.pk}|${after.sk}` : undefined;
+      const open = items
+        .filter((i) => i.status === 'open' && (!from || order(i) < from))
+        .sort((x, y) => (order(x) < order(y) ? 1 : -1));
+      const read = open.slice(0, limit);
+      const tail = read.at(-1);
       return {
-        items: read.filter((i) => i.status === 'open'),
-        ...(sorted.length > limit ? { last: read.at(-1)!.sk } : {}),
+        items: read.filter((i) => (i.kind ?? 'review') === 'review'),
+        ...(open.length > limit && tail
+          ? { last: { updatedAt: tail.updatedAt!, pk: tail.pk, sk: tail.sk } }
+          : {}),
       };
     },
     async getReview(month, sk) {
@@ -153,9 +162,6 @@ function fakeStore(
     },
     async getReport(sourceId, observationId) {
       return opts.reports?.[`${sourceId}/${observationId}`];
-    },
-    async firstActivation() {
-      return 'activated' in opts ? opts.activated : '2026-08-03T00:00:00.000Z';
     },
     async listType() {
       return { assetIds: [], more: false };
@@ -175,29 +181,30 @@ type Listed = {
   nextCursor?: string;
 };
 const list = async (store: ReviewStore, q: { cursor?: string; limit?: string } = {}) => {
-  const r = await listReviews(store, q, NOW);
+  const r = await listReviews(store, q);
   return { status: r.statusCode, body: r.body as Listed };
 };
 
 describe('listReviews', () => {
-  const items = [
+  const items: ControlItem[] = [
     review('2026-10-25T08:00:00.000Z', 1),
     review('2026-10-20T08:00:00.000Z', 2),
     review('2026-10-19T08:00:00.000Z', 3, { status: 'decided' }),
+    // Another kind that shares the open status: read, but never listed.
+    { ...review('2026-10-18T08:00:00.000Z', 6), pk: 'FINDING#x', kind: 'finding' },
     review('2026-09-30T23:59:59.999Z', 4),
-    // August: the month schema version 1 was activated, after two empty months' worth of gap.
-    review('2026-08-03T00:00:01.000Z', 5, {
+    review('2025-01-03T00:00:01.000Z', 5, {
       parked: {
         reason: 'holder-overflow',
         candidates: [asset(1)],
-        rules: [{ rule: 'host', count: 26, truncated: true }],
+        rules: [{ rule: 'host', count: 0, truncated: true }],
         truncated: true,
         countAtLeast: 26,
       },
     }),
   ];
 
-  it('lists open items newest first across months, paging with a cursor', async () => {
+  it('lists open review items newest first, paging with a cursor', async () => {
     const store = fakeStore(items);
     const first = await list(store, { limit: '2' });
     expect(first.status).toBe(200);
@@ -213,8 +220,10 @@ describe('listReviews', () => {
       reason: 'ambiguous',
       candidateCount: 2,
     });
+    // One read of limit + 1, to see whether another page exists; the finding costs one more.
+    expect(store.queries.map((q) => q.limit)).toEqual([3, 1]);
     const second = await list(store, { limit: '2', cursor: first.body.nextCursor! });
-    // The decided item is skipped; the walk crosses into September and then August.
+    // The decided item is not in the open partition; the finding is dropped.
     expect(second.body.items.map((i) => i.reviewId)).toEqual([rid(4), rid(5)]);
     expect(second.body.items[1]).toMatchObject({
       reason: 'holder-overflow',
@@ -222,64 +231,59 @@ describe('listReviews', () => {
       candidateCountIsMinimum: true,
     });
     expect(second.body.nextCursor).toBeUndefined();
-    // August is the first month, so the walk never reads July.
-    expect(store.queries.map((q) => q.month)).not.toContain('2026-07');
-  });
-
-  it('starts at the month a minute ahead, so an item from a clock just past midnight is not missed', async () => {
-    const store = fakeStore([review('2026-11-01T00:00:00.010Z', 9)]);
-    const r = await listReviews(store, {}, new Date('2026-10-31T23:59:59.990Z'));
-    expect((r.body as Listed).items.map((i) => i.reviewId)).toEqual([rid(9)]);
-  });
-
-  it('is empty before any schema was activated', async () => {
-    const r = await list(fakeStore(items, { activated: undefined }));
-    expect(r).toEqual({ status: 200, body: { items: [] } });
-  });
-
-  it('hands back a cursor after a bounded number of reads, however many months are empty', async () => {
-    const store = fakeStore([review('2020-01-15T00:00:00.000Z', 7)], {
-      activated: '2020-01-01T00:00:00.000Z',
+    expect(store.queries[2]!.after).toEqual({
+      updatedAt: '2026-10-20T08:00:00.000Z',
+      pk: 'REVIEW#2026-10',
+      sk: `2026-10-20T08:00:00.000Z#${rid(2)}`,
     });
-    let r = await list(store);
-    expect(store.queries).toHaveLength(MAX_MONTH_QUERIES);
+  });
+
+  it('is empty when nothing is open', async () => {
+    expect(await list(fakeStore([]))).toEqual({ status: 200, body: { items: [] } });
+  });
+
+  it('hands back a cursor after a bounded number of reads, however many other open items there are', async () => {
+    const others: ControlItem[] = Array.from({ length: 30 }, (_, i) => ({
+      ...review(`2026-10-2${i % 10}T0${Math.floor(i / 10)}:00:00.000Z`, 100 + i),
+      pk: `FINDING#${i}`,
+      kind: 'finding',
+    }));
+    const store = fakeStore([...others, review('2026-01-01T00:00:00.000Z', 7)]);
+    let r = await list(store, { limit: '1' });
+    // Each read asks for limit + 1 = 2 and gets only findings.
+    expect(store.queries).toHaveLength(MAX_INDEX_QUERIES);
     expect(r.body.items).toEqual([]);
+    expect(r.body.nextCursor).toBeDefined();
     let pages = 1;
     while (r.body.nextCursor && r.body.items.length === 0) {
-      r = await list(store, { cursor: r.body.nextCursor });
+      r = await list(store, { limit: '1', cursor: r.body.nextCursor });
       pages++;
     }
     expect(r.body.items.map((i) => i.reviewId)).toEqual([rid(7)]);
     expect(r.body.nextCursor).toBeUndefined();
-    expect(pages).toBe(Math.ceil(82 / MAX_MONTH_QUERIES));
+    expect(pages).toBe(2);
   });
 
-  it('continues inside a month when the read stopped part-way through it', async () => {
-    const many = Array.from({ length: 5 }, (_, i) =>
-      review(`2026-10-2${i}T00:00:00.000Z`, 20 + i, { status: i % 2 ? 'open' : 'decided' }),
-    );
-    const r = await list(fakeStore(many), { limit: '1' });
-    expect(r.body.items.map((i) => i.reviewId)).toEqual([rid(23)]);
-    const next = await list(fakeStore(many), { limit: '5', cursor: r.body.nextCursor! });
-    expect(next.body.items.map((i) => i.reviewId)).toEqual([rid(21)]);
-  });
-
-  it('refuses a bad limit and a cursor that is not one, or points outside the walk', async () => {
+  it('refuses a bad limit, and a cursor that is not a position in the index', async () => {
     const store = fakeStore(items);
     for (const limit of ['0', '101', 'x', '1.5'])
       expect((await list(store, { limit })).status).toBe(400);
     const c = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url');
+    const sk = `2026-10-20T08:00:00.000Z#${rid(2)}`;
+    const good = { v: 1, u: '2026-10-20T08:00:00.000Z', p: 'REVIEW#2026-10', s: sk };
+    expect((await list(store, { cursor: c(good) })).status).toBe(200);
+    // Any item's keys in the open partition: a budget stop can land on another kind.
+    expect((await list(store, { cursor: c({ ...good, p: 'FINDING#x' }) })).status).toBe(200);
     for (const cursor of [
       'garbage',
-      c({ v: 2, m: '2026-10' }),
-      c({ v: 1, m: '2026-13' }),
-      c({ v: 1, m: '2026-07' }), // before the first activation
-      c({ v: 1, m: '2026-12' }), // after now
-      c({ v: 1, m: '2026-10', s: `2026-09-01T00:00:00.000Z#${rid(1)}` }), // another month's key
-      c({ v: 1, m: '2026-10', s: 'SOURCE#x' }),
+      c({ ...good, v: 2 }),
+      c({ ...good, u: 'yesterday' }),
+      c({ ...good, p: '' }),
+      c({ ...good, s: 7 }),
+      c({ ...good, s: 'x'.repeat(1025) }),
+      c({ u: good.u, p: good.p, s: sk }),
     ])
       expect((await list(store, { cursor })).status, cursor).toBe(400);
-    expect((await list(fakeStore([], { activated: undefined }), { cursor: 'x' })).status).toBe(400);
   });
 });
 
@@ -398,7 +402,6 @@ describe('review routes', () => {
     store: fakeStore([item]),
     access: { issuer, clientIds: ['web'] },
     log: silentLog,
-    now: () => NOW,
   });
   const status = async (e: APIGatewayProxyEventV2) =>
     ((await handler(e)) as { statusCode: number }).statusCode;
@@ -447,25 +450,29 @@ describe('DynamoReadStore review reads', () => {
       .split(', ')
       .map((n) => input.ExpressionAttributeNames[n]);
 
-  it('queries one month newest first, open items only, with a projection of review attributes', async () => {
+  it('queries the open partition of byStatus newest first, review items only, with a projection', async () => {
     const d = doc(() => ({
       Items: [review('2026-10-25T08:00:00.000Z', 1)],
-      LastEvaluatedKey: { pk: 'REVIEW#2026-10', sk: 'k' },
+      LastEvaluatedKey: { status: 'open', updatedAt: 'u', pk: 'REVIEW#2026-10', sk: 'k' },
     }));
     const store = new DynamoReadStore(d.client as never, TABLES);
-    const r = await store.listOpenReviews('2026-10', 'after-key', 3);
-    expect(r.last).toBe('k');
+    const after = { updatedAt: 'u0', pk: 'REVIEW#2026-10', sk: 'k0' };
+    const r = await store.listOpenReviews(after, 3);
+    expect(r.last).toEqual({ updatedAt: 'u', pk: 'REVIEW#2026-10', sk: 'k' });
     expect(r.items).toHaveLength(1);
     const input = d.sent[0].input;
     expect(input).toMatchObject({
       TableName: 'ctl',
+      IndexName: 'byStatus',
       ScanIndexForward: false,
       Limit: 3,
-      ExclusiveStartKey: { pk: 'REVIEW#2026-10', sk: 'after-key' },
-      ExpressionAttributeValues: { ':pk': 'REVIEW#2026-10', ':open': 'open' },
+      ExclusiveStartKey: { status: 'open', updatedAt: 'u0', pk: 'REVIEW#2026-10', sk: 'k0' },
+      ExpressionAttributeValues: { ':open': 'open', ':review': 'review' },
     });
-    expect(input.ExpressionAttributeNames[input.KeyConditionExpression.split(' ')[0]]).toBe('pk');
-    expect(input.ExpressionAttributeNames[input.FilterExpression.split(' ')[0]]).toBe('status');
+    expect(input.ExpressionAttributeNames[input.KeyConditionExpression.split(' ')[0]]).toBe(
+      'status',
+    );
+    expect(input.ExpressionAttributeNames[input.FilterExpression.split(' ')[0]]).toBe('kind');
     expect(names(input)).toEqual([
       'pk',
       'sk',
@@ -478,14 +485,14 @@ describe('DynamoReadStore review reads', () => {
       'parked',
     ]);
     const end = new DynamoReadStore(doc(() => ({})).client as never, TABLES);
-    expect(await end.listOpenReviews('2026-10', undefined, 3)).toEqual({ items: [] });
+    expect(await end.listOpenReviews(undefined, 3)).toEqual({ items: [] });
+    expect(d.sent).toHaveLength(1);
   });
 
-  it('reads one review, a report and the first activation by key, each with a projection', async () => {
+  it('reads one review and a report by key, each with a projection', async () => {
     const d = doc((cmd) => {
       const t = cmd.input.TableName;
       if (t === 'obs') return { Item: { observation: observation(), instance: 'i-1' } };
-      if (cmd.input.Key.pk === 'SCHEMA') return { Item: { activatedAt: '2026-08-03T00:00:00Z' } };
       return { Item: { ...review('2026-10-25T08:00:00.000Z', 1), kind: 'review' } };
     });
     const store = new DynamoReadStore(d.client as never, TABLES);
@@ -501,12 +508,6 @@ describe('DynamoReadStore review reads', () => {
       Key: { pk: 'SRC#cmdb', sk: 'OBS#obs%231' },
     });
     expect(names(d.sent[1].input)).toEqual(['pk', 'sk', 'instance', 'receivedAt', 'observation']);
-    expect(await store.firstActivation()).toBe('2026-08-03T00:00:00Z');
-    expect(d.sent[2].input).toMatchObject({
-      TableName: 'ctl',
-      Key: { pk: 'SCHEMA', sk: 'V#000001' },
-      ProjectionExpression: 'activatedAt',
-    });
   });
 
   it('treats anything at a review key that is not a review item as absent', async () => {
@@ -517,6 +518,5 @@ describe('DynamoReadStore review reads', () => {
     expect(await store.getReview('2026-10', 'x')).toBeUndefined();
     const empty = new DynamoReadStore(doc(() => ({})).client as never, TABLES);
     expect(await empty.getReport('cmdb', 'o')).toBeUndefined();
-    expect(await empty.firstActivation()).toBeUndefined();
   });
 });

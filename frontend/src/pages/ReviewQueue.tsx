@@ -1,8 +1,8 @@
 /**
  * Review queue (web-ui.md §2, `ReviewQueue` artboard), read-only first version: the reports the
  * pipeline held back for a person, newest first, with why each is here. Deciding an item
- * (attach, create, defer) comes in Phase 3, and with it the status index that lets the queue
- * open on the oldest item, as the prototype does.
+ * (attach, create, defer) comes in Phase 3; once items can be closed, the queue should open on
+ * the oldest, as the prototype does.
  */
 import { useState } from 'react';
 import { useApp, useFailure } from '../App.js';
@@ -94,7 +94,7 @@ function ReviewTable() {
   return (
     <div className="card">
       {items.length === 0 ? (
-        // A walk over many empty months can stop with nothing found yet; Next carries on.
+        // A read that stops on its budget can come back with nothing yet; Next carries on.
         <p className="caption pad">Nothing on this page. Next looks further back.</p>
       ) : (
         <table className="table">

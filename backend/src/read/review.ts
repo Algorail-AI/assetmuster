@@ -3,11 +3,13 @@
  * open review items newest first, and one item with the report it holds back and the assets that
  * report might belong to. Deciding an item is Phase 3.
  *
- * Review items live in the control table, one partition per month of the occurrence's
- * `receivedAt` (ADR-0017 section 3). There is no status index yet: nothing closes an item until
- * steward decisions arrive, so the list walks the month partitions newest first, back to the
- * month schema version 1 was activated. Ingestion refuses everything until a schema is active,
- * so no item is older (the same bound the rebuild's review check uses, ADR-0017 section 13).
+ * Review items live in the control table under `REVIEW#<yyyy-mm>` (ADR-0017 section 3) and carry
+ * `status` and `updatedAt`, so they are in the control table's `byStatus` index: the list is the
+ * index's `open` partition, newest `updatedAt` first, keeping only review items.
+ *
+ * The read role can fetch any report still in the observations table by key (IAM cannot tell a
+ * held-back one from another); this code asks only for the review item's own occurrence, and
+ * masks what it returns. That is the same line the asset routes hold for current records.
  *
  * Masking is the asset page's: report fields above `internal` sensitivity, and fields the active
  * schema does not define, come back as `{"masked": true}`. Identifiers are shown, because they
@@ -46,28 +48,38 @@ export interface StoredReport {
   observation: NormalizedObservation;
 }
 
+/** A position in the `byStatus` index's `open` partition: an item's index and table keys. */
+export interface IndexPosition {
+  updatedAt: string;
+  pk: string;
+  sk: string;
+}
+
 export interface ReviewStore {
-  /** One month's open items, newest first, after the sort key `startAfter`; `last` when the month has more to read. */
+  /**
+   * Open review items, newest `updatedAt` first, after `startAfter`. `limit` counts the open items
+   * read, before other kinds are dropped; `last` is where to continue when the index has more.
+   */
   listOpenReviews(
-    month: string,
-    startAfter: string | undefined,
+    startAfter: IndexPosition | undefined,
     limit: number,
-  ): Promise<{ items: StoredReview[]; last?: string }>;
+  ): Promise<{ items: StoredReview[]; last?: IndexPosition }>;
   getReview(month: string, sk: string): Promise<StoredReview | undefined>;
   /** The report at its observation key, while it is still in the observations table. */
   getReport(sourceId: string, observationId: string): Promise<StoredReport | undefined>;
-  /** When schema version 1 was activated; undefined when no schema ever was. */
-  firstActivation(): Promise<string | undefined>;
 }
 
-/** Month partitions one list request may read before it hands back a cursor. */
-export const MAX_MONTH_QUERIES = 24;
-/** The walk starts at the month of now plus this, so a host clock a little behind ingestion's misses nothing. */
-const CLOCK_ALLOWANCE_MS = 60_000;
+/**
+ * Index reads one list request may make before it hands back a cursor. Every open item is a
+ * review item today, so one read fills a page; the bound matters only if other kinds ever share
+ * the `open` status in numbers.
+ */
+export const MAX_INDEX_QUERIES = 10;
 
-const RECEIVED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
 const REVIEW_ID = /^R[0-9a-f]{32}$/;
-const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
+/** DynamoDB's limit on a sort key value; a partition key's is larger. */
+const MAX_KEY_PART = 1024;
 
 /** An item's id in the API: its sort key with `~` for `#`, so it sits in a URL path as is. */
 export function itemIdOf(sk: string): string {
@@ -80,42 +92,34 @@ function keyOf(itemId: string): { month: string; sk: string } | undefined {
   if (i < 0) return undefined;
   const receivedAt = itemId.slice(0, i);
   const reviewId = itemId.slice(i + 1);
-  if (!RECEIVED_AT.test(receivedAt) || !REVIEW_ID.test(reviewId)) return undefined;
+  if (!TIMESTAMP.test(receivedAt) || !REVIEW_ID.test(reviewId)) return undefined;
   return { month: receivedAt.slice(0, 7), sk: `${receivedAt}#${reviewId}` };
 }
 
-function previousMonth(month: string): string {
-  const y = Number(month.slice(0, 4));
-  const m = Number(month.slice(5, 7));
-  return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, '0')}`;
+function encodeCursor(p: IndexPosition): string {
+  return Buffer.from(JSON.stringify({ v: 1, u: p.updatedAt, p: p.pk, s: p.sk })).toString(
+    'base64url',
+  );
 }
 
-interface Position {
-  month: string;
-  /** Exclusive start within the month; absent for its newest item. */
-  after?: string;
-}
+const isKeyPart = (v: unknown): v is string =>
+  typeof v === 'string' && v.length > 0 && v.length <= MAX_KEY_PART;
 
-function encodeCursor(p: Position): string {
-  return Buffer.from(
-    JSON.stringify({ v: 1, m: p.month, ...(p.after ? { s: p.after } : {}) }),
-  ).toString('base64url');
-}
-
-/** A cursor names a position only; tampering can move it, never widen what is read. */
-function decodeCursor(cursor: string, first: string, top: string): Position | undefined {
+/**
+ * A cursor names a position in the index's `open` partition: any item's keys there, since a read
+ * that stops on its budget can stop on an item of another kind. Tampering can move the position
+ * within that partition, never widen what is read: the query names the partition, and the read
+ * role may query no other.
+ */
+function decodeCursor(cursor: string): IndexPosition | undefined {
   try {
     const c = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as Record<
       string,
       unknown
     >;
-    if (c.v !== 1 || typeof c.m !== 'string' || !MONTH.test(c.m)) return undefined;
-    if (c.m < first || c.m > top) return undefined;
-    if (c.s === undefined) return { month: c.m };
-    if (typeof c.s !== 'string') return undefined;
-    const key = keyOf(itemIdOf(c.s));
-    if (!key || key.month !== c.m) return undefined;
-    return { month: c.m, after: c.s };
+    if (c.v !== 1 || typeof c.u !== 'string' || !TIMESTAMP.test(c.u)) return undefined;
+    if (!isKeyPart(c.p) || !isKeyPart(c.s)) return undefined;
+    return { updatedAt: c.u, pk: c.p, sk: c.s };
   } catch {
     return undefined;
   }
@@ -153,43 +157,33 @@ function parseLimit(raw: string | undefined): number | ReadResult {
 export async function listReviews(
   store: ReviewStore,
   query: { cursor?: string; limit?: string },
-  now: Date,
 ): Promise<ReadResult> {
   const limit = parseLimit(query.limit);
   if (typeof limit !== 'number') return limit;
-  const activated = await store.firstActivation();
-  const top = new Date(now.getTime() + CLOCK_ALLOWANCE_MS).toISOString().slice(0, 7);
-  const first = activated?.slice(0, 7);
-  if (!first || !MONTH.test(first)) {
-    if (query.cursor !== undefined) return badCursor();
-    return { statusCode: 200, body: { items: [] } };
-  }
-  let pos: Position = { month: top };
+  let pos: IndexPosition | undefined;
   if (query.cursor !== undefined) {
-    const decoded = decodeCursor(query.cursor, first, top);
-    if (!decoded) return badCursor();
-    pos = decoded;
+    pos = decodeCursor(query.cursor);
+    if (!pos) return badCursor();
   }
 
   // One more than the page, to tell whether another page exists.
   const found: StoredReview[] = [];
-  let next: Position | undefined;
+  let next: IndexPosition | undefined;
   for (let queries = 0; ; queries++) {
-    if (queries === MAX_MONTH_QUERIES) {
-      // Many empty or closed months: hand back where the walk got to. The next page may be empty.
+    if (queries === MAX_INDEX_QUERIES) {
+      // Many open items of other kinds: hand back where the read got to. The next page may be empty.
       next = pos;
       break;
     }
-    const r = await store.listOpenReviews(pos.month, pos.after, limit + 1 - found.length);
+    const r = await store.listOpenReviews(pos, limit + 1 - found.length);
     found.push(...r.items);
     if (found.length > limit) {
       const last = found[limit - 1]!;
-      next = { month: last.sk.slice(0, 7), after: last.sk };
+      next = { updatedAt: last.updatedAt ?? '', pk: last.pk, sk: last.sk };
       break;
     }
-    if (r.last) pos = { month: pos.month, after: r.last };
-    else if (pos.month > first) pos = { month: previousMonth(pos.month) };
-    else break;
+    if (!r.last) break;
+    pos = r.last;
   }
   return {
     statusCode: 200,

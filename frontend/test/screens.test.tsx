@@ -92,7 +92,16 @@ function newBackend(): Backend {
     ],
     reviewDetails: {
       [ITEM]: {
-        item: { ...reviewRow(1), instance: 'i-1', rules: [{ rule: 'vm-id', count: 2 }] },
+        item: {
+          ...reviewRow(1),
+          instance: 'i-1',
+          rules: [
+            { rule: 'vm-id', count: 2 },
+            // The resolver records 0 for a rule it could not finish: never shown as a count.
+            { rule: 'hostname-ip', count: 0, truncated: true },
+            { rule: 'serial-exact', count: 0, ambiguousRaw: true },
+          ],
+        },
         report: {
           observedAt: '2026-10-17T10:59:00.000Z',
           assetType: 'virtual-system',
@@ -432,6 +441,15 @@ describe('review queue', () => {
     await start(['muster-steward'], `#/review/${encodeURIComponent(ITEM)}`);
     expect(await screen.findByText('Why it is here: Matches 2 assets')).toBeTruthy();
     expect(screen.getByText(/more than one existing asset/)).toBeTruthy();
+    const rules = screen.getAllByRole('listitem').map((li) => li.textContent);
+    expect(rules).toContain('Rule vm-id found 2 assets');
+    expect(rules).toContain(
+      'Rule hostname-ip could not be checked: one of its identifiers is shared by more assets than Muster compares at once',
+    );
+    expect(rules).toContain(
+      'Rule serial-exact found 0 assets, and could not check others whose recorded spellings of the identifier were incomplete',
+    );
+    expect(rules.join(' ')).not.toMatch(/more than 0/);
     expect(screen.getByText('VM-42')).toBeTruthy();
     expect(screen.getByText('matched as vm-42')).toBeTruthy();
     expect(screen.getByText('web-42')).toBeTruthy();

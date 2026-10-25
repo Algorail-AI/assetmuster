@@ -33,9 +33,11 @@
 #   denied:  writes to MERGEENGINE, SWEEP# and REBUILD#, alone or mixed into a transaction.
 # Read role (inventory read API and review queue): only a current record's own attributes, with
 #   a projection, and type listings' asset ids; no single-item inventory reads, no source views,
-#   no writes. Review items by key or month and a report at its observation key, each projected
-#   to its own attributes; denied: unprojected reads, other control items, the archive
-#   housekeeping, a query of a source's reports, assignments, to-dos, decisions and receipts.
+#   no writes. A review item by key, the byStatus index's open partition, and a report at its
+#   observation key, each projected to its own attributes; denied: unprojected reads and queries,
+#   a filter on an unlisted attribute, the index's enabled partition (sources and collectors), a
+#   query of the control table by key, other control items, the archive housekeeping, a query of
+#   a source's reports, assignments, to-dos, decisions and receipts.
 # Processing worker (ADR-0017 section 11), when the processing stack is deployed:
 #   allowed: a decision put and to-do delete in one transaction; transactional head and review
 #            puts; the decision housekeeping update; a write-once decision archive.
@@ -612,16 +614,32 @@ if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   REVIEW_KEY=$(key "REVIEW#IAMPROBE-$RUN" probe)
   probe "read: a review item's own attributes" allowed \
     rget "$CONTROL" "$REVIEW_KEY" 'pk, sk, reviewId, #s, occurrence, parked'
-  probe "read: a month of open review items, newest first" allowed \
-    as_role dynamodb query --region "$REGION" --table-name "$CONTROL" --key-condition-expression 'pk = :p' \
-    --filter-expression '#s = :o' --expression-attribute-names '{"#s":"status"}' \
-    --expression-attribute-values "{\":p\":{\"S\":\"REVIEW#IAMPROBE-$RUN\"},\":o\":{\"S\":\"open\"}}" \
-    --projection-expression 'pk, sk, #s, parked' --no-scan-index-forward
   probe "read: a review item without a projection (everything)" denied rget "$CONTROL" "$REVIEW_KEY"
   probe "read: a review item's attribute outside the list" denied \
     rget "$CONTROL" "$REVIEW_KEY" 'pk, decidedBy, #s'
   probe "read: a source record in the control table" denied \
     rget "$CONTROL" "$(key "SOURCE#$RUN" META)" 'pk, sk'
+  # The queue: the byStatus index's open partition only, projected. On an index the leading key
+  # is the index's partition key, so enabled and disabled (sources and collectors) are refused.
+  iquery() { # iquery STATUS [projection [filter]]: one byStatus query as the read role
+    local args=(dynamodb query --region "$REGION" --table-name "$CONTROL" --index-name byStatus
+      --key-condition-expression '#s = :v' --expression-attribute-names '{"#s":"status"}'
+      --expression-attribute-values "{\":v\":{\"S\":\"$1\"}}" --max-items 1)
+    [[ -n "${2:-}" ]] && args+=(--projection-expression "$2")
+    [[ -n "${3:-}" ]] && args+=(--filter-expression "$3")
+    as_role "${args[@]}"
+  }
+  probe "read: the open review queue" allowed \
+    iquery open 'pk, sk, #s, updatedAt, parked'
+  probe "read: the open queue without a projection (everything)" denied iquery open
+  # A filter's attributes count as accessed, so a filter on an attribute outside the list is refused.
+  probe "read: the open queue filtered on an unlisted attribute" denied \
+    iquery open 'pk, sk, #s, updatedAt' 'attribute_exists(decidedBy)'
+  probe "read: the enabled partition (sources and collectors)" denied \
+    iquery enabled 'pk, sk, #s, updatedAt'
+  probe "read: a month of review items by the table's key" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$CONTROL" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"REVIEW#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk'
   probe "read: a report's own attributes" allowed \
     rget "$TABLE" "$OBS_KEY" 'pk, sk, instance, receivedAt, observation'
   probe "read: a report without a projection (everything)" denied rget "$TABLE" "$OBS_KEY"
