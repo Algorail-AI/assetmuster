@@ -602,8 +602,9 @@ if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
     as_role dynamodb get-item --region "$REGION" --table-name "$INVENTORY" --key "$CUR_KEY" --projection-expression 'pk'
   probe "read: any write" denied \
     as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
-  # The review queue: review items by key or by month, and a report at its observation key, each
-  # only with a projection of its own attributes. Reads of missing keys still prove the grant.
+  # The review queue: a review item by key, the byStatus index's open partition, and a report at
+  # its observation key, each only with a projection of its own attributes. Reads of missing keys
+  # still prove the grant.
   rget() { # rget TABLE KEY [projection]: one GetItem as the read role
     local args=(dynamodb get-item --region "$REGION" --table-name "$1" --key "$2")
     [[ -n "${3:-}" ]] && args+=(--projection-expression "$3")
