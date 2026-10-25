@@ -227,6 +227,12 @@ Recorded so nobody resolves these by accident.
 9. **Web fonts.** The prototype loads IBM Plex from Google Fonts. The interface makes no
    third-party requests, so it uses IBM Plex only when installed and the system font otherwise.
    Self-hosting the font files is a later, optional change.
+10. **When an asset is "expiring".** The prototype's Schema and Main screens say "expiring" at
+    75% of the threshold (a network device expiring at 36 hours, stale at 48), and the dashboard
+    counts current plus expiring assets as meeting the freshness requirement (47 of 60). The
+    decision since (ADR-0019 section 1) is a grace period after the threshold, 6 hours by
+    default: that network device is expiring at 48 hours and stale at 54, and only current
+    assets meet the requirement. The interface follows the decision, not the prototype.
 
 ---
 
