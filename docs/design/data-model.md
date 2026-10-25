@@ -473,7 +473,7 @@ repair sweep) and gets its own decision record.
 | A7 | Did we already receive observation X from source S | observations `SRC#s` / `OBS#x` conditional put |
 | A8 | Which asset does observation X from source S belong to, and did that change | observations `OBS#s#x` / `ASSIGN#` |
 | A9 | Stale / expiring assets | inventory GSI `byFreshness` |
-| A10 | Open review items | control GSI `byStatus`, partition `open`, review items only |
+| A10 | Open review items | control GSI `byStatus`, partition `open`, review items only. `status = open` is reserved for review items: the read role may query that partition (it lists the queue), so another kind that used `open` would show its keys and timestamps to it. A new kind needs its own status value |
 | A11 | Rebuild every projection after a rules change | batch job over observations (hot copy, then S3 archive if the window is exceeded) |
 | A12 | Audit trail for a day | control `AUDIT#date` |
 | A13 | Source stopped reporting, or stopped reporting a field | control `HEALTH#id` / `STATUS`; findings |

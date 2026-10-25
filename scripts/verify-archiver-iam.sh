@@ -621,17 +621,23 @@ if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
     rget "$CONTROL" "$(key "SOURCE#$RUN" META)" 'pk, sk'
   # The queue: the byStatus index's open partition only, projected. On an index the leading key
   # is the index's partition key, so enabled and disabled (sources and collectors) are refused.
-  iquery() { # iquery STATUS [projection [filter]]: one byStatus query as the read role
+  iquery() { # iquery STATUS [projection [filter [START-KEY]]]: one byStatus query as the read role
     local args=(dynamodb query --region "$REGION" --table-name "$CONTROL" --index-name byStatus
       --key-condition-expression '#s = :v' --expression-attribute-names '{"#s":"status"}'
-      --expression-attribute-values "{\":v\":{\"S\":\"$1\"}}" --max-items 1)
+      --expression-attribute-values "{\":v\":{\"S\":\"$1\"}}")
     [[ -n "${2:-}" ]] && args+=(--projection-expression "$2")
     [[ -n "${3:-}" ]] && args+=(--filter-expression "$3")
+    # A start key turns off the CLI's own paging, which then refuses --max-items.
+    if [[ -n "${4:-}" ]]; then args+=(--exclusive-start-key "$4"); else args+=(--max-items 1); fi
     as_role "${args[@]}"
   }
   probe "read: the open review queue" allowed \
     iquery open 'pk, sk, #s, updatedAt, parked'
   probe "read: the open queue without a projection (everything)" denied iquery open
+  # Page 2: the start key carries the table's pk too, and must not be read as the leading key.
+  probe "read: the open review queue, continuing from a cursor" allowed \
+    iquery open 'pk, sk, #s, updatedAt' '' \
+    "{\"status\":{\"S\":\"open\"},\"updatedAt\":{\"S\":\"2026-01-01T00:00:00.000Z\"},\"pk\":{\"S\":\"REVIEW#IAMPROBE-$RUN\"},\"sk\":{\"S\":\"p\"}}"
   # A filter's attributes count as accessed, so a filter on an attribute outside the list is refused.
   probe "read: the open queue filtered on an unlisted attribute" denied \
     iquery open 'pk, sk, #s, updatedAt' 'attribute_exists(decidedBy)'
