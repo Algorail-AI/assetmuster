@@ -154,13 +154,20 @@ fresh_state
 cfg '.rebuild.shards = 32'
 # At the measured 150 a second per shard: $96.90 for the restore alone, under the $100 limit;
 # $190.50 with pre-warming to 40,000 write units, over it.
-STUB_OCCURRENCES=8500000 run "$TMPD/cfg.json" --run-id r4w --yes
+STUB_OCCURRENCES=8500000 run "$TMPD/cfg.json" --run-id r4n --yes --until inventory
+[[ $rc -eq 0 && "$out" == *"not pre-warming; with --prewarm, pre-warming the fresh observations table and its 3 indexes to 40000 write units a second saves about 5 hours, for a one-time \$93.60"* ]] &&
+  ! grep -q 'update-table' "$AWS_LOG" && ok "without --prewarm, nothing is pre-warmed, and the estimate says what it would cost and save" || bad "no prewarm ($rc): $out"
+STUB_OCCURRENCES=8500000 run "$TMPD/cfg.json" --run-id r4n --yes --until inventory --prewarm
+[[ $rc -eq 0 && "$out" == *"--prewarm has no effect on this resumed run"* ]] && ! grep -q 'update-table' "$AWS_LOG" &&
+  ok "--prewarm on a resumed run says step 2 already decided" || bad "prewarm on resume ($rc): $out"
+fresh_state
+STUB_OCCURRENCES=8500000 run "$TMPD/cfg.json" --run-id r4w --yes --prewarm
 [[ $rc -eq 2 && "$out" == *"(\$190.50 with pre-warming)"* && "$(deploys)" == "freeze.json " ]] && ok "pre-warming counts toward the limit" || bad "warm total ($rc): $out"
 [[ "$out" == *"evidence pass about 355 minutes with cold tables"* && "$out" != *"adds no speed"* ]] &&
   ok "estimates the evidence pass from the measured rate" || bad "estimate time: $(grep 'evidence pass' <<<"$out")"
 fresh_state
 cfg '.rebuild.shards = 64'
-STUB_OCCURRENCES=8500000 run "$TMPD/cfg.json" --run-id r4s --yes
+STUB_OCCURRENCES=8500000 run "$TMPD/cfg.json" --run-id r4s --yes --prewarm
 [[ $rc -eq 2 && "$out" == *"no more than 32 work at once"* && "$out" == *"about 355 minutes"* ]] &&
   ok "more than 32 shards are estimated as 32, and the script says so" || bad "shards over 32: $(grep 'restore:' <<<"$out" | head -3)"
 fresh_state
@@ -171,8 +178,8 @@ run "$TMPD/cfg.json" --run-id r4x --yes
 fresh_state
 cfg '.rebuild.shards = 32'
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes
-[[ $rc -eq 2 && "$out" == *"--confirm"* && "$(deploys)" == "freeze.json " ]] && ok "an estimate above the limit needs --confirm before the fresh tables" || bad "estimate ($rc)"
-STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes --confirm --until inventory
+[[ $rc -eq 2 && "$out" == *"(\$570.00) is above"*"--confirm"* && "$(deploys)" == "freeze.json " ]] && ok "an estimate above the limit needs --confirm before the fresh tables" || bad "estimate ($rc): $out"
+STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes --confirm --until inventory --prewarm
 [[ $rc -eq 0 && "$out" == *"pre-warming the fresh observations table"* ]] && [[ $(grep -c 'update-table.*muster-dev-observations-g2' "$AWS_LOG") == 4 ]] &&
   ok "a large restore pre-warms the table and its 3 indexes, one at a time" || bad "warm ($rc): $(grep -c update-table "$AWS_LOG")"
 cfg; fresh_state

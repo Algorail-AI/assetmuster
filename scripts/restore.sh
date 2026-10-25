@@ -6,7 +6,7 @@
 # and STS with the AWS credentials in your environment.
 #
 #   scripts/restore.sh path/to/config.json [--run-id ID] [--control-source TABLE] [--confirm]
-#                      [--yes] [--hold-ingestion] [--until inventory]
+#                      [--prewarm] [--yes] [--hold-ingestion] [--until inventory]
 #
 # The configuration is the deployment's own, as it is before the restore: processing on, no
 # rebuild, no maintenance pause. Every stage's configuration is validated before the first deploy,
@@ -19,8 +19,9 @@
 #      observations, and count the decisions the worker committed but never copied to S3: the
 #      restore decides those occurrences again (ADR-0018 section 4).
 #   2. Fresh tables: estimate the cost and time, deploy fresh generations of all three tables
-#      and the runner in its observations stage, and pre-warm the fresh observations table when
-#      the estimate says a cold table would add more than an hour.
+#      and the runner in its observations stage, and, with --prewarm, pre-warm the fresh
+#      observations table when the estimate says a cold table would add more than an hour.
+#      Without --prewarm, the estimate says what pre-warming would cost and save.
 #   3. Control copy: a point-in-time recovery of the control table into a scratch table (or
 #      --control-source, a table you recovered yourself), copied into the fresh control table.
 #   4. Observations stage: scripts/rebuild.sh puts the evidence back.
@@ -34,7 +35,10 @@
 #   --run-id ID           Name the run (default restore-<UTC time>); use it again to resume.
 #   --control-source T    Copy the control table from T instead of a point-in-time recovery.
 #   --confirm             Proceed although the estimate is above rebuild.confirmAboveUsd.
-#   --yes                 Do not ask before each deploy (the previews are still printed). The
+#   --prewarm             Pre-warm the fresh observations table when a cold one would add more
+#                         than an hour: a one-time charge, shown in the estimate, that shortens
+#                         the evidence pass. Step 2 decides once; a resumed run keeps it.
+#   --yes                Do not ask before each deploy (the previews are still printed). The
 #                         configuration file is then never overwritten.
 #   --hold-ingestion      Keep ingestion paused through the inventory stage (make smoke-restore).
 #   --until inventory     Stop once the inventory stage is done, before the switch.
@@ -88,6 +92,7 @@ CONFIG=""
 RUN_ID="restore-$(date -u +%Y%m%d%H%M%S)"
 CONTROL_SOURCE=""
 CONFIRM=0
+PREWARM=0
 YES=0
 HOLD=0
 UNTIL=""
@@ -97,6 +102,7 @@ while [[ $# -gt 0 ]]; do
     --run-id) [[ $# -ge 2 ]] || die "--run-id needs a value"; RUN_ID=$2; shift 2 ;;
     --control-source) [[ $# -ge 2 ]] || die "--control-source needs a table"; CONTROL_SOURCE=$2; shift 2 ;;
     --confirm) CONFIRM=1; shift ;;
+    --prewarm) PREWARM=1; shift ;;
     --yes) YES=1; shift ;;
     --hold-ingestion) HOLD=1; shift ;;
     --until) [[ $# -ge 2 && "$2" == inventory ]] || die "--until takes 'inventory'"; UNTIL=$2; shift 2 ;;
@@ -318,21 +324,30 @@ if ! done_step fresh; then
   warm_cost=0
   rm -f "$STATE/warm"
   if ((cold - warm > 3600)); then
-    warm_cost=$(awk -v u="$units" -v c="$COLD_WRITE_UNITS" -v p="$DOLLARS_PER_WARM_WRITE_UNIT" 'BEGIN { printf "%.2f", 4 * (u - c) * p }')
-    echo "$units" > "$STATE/warm"
-    echo "restore: pre-warming the fresh observations table and its 3 indexes to $units write units a second saves about $(((cold - warm) / 3600)) hours," \
-      "for a one-time \$$warm_cost"
+    offer=$(awk -v u="$units" -v c="$COLD_WRITE_UNITS" -v p="$DOLLARS_PER_WARM_WRITE_UNIT" 'BEGIN { printf "%.2f", 4 * (u - c) * p }')
+    saves="pre-warming the fresh observations table and its 3 indexes to $units write units a second saves about $(((cold - warm) / 3600)) hours, for a one-time \$$offer"
+    if [[ $PREWARM -eq 1 ]]; then
+      warm_cost=$offer
+      echo "$units" > "$STATE/warm"
+      echo "restore: $saves"
+    else
+      echo "restore: not pre-warming; with --prewarm, $saves"
+    fi
   else
     echo "restore: no pre-warming: a cold table adds less than an hour"
   fi
   total=$(awk -v a="$cost" -v b="$warm_cost" 'BEGIN { printf "%.2f", a + b }')
   limit=$(jq -r '.rebuild.confirmAboveUsd // 100' "$BASE")
   if awk -v e="$total" -v l="$limit" 'BEGIN { exit !(e > l) }' && [[ $CONFIRM -ne 1 ]]; then
+    with=""
+    [[ -f "$STATE/warm" ]] && with=" with pre-warming"
     rm -f "$STATE/warm"
-    die "the estimate (\$$total with pre-warming) is above rebuild.confirmAboveUsd (\$$limit); re-run with --confirm to proceed"
+    die "the estimate (\$$total$with) is above rebuild.confirmAboveUsd (\$$limit); re-run with --confirm to proceed"
   fi
   deploy observations
   mark fresh
+elif [[ $PREWARM -eq 1 && ! -f "$STATE/warm" ]]; then
+  echo "restore: --prewarm has no effect on this resumed run: step 2 already decided not to pre-warm"
 fi
 if [[ -f "$STATE/warm" ]] && ! done_step warmed; then
   units=$(cat "$STATE/warm")
