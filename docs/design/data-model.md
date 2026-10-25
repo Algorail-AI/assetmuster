@@ -483,7 +483,8 @@ repair sweep) and gets its own decision record.
 A scheduled job (EventBridge, hourly by default) evaluates every asset against the effective
 freshness threshold (global default 24 h, overridable by type, source, field, environment, or
 per-asset exception) and sets `freshnessStatus` to `current`, `expiring`, `stale`, or
-`unreported`. It also compares each source's expected update frequency to its last successful
+`unreported`. A grace period (6 hours by default) follows the threshold: an asset is `expiring`
+once the threshold has passed and `stale` once the grace has too (ADR-0019 section 1). It also compares each source's expected update frequency to its last successful
 submission and sets source health. Assets are never deleted for going quiet; they move through
 `active -> stale -> suspected-retired -> retired` by configurable policy, and retired assets keep
 their history.

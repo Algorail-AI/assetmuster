@@ -1,6 +1,6 @@
 # ADR-0019: Running cost: daily reporting by default, and the corrected cost model
 
-**Status:** Accepted (2026-10-24)
+**Status:** Accepted (2026-10-24); the freshness grace in section 1 decided 2026-10-25
 **Date:** 2026-10-24
 
 ## Context
@@ -37,11 +37,25 @@ The two agree once item size is allowed for: dev's observations are about 1 KB, 
   cost the deployment guide shows. Muster does not schedule external collectors; each source's
   registration records what it should do in `expectedUpdateFrequencyHours`. Nothing reads that
   field yet. When freshness evaluation is built (Phase 2), a source without it is treated as daily.
-- **Open for the freshness batch.** With a 24-hour threshold and the default
-  `expiringAfterFraction` of 0.75, an asset reported once a day is "expiring" for the last six
-  hours of every day, and turns stale whenever a run is a little late. The freshness batch decides
-  the remedy with the maintainer: a grace period past the threshold, a longer default threshold,
-  or collectors scheduled more often than the threshold.
+- **A grace period past the freshness threshold** (the maintainer chose this on 2026-10-25).
+  With a 24-hour threshold and the default `expiringAfterFraction` of 0.75, an asset reported
+  once a day would be "expiring" for the last six hours of every day, and would turn stale
+  whenever a run was a little late. Instead, the threshold stays the expected interval (24 hours
+  by default, requirements 8.1) and a grace period follows it:
+  - **current** while the asset's age is within the threshold;
+  - **expiring** once the threshold has passed but the grace has not: a report is due or late;
+  - **stale** once the threshold and the grace have both passed.
+
+  The grace is 6 hours by default, set globally and overridable wherever the threshold is. A
+  daily asset therefore shows nothing on a normal day, turns "expiring" at 24 hours when a run
+  is missed, and stale at 30. Requirement 8.1's "records approaching the freshness threshold"
+  are the expiring ones: due, and approaching the point where they count as stale. The freshness
+  batch replaces `expiringAfterFraction`, which nothing reads yet, with this grace setting, and
+  its configuration check flags a grace longer than its threshold (an hourly threshold with the
+  default 6-hour grace, for example). It costs nothing: it changes how age is judged, not how
+  often anything reports. Rejected: a 48-hour default threshold, which hides a missed day for too
+  long and departs from the 24-hour requirement; and collectors scheduled twice a day, about $15
+  a month more at the expected size, which still trips on a late run.
 
 ### 2. The corrected cost model
 

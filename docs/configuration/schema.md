@@ -196,6 +196,11 @@ freshness:
 Source-level overrides live in source registration; environment-level ones in deployment
 configuration; per-asset exceptions are data.
 
+Nothing evaluates freshness yet. When the freshness evaluation is built, `expiringAfterFraction`
+is replaced by a grace period after the threshold, 6 hours by default: an asset is "expiring"
+once its threshold has passed and stale once the grace has too, so a source reporting once a day
+raises nothing on a normal day (ADR-0019 section 1).
+
 ## Correlation rules
 
 ```yaml
