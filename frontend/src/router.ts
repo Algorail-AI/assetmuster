@@ -8,6 +8,8 @@ import { useEffect, useState } from 'react';
 export type Route =
   | { screen: 'inventory'; assetType?: string }
   | { screen: 'asset'; assetId: string }
+  | { screen: 'review' }
+  | { screen: 'review-item'; itemId: string }
   | { screen: 'sources' }
   | { screen: 'source'; sourceId: string }
   | { screen: 'source-new' }
@@ -28,6 +30,15 @@ export function parseRoute(hash: string): Route {
     if (asset) return { screen: 'asset', assetId: decodeURIComponent(asset[1]!) };
   } catch {
     return { screen: 'unknown', path };
+  }
+  if (path === '/review') return { screen: 'review' };
+  const item = /^\/review\/([^/]+)$/.exec(path);
+  if (item) {
+    try {
+      return { screen: 'review-item', itemId: decodeURIComponent(item[1]!) };
+    } catch {
+      return { screen: 'unknown', path };
+    }
   }
   if (path === '/sources') return { screen: 'sources' };
   // Not under /sources/: "new" is a valid source id.
@@ -52,6 +63,8 @@ export function href(route: Route): string {
       return route.assetType ? `#/inventory/${encodeURIComponent(route.assetType)}` : '#/inventory';
     case 'asset':
       return `#/assets/${encodeURIComponent(route.assetId)}`;
+    case 'review-item':
+      return `#/review/${encodeURIComponent(route.itemId)}`;
     case 'source':
       return `#/sources/${encodeURIComponent(route.sourceId)}`;
     case 'source-new':

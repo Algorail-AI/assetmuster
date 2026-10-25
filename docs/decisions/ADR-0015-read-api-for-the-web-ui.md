@@ -64,6 +64,12 @@ GSI (A5), `/changes` from `CHANGE#` (A5), `/assignments` from `ASSIGN#` (A8), `/
 the claim and lookup items (A4), `GET /v1/review` from the control GSI (A10), `GET /v1/audit` from
 `AUDIT#date` (A12).
 
+Built 2026-10-25, read-only: `GET /v1/review` and `GET /v1/review/{itemId}`. Until steward
+decisions exist every review item is open, so the list walks the `REVIEW#<yyyy-mm>` partitions
+instead of a status index (data-model A10). The item read also fetches the held-back report at its
+observation key, so the read role may get those items, projected to their own attributes, and
+nothing else in the observations table.
+
 ## Alternatives considered
 
 - **One fat asset endpoint** returning the record, identifiers, per-source views, observations and

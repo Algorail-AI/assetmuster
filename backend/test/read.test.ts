@@ -3,6 +3,7 @@ import { compileSchema } from '@muster/shared';
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { describe, expect, it } from 'vitest';
 import { createHandler, DynamoReadStore } from '../src/read/handler.js';
+import type { ReviewStore } from '../src/read/review.js';
 import { getAsset, listAssets, type ReadStore } from '../src/read/service.js';
 import { silentLog } from './fakes.js';
 
@@ -45,13 +46,24 @@ function record(n: number) {
   };
 }
 
+const TABLES = { inventory: 'inv', control: 'ctl', observations: 'obs' };
+
+/** A review store with no reviews, for the asset tests. */
+const noReviews: ReviewStore = {
+  listOpenReviews: async () => ({ items: [] }),
+  getReview: async () => undefined,
+  getReport: async () => undefined,
+  firstActivation: async () => undefined,
+};
+
 function fakeStore(
   count: number,
   merged = (n: number) => n % 5 !== 0,
-): ReadStore & { calls: unknown[] } {
+): ReadStore & ReviewStore & { calls: unknown[] } {
   const all = Array.from({ length: count }, (_, i) => id(i + 1));
   const calls: unknown[] = [];
   return {
+    ...noReviews,
     calls,
     async listType(type, startAfter, limit) {
       calls.push({ type, startAfter, limit });
@@ -216,7 +228,7 @@ describe('DynamoReadStore', () => {
 
   it('lists a type with one extra item to tell whether another page exists', async () => {
     const d = doc(() => ({ Items: [{ assetId: id(1) }, { assetId: id(2) }, { assetId: id(3) }] }));
-    const store = new DynamoReadStore(d.client as never, 'inv', 'ctl', async () => undefined);
+    const store = new DynamoReadStore(d.client as never, TABLES, async () => undefined);
     expect(await store.listType('server', id(0), 2)).toEqual({
       assetIds: [id(1), id(2)],
       more: true,
@@ -228,8 +240,7 @@ describe('DynamoReadStore', () => {
     });
     const last = new DynamoReadStore(
       doc(() => ({ Items: [{ assetId: id(1) }] })).client as never,
-      'inv',
-      'ctl',
+      TABLES,
       async () => undefined,
     );
     expect(await last.listType('server', undefined, 2)).toEqual({ assetIds: [id(1)], more: false });
@@ -244,7 +255,7 @@ describe('DynamoReadStore', () => {
           }
         : { Responses: { inv: [{ assetId: id(2), sk: 'CURRENT' }] } },
     );
-    const store = new DynamoReadStore(d.client as never, 'inv', 'ctl', async () => undefined);
+    const store = new DynamoReadStore(d.client as never, TABLES, async () => undefined);
     const got = await store.getCurrent([id(1), id(2)]);
     expect([...got.keys()]).toEqual([id(1), id(2)]);
     expect(d.sent).toHaveLength(2);
@@ -323,12 +334,12 @@ describe('DynamoReadStore hardening (1b-02, 1b-10, S3)', () => {
     const d = doc((cmd) =>
       cmd.input.Key.sk === 'ACTIVE' ? { Item: { version: 2 } } : { Item: { document: schemaDoc } },
     );
-    const store = new DynamoReadStore(d.client as never, 'inv', 'ctl');
+    const store = new DynamoReadStore(d.client as never, TABLES);
     expect((await store.getActiveSchema())!.assetTypes.has('s')).toBe(true);
     await store.getActiveSchema();
     expect(d.sent.every((c) => c.input.ConsistentRead === true)).toBe(true);
     expect(d.sent).toHaveLength(3); // pointer, revision, pointer again
-    const none = new DynamoReadStore(doc(() => ({})).client as never, 'inv', 'ctl');
+    const none = new DynamoReadStore(doc(() => ({})).client as never, TABLES);
     expect(await none.getActiveSchema()).toBeUndefined();
   });
 
@@ -336,14 +347,14 @@ describe('DynamoReadStore hardening (1b-02, 1b-10, S3)', () => {
     const d = doc(() => ({
       UnprocessedKeys: { inv: { Keys: [{ pk: `ASSET#${id(1)}`, sk: 'CURRENT' }] } },
     }));
-    const store = new DynamoReadStore(d.client as never, 'inv', 'ctl', async () => undefined);
+    const store = new DynamoReadStore(d.client as never, TABLES, async () => undefined);
     await expect(store.getCurrent([id(1)])).rejects.toThrow(/could not all be read/);
     const req = d.sent[0].input.RequestItems.inv;
     expect(Object.values(req.ExpressionAttributeNames)).not.toContain('values');
     expect(Object.values(req.ExpressionAttributeNames)).toContain('attributes');
     expect(d.sent[0].input.RequestItems.inv.ProjectionExpression).toMatch(/^#a0/);
     const q = doc(() => ({ Items: [] }));
-    await new DynamoReadStore(q.client as never, 'inv', 'ctl').listType('server', undefined, 5);
+    await new DynamoReadStore(q.client as never, TABLES).listType('server', undefined, 5);
     expect(q.sent[0].input.ProjectionExpression).toBe('pk, sk, assetId');
   });
 

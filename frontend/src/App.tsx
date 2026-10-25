@@ -11,6 +11,8 @@ import type { WebConfig } from './config.js';
 import { AssetPage } from './pages/Asset.js';
 import { CollectorsPage } from './pages/Collectors.js';
 import { InventoryPage } from './pages/Inventory.js';
+import { ReviewItemPage } from './pages/ReviewItem.js';
+import { ReviewQueuePage } from './pages/ReviewQueue.js';
 import { SchemaActivatePage } from './pages/SchemaActivate.js';
 import { SchemaPage } from './pages/Schema.js';
 import { SourceEditPage } from './pages/SourceEdit.js';
@@ -127,6 +129,7 @@ function SignIn({ message, onSignIn }: { message?: string; onSignIn: () => void 
 
 const NAV: { screen: Screen; label: string; route: Route }[] = [
   { screen: 'inventory', label: 'Inventory', route: { screen: 'inventory' } },
+  { screen: 'review', label: 'Review queue', route: { screen: 'review' } },
   { screen: 'sources', label: 'Sources', route: { screen: 'sources' } },
   { screen: 'collectors', label: 'Collectors', route: { screen: 'collectors' } },
   { screen: 'schema', label: 'Schema', route: { screen: 'schema' } },
@@ -137,6 +140,9 @@ function navScreen(route: Route): Screen | undefined {
     case 'inventory':
     case 'asset':
       return 'inventory';
+    case 'review':
+    case 'review-item':
+      return 'review';
     case 'sources':
     case 'source':
     case 'source-new':
@@ -249,6 +255,18 @@ function Screen({ route }: { route: Route }) {
       return (
         <Guard screen="inventory">
           <AssetPage assetId={route.assetId} />
+        </Guard>
+      );
+    case 'review':
+      return (
+        <Guard screen="review">
+          <ReviewQueuePage />
+        </Guard>
+      );
+    case 'review-item':
+      return (
+        <Guard screen="review">
+          <ReviewItemPage itemId={route.itemId} />
         </Guard>
       );
     case 'sources':

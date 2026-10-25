@@ -31,8 +31,11 @@
 # Admin:
 #   allowed: an ordinary control-table write.
 #   denied:  writes to MERGEENGINE, SWEEP# and REBUILD#, alone or mixed into a transaction.
-# Read role (inventory read API): only a current record's own attributes, with a projection,
-#   and type listings' asset ids; no single-item reads, no source views, no writes.
+# Read role (inventory read API and review queue): only a current record's own attributes, with
+#   a projection, and type listings' asset ids; no single-item inventory reads, no source views,
+#   no writes. Review items by key or month and a report at its observation key, each projected
+#   to its own attributes; denied: unprojected reads, other control items, the archive
+#   housekeeping, a query of a source's reports, assignments, to-dos, decisions and receipts.
 # Processing worker (ADR-0017 section 11), when the processing stack is deployed:
 #   allowed: a decision put and to-do delete in one transaction; transactional head and review
 #            puts; the decision housekeeping update; a write-once decision archive.
@@ -597,6 +600,39 @@ if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
     as_role dynamodb get-item --region "$REGION" --table-name "$INVENTORY" --key "$CUR_KEY" --projection-expression 'pk'
   probe "read: any write" denied \
     as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
+  # The review queue: review items by key or by month, and a report at its observation key, each
+  # only with a projection of its own attributes. Reads of missing keys still prove the grant.
+  rget() { # rget TABLE KEY [projection]: one GetItem as the read role
+    local args=(dynamodb get-item --region "$REGION" --table-name "$1" --key "$2")
+    [[ -n "${3:-}" ]] && args+=(--projection-expression "$3")
+    # status is a reserved word; name it only when the projection uses it (unused names are refused).
+    [[ "${3:-}" == *'#s'* ]] && args+=(--expression-attribute-names '{"#s":"status"}')
+    as_role "${args[@]}"
+  }
+  REVIEW_KEY=$(key "REVIEW#IAMPROBE-$RUN" probe)
+  probe "read: a review item's own attributes" allowed \
+    rget "$CONTROL" "$REVIEW_KEY" 'pk, sk, reviewId, #s, occurrence, parked'
+  probe "read: a month of open review items, newest first" allowed \
+    as_role dynamodb query --region "$REGION" --table-name "$CONTROL" --key-condition-expression 'pk = :p' \
+    --filter-expression '#s = :o' --expression-attribute-names '{"#s":"status"}' \
+    --expression-attribute-values "{\":p\":{\"S\":\"REVIEW#IAMPROBE-$RUN\"},\":o\":{\"S\":\"open\"}}" \
+    --projection-expression 'pk, sk, #s, parked' --no-scan-index-forward
+  probe "read: a review item without a projection (everything)" denied rget "$CONTROL" "$REVIEW_KEY"
+  probe "read: a review item's attribute outside the list" denied \
+    rget "$CONTROL" "$REVIEW_KEY" 'pk, decidedBy, #s'
+  probe "read: a source record in the control table" denied \
+    rget "$CONTROL" "$(key "SOURCE#$RUN" META)" 'pk, sk'
+  probe "read: a report's own attributes" allowed \
+    rget "$TABLE" "$OBS_KEY" 'pk, sk, instance, receivedAt, observation'
+  probe "read: a report without a projection (everything)" denied rget "$TABLE" "$OBS_KEY"
+  probe "read: a report's archive housekeeping" denied rget "$TABLE" "$OBS_KEY" 'pk, archivedAt'
+  probe "read: a query of a source's reports" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$TABLE" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"SRC#$RUN\"}}" --projection-expression 'pk, sk'
+  probe "read: an assignment (OBS# partition)" denied rget "$TABLE" "$ASSIGN_KEY" 'pk, sk'
+  probe "read: a to-do" denied rget "$TABLE" "$INGEST_TODO_KEY" 'pk, sk'
+  probe "read: a decision" denied rget "$TABLE" "$WORKER_DEC_KEY" 'pk, sk'
+  probe "read: a batch receipt" denied rget "$TABLE" "$BATCH_KEY" 'pk, sk'
 else
   echo "verify-archiver-iam: read role not found; read probes skipped"
 fi

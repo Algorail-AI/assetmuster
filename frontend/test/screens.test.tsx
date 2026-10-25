@@ -12,6 +12,24 @@ interface Backend {
   override: Record<string, () => Response>;
   assets: Record<string, unknown>[];
   details: Record<string, Record<string, unknown>>;
+  reviews: Record<string, unknown>[];
+  reviewDetails: Record<string, Record<string, unknown>>;
+}
+
+const ITEM = `2026-10-17T11:00:00.000Z~R${'a'.repeat(32)}`;
+
+function reviewRow(n: number, over: Record<string, unknown> = {}) {
+  return {
+    itemId: n === 1 ? ITEM : `2026-10-1${n}T00:00:00.000Z~R${String(n).repeat(32)}`,
+    reviewId: `R${String(n).repeat(32)}`,
+    status: 'open',
+    sourceId: 'example-cmdb',
+    observationId: `obs-park-${n}`,
+    receivedAt: '2026-10-17T11:00:00.000Z',
+    reason: 'ambiguous',
+    candidateCount: 2,
+    ...over,
+  };
 }
 
 const NOW = '2026-10-17T12:00:00.000Z';
@@ -63,6 +81,41 @@ function newBackend(): Backend {
       },
     },
     override: {},
+    reviews: [
+      reviewRow(1),
+      reviewRow(2, {
+        reason: 'holder-overflow',
+        candidateCount: 26,
+        candidateCountIsMinimum: true,
+      }),
+      reviewRow(3, { reason: 'source-limit', candidateCount: 1 }),
+    ],
+    reviewDetails: {
+      [ITEM]: {
+        item: { ...reviewRow(1), instance: 'i-1', rules: [{ rule: 'vm-id', count: 2 }] },
+        report: {
+          observedAt: '2026-10-17T10:59:00.000Z',
+          assetType: 'virtual-system',
+          observationMode: 'snapshot',
+          schemaRevision: 'rev-3',
+          identifiers: [
+            { type: 'vm-id', strength: 'strong', value: 'VM-42', normalized: 'vm-42' },
+            { type: 'tag', strength: 'weak', value: 'T-1', namespace: { masked: true } },
+          ],
+          attributes: { hostname: { value: 'web-42' }, owner: { masked: true } },
+          artifactCount: 0,
+        },
+        candidates: [
+          {
+            assetId: '01JASSET000000000000000001',
+            assetType: 'virtual-system',
+            sourceCount: 2,
+            attributes: { hostname: { value: 'web-01' } },
+          },
+          { assetId: '01JASSET000000000000000002', pending: true },
+        ],
+      },
+    },
     assets: [
       {
         assetId: '01JASSET000000000000000001',
@@ -143,6 +196,18 @@ function apiHandler(b: Backend, requests: { method: string; path: string; body?:
     if (assetPath && method === 'GET') {
       const a = b.details[decodeURIComponent(assetPath[1]!)];
       return a ? jsonResponse(200, { asset: a }) : jsonResponse(404, { error: 'asset not found' });
+    }
+    if (key === 'GET /v1/review') {
+      const start = Number(u.searchParams.get('cursor') ?? 0);
+      return jsonResponse(200, {
+        items: b.reviews.slice(start, start + 2),
+        ...(start + 2 < b.reviews.length ? { nextCursor: String(start + 2) } : {}),
+      });
+    }
+    const reviewPath = /^\/v1\/review\/(.+)$/.exec(u.pathname);
+    if (reviewPath && method === 'GET') {
+      const r = b.reviewDetails[decodeURIComponent(reviewPath[1]!)];
+      return r ? jsonResponse(200, r) : jsonResponse(404, { error: 'review item not found' });
     }
     if (key === 'GET /v1/sources') return jsonResponse(200, { sources: b.sources });
     if (key === 'GET /v1/collectors') return jsonResponse(200, { collectors: b.collectors });
@@ -243,7 +308,7 @@ describe('navigation by role', () => {
       within(nav)
         .getAllByRole('link')
         .map((a) => a.textContent),
-    ).toEqual(['Inventory', 'Sources', 'Collectors', 'Schema']);
+    ).toEqual(['Inventory', 'Review queue', 'Sources', 'Collectors', 'Schema']);
     await waitFor(() => expect(window.location.hash).toBe('#/inventory'));
     expect(await screen.findByRole('navigation', { name: 'Asset types' })).toBeTruthy();
     expect(screen.getByText('Administrator')).toBeTruthy();
@@ -320,6 +385,77 @@ describe('inventory', () => {
 
   it('shows not found for an unknown asset', async () => {
     await start(['muster-reader'], '#/assets/01JNOPE000000000000000000');
+    expect(await screen.findByText('Not found')).toBeTruthy();
+  });
+});
+
+describe('review queue', () => {
+  it('shows a steward the queue in the navigation, but not a reader or an operator', async () => {
+    await start(['muster-steward'], '#/schema');
+    const links = () =>
+      within(screen.getByRole('navigation', { name: 'Main' }))
+        .getAllByRole('link')
+        .map((a) => a.textContent);
+    expect(links()).toEqual(['Inventory', 'Review queue', 'Schema']);
+    cleanup();
+    await start(['muster-reader'], '#/review');
+    expect(links()).not.toContain('Review queue');
+    expect(screen.getByRole('alert').textContent).toMatch('You do not have permission');
+    cleanup();
+    await start(['muster-operator'], '#/schema');
+    expect(links()).not.toContain('Review queue');
+  });
+
+  it('lists held-back reports with why each is here, and pages', async () => {
+    const { requests } = await start(['muster-steward'], '#/review');
+    expect(await screen.findByText('obs-park-1')).toBeTruthy();
+    expect(screen.getByText('Matches 2 assets')).toBeTruthy();
+    expect(screen.getByText('An identifier is shared by at least 26 assets')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'obs-park-1' }).getAttribute('href')).toBe(
+      `#/review/${encodeURIComponent(ITEM)}`,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(await screen.findByText('The matching asset has the most sources it can')).toBeTruthy();
+    expect(requests.filter((r) => r.path === '/v1/review')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Previous' }));
+    expect(await screen.findByText('obs-park-1')).toBeTruthy();
+  });
+
+  it('says when nothing is waiting', async () => {
+    const b = newBackend();
+    b.reviews = [];
+    await start(['muster-auditor'], '#/review', b);
+    expect(await screen.findByText('Nothing is waiting for review')).toBeTruthy();
+  });
+
+  it('shows an item: why, the report with masked values, and the candidate assets', async () => {
+    await start(['muster-steward'], `#/review/${encodeURIComponent(ITEM)}`);
+    expect(await screen.findByText('Why it is here: Matches 2 assets')).toBeTruthy();
+    expect(screen.getByText(/more than one existing asset/)).toBeTruthy();
+    expect(screen.getByText('VM-42')).toBeTruthy();
+    expect(screen.getByText('matched as vm-42')).toBeTruthy();
+    expect(screen.getByText('web-42')).toBeTruthy();
+    // The masked field and the masked namespace.
+    expect(screen.getAllByText('Masked')).toHaveLength(2);
+    expect(
+      screen.getByRole('link', { name: '01JASSET000000000000000001' }).getAttribute('href'),
+    ).toBe('#/assets/01JASSET000000000000000001');
+    expect(screen.getByText('Being assembled…')).toBeTruthy();
+    expect(screen.getByText(/arrives in a later version/)).toBeTruthy();
+  });
+
+  it('says when the report itself is only in the archive', async () => {
+    const b = newBackend();
+    const d = b.reviewDetails[ITEM]!;
+    delete d.report;
+    d.reportUnavailable = true;
+    await start(['muster-steward'], `#/review/${encodeURIComponent(ITEM)}`, b);
+    expect(await screen.findByText(/no longer in the database/)).toBeTruthy();
+    expect(screen.getByText('web-01')).toBeTruthy();
+  });
+
+  it('shows not found for an unknown item', async () => {
+    await start(['muster-steward'], '#/review/nope');
     expect(await screen.findByText('Not found')).toBeTruthy();
   });
 });

@@ -1,8 +1,9 @@
 /**
- * Lambda entry point for the inventory read routes. The gateway authenticates (a people-pool
- * access token on /v1, IAM on /iam/v1); checkAccess authorizes against the same permission
- * table as the administration routes (ADR-0016). This function has read-only access to the
- * inventory table and the schema, nothing else.
+ * Lambda entry point for the inventory read routes and the review queue. The gateway
+ * authenticates (a people-pool access token on /v1, IAM on /iam/v1); checkAccess authorizes
+ * against the same permission table as the administration routes (ADR-0016). This function has
+ * read-only access to current records, the schema, review items, and reports at their
+ * observation keys, nothing else.
  */
 import {
   BatchGetCommand,
@@ -17,8 +18,15 @@ import { checkAccess, type AccessConfig } from '../admin/access.js';
 import { loadConfig } from '../config.js';
 import { json, problem, requestIdFrom, toResult } from '../http.js';
 import { createLogger, type Logger } from '../logging.js';
-import { controlKeys } from '../keys.js';
+import { controlKeys, observationKeys } from '../keys.js';
 import { documentClient } from '../store/dynamo.js';
+import {
+  getReview,
+  listReviews,
+  type ReviewStore,
+  type StoredReport,
+  type StoredReview,
+} from './review.js';
 import { getAsset, listAssets, type ReadStore } from './service.js';
 
 /** Attributes of a current record: the only ones the read role may fetch (section 11 spirit). */
@@ -41,16 +49,60 @@ export const CURRENT_ATTRIBUTES = [
   'mergeEngineVersion',
 ];
 
-export class DynamoReadStore implements ReadStore {
+/** Attributes of a review item: the only ones the read role may fetch from `REVIEW#` keys. */
+export const REVIEW_ATTRIBUTES = [
+  'pk',
+  'sk',
+  'kind',
+  'reviewId',
+  'status',
+  'createdAt',
+  'updatedAt',
+  'occurrence',
+  'parked',
+];
+
+/**
+ * Attributes of a report at its observation key that the read role may fetch: not the archive
+ * housekeeping (`archivePending`, `hotUntil`, `ttl`, `archivedAt`).
+ */
+export const REPORT_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'observation'];
+
+/** `#a0, #a1, ...` names for a projection, since several attribute names are reserved words. */
+function projection(attributes: readonly string[]) {
+  const names = Object.fromEntries(attributes.map((a, i) => [`#a${i}`, a]));
+  return { ProjectionExpression: Object.keys(names).join(', '), ExpressionAttributeNames: names };
+}
+
+/** The placeholder `projection` gives an attribute. */
+function nameOf(attributes: readonly string[], attribute: string): string {
+  const i = attributes.indexOf(attribute);
+  if (i < 0) throw new Error(`${attribute} is not projected`);
+  return `#a${i}`;
+}
+
+export interface ReadTables {
+  inventory: string;
+  control: string;
+  observations: string;
+}
+
+export class DynamoReadStore implements ReadStore, ReviewStore {
   private readonly schemas = new Map<number, CompiledSchema>();
+  private readonly inventory: string;
+  private readonly control: string;
+  private readonly observations: string;
 
   constructor(
     private readonly doc: DynamoDBDocumentClient,
-    private readonly inventory: string,
-    private readonly control: string,
+    tables: ReadTables,
     private readonly sleep: (ms: number) => Promise<void> = (ms) =>
       new Promise((r) => setTimeout(r, ms)),
-  ) {}
+  ) {
+    this.inventory = tables.inventory;
+    this.control = tables.control;
+    this.observations = tables.observations;
+  }
 
   async listType(assetType: string, startAfter: string | undefined, limit: number) {
     const pk = `TYPE#${encodeKeyComponent(assetType)}`;
@@ -127,16 +179,73 @@ export class DynamoReadStore implements ReadStore {
     this.schemas.set(version, compiled);
     return compiled;
   }
+
+  async firstActivation() {
+    const r = await this.doc.send(
+      new GetCommand({
+        TableName: this.control,
+        Key: controlKeys.schemaVersion(1),
+        ProjectionExpression: 'activatedAt',
+      }),
+    );
+    return typeof r.Item?.activatedAt === 'string' ? r.Item.activatedAt : undefined;
+  }
+
+  async listOpenReviews(month: string, startAfter: string | undefined, limit: number) {
+    const pk = `REVIEW#${month}`;
+    const r = await this.doc.send(
+      new QueryCommand({
+        TableName: this.control,
+        KeyConditionExpression: `${nameOf(REVIEW_ATTRIBUTES, 'pk')} = :pk`,
+        // Every item is open until steward decisions exist; the filter keeps the list right then.
+        FilterExpression: `${nameOf(REVIEW_ATTRIBUTES, 'status')} = :open`,
+        ExpressionAttributeValues: { ':pk': pk, ':open': 'open' },
+        ...projection(REVIEW_ATTRIBUTES),
+        ScanIndexForward: false,
+        Limit: limit,
+        ...(startAfter ? { ExclusiveStartKey: { pk, sk: startAfter } } : {}),
+      }),
+    );
+    const last = r.LastEvaluatedKey?.sk;
+    return {
+      items: (r.Items ?? []) as StoredReview[],
+      ...(typeof last === 'string' ? { last } : {}),
+    };
+  }
+
+  async getReview(month: string, sk: string) {
+    const r = await this.doc.send(
+      new GetCommand({
+        TableName: this.control,
+        Key: { pk: `REVIEW#${month}`, sk },
+        ...projection(REVIEW_ATTRIBUTES),
+      }),
+    );
+    return r.Item?.kind === 'review' ? (r.Item as StoredReview) : undefined;
+  }
+
+  async getReport(sourceId: string, observationId: string) {
+    const r = await this.doc.send(
+      new GetCommand({
+        TableName: this.observations,
+        Key: observationKeys.observation(sourceId, observationId),
+        ...projection(REPORT_ATTRIBUTES),
+      }),
+    );
+    return r.Item?.observation ? (r.Item as StoredReport) : undefined;
+  }
 }
 
 export interface ReadHandlerDeps {
-  store: ReadStore;
+  store: ReadStore & ReviewStore;
   access: AccessConfig;
   log?: Logger;
+  now?: () => Date;
 }
 
 export function createHandler(deps: ReadHandlerDeps) {
   const baseLog = deps.log ?? createLogger({ service: 'read' });
+  const now = deps.now ?? (() => new Date());
   return async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
     const requestId = requestIdFrom(event);
     const access = checkAccess(event, deps.access);
@@ -155,14 +264,19 @@ export function createHandler(deps: ReadHandlerDeps) {
           ...(q.limit !== undefined ? { limit: q.limit } : {}),
         });
       } else if (access.route === 'GET /v1/assets/{assetId}') {
-        const raw = event.pathParameters?.assetId ?? '';
-        let assetId = '';
-        try {
-          assetId = decodeURIComponent(raw);
-        } catch {
-          assetId = '';
-        }
-        result = await getAsset(deps.store, assetId);
+        result = await getAsset(deps.store, decoded(event.pathParameters?.assetId));
+      } else if (access.route === 'GET /v1/review') {
+        const q = event.queryStringParameters ?? {};
+        result = await listReviews(
+          deps.store,
+          {
+            ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
+            ...(q.limit !== undefined ? { limit: q.limit } : {}),
+          },
+          now(),
+        );
+      } else if (access.route === 'GET /v1/review/{itemId}') {
+        result = await getReview(deps.store, decoded(event.pathParameters?.itemId));
       } else {
         return toResult(problem(404, requestId, `no route for ${access.route}`));
       }
@@ -180,6 +294,15 @@ export function createHandler(deps: ReadHandlerDeps) {
   };
 }
 
+/** A path parameter, percent-decoded; '' when it is absent or malformed, which no id matches. */
+function decoded(raw: string | undefined): string {
+  try {
+    return decodeURIComponent(raw ?? '');
+  } catch {
+    return '';
+  }
+}
+
 function fromEnvironment() {
   const config = loadConfig();
   const inventory = process.env.MUSTER_INVENTORY_TABLE;
@@ -187,7 +310,11 @@ function fromEnvironment() {
   if (!config.peopleIssuer) throw new Error('missing environment variable MUSTER_PEOPLE_ISSUER');
   const doc = documentClient(new DynamoDBClient({}));
   return createHandler({
-    store: new DynamoReadStore(doc, inventory, config.controlTable),
+    store: new DynamoReadStore(doc, {
+      inventory,
+      control: config.controlTable,
+      observations: config.observationsTable,
+    }),
     access: { issuer: config.peopleIssuer, clientIds: config.peopleClientIds },
   });
 }

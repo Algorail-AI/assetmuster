@@ -68,10 +68,34 @@ export const CURRENT_RECORD_ATTRIBUTES = [
   'mergeEngineVersion',
 ];
 
-/** Inventory read routes (ADR-0015), served by the read function with the same authorizers. */
+/** A review item's attributes; must match REVIEW_ATTRIBUTES in backend/src/read/handler.ts. */
+export const REVIEW_ITEM_ATTRIBUTES = [
+  'pk',
+  'sk',
+  'kind',
+  'reviewId',
+  'status',
+  'createdAt',
+  'updatedAt',
+  'occurrence',
+  'parked',
+];
+
+/**
+ * A report's attributes at its observation key, without the archive housekeeping; must match
+ * REPORT_ATTRIBUTES in backend/src/read/handler.ts.
+ */
+export const REPORT_ITEM_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'observation'];
+
+/**
+ * Inventory read routes (ADR-0015) and the read-only review queue, served by the read function
+ * with the same authorizers.
+ */
 export const READ_ROUTES = [
   ['/v1/assets', ['GET']],
   ['/v1/assets/{assetId}', ['GET']],
+  ['/v1/review', ['GET']],
+  ['/v1/review/{itemId}', ['GET']],
 ] as const;
 
 /**
@@ -176,7 +200,8 @@ export class IngestionStack extends Stack {
         ...(config.maintenance.configuration ? { MUSTER_MAINTENANCE_CONFIGURATION: 'true' } : {}),
       },
     });
-    // Inventory reads (ADR-0015): read-only access to asset records and the schema, nothing else.
+    // Inventory reads (ADR-0015) and the review queue: read-only access to asset records, the
+    // schema, review items and reports, each limited to its own keys and attributes.
     const liveInventory = tables.inventory.tableName;
     const liveInventoryArn = tables.inventory.tableArn;
     this.readFunction = fn('Read', 'read/handler.ts', {
@@ -229,6 +254,35 @@ export class IngestionStack extends Stack {
         conditions: {
           'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SCHEMA'] },
           Null: { 'dynamodb:LeadingKeys': 'false' },
+        },
+      }),
+    );
+    // The review queue: review items only, never sources, collectors or other control items.
+    this.readFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadReviews',
+        actions: ['dynamodb:GetItem', 'dynamodb:Query'],
+        resources: [tables.control.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['REVIEW#*'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': REVIEW_ITEM_ATTRIBUTES },
+          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+        },
+      }),
+    );
+    // A held-back report, one item at a time at its observation key (SRC#): never decisions,
+    // to-dos, assignments or batch receipts, and no query, so no listing of a source's reports.
+    this.readFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadReports',
+        actions: ['dynamodb:GetItem'],
+        resources: [tables.observations.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': REPORT_ITEM_ATTRIBUTES },
+          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
         },
       }),
     );

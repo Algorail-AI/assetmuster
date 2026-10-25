@@ -99,8 +99,10 @@ Facts that constrain the design. AWS documentation was checked on 2026-10-02.
      | `GET /v1/sources`, `GET /v1/sources/{id}` | administrator, operator, auditor |
      | `GET /v1/collectors` | administrator, operator, auditor. The list never contains secrets |
      | `PUT /v1/sources/{id}`, `POST /v1/collectors`, `PUT`/`DELETE /v1/collectors/{id}`, `PUT /v1/schema` | administrator |
+     | `GET /v1/assets`, `GET /v1/assets/{id}` | all five; fields above `internal` sensitivity are masked (ADR-0015 read routes, added with the pipeline) |
+     | `GET /v1/review`, `GET /v1/review/{id}` | administrator, steward, auditor. Read-only review queue, added 2026-10-25; deciding an item is Phase 3 |
 
-     Steward and read-only users gain more when the read API arrives (ADR-0015, proposed).
+     Routes added after this decision join the table as they ship.
    - The audit actor becomes `user:<sub>` with the username for people, and the IAM ARN, as
      today, for the IAM path.
 
