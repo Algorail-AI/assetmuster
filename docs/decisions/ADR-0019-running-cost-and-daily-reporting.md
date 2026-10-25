@@ -171,6 +171,8 @@ cost under section 1's rule. This makes ADR-0017 section 14's warning a requirem
   months of evidence (1.6 million occurrences): a restore would then cost about $18 plus $94 to
   save about an hour, and would need `--confirm`, since the total passes the default
   `rebuild.confirmAboveUsd` of $100. The fix is a small, separate change to the script.
+  **Done** on 2026-10-25: the script pre-warms only with `--prewarm`, and otherwise prints what
+  pre-warming would cost and save.
 
 ## Alternatives considered
 

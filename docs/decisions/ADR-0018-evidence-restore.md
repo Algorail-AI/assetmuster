@@ -154,8 +154,10 @@ with, so configuration stays frozen until the switch.
 **Procedure.**
 1. **Freeze.** Deploy with both pause switches on and `processing.paused`. Wait out the ingest
    and admin functions' timeouts and the 15-minute quiesce.
-2. **Fresh tables.** Deploy fresh generations of all three tables, warmed to the estimate's
-   throughput (section 8), and the runner in **observations stage**.
+2. **Fresh tables.** Deploy fresh generations of all three tables and the runner in
+   **observations stage**. The fresh observations table and its indexes are warmed to the
+   estimate's throughput (section 8) only when the operator asks (`--prewarm`, section 11) and a
+   cold table would add more than an hour.
 3. **Observations stage:** phases 1 to 3 below.
 4. **Resume ingestion.** Deploy with the fresh observations **and control** generations live,
    `maintenance.ingestion` off (`maintenance.configuration` stays on), and the runner in
@@ -347,8 +349,8 @@ phase's requests by kind, and the shards' working time:
   the data.
 
 `restore.sh` estimates from 150 occurrences a second per shard, the working rate measured with
-some margin, with at most 32 shards counted. With the faster runner, a large restore pre-warms
-the fresh tables to the 40,000 write units it can use (a one-time charge of about $94 at the
+some margin, with at most 32 shards counted. With the faster runner, a large restore run with
+`--prewarm` pre-warms the fresh tables to the 40,000 write units it can use (a one-time charge of about $94 at the
 us-east-1 rate) instead of about 7,000.
 
 `restore.sh` prints its estimate before writing anything, from the bucket's object count, and
@@ -383,7 +385,8 @@ ingestion, so it is separate from `make smoke`.
 - **The decision listing** (section 5) is split across shards when a deployment holds about 30
   million decision archives, where it passes an hour (ADR-0019 section 4).
 - **Pre-warming** (section 8) becomes the operator's choice rather than automatic, so a small
-  deployment is not charged about $94 to save an hour (ADR-0019 section 4).
+  deployment is not charged about $94 to save an hour (ADR-0019 section 4). Done on 2026-10-25:
+  `restore.sh --prewarm` (section 11).
 
 ### 11. As built (R3a, 2026-10-20)
 
@@ -462,10 +465,11 @@ the runner holding no grant on a live table in the observations stage:
   when the control table itself is gone. The scratch table is tagged with its run, since no stack
   owns it, and every exit that leaves it behind says so.
 - **Warm throughput is not the default** (the maintainer chose this on 2026-10-20). The script
-  pre-warms the fresh observations table and its indexes only when its estimate says a cold table
-  would add more than an hour, after printing the one-time cost, which counts toward
-  `rebuild.confirmAboveUsd` (billed at the region's rate for
-  one write capacity unit per unit of increase, per table and index). It pre-warms with
+  pre-warms the fresh observations table and its indexes only with `--prewarm` (since
+  2026-10-25; before, automatically) and only when its estimate says a cold table would add more
+  than an hour. Either way it prints the one-time cost and the hours saved; with `--prewarm` the
+  cost counts toward `rebuild.confirmAboveUsd` (billed at the region's rate for one write capacity
+  unit per unit of increase, per table and index). It pre-warms with
   `UpdateTable` after the deploy, so the table's template never carries a warm-throughput
   setting a later deploy would have to remove.
 - **FIPS.** With `fipsEndpoints` set, every AWS call the script and the control copy make uses

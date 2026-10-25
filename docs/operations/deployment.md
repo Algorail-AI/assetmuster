@@ -59,8 +59,9 @@ What moves the bill:
   regardless.
 - **`encryption.customerManagedKey`**: about $1 a month per key, plus its request charges.
 - **A restore from the evidence** (below): about $11.40 per million archived reports, once, plus
-  about $94 if the script pre-warms the fresh tables. At 2,000 assets daily, a year's evidence is
-  about 1.5 million reports: about $17.
+  about $94 if you ask it to pre-warm the fresh tables (`--prewarm`). At 2,000 assets daily, a
+  year's evidence is about 1.5 million reports: about $17, and too small for pre-warming to save
+  an hour.
 
 ## Deploy
 
@@ -510,10 +511,12 @@ the same `--run-id` resumes:
    counts the decisions the worker committed but never copied to the bucket: the restore decides
    those occurrences again, and the result may differ (ADR-0018 section 4).
 2. **Fresh tables.** Prints the estimate (about $11.40 per million occurrences, from ADR-0018
-   section 8, plus any pre-warming; above `rebuild.confirmAboveUsd` it needs `--confirm`) and deploys fresh generations
-   of all three tables with the runner in its observations stage. It pre-warms the fresh
-   observations table only when its estimate says a new table's 4,000 writes a second would add
-   more than an hour, and prints the one-time cost first.
+   section 8, plus any pre-warming you asked for; above `rebuild.confirmAboveUsd` it needs
+   `--confirm`) and deploys fresh generations of all three tables with the runner in its observations stage. When its estimate says a new
+   table's 4,000 writes a second would add more than an hour, it prints what pre-warming the
+   fresh observations table would cost (about $94, once) and how many hours it would save. It
+   pre-warms only if you passed `--prewarm`; to change your mind, answer no at the deploy prompt
+   and re-run with the same `--run-id`. Once this step is done, a resumed run keeps its choice.
 3. **Control copy.** A point-in-time recovery of the control table, from a moment after the
    freeze, into a scratch table `<prefix>-<env>-control-pitr-<run id>` (tagged with the run),
    copied into the fresh control table. No stack owns the scratch table: it holds a full copy of
