@@ -35,27 +35,53 @@ The two agree once item size is allowed for: dev's observations are about 1 KB, 
   daily.
 - Collectors are scheduled daily unless a source needs more. Hourly is a per-source choice whose
   cost the deployment guide shows. Muster does not schedule external collectors; each source's
-  registration records what it should do in `expectedUpdateFrequencyHours`. Nothing reads that
-  field yet. When freshness evaluation is built (Phase 2), a source without it is treated as daily.
+  registration records what it should do in `expectedUpdateFrequencyHours`. The Sources page
+  shows that field, but no freshness check uses it yet. When freshness evaluation is built
+  (Phase 2), a source without it is treated as daily.
 - **A grace period past the freshness threshold** (the maintainer chose this on 2026-10-25).
   With a 24-hour threshold and the default `expiringAfterFraction` of 0.75, an asset reported
   once a day would be "expiring" for the last six hours of every day, and would turn stale
   whenever a run was a little late. Instead, the threshold stays the expected interval (24 hours
   by default, requirements 8.1) and a grace period follows it:
   - **current** while the asset's age is within the threshold;
-  - **expiring** once the threshold has passed but the grace has not: a report is due or late;
+  - **expiring** once the threshold has passed but the grace has not: the expected update is
+    overdue;
   - **stale** once the threshold and the grace have both passed.
 
-  The grace is 6 hours by default, set globally and overridable wherever the threshold is. A
-  daily asset therefore shows nothing on a normal day, turns "expiring" at 24 hours when a run
-  is missed, and stale at 30. Requirement 8.1's "records approaching the freshness threshold"
-  are the expiring ones: due, and approaching the point where they count as stale. The freshness
-  batch replaces `expiringAfterFraction`, which nothing reads yet, with this grace setting, and
-  its configuration check flags a grace longer than its threshold (an hourly threshold with the
-  default 6-hour grace, for example). It costs nothing: it changes how age is judged, not how
-  often anything reports. Rejected: a 48-hour default threshold, which hides a missed day for too
-  long and departs from the 24-hour requirement; and collectors scheduled twice a day, about $15
-  a month more at the expected size, which still trips on a late run.
+  The grace is 6 hours by default. A daily asset therefore shows nothing on a normal day, turns
+  "expiring" at 24 hours when a run is missed, and stale at 30. Every asset is still evaluated
+  against its 24-hour expectation: an expiring one has missed it, and does not count as meeting
+  its freshness requirement in the percentage requirements 8.3 asks for.
+
+  **This changes requirement 8.1.** Its "records approaching the freshness threshold" become
+  "records whose expected update is overdue but still within the grace period", and the
+  requirements now say so. With daily reporting every asset approaches its threshold every day,
+  so the old category would only be noise.
+
+  It costs nothing: it changes how age is judged, not how often anything reports. Rejected: a
+  48-hour default threshold, which hides a missed day for too long and departs from the 24-hour
+  requirement; and collectors scheduled twice a day, about $15 a month more at the expected
+  size, which still trips on a late run.
+
+  **What the freshness batch must do with it:**
+  - Accept a grace wherever requirement 8.1 allows a threshold override (asset type, source,
+    field, environment, approved exception), resolved with the same precedence, and check each
+    effective threshold and grace together. A grace longer than its threshold (an hourly
+    threshold with the default 6-hour grace, for example) is a configuration warning, not a
+    refusal.
+  - Keep reading stored schema revisions that contain `expiringAfterFraction`: the freshness
+    settings reject unknown properties, and a rebuild compiles old revisions with today's
+    parser. The setting stays accepted but unused (deprecated), and the configuration check
+    says so, so a deployment can drop it at its next schema change.
+  - Apply the same grace to the per-source checks requirement 8.1 also asks for (an expected
+    source that stopped reporting an asset; a source that stopped submitting), each against that
+    source's `expectedUpdateFrequencyHours`. An asset's own age comes from its newest
+    observation from any source, so one healthy source can hide another's silence; the
+    per-source checks are what catch it. How `unreported` combines with the three age bands is
+    the batch's to settle.
+  - Statuses change at the moment the threshold or the grace passes, and the scheduled
+    evaluation notices at its next run. Its interval stays shorter than the shortest effective
+    grace, so no expiring period passes unseen.
 
 ### 2. The corrected cost model
 

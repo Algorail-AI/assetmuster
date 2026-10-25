@@ -459,6 +459,8 @@ Manual values should:
 
 The default expectation is that every active asset record will receive a qualifying update or observation at least once every 24 hours.
 
+A grace period, 6 hours by default and configurable wherever the threshold is, follows the threshold before a record counts as stale, so a source that reports once a day is not flagged for a run that is a little late (ADR-0019 section 1).
+
 The default threshold must be configurable globally and overridable by:
 
 - Asset type
@@ -470,7 +472,8 @@ The default threshold must be configurable globally and overridable by:
 The platform should identify:
 
 - Current records
-- Records approaching the freshness threshold
+- Records whose expected update is overdue but still within the grace period (ADR-0019 section 1;
+  this replaced "records approaching the freshness threshold" on 2026-10-25)
 - Stale records
 - Records no longer reported by an expected source
 - Sources or collectors that have stopped reporting
