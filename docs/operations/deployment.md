@@ -511,8 +511,8 @@ the same `--run-id` resumes:
    counts the decisions the worker committed but never copied to the bucket: the restore decides
    those occurrences again, and the result may differ (ADR-0018 section 4).
 2. **Fresh tables.** Prints the estimate (about $11.40 per million occurrences, from ADR-0018
-   section 8, plus any pre-warming; above `rebuild.confirmAboveUsd` it needs `--confirm`) and deploys fresh generations
-   of all three tables with the runner in its observations stage. When its estimate says a new
+   section 8, plus any pre-warming you asked for; above `rebuild.confirmAboveUsd` it needs
+   `--confirm`) and deploys fresh generations of all three tables with the runner in its observations stage. When its estimate says a new
    table's 4,000 writes a second would add more than an hour, it prints what pre-warming the
    fresh observations table would cost (about $94, once) and how many hours it would save. It
    pre-warms only if you passed `--prewarm`; to change your mind, answer no at the deploy prompt

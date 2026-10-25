@@ -322,13 +322,14 @@ if ! done_step fresh; then
   echo "restore: $occurrences occurrences; estimated cost \$$cost; evidence pass about $(((cold + 59) / 60)) minutes with cold tables" \
     "(ingestion stays paused for it)"
   warm_cost=0
+  warm_units=""
   rm -f "$STATE/warm"
   if ((cold - warm > 3600)); then
     offer=$(awk -v u="$units" -v c="$COLD_WRITE_UNITS" -v p="$DOLLARS_PER_WARM_WRITE_UNIT" 'BEGIN { printf "%.2f", 4 * (u - c) * p }')
     saves="pre-warming the fresh observations table and its 3 indexes to $units write units a second saves about $(((cold - warm) / 3600)) hours, for a one-time \$$offer"
     if [[ $PREWARM -eq 1 ]]; then
       warm_cost=$offer
-      echo "$units" > "$STATE/warm"
+      warm_units=$units
       echo "restore: $saves"
     else
       echo "restore: not pre-warming; with --prewarm, $saves"
@@ -339,18 +340,19 @@ if ! done_step fresh; then
   total=$(awk -v a="$cost" -v b="$warm_cost" 'BEGIN { printf "%.2f", a + b }')
   limit=$(jq -r '.rebuild.confirmAboveUsd // 100' "$BASE")
   if awk -v e="$total" -v l="$limit" 'BEGIN { exit !(e > l) }' && [[ $CONFIRM -ne 1 ]]; then
-    with=""
-    [[ -f "$STATE/warm" ]] && with=" with pre-warming"
-    rm -f "$STATE/warm"
-    die "the estimate (\$$total$with) is above rebuild.confirmAboveUsd (\$$limit); re-run with --confirm to proceed"
+    die "the estimate (\$$total${warm_units:+ with pre-warming}) is above rebuild.confirmAboveUsd (\$$limit); re-run with --confirm to proceed"
   fi
   deploy observations
+  # Saved only once the deploy went through, so a refusal leaves no choice behind.
+  [[ -z "$warm_units" ]] || echo "$warm_units" > "$STATE/warm" || fail "cannot save the pre-warming choice"
   mark fresh
 elif [[ $PREWARM -eq 1 && ! -f "$STATE/warm" ]]; then
   echo "restore: --prewarm has no effect on this resumed run: step 2 already decided not to pre-warm"
 fi
 if [[ -f "$STATE/warm" ]] && ! done_step warmed; then
   units=$(cat "$STATE/warm")
+  [[ $units =~ ^[1-9][0-9]{0,4}$ ]] && ((units <= MAX_WARM_WRITE_UNITS)) ||
+    die "the saved pre-warming choice in $STATE/warm is not a write-unit count up to $MAX_WARM_WRITE_UNITS"
   settled() { # the table and every index active, and every warm-throughput change applied
     local states
     # A read that fails is not "still updating": it ends the wait instead of polling for hours.

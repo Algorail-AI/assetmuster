@@ -154,8 +154,10 @@ with, so configuration stays frozen until the switch.
 **Procedure.**
 1. **Freeze.** Deploy with both pause switches on and `processing.paused`. Wait out the ingest
    and admin functions' timeouts and the 15-minute quiesce.
-2. **Fresh tables.** Deploy fresh generations of all three tables, warmed to the estimate's
-   throughput (section 8), and the runner in **observations stage**.
+2. **Fresh tables.** Deploy fresh generations of all three tables and the runner in
+   **observations stage**. The fresh observations table and its indexes are warmed to the
+   estimate's throughput (section 8) only when the operator asks (`--prewarm`, section 11) and a
+   cold table would add more than an hour.
 3. **Observations stage:** phases 1 to 3 below.
 4. **Resume ingestion.** Deploy with the fresh observations **and control** generations live,
    `maintenance.ingestion` off (`maintenance.configuration` stays on), and the runner in
