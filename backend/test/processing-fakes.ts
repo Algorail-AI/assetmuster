@@ -389,6 +389,9 @@ export class FakeProcessingStore implements ProcessingStore {
       this.pointers?.registryVersion !== m.pointers.registryVersion
     )
       return 'conflict' as const;
+    // DynamoDB refuses a transaction that names one key twice, before applying any of it.
+    const keys = [...m.index.delete, ...m.index.put].map((i) => `${i.pk}|${i.sk}`);
+    if (new Set(keys).size !== keys.length) throw new Error('two operations on one item');
     head.mergeGen += 1;
     head.mergedState = m.state;
     if (m.blocked) head.mergeBlocked = m.state;
@@ -396,9 +399,6 @@ export class FakeProcessingStore implements ProcessingStore {
     delete head.projectPendingAt;
     delete head.projectPendingShard;
     this.current.set(m.assetId, structuredClone(m.current));
-    // DynamoDB refuses a transaction that names one key twice.
-    const keys = [...m.index.delete, ...m.index.put].map((i) => `${i.pk}|${i.sk}`);
-    if (new Set(keys).size !== keys.length) throw new Error('two operations on one item');
     for (const k of m.index.delete) this.fieldIndex.delete(`${k.pk}|${k.sk}`);
     for (const i of m.index.put) this.fieldIndex.set(`${i.pk}|${i.sk}`, structuredClone(i));
     this.merges++;

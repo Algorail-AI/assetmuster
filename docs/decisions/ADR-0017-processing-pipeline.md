@@ -768,7 +768,7 @@ queries the `D` shards; the decision-archive function alone sweeps them.
 | Grant | Actions and prefixes |
 |---|---|
 | Reads | `GetItem` and `Query` on `ASSET#*`, `ID#*` and `PENDING#*`. No index queries: `byHead` belongs to the re-merge pass and `byProjectPending` to the projection sweep |
-| Transaction only | `PutItem` and `UpdateItem` on `ASSET#*` and `ID#*`; `PutItem` on `TYPE#*`; `PutItem` and `DeleteItem` on `PENDING#*` |
+| Transaction only | `PutItem` and `UpdateItem` on `ASSET#*` and `ID#*`; `PutItem` on `TYPE#*`; `PutItem` and `DeleteItem` on `PENDING#*`; `PutItem` and `DeleteItem` on `IDX#*`, the field index the merge replaces (added 2026-10-26, data-model 6.5) |
 | Condition checks | `ConditionCheckItem` on `ASSET#*` and `ID#*` |
 | Standalone | None |
 
@@ -799,7 +799,8 @@ above `foldedGen` can disappear.
 - S3: `GetObject` on `observations/*`;
 - inventory table: `GetItem` and `Query` on `ASSET#*` and `PENDING#*`, plus `Query` on
   `index/byProjectPending` (projection sweep) or `index/byHead` (re-merge pass); transaction-only `PutItem` and
-  `UpdateItem` on `ASSET#*`, and `DeleteItem` on `PENDING#*`; `ConditionCheckItem` on `ASSET#*`;
+  `UpdateItem` on `ASSET#*`, `DeleteItem` on `PENDING#*`, and `PutItem` and `DeleteItem` on
+  `IDX#*` (the merge's field index); `ConditionCheckItem` on `ASSET#*`;
 - control table: the strong reads and condition checks on `SCHEMA`, `SOURCEREGISTRY`,
   `MERGEENGINE` and `SOURCE#*`; and `GetItem` and `PutItem` on exactly its own checkpoint,
   `SWEEP#process-project` or `SWEEP#process-remerge`;
@@ -880,7 +881,7 @@ prove it.
 
 **Live verification** is a gate: a failing check blocks the pull request, and there is no
 fallback to an unscoped grant. A script like `verify-archiver-iam.sh` proves:
-- every standalone write to `ASSET#`, `ID#`, `TYPE#`, `PENDING#` and `REVIEW#` is denied;
+- every standalone write to `ASSET#`, `ID#`, `TYPE#`, `PENDING#`, `IDX#` and `REVIEW#` is denied;
 - a standalone `PutItem` or `DeleteItem` on `DECAUTO#` is denied, and so is an update touching
   any attribute beyond the housekeeping ones or asking for return values; the exact housekeeping
   update succeeds;
@@ -1068,8 +1069,9 @@ next starts. Every write is idempotent, so a lost response or a resumed run repe
 **Rebuild role**, temporary. Every write grant carries `dynamodb:ReturnValues = NONE`.
 - **New inventory table:** `GetItem` and `Query` on `ASSET#*`, `ID#*` and `TYPE#*`; standalone
   `PutItem` and `UpdateItem` on `ASSET#*`, `ID#*` and `TYPE#*`, for the idempotent identity, view
-  and history phases; transaction-only `PutItem` and `UpdateItem` on `ASSET#*`, and condition
-  checks on `ASSET#*`, for the publish.
+  and history phases; transaction-only `PutItem` and `UpdateItem` on `ASSET#*`, transaction-only
+  `PutItem` on `IDX#*` (the field index, added 2026-10-26), and condition checks on `ASSET#*`,
+  for the publish.
 - **Previous inventory table:** `Query` on `ASSET#*`, read-only, for belief history.
 - **Observations table:** `Scan` restricted to `dynamodb:Select = SPECIFIC_ATTRIBUTES` and the
   exact attributes it needs (keys, `instance`, `receivedAt`, and the decision payload). A

@@ -282,7 +282,15 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
       TargetReads: [['dynamodb:GetItem', 'dynamodb:Query'], keys(['ASSET#*', 'ID#*', 'TYPE#*'])],
       TargetWrites: [
         ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
-        { ...keys(['ASSET#*', 'ID#*', 'TYPE#*', 'IDX#*']), ...noReturn },
+        { ...keys(['ASSET#*', 'ID#*', 'TYPE#*']), ...noReturn },
+      ],
+      TargetIndexPuts: [
+        ['dynamodb:PutItem'],
+        {
+          ...keys(['IDX#*']),
+          StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
+          ...noReturn,
+        },
       ],
       TargetChecks: [['dynamodb:ConditionCheckItem'], { ...keys(['ASSET#*']), ...noReturn }],
       ObsScan: [

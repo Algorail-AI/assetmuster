@@ -478,7 +478,13 @@ export class ProcessingStack extends Stack {
         keys(['ASSET#*', 'ID#*', 'TYPE#*']),
       );
       grant('TargetWrites', ['dynamodb:PutItem', 'dynamodb:UpdateItem'], targetArn, {
-        ...keys(['ASSET#*', 'ID#*', 'TYPE#*', 'IDX#*']),
+        ...keys(['ASSET#*', 'ID#*', 'TYPE#*']),
+        ...noReturn,
+      });
+      // The field index goes in with the record it describes, in the publish transaction only.
+      grant('TargetIndexPuts', ['dynamodb:PutItem'], targetArn, {
+        ...keys(['IDX#*']),
+        StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
         ...noReturn,
       });
       grant('TargetChecks', ['dynamodb:ConditionCheckItem'], targetArn, {

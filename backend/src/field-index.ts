@@ -13,18 +13,22 @@
  * - sort key `=<value>#ASSET#<assetId>` for a value, and `~#ASSET#<assetId>` for a sortable field
  *   with none, so assets without a value sort last.
  *
- * Values: text is folded to lower case, so matching ignores case (the record keeps the stored
- * spelling); numbers become 16 hex digits whose byte order is numeric order; dates and
- * datetimes are stored at fixed width and sort as they are. A value is cut at 256 bytes, the
- * indexed-value limit at ingestion, so a value stored before its field was indexed still gets an
- * entry. Lists, objects and artifacts are not indexed.
+ * Values: put through the field's own normalization first (ingestion's `normalizeScalar`), so a
+ * schema default, which the merge copies as written, and a person's search text index like a
+ * reported value; then text is folded to lower case, so matching ignores case (the record keeps
+ * the stored spelling); numbers become 16 hex digits whose byte order is numeric order; dates
+ * and datetimes are fixed-width once normalized and sort as they are. A value is cut at 256
+ * bytes, the indexed-value limit at ingestion, so a value stored before its field was indexed
+ * still gets an entry. Lists, objects and artifacts are not indexed.
  */
 import { createHash } from 'node:crypto';
 import {
   encodeKeyComponent,
+  normalizeScalar,
   type CompiledSchema,
   type FieldDefinition,
   type FieldType,
+  type Normalization,
 } from '@muster/shared';
 
 /** One index entry. `assetId` lets a reader and the rebuild compare tie it to its asset. */
@@ -112,17 +116,23 @@ function cut(text: string, max: number): string {
 }
 
 /**
- * The indexed form of a stored value, or undefined when it has none (absent, null, or a kind
- * the index does not cover). The read side applies the same function to a filter's value.
+ * The indexed form of a value, or undefined when it has none (absent, null, or a kind the index
+ * does not cover). The read side applies the same function to a filter's value.
  */
-export function indexValue(type: FieldType, value: unknown): string | undefined {
+export function indexValue(
+  type: FieldType,
+  value: unknown,
+  normalization: Normalization = 'exact',
+): string | undefined {
   if (!INDEXED_TYPES.has(type)) return undefined;
   // By the declared type: a value of another kind (never stored; validated at ingestion) has none.
   if (type === 'number' || type === 'integer')
     return typeof value === 'number' && Number.isFinite(value) ? numberKey(value) : undefined;
   if (type === 'boolean') return typeof value === 'boolean' ? String(value) : undefined;
   if (typeof value !== 'string') return undefined;
-  return cut(FOLDED_TYPES.has(type) ? value.toLowerCase() : value, MAX_INDEXED_VALUE_BYTES);
+  const stored = normalizeScalar(type, normalization, value);
+  if (typeof stored !== 'string') return undefined;
+  return cut(FOLDED_TYPES.has(type) ? stored.toLowerCase() : stored, MAX_INDEXED_VALUE_BYTES);
 }
 
 /**
@@ -152,7 +162,7 @@ export function indexItems(record: Record<string, unknown>, schema: CompiledSche
   const out: IndexItem[] = [];
   for (const f of indexedFields(schema, assetType)) {
     const pk = indexPartition(assetType, f.name, f.lowCardinality ? shardOf(assetId) : undefined);
-    const v = indexValue(f.type, attributes[f.name]?.value);
+    const v = indexValue(f.type, attributes[f.name]?.value, f.normalization);
     if (v !== undefined) out.push({ pk, sk: valueSortKey(v, assetId), assetId });
     else if (f.sortable) out.push({ pk, sk: missingSortKey(assetId), assetId });
   }

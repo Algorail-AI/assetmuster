@@ -58,6 +58,17 @@ describe('indexValue', () => {
     expect(indexValue('string', 42)).toBeUndefined();
   });
 
+  it('normalizes like ingestion first, so a schema default sorts with reported values', () => {
+    // The merge copies a datetime default as written; reported values are stored at fixed width.
+    const def = indexValue('datetime', '2026-10-26T00:00:00Z')!;
+    const reported = indexValue('datetime', '2026-10-26T00:00:00.500000000Z')!;
+    expect(def).toBe('2026-10-26T00:00:00.000000000Z');
+    expect(byBytes(def, reported)).toBeLessThan(0);
+    expect(indexValue('datetime', '2026-10-26T02:00:00+02:00')).toBe(def);
+    expect(indexValue('ipAddress', '2001:DB8::0:1')).toBe(indexValue('ipAddress', '2001:db8::1'));
+    expect(indexValue('string', '  Web-01 ', 'trim')).toBe('web-01');
+  });
+
   it('cuts a long value at 256 bytes without splitting a character', () => {
     expect(indexValue('string', 'x'.repeat(300))).toBe('x'.repeat(256));
     // 'é' is two bytes: 128 of them fill 256 bytes exactly, and the 129th does not fit.
@@ -73,6 +84,15 @@ describe('sort keys', () => {
     );
     expect([...keys].sort(byBytes)).toEqual(keys);
     expect(byBytes(valueSortKey('\u{10FFFF}', A), missingSortKey(A))).toBeLessThan(0);
+  });
+
+  it("stay within DynamoDB's 1,024-byte sort key for the longest, most escaped value", () => {
+    // Every escaped character triples; 4-byte characters do not escape. Either way, well under.
+    for (const v of ['#'.repeat(400), '\u0000'.repeat(400), '\u{1F600}'.repeat(100)]) {
+      const key = valueSortKey(indexValue('string', v)!, A);
+      expect(Buffer.byteLength(key, 'utf8')).toBeLessThanOrEqual(1024);
+    }
+    expect(Buffer.byteLength(valueSortKey(indexValue('string', '#'.repeat(400))!, A))).toBe(802);
   });
 
   it('keep a prefix a prefix, and never let a value end early', () => {
