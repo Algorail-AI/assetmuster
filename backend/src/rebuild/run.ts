@@ -111,7 +111,7 @@ export const stageOf = (phase: Phase): Stage =>
   phase === 'config' || phase === 'evidence' ? 'observations' : 'inventory';
 
 export interface Report {
-  kind: 'missing-review' | 'orphaned-review' | 'todo-with-decision';
+  kind: 'missing-review' | 'orphaned-review' | 'todo-with-decision' | 'unchecked-reviews';
   detail: string;
 }
 
@@ -135,8 +135,13 @@ export interface RunState {
   /** The pointers at the start; the publish requires them unchanged. */
   schemaRevision?: string;
   registryVersion?: string;
-  /** Month of schema revision 1's activation: no review can be older. */
+  /** Month of schema revision 1's activation; the review check also covers the month before. */
   reviewsFrom?: string;
+  /**
+   * The earliest month the review check covered. Absent on a run that finished the check before
+   * the check covered the month before the activation: the publish then reports that month.
+   */
+  reviewsCheckedFrom?: string;
   /** Asset types the identity phase listed: the views and publish phases enumerate exactly these. */
   assetTypes: string[];
   /** The latest frozen registry version any occurrence names. */
@@ -173,6 +178,8 @@ export interface ShardState {
   reportCount: number;
   /** Configuration: what shard 0 read, for the run to take when the phase ends. */
   config?: { schemaRevision: string; registryVersion: string; reviewsFrom: string };
+  /** Reviews: the earliest month the check covered, set when it finishes. */
+  reviewsCheckedFrom?: string;
   /** Identity: the asset types this shard listed. */
   assetTypes?: string[];
   /** Archive decisions: the latest frozen registry version its occurrences name. */
@@ -662,6 +669,10 @@ const config: Runner = async (deps, run, s) => {
     throw new StopRun(`the active schema revision ${pointers.schemaRevision} is missing`);
   const first = await deps.store.schemaActivatedAt(1);
   if (!first) throw new StopRun('schema revision 1 is missing, so reviews cannot be bounded');
+  if (!MONTH.test(first.slice(0, 7)))
+    throw new StopRun(
+      `schema revision 1's activatedAt is not a timestamp, so reviews cannot be bounded`,
+    );
   s.config = { ...pointers, reviewsFrom: first.slice(0, 7) };
   return true;
 };
@@ -1245,22 +1256,39 @@ const verifyEnd: PhaseEnd = (run) => {
 
 // ----- Phase 5: open reviews have parked decisions (shard 0)
 
+const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
+
 function nextMonth(m: string): string {
   const [y, mo] = m.split('-').map(Number) as [number, number];
   return mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, '0')}`;
 }
 
+function previousMonth(m: string): string {
+  const [y, mo] = m.split('-').map(Number) as [number, number];
+  return mo === 1 ? `${y - 1}-12` : `${y}-${String(mo - 1).padStart(2, '0')}`;
+}
+
 /**
  * Page every `REVIEW#<yyyy-mm>` partition from the month schema revision 1 was activated through
- * the cutoff month. An open review whose occurrence's decision is absent or not parked is an
- * orphan that would otherwise stay available for steward action.
+ * the cutoff month, then the month before the activation: ingestion stamps `receivedAt` before it
+ * reads the schema, so a request in flight across the first activation can carry that month, and
+ * no review can be older. It comes last so a run resumed partway through the check after an
+ * upgrade still reaches it. An open review whose occurrence's decision is absent or not parked is
+ * an orphan that would otherwise stay available for steward action.
  */
 const reviews: Runner = async (deps, run, s) => {
-  let month = (s.cursor?.month as string | undefined) ?? run.reviewsFrom!;
-  let cursor = s.cursor?.page as Cursor | undefined;
   const last = run.cutoff.slice(0, 7);
-  while (byteCompare(month, last) <= 0) {
-    const page = await deps.store.listReviews(month, cursor);
+  const months: string[] = [];
+  for (let m = run.reviewsFrom!; byteCompare(m, last) <= 0; m = nextMonth(m)) months.push(m);
+  months.push(previousMonth(run.reviewsFrom!));
+  let i = s.cursor ? months.indexOf(s.cursor.month as string) : 0;
+  if (i < 0)
+    throw new Error(
+      `the review check's position ${String(s.cursor?.month)} is not a month it walks`,
+    );
+  let cursor = s.cursor?.page as Cursor | undefined;
+  while (i < months.length) {
+    const page = await deps.store.listReviews(months[i]!, cursor);
     for (const item of page.items) {
       if (item.status !== 'open') continue;
       bump(s, 'openReviews');
@@ -1288,11 +1316,28 @@ const reviews: Runner = async (deps, run, s) => {
         );
     }
     cursor = page.cursor;
-    if (!cursor) month = nextMonth(month);
-    s.cursor = { month, ...(cursor ? { page: cursor } : {}) };
-    if (!budgetLeft(deps)) return byteCompare(month, last) > 0;
+    if (!cursor) i++;
+    if (i === months.length) break;
+    s.cursor = { month: months[i], ...(cursor ? { page: cursor } : {}) };
+    if (!budgetLeft(deps)) return false;
   }
+  s.reviewsCheckedFrom = months[months.length - 1];
   return true;
+};
+
+const reviewsEnd: PhaseEnd = (run, shards) => {
+  run.reviewsCheckedFrom = shards[0]!.reviewsCheckedFrom;
+};
+
+/** A repair run that finished its review check before an upgrade says what it did not check. */
+const publishEnd: PhaseEnd = (run) => {
+  if (run.mode === 'restore' || run.reviewsCheckedFrom) return;
+  run.reportCount++;
+  if (run.reports.length < MAX_REPORTS)
+    run.reports.push({
+      kind: 'unchecked-reviews',
+      detail: `REVIEW#${previousMonth(run.reviewsFrom!)} was not checked: this run finished its review check before an upgrade added that month; start a new run to check it`,
+    });
 };
 
 // ----- Phase 6: identity
@@ -1581,7 +1626,9 @@ const PHASE_RUNNERS: Record<WorkPhase, Runner> = {
 const PHASE_ENDS: Partial<Record<WorkPhase, PhaseEnd>> = {
   config: configEnd,
   'archive-decisions': archiveDecisionsEnd,
+  reviews: reviewsEnd,
   evidence: evidenceEnd,
   identity: identityEnd,
+  publish: publishEnd,
   verify: verifyEnd,
 };
