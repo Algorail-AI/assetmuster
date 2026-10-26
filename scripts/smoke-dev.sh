@@ -338,6 +338,11 @@ decision_of() { # decision_of SOURCE OBSERVATION-ID INSTANCE: wait for the worke
     sleep 2
   done
 }
+index_entry() { # index_entry PK SK: "found" when the field-index entry exists, for the asset it names
+  aws dynamodb get-item --region "$REGION" --table-name "$INVENTORY_TABLE" --consistent-read \
+    --key "$(jq -cn --arg p "$1" --arg s "$2" '{pk: {S: $p}, sk: {S: $s}}')" --output json 2>/dev/null |
+    jq -e --arg a "$ASSET_A" '.Item.assetId.S == $a' >/dev/null && echo found || echo missing
+}
 asset_where() { # asset_where ASSET-ID JQ-TEST: wait until the asset read satisfies the test; prints the code
   local deadline=$((SECONDS + ${SMOKE_PROCESS_SECONDS:-90})) code
   while :; do
@@ -500,6 +505,7 @@ SCOPE=$(output ingestion IngestScope) || die "cannot read IngestScope"
 OBS_TABLE=$(output storage ObservationsTableName) || die "cannot read stack $PREFIX-$ENVIRONMENT-storage"
 CONTROL_TABLE=$(output storage ControlTableName) || die "cannot read ControlTableName"
 BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
+INVENTORY_TABLE=$(output storage InventoryTableName 2>/dev/null) || INVENTORY_TABLE=""
 [[ "$API" == https://* && "$TOKEN_URL" == https://* ]] || die "stack outputs are not https URLs"
 [[ "$(output ingestion IamRoutes)" == true ]] ||
   die "this deployment has adminApi.iamRoutes off; the smoke test administers through /iam/v1"
@@ -759,6 +765,16 @@ else
   check "the inventory list for virtual-system answers" 200 "$(admin GET '/v1/assets?type=virtual-system')" "$(body)"
   jq -e '.assets | length > 0' "$TMP/body" >/dev/null
   expect "the list holds assets"
+
+  # The field index (data-model 6.5): the merge that published the smoke asset wrote its entries,
+  # a low-variety field's in the shard its asset id picks.
+  if [[ -n "$ASSET_A" && -n "$INVENTORY_TABLE" && "$INVENTORY_TABLE" != None ]]; then
+    settle "the smoke asset's deviceName is in the field index" found "" -- \
+      index_entry "IDX#virtual-system#deviceName" "=smoke-vm01#ASSET#$ASSET_A"
+    SHARD=$((16#$(printf '%s' "$ASSET_A" | sha256sum | cut -c1-2) % 8))
+    settle "its environment is in the field index, shard $SHARD" found "" -- \
+      index_entry "IDX#virtual-system#environment#$SHARD" "=test#ASSET#$ASSET_A"
+  fi
 
   # CSV export (requirements 11.1): the gateway passes the compressed file through unchanged,
   # the file holds the smoke asset's row, and a masked field cannot be asked for.

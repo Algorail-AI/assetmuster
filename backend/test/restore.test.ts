@@ -570,6 +570,7 @@ describe('evidence restore: acceptance', () => {
       'typeListings',
       'views',
       'current',
+      'fieldIndex',
       'pending',
     ] as const)
       (fresh as unknown as Record<string, unknown>)[name] = structuredClone(store[name]);
@@ -580,6 +581,7 @@ describe('evidence restore: acceptance', () => {
     for (const [key] of fresh.ledger) if (key.startsWith(`${lostId}|`)) fresh.ledger.delete(key);
     for (const [key, c] of fresh.claims) if (c.assetId === lostId) fresh.claims.delete(key);
     for (const ids of fresh.typeListings.values()) ids.delete(lostId);
+    for (const [key, i] of fresh.fieldIndex) if (i.assetId === lostId) fresh.fieldIndex.delete(key);
 
     expect(
       await processTodo({ ...deps, store: fresh, now: () => new Date(CUTOFF) }, d.lostNew),

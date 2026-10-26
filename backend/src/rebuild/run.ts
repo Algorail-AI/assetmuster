@@ -39,6 +39,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJson } from '@muster/shared';
 import type { Logger } from '../logging.js';
 import { todoShard } from '../archive/shard.js';
+import { indexItems } from '../field-index.js';
 import { evidenceKeys, observationKeys } from '../keys.js';
 import { estimateItemBytes } from '../store/item-size.js';
 import { evidenceDigestOf } from '../processing/decide.js';
@@ -1577,13 +1578,16 @@ const publish: Runner = async (deps, run, s) => {
     });
     const bytes = estimateItemBytes({ pk: `ASSET#${assetId}`, sk: 'CURRENT', ...record });
     const blocked = bytes > MAX_CURRENT_RECORD_BYTES;
+    const current = blocked ? blockedEnvelope(record, bytes) : record;
     const plan = {
       assetId,
       runId: run.runId,
       state: { viewsVersion: head.viewsVersion, foldedGen: head.assignGen, targetKey },
       blocked,
-      current: blocked ? blockedEnvelope(record, bytes) : record,
+      current,
       pointers,
+      // The same entries the worker's merge writes for this record (field-index.ts).
+      index: indexItems(current, schema.compiled),
     };
     // Every shard's publish checks the same two pointers, so publishes at the same moment can
     // cancel each other; that is contention, retried, never a refusal.

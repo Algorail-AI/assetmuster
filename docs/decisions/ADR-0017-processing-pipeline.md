@@ -554,10 +554,13 @@ another asset, the old asset's previous winner cannot be recovered from a compen
 alone. Phase 3 must refold the affected source of the losing asset from its ledger, or define its
 own bounded protocol.
 
-Field-index items, `IDXSTAT` statistics and the query planner are **not** part of this pipeline
-yet. They arrive with the read API and are filled in by a re-merge pass: adding them is a merge
-merge engine version change. The identifiers summary in the current record is likewise deferred.
-Identifier queries use claims and lookups.
+**As built (2026-10-26): field-index items** (data-model 6.5) are written by the merge, in the
+transaction that publishes the current record, from `backend/src/field-index.ts`; the merge reads
+the published record to work out which entries to replace, and the merge engine version moved to
+`merge-2`. The repair rebuild and the evidence restore write the same entries on publish. Until
+the re-merge pass exists, an asset gets its entries on its next merge. `IDXSTAT` statistics and
+the query planner arrive with the search read API. The identifiers summary in the current record
+is still deferred. Identifier queries use claims and lookups.
 
 ### 7. Re-merge after a rules change
 

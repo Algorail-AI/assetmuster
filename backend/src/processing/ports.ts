@@ -6,6 +6,7 @@
  */
 import type { CompiledSchema } from '@muster/shared';
 import type { BoundedObject } from '../store/bounded-object.js';
+import type { IndexItem, IndexKey } from '../field-index.js';
 import type { SourceRecord } from '../store/types.js';
 import type { OccurrenceId } from './keys.js';
 import type { Decision, HolderRecord, MergeState, PendingMarker, SourceView } from './model.js';
@@ -135,6 +136,8 @@ export interface ProcessingStore extends ResolveReads {
   getPointers(): Promise<{ schemaRevision: string; registryVersion: string } | undefined>;
   /** The latest registration at or before `registryVersion` (the source-registration read). */
   getRegistration(sourceId: string, registryVersion: string): Promise<SourceRecord | undefined>;
+  /** Strong read of the published current record (or blocked envelope), whole. */
+  getCurrent(assetId: string): Promise<Record<string, unknown> | undefined>;
   commitMerge(m: MergeCommit): Promise<'ok' | 'conflict'>;
 }
 
@@ -147,4 +150,6 @@ export interface MergeCommit {
   current: Record<string, unknown>;
   /** Pointers the merge read: checked in the transaction. */
   pointers: { schemaRevision: string; registryVersion: string };
+  /** Field-index entries to put and delete, in the same transaction (field-index.ts). */
+  index: { put: IndexItem[]; delete: IndexKey[] };
 }

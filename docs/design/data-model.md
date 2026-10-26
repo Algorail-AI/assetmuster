@@ -379,8 +379,8 @@ sweep), `D` decisions awaiting archive (ADR-0017); IAM limits each role to its o
 | Relationship (reserved) | `ASSET#<assetId>` | `REL#<kind>#<otherAssetId>` | Not used in v1 |
 | Strong identifier claim | `ID#<type>#<namespace>#<normalized>` | `CLAIM` | Exactly one item per value; `assetId` is an attribute; created with a not-exists condition (4.3) |
 | Weak identifier lookup | `ID#<type>#<namespace>#<normalized>` | `ASSET#<assetId>` | One item per asset holding the value; >1 live item = ambiguous |
-| Field index | `IDX#<field>` or `IDX#<field>#<shard>` | `<normalizedValue>#ASSET#<assetId>` | Only for fields marked searchable or sortable |
-| Index statistics | `IDXSTAT` | `<field>` | Approximate item count and distinct-value count per field index, maintained by the merge and refreshed by the freshness job; used by the query planner |
+| Field index | `IDX#<assetType>#<field>`, or `…#<0-7>` for a `lowCardinality` field | `=<indexed value>#ASSET#<assetId>`, or `~#ASSET#<assetId>` for a sortable field with no value | Searchable or sortable scalar fields only (6.5); carries `assetId`. Written by the merge in the current record's transaction (`backend/src/field-index.ts`) |
+| Index statistics | `IDXSTAT` | `<field>` | **Not built.** Approximate counts per field index, for the query planner; whether the planner needs them is decided with the search read API (6.5) |
 | Type listing | `TYPE#<assetType>` | `ASSET#<assetId>` | Cheap "all assets of type X" |
 
 GSIs: `byFreshness` (`freshnessStatus`, `lastObservedAt`) for the stale/expiring lists; `byCuration`
@@ -429,21 +429,35 @@ enough; the record itself has a budget, enforced in three places:
 - Ingestion rejects an observation containing any value over the field's cap, with an error that
   names the field and points the collector at artifacts.
 - Merge computes the serialized size of the record it is about to write. If a schema change or
-  an edge case pushes it over 380 KB, merge writes nothing, records a `record-too-large` finding
-  naming the largest fields, and leaves the previous current record in place. This is expected to
-  be unreachable under the caps above; it exists so the failure is visible rather than a silent
-  write error.
+  an edge case pushes it over 380 KB, merge publishes a bounded **blocked envelope** in its
+  place: the asset's identity and sizes, no attributes (ADR-0017 section 6, which amended this
+  section; the previous record is not kept, so a rebuild reproduces the envelope). No finding is
+  written yet; findings are Phase 2. This is expected to be unreachable under the caps above.
+- The 256-byte cap holds under the schema revision an observation was accepted under. A field
+  made searchable later can still hold a longer value, so the index cuts every value at 256
+  bytes (6.5).
 
 ### 6.5 The field index, honestly
 
-The `IDX#<field>` pattern gives search and sort over arbitrary configured fields without a
-DynamoDB index per field. Because the sort key starts with the normalized value, querying the
-partition returns assets **sorted by that field**, and a `begins_with` condition gives prefix
-search. Two limits and how they are handled:
+The `IDX#<assetType>#<field>` pattern gives search and sort over arbitrary configured fields
+without a DynamoDB index per field. It is keyed per asset type because every list and export is
+per type. Because the sort key starts with the indexed value, querying the partition returns
+assets **sorted by that field**, and a `begins_with` condition gives equality and prefix search.
 
-1. **Low-variety fields pile into one partition.** `IDX#status` with 100,000 assets all `active`
-   is one hot partition. Fields the schema marks `lowCardinality` get a shard suffix
-   (`IDX#status#3`) and reads fan out across shards. Configured, not automatic, so it is visible.
+**The indexed value** (`backend/src/field-index.ts`) is the stored value, which is already
+normalized, with text folded to lower case so matching ignores case; numbers as 16 hex digits
+whose byte order is numeric order; dates and datetimes as stored, which are fixed-width and sort
+as text; booleans as `false`/`true`. Every character up to `%` is escaped, so the `#` ending a
+value sorts before any continuation of it. A value is cut at 256 bytes. Lists, objects and
+artifacts are not indexed. A sortable field with no value gets a `~` entry, so such assets sort
+last instead of disappearing from a sorted list; a blocked envelope has only those.
+
+Two limits and how they are handled:
+
+1. **Low-variety fields pile into one partition.** `IDX#<type>#status` with 100,000 assets all
+   `active` is one hot partition. Fields the schema marks `lowCardinality` are spread over eight
+   partitions (`…#status#0` to `#7`), chosen from the SHA-256 of the asset id, and reads fan out
+   across them. Configured, not automatic, so it is visible.
 2. **Multi-field filters intersect in code, with a planner.** "os = rhel-8.9 AND location =
    bldg-23 AND systemId = ABC" is not three full reads and a blind intersection. The query layer
    consults `IDXSTAT`, starts from the most selective predicate (fewest expected matches), pages
@@ -454,11 +468,21 @@ search. Two limits and how they are handled:
    and does not change the tables above.
 
 Index items are written in the same transaction as the current record, so they never drift.
-DynamoDB allows 100 actions per transaction, and a changed indexed value costs two (delete the
-old item, put the new one). The schema validator therefore refuses a schema with more than **40
-searchable-or-sortable fields per asset type**, which bounds a full change at 81 actions. Raising
-the bound means changing the consistency mechanism (for example, a two-phase write with an index
-repair sweep) and gets its own decision record.
+The merge reads the published record after the head, works out its entries under the schema
+revision it was merged with, and deletes and puts only the difference: a report that changes no
+indexed value changes no entry. DynamoDB allows 100 actions per transaction, and a changed
+indexed value costs two (delete the old item, put the new one). The schema validator therefore
+refuses a schema with more than **40 searchable-or-sortable fields per asset type**, which bounds
+a full change at 80 index actions plus the merge's own 4. Raising the bound means changing the
+consistency mechanism (for example, a two-phase write with an index repair sweep) and gets its
+own decision record.
+
+Records merged before the index existed (`mergeEngineVersion` `merge-1`) have no entries; their
+next merge puts every entry. An asset that never reports again gets its entries from the re-merge
+pass (ADR-0017 section 7) or a repair rebuild. During the deploy that introduces the index, a
+worker still running the old code can publish a record without touching its entries, which can
+leave an entry for a value since replaced. Readers check every candidate against its current
+record, so such an entry costs a read, never a wrong answer, and a rebuild removes it.
 
 ## 7. Access patterns the design must satisfy
 
@@ -525,5 +549,5 @@ assumed.
 - Whether `TYPE#<assetType>` listing should also shard for very large types. Decide from
   measured sizes in Phase 2.
 - Correlation rule configuration syntax. Drafted alongside the schema config format.
-- The exact shape of the `IDXSTAT` counters and how stale they may be before the planner's choice
-  degrades. Measure in Phase 2.
+- Whether the query planner needs `IDXSTAT` counters at all, or can probe each predicate's
+  partitions with a capped keys-only read. Decided with the search read API.

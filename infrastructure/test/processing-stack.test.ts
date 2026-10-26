@@ -104,6 +104,8 @@ describe('processing stack', () => {
         ['dynamodb:DeleteItem', 'dynamodb:PutItem'],
         { ...keys(['PENDING#*']), ...tx },
       ],
+      // The field index: replaced only inside the merge's transaction.
+      InvFieldIndex: [['dynamodb:DeleteItem', 'dynamodb:PutItem'], { ...keys(['IDX#*']), ...tx }],
       InvChecks: [['dynamodb:ConditionCheckItem'], { ...keys(['ASSET#*', 'ID#*']), ...noReturn }],
       CtlReads: [['dynamodb:GetItem'], keys(['SCHEMA', 'SOURCEREGISTRY', 'REVIEW#*'])],
       CtlRegistrations: [['dynamodb:GetItem', 'dynamodb:Query'], keys(['SOURCE#*'])],
@@ -280,7 +282,7 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
       TargetReads: [['dynamodb:GetItem', 'dynamodb:Query'], keys(['ASSET#*', 'ID#*', 'TYPE#*'])],
       TargetWrites: [
         ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
-        { ...keys(['ASSET#*', 'ID#*', 'TYPE#*']), ...noReturn },
+        { ...keys(['ASSET#*', 'ID#*', 'TYPE#*', 'IDX#*']), ...noReturn },
       ],
       TargetChecks: [['dynamodb:ConditionCheckItem'], { ...keys(['ASSET#*']), ...noReturn }],
       ObsScan: [

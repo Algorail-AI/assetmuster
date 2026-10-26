@@ -4,11 +4,17 @@
  * two workers projecting the same asset converge, a crash at any point loses nothing, and a
  * repeat run is a no-op.
  */
+import { indexChanges, indexItems, type IndexItem } from '../field-index.js';
 import { estimateItemBytes } from '../store/item-size.js';
 import type { Logger } from '../logging.js';
 import type { ViewPart } from './keys.js';
 import { count, ProcessingMetric, type ProcessingMetrics } from './metrics.js';
-import { FOLD_CHUNK, MAX_CURRENT_RECORD_BYTES, type SourceView } from './model.js';
+import {
+  FOLD_CHUNK,
+  MAX_CURRENT_RECORD_BYTES,
+  MAX_INDEX_CHANGES,
+  type SourceView,
+} from './model.js';
 import { blockedEnvelope, mergeRecord, targetKeyOf } from './merge.js';
 import type { ProcessingStore } from './ports.js';
 import { evidenceDigestOf, loadOccurrence, recordedDecision } from './load.js';
@@ -125,6 +131,9 @@ async function merge(
   if (same(head.mergedState) && !head.mergeBlocked) return 'current';
   if (same(head.mergeBlocked)) return 'blocked';
 
+  // The published record's index entries, to be replaced. Read after the head: a merge that
+  // commits in between changes `mergeGen`, which cancels this one.
+  const before = await publishedIndex(deps, await store.getCurrent(assetId));
   const views = await store.getAllViews(assetId);
   const schema = await store.getSchemaRevision(pointers.schemaRevision);
   if (!schema)
@@ -153,14 +162,40 @@ async function merge(
     count(deps.metrics, ProcessingMetric.blockedMerges);
     deps.log.error('current record over budget; published a blocked envelope', { assetId, bytes });
   }
+  const current = blocked ? blockedEnvelope(record, bytes) : record;
+  const index = indexChanges(before, indexItems(current, schema.compiled));
+  // The schema allows at most 40 indexed fields per type, so this cannot happen; if it did, the
+  // transaction would be refused for size on every retry.
+  if (index.put.length + index.delete.length > MAX_INDEX_CHANGES)
+    throw new ProjectionError(
+      `merge of ${assetId} would change ${index.put.length + index.delete.length} index entries`,
+    );
   const result = await store.commitMerge({
     assetId,
     read: { mergeGen: head.mergeGen, viewsVersion: head.viewsVersion, assignGen: head.assignGen },
     state,
     blocked,
-    current: blocked ? blockedEnvelope(record, bytes) : record,
+    current,
     pointers,
+    index,
   });
   if (result === 'conflict') return 'retry';
   return blocked ? 'blocked' : 'merged';
+}
+
+/**
+ * The index entries a published record has, under the schema it was merged with. A record from
+ * `merge-1`, which wrote no index, has none: its next merge puts every entry.
+ */
+async function publishedIndex(
+  deps: ProjectDeps,
+  published: Record<string, unknown> | undefined,
+): Promise<IndexItem[]> {
+  if (!published || typeof published.mergeEngineVersion !== 'string') return [];
+  if (published.mergeEngineVersion === 'merge-1') return [];
+  const revision = String(published.schemaRevision);
+  const schema = await deps.store.getSchemaRevision(revision);
+  if (!schema)
+    throw new ProjectionError(`schema revision ${revision} of the published record is missing`);
+  return indexItems(published, schema.compiled);
 }

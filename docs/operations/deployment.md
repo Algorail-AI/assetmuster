@@ -320,6 +320,13 @@ checks.
 The inventory pages of the web interface and `GET /v1/assets` read the result. Fields marked
 confidential or restricted are masked for everyone until ADR-0012 is decided.
 
+With each record, the worker also keeps the **field index**: a sorted entry for every
+searchable or sortable field (data-model 6.5), which search and sort will read. A record built
+before the index existed (merge engine `merge-1`) gets its entries on its next merge, that is,
+when its asset next reports. An asset that has stopped reporting gets them from the re-merge pass
+(not built yet) or a repair rebuild with a generation switch (below). Upgrading needs nothing
+else; the deploy that brings the index is ordinary.
+
 A report the worker could not match to one asset is held back, not merged, and waits in the
 review queue (`GET /v1/review`, and the Review queue screen for administrators, stewards and
 auditors). Deciding where it belongs is not built yet, so for now the queue only shows each
@@ -344,6 +351,7 @@ Not built yet, so expect these gaps in dev:
   decision-archive sweep and the projection sweep. Until they ship, the next observation of the
   same asset projects it again, but an unarchived decision stays in DynamoDB.
 - No change history on assets.
+- Field-index entries for assets that have stopped reporting, until the re-merge pass.
 
 **Pausing it.** `"processing": {"enabled": true, "paused": true}` keeps the pipeline deployed but
 quiet: the worker's stream mapping is disabled and its reserved concurrency set to zero.

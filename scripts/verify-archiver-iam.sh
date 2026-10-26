@@ -170,7 +170,8 @@ WORKER_STRAY_OBS=("$(key "DECSTEWARD#$RUN" probe)" "$(key "DECAUTO#$RUN#probe" x
 WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" "STANDALONE")"
   "$(key "ID#IAMPROBE-$RUN" CLAIM)" "$(key "ID#IAMPROBE-$RUN" STANDALONE)"
   "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "TYPE#IAMPROBE-$RUN" STANDALONE)"
-  "$(key "PENDING#IAMPROBE-$RUN" 000000000001)" "$(key "PENDING#IAMPROBE-$RUN" STANDALONE)")
+  "$(key "PENDING#IAMPROBE-$RUN" 000000000001)" "$(key "PENDING#IAMPROBE-$RUN" STANDALONE)"
+  "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" "$(key "IDX#IAMPROBE-$RUN" STANDALONE)")
 READ_ROLE=$(output ingestion ReadRoleName 2>/dev/null) || READ_ROLE=""
 [[ "$READ_ROLE" == None ]] && READ_ROLE=""
 EXPORT_ROLE=$(output ingestion ExportRoleName 2>/dev/null) || EXPORT_ROLE=""
@@ -558,12 +559,18 @@ if [[ -n "$WORKER_ROLE" ]]; then
     probe "worker: standalone head put" denied \
       as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
     probe "worker: a manual value (MANUAL#)" denied put_tx "$INVENTORY" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
-    for p in "ID#IAMPROBE-$RUN CLAIM" "TYPE#IAMPROBE-$RUN ASSET#probe" "PENDING#IAMPROBE-$RUN 000000000001"; do
+    for p in "ID#IAMPROBE-$RUN CLAIM" "TYPE#IAMPROBE-$RUN ASSET#probe" "PENDING#IAMPROBE-$RUN 000000000001" \
+      "IDX#IAMPROBE-$RUN ASSET#probe"; do
       read -r ppk psk <<<"$p"
       probe "worker: transactional ${ppk%%#*}# put" allowed put_tx "$INVENTORY" "$(item "$ppk" "$psk")"
       probe "worker: standalone ${ppk%%#*}# put" denied \
         as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "$ppk" STANDALONE)"
     done
+    # The merge replaces field-index entries: a delete, also only inside a transaction.
+    probe "worker: transactional IDX# delete" allowed \
+      transact "$(printf '[{"Delete":{"TableName":"%s","Key":%s}}]' "$INVENTORY" "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")")"
+    probe "worker: standalone IDX# delete" denied \
+      as_role dynamodb delete-item --region "$REGION" --table-name "$INVENTORY" --key "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")"
   fi
   probe "worker: transactional review put" allowed put_tx "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" probe)"
   probe "worker: standalone review put" denied \
@@ -803,6 +810,7 @@ elif [[ -n "$REBUILD_ROLE" && -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None 
   probe "rebuild: standalone head put in the target" allowed tput_ "$REBUILD_TARGET" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
   probe "rebuild: standalone claim put in the target" allowed tput_ "$REBUILD_TARGET" "$(item "ID#IAMPROBE-$RUN" CLAIM)"
   probe "rebuild: type listing put in the target" allowed tput_ "$REBUILD_TARGET" "$(item "TYPE#IAMPROBE-$RUN" "ASSET#probe")"
+  probe "rebuild: field-index put in the target" allowed tput_ "$REBUILD_TARGET" "$(item "IDX#IAMPROBE-$RUN" "ASSET#probe")"
   probe "rebuild: update of a target head" allowed \
     as_role dynamodb update-item --region "$REGION" --table-name "$REBUILD_TARGET" --key "$(key "ASSET#IAMPROBE-$RUN" HEAD)" \
     --update-expression 'SET note = :n' --expression-attribute-values '{":n":{"S":"x"}}'
