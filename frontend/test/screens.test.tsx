@@ -499,7 +499,7 @@ describe('CSV export', () => {
     ]);
   });
 
-  it("shows the API's refusal with its request id, and closes", async () => {
+  it("shows the API's refusal with its request id, says when exports are busy, and closes", async () => {
     const b = exportBackend();
     b.override['GET /v1/assets.csv'] = () =>
       jsonResponse(413, {
@@ -513,6 +513,11 @@ describe('CSV export', () => {
     expect(await screen.findByText(/more than 25000 assets/)).toBeTruthy();
     expect(screen.getByText('req-413')).toBeTruthy();
     expect(saved).toEqual([]);
+    b.override['GET /v1/assets.csv'] = () => jsonResponse(429, { message: 'Too Many Requests' });
+    fireEvent.click(screen.getByRole('button', { name: 'Download CSV' }));
+    expect(
+      await screen.findByText('Muster is busy with other exports. Try again in a minute.'),
+    ).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(screen.queryByRole('region', { name: /as CSV/ })).toBeNull();
     expect(screen.getByRole('button', { name: 'Export CSV' })).toBeTruthy();

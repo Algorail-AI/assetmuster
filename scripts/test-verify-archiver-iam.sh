@@ -42,6 +42,7 @@ case "$*" in
   *IngestRoleName*) echo "muster-dev-ingestrole" ;;
   *AdminRoleName*) echo "muster-dev-adminrole" ;;
   *ReadRoleName*) echo "None" ;;
+  *ExportRoleName*) echo "None" ;;
   *WorkerRoleName*) echo "${STUB_WORKER_ROLE:-None}" ;;
   *RebuildRoleName*) echo "${STUB_REBUILD_ROLE:-None}" ;;
   *RebuildFunctionName*) echo "${STUB_REBUILD_ROLE:+muster-dev-rebuild}" ;;

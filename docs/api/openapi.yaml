@@ -317,15 +317,18 @@ paths:
     get:
       summary: Export every asset of one type as CSV (requirements 11.1, Phase 1)
       description: >-
-        Synchronous: the whole file in one response, so at most 25,000 assets and 5,000,000
-        bytes on the wire (gzip-compressed when the caller accepts it). Larger exports run in
-        the background in Phase 3. Each row starts with the asset id and type, then the chosen
-        fields; an asset whose record is not merged yet has empty values. The server escapes
-        every cell: RFC 4180 quoting, and a leading apostrophe on text a spreadsheet would run as
-        a formula. UTF-8 with a byte-order mark, CRLF line endings. Lists are joined with "; ",
+        Synchronous: the whole file in one response, so at most 25,000 assets, 3,750,000 bytes
+        of file (gzip-compressed when the caller accepts it) and 20 seconds of work. Larger
+        exports run in the background in Phase 3. Each row starts with the asset id and type,
+        then the chosen fields; an asset whose record is not merged yet has empty values. The
+        server escapes every cell: RFC 4180 quoting, and an apostrophe before anything a
+        spreadsheet could run as a formula, at the start of the cell and after a ; , tab or line
+        break. UTF-8 with a byte-order mark, CRLF line endings. Lists are joined with "; ",
         objects and artifact references are JSON. Confidential and restricted fields are never
         exported until ADR-0012 is accepted, and fields marked `exportable: false` never are.
-        Each export is logged as an audit event. Throttled to 1 request a second, burst 3.
+        Each export, and each refusal, is logged as an audit event. Served by its own function:
+        at most two exports run at once, and they start at most once a second (burst 3); a
+        caller over either limit gets 429 or 503 and should retry later.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, operator, auditor, reader]
       parameters:
@@ -357,7 +360,9 @@ paths:
             named twice, or a bad header or system value
         '403': { description: A column the caller may not read (masked) }
         '404': { description: No active schema }
-        '413': { description: 'More than 25,000 assets, or the file is too large to send' }
+        '413':
+          description: >-
+            More than 25,000 assets, a file too large to send, or more than 20 seconds of work
   /v1/assets/{assetId}:
     parameters:
       - { in: path, name: assetId, required: true, schema: { type: string } }

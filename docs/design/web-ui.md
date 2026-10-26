@@ -146,10 +146,12 @@ In scope:
   source count. Confidential and restricted fields are listed disabled, because the API withholds
   them from every role until ADR-0012 is decided. The API builds and escapes the file
   (`GET /v1/assets.csv`, R12); the browser only saves it. It is synchronous, so a type over
-  25,000 assets is refused with a clear message (background exports are Phase 3), and the route
-  allows one request a second so exports cannot crowd out the inventory pages. Each export is an
-  audit line in the read function's log. When search and filters arrive, the export should take
-  the same filter as the list.
+  25,000 assets, a file over 3.75 MB compressed, or an export that would take more than 20
+  seconds is refused with a clear message (background exports are Phase 3). Exports run on their
+  own function, two at a time, so they never take the inventory pages' capacity; the route also
+  lets exports start at most once a second. Each export, and each refused one, is an audit line
+  in the export function's log. When search and filters arrive, the export should take the same
+  filter as the list.
 
 Still to come in Phase 1: search, sort, filters and the column chooser (they need the field
 index).

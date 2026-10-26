@@ -6,6 +6,7 @@
  */
 import { useState } from 'react';
 import { useApp, useFailure } from '../App.js';
+import { ApiError } from '../api.js';
 import { saveFile } from '../download.js';
 import type { FieldSummary } from '../schemaDoc.js';
 import { FormError } from '../ui/parts.js';
@@ -76,7 +77,17 @@ export function ExportPanel({
       saveFile(file.blob, file.filename);
       setSaved(file.filename);
     } catch (err) {
-      setError(fail(err));
+      // Two exports already running, or exports starting too fast: the gateway refuses.
+      setError(
+        err instanceof ApiError && (err.status === 429 || err.status === 503)
+          ? new ApiError(
+              err.status,
+              'Muster is busy with other exports. Try again in a minute.',
+              [],
+              err.requestId,
+            )
+          : fail(err),
+      );
     } finally {
       setBusy(false);
     }

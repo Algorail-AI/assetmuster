@@ -94,17 +94,19 @@ export const REPORT_ITEM_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'ob
 export const READ_ROUTES = [
   ['/v1/assets', ['GET']],
   ['/v1/assets/{assetId}', ['GET']],
-  ['/v1/assets.csv', ['GET']],
   ['/v1/review', ['GET']],
   ['/v1/review/{itemId}', ['GET']],
 ] as const;
 
 /**
- * A CSV export reads every asset of a type and holds one of the read function's five reserved
- * slots for seconds, so its routes get a lower limit than the other people routes: a burst of
- * exports cannot crowd out the inventory pages.
+ * The CSV export, served by its own function with the read function's code. An export reads a
+ * whole asset type and runs for seconds, so it gets its own reserved capacity: however many
+ * exports run, the inventory pages keep all of the read function's.
  */
-const EXPORT_ROUTE_KEYS = new Set(['GET /v1/assets.csv']);
+export const EXPORT_ROUTES = [['/v1/assets.csv', ['GET']]] as const;
+/** Exports running at once, across every caller. */
+export const EXPORT_CONCURRENCY = 2;
+/** How often exports may start: a guard on the read cost of a caller looping on the route. */
 export const EXPORT_THROTTLE = { ThrottlingRateLimit: 1, ThrottlingBurstLimit: 3 };
 
 /**
@@ -120,6 +122,7 @@ export class IngestionStack extends Stack {
   readonly adminFunction: NodejsFunction;
   readonly authorizerFunction: NodejsFunction;
   readonly readFunction: NodejsFunction;
+  readonly exportFunction: NodejsFunction;
   readonly people: People;
   /** Where collectors get tokens (the collector pool's token endpoint). */
   readonly collectorTokenUrl: string;
@@ -213,59 +216,67 @@ export class IngestionStack extends Stack {
     // schema, review items and reports, each limited to its own keys and attributes.
     const liveInventory = tables.inventory.tableName;
     const liveInventoryArn = tables.inventory.tableArn;
+    const readEnvironment = {
+      ...commonEnv,
+      MUSTER_INVENTORY_TABLE: liveInventory,
+      MUSTER_PEOPLE_ISSUER: this.people.issuer,
+      MUSTER_PEOPLE_CLIENT_IDS: Fn.join(
+        ',',
+        this.people.clients.map((c) => c.userPoolClientId),
+      ),
+    };
     this.readFunction = fn('Read', 'read/handler.ts', {
       reservedConcurrentExecutions: 5,
-      environment: {
-        ...commonEnv,
-        MUSTER_INVENTORY_TABLE: liveInventory,
-        MUSTER_PEOPLE_ISSUER: this.people.issuer,
-        MUSTER_PEOPLE_CLIENT_IDS: Fn.join(
-          ',',
-          this.people.clients.map((c) => c.userPoolClientId),
-        ),
-      },
+      environment: readEnvironment,
     });
-    // Only the type listings' asset ids, and only a current record's own attributes: the role
+    // The CSV export: the same code, its own capacity, and only the inventory grants below.
+    this.exportFunction = fn('Export', 'read/handler.ts', {
+      reservedConcurrentExecutions: EXPORT_CONCURRENCY,
+      environment: readEnvironment,
+    });
+    // Only the type listings' asset ids, and only a current record's own attributes: the roles
     // cannot fetch source views or ledger entries, which hold unmasked values. Select must be
     // SPECIFIC_ATTRIBUTES, so a request without a projection (which would return everything) is
-    // refused.
-    this.readFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        sid: 'ListTypes',
-        actions: ['dynamodb:Query'],
-        resources: [liveInventoryArn],
-        conditions: {
-          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['TYPE#*'] },
-          Null: { 'dynamodb:LeadingKeys': 'false' },
-          'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'sk', 'assetId'] },
-          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
-        },
-      }),
-    );
-    this.readFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        sid: 'ReadCurrentRecords',
-        actions: ['dynamodb:BatchGetItem'],
-        resources: [liveInventoryArn],
-        conditions: {
-          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['ASSET#*'] },
-          Null: { 'dynamodb:LeadingKeys': 'false' },
-          'ForAllValues:StringEquals': { 'dynamodb:Attributes': CURRENT_RECORD_ATTRIBUTES },
-          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
-        },
-      }),
-    );
-    this.readFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        sid: 'ReadSchema',
-        actions: ['dynamodb:GetItem'],
-        resources: [tables.control.tableArn],
-        conditions: {
-          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SCHEMA'] },
-          Null: { 'dynamodb:LeadingKeys': 'false' },
-        },
-      }),
-    );
+    // refused. Both the read and the export function get these three.
+    for (const reader of [this.readFunction, this.exportFunction]) {
+      reader.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: 'ListTypes',
+          actions: ['dynamodb:Query'],
+          resources: [liveInventoryArn],
+          conditions: {
+            'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['TYPE#*'] },
+            Null: { 'dynamodb:LeadingKeys': 'false' },
+            'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'sk', 'assetId'] },
+            StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+          },
+        }),
+      );
+      reader.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: 'ReadCurrentRecords',
+          actions: ['dynamodb:BatchGetItem'],
+          resources: [liveInventoryArn],
+          conditions: {
+            'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['ASSET#*'] },
+            Null: { 'dynamodb:LeadingKeys': 'false' },
+            'ForAllValues:StringEquals': { 'dynamodb:Attributes': CURRENT_RECORD_ATTRIBUTES },
+            StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+          },
+        }),
+      );
+      reader.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: 'ReadSchema',
+          actions: ['dynamodb:GetItem'],
+          resources: [tables.control.tableArn],
+          conditions: {
+            'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SCHEMA'] },
+            Null: { 'dynamodb:LeadingKeys': 'false' },
+          },
+        }),
+      );
+    }
     // The review queue: one review item by key, never sources, collectors or other control
     // items. Strict StringEquals on dynamodb:Select, never IfExists: an unprojected read must fail.
     this.readFunction.addToRolePolicy(
@@ -426,12 +437,13 @@ export class IngestionStack extends Stack {
       this.adminFunction.addToRolePolicy(
         new iam.PolicyStatement({ actions: kmsActions, resources: [storage.key.keyArn] }),
       );
-      this.readFunction.addToRolePolicy(
-        new iam.PolicyStatement({
-          actions: ['kms:Decrypt', 'kms:DescribeKey'],
-          resources: [storage.key.keyArn],
-        }),
-      );
+      for (const reader of [this.readFunction, this.exportFunction])
+        reader.addToRolePolicy(
+          new iam.PolicyStatement({
+            actions: ['kms:Decrypt', 'kms:DescribeKey'],
+            resources: [storage.key.keyArn],
+          }),
+        );
     }
 
     this.adminFunction.addToRolePolicy(
@@ -550,6 +562,7 @@ export class IngestionStack extends Stack {
     const iamAuth = new HttpIamAuthorizer();
     const adminIntegration = new HttpLambdaIntegration('AdminIntegration', this.adminFunction);
     const readIntegration = new HttpLambdaIntegration('ReadIntegration', this.readFunction);
+    const exportIntegration = new HttpLambdaIntegration('ExportIntegration', this.exportFunction);
     const adminRouteKeys: string[] = [];
     const prefixes: [string, apigwv2.IHttpRouteAuthorizer][] = [['', peopleAuth]];
     if (config.adminApi.iamRoutes) prefixes.push(['/iam', iamAuth]);
@@ -562,6 +575,7 @@ export class IngestionStack extends Stack {
         adminIntegration,
       ],
       [READ_ROUTES as unknown as [string, 'GET'[]][], readIntegration],
+      [EXPORT_ROUTES as unknown as [string, 'GET'[]][], exportIntegration],
     ];
     for (const [prefix, authorizer] of prefixes) {
       for (const [table, integration] of routeTable)
@@ -587,7 +601,7 @@ export class IngestionStack extends Stack {
       { ThrottlingRateLimit: number; ThrottlingBurstLimit: number }
     > = {};
     for (const key of adminRouteKeys) {
-      adminRouteSettings[key] = EXPORT_ROUTE_KEYS.has(key.replace(' /iam/', ' /'))
+      adminRouteSettings[key] = EXPORT_ROUTES.some(([path]) => key.endsWith(path))
         ? EXPORT_THROTTLE
         : { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 };
     }
@@ -620,6 +634,7 @@ export class IngestionStack extends Stack {
     new CfnOutput(this, 'IngestRoleName', { value: this.ingestFunction.role!.roleName });
     new CfnOutput(this, 'AdminRoleName', { value: this.adminFunction.role!.roleName });
     new CfnOutput(this, 'ReadRoleName', { value: this.readFunction.role!.roleName });
+    new CfnOutput(this, 'ExportRoleName', { value: this.exportFunction.role!.roleName });
     if (this.people.testClient)
       new CfnOutput(this, 'PeopleTestClientId', {
         value: this.people.testClient.userPoolClientId,

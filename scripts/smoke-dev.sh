@@ -772,7 +772,7 @@ else
     [[ "$(head -1 "$TMP/export.csv" | tr -d '\r')" == $'\xef\xbb\xbf"assetId","assetType","deviceName","cpuCount"' ]]
     expect "it starts with a byte-order mark and the chosen columns" "$(head -1 "$TMP/export.csv" | od -c | head -2)"
     grep -qF "\"$ASSET_A\",\"virtual-system\",\"smoke-vm01\",\"2\"" "$TMP/export.csv"
-    expect "it holds the smoke asset's row" "$(grep -F "$ASSET_A" "$TMP/export.csv" | head -1)"
+    expect "it holds the smoke asset's row" "$(grep -F "$ASSET_A" "$TMP/export.csv" | head -1 | tr -d '\000-\011\013-\037\177')"
     MASKED_FIELD=$(jq -r '[.fields[] | select(.sensitivity == "confidential" or .sensitivity == "restricted")
       | select((.appliesTo // ["virtual-system"]) | index("virtual-system"))][0].name // empty' "$TMP/schema.json")
     if [[ -n "$MASKED_FIELD" ]]; then

@@ -8,14 +8,15 @@ import {
   csvCell,
   csvResponse,
   defaultExportColumns,
+  defuse,
   EXPORT_MAX_ROWS,
+  EXPORT_TIME_BUDGET_MS,
   exportAssets,
-  MAX_RESPONSE_BYTES,
+  MAX_BODY_BYTES,
 } from '../src/read/export.js';
 import { createHandler } from '../src/read/handler.js';
 import type { ReviewStore } from '../src/read/review.js';
 import type { ReadStore } from '../src/read/service.js';
-import { silentLog } from './fakes.js';
 import type { Logger } from '../src/logging.js';
 
 const schema = compileSchema({
@@ -115,10 +116,12 @@ function fakeStore(
 
 const NOW = new Date('2026-10-26T14:05:33.123Z');
 
+const OPTS = { now: NOW, gzip: false };
+
 async function csvOf(store: ReadStore, query: Record<string, string>) {
-  const r = await exportAssets(store, query, NOW);
-  if (!('csv' in r)) throw new Error(`export refused: ${JSON.stringify(r.body)}`);
-  return r;
+  const r = await exportAssets(store, query, OPTS);
+  if (!('filename' in r)) throw new Error(`export refused: ${JSON.stringify(r.body)}`);
+  return { ...r, csv: r.body.toString('utf8') };
 }
 
 /** Lines of a file, without the byte-order mark and the final line ending. */
@@ -177,7 +180,7 @@ describe('exportAssets', () => {
   it('refuses masked fields with 403, and unknown, other-type, unexportable and repeated fields with 400', async () => {
     const { store, reads } = fakeStore(2);
     const refusal = async (columns: string) => {
-      const r = await exportAssets(store, { type: 'server', columns }, NOW);
+      const r = await exportAssets(store, { type: 'server', columns }, OPTS);
       return [r.statusCode, (r as { body: { problems: { path: string }[] } }).body.problems[0]!];
     };
     expect(await refusal('hostname,owner')).toEqual([
@@ -196,14 +199,14 @@ describe('exportAssets', () => {
 
   it('refuses a missing or unknown type, a bad header or system flag, and answers 404 with no schema', async () => {
     const { store } = fakeStore(1);
-    expect((await exportAssets(store, {}, NOW)).statusCode).toBe(400);
-    expect((await exportAssets(store, { type: 'boat' }, NOW)).statusCode).toBe(400);
-    expect((await exportAssets(store, { type: 'server', header: 'Label' }, NOW)).statusCode).toBe(
+    expect((await exportAssets(store, {}, OPTS)).statusCode).toBe(400);
+    expect((await exportAssets(store, { type: 'boat' }, OPTS)).statusCode).toBe(400);
+    expect((await exportAssets(store, { type: 'server', header: 'Label' }, OPTS)).statusCode).toBe(
       400,
     );
-    expect((await exportAssets(store, { type: 'server', system: '1' }, NOW)).statusCode).toBe(400);
+    expect((await exportAssets(store, { type: 'server', system: '1' }, OPTS)).statusCode).toBe(400);
     const none = { ...store, getActiveSchema: async () => undefined };
-    expect((await exportAssets(none, { type: 'server' }, NOW)).statusCode).toBe(404);
+    expect((await exportAssets(none, { type: 'server' }, OPTS)).statusCode).toBe(404);
   });
 
   it('pages through a large type in key order, reading at most 100 records per batch', async () => {
@@ -220,11 +223,11 @@ describe('exportAssets', () => {
 
   it(`refuses a type with more than ${EXPORT_MAX_ROWS} assets with 413, before reading any record`, async () => {
     const big = fakeStore(EXPORT_MAX_ROWS + 1);
-    const r = await exportAssets(big.store, { type: 'server' }, NOW);
+    const r = await exportAssets(big.store, { type: 'server' }, OPTS);
     expect(r.statusCode).toBe(413);
     expect(big.reads).toHaveLength(0);
     const fits = fakeStore(EXPORT_MAX_ROWS, () => undefined);
-    expect((await exportAssets(fits.store, { type: 'server', columns: '' }, NOW)).statusCode).toBe(
+    expect((await exportAssets(fits.store, { type: 'server', columns: '' }, OPTS)).statusCode).toBe(
       200,
     );
   });
@@ -240,6 +243,12 @@ describe('exportAssets', () => {
       '\nx',
       '  =HYPERLINK("http://x.example.com")',
       '\uFF1D1+1',
+      '\u0000=1+1',
+      ' \u0000=1+1',
+      '\u200B@x',
+      'x;=1+1;y',
+      'a, -5',
+      'line1\n@SUM(A1)',
       'plain',
       'a,b',
       'say "hi"',
@@ -263,6 +272,14 @@ describe('exportAssets', () => {
       `"'\nx"`,
       `"'  =HYPERLINK(""http://x.example.com"")"`,
       `"'\uFF1D1+1"`,
+      // A NUL or an invisible character before a formula: LibreOffice drops NULs.
+      `"'\u0000=1+1"`,
+      `"' \u0000=1+1"`,
+      `"'\u200B@x"`,
+      // After a break, where Excel in a semicolon locale, or a lost quote, starts a new cell.
+      `"x;'=1+1;y"`,
+      `"a, '-5"`,
+      `"line1\n'@SUM(A1)"`,
       `"plain"`,
       `"a,b"`,
       `"say ""hi"""`,
@@ -279,36 +296,77 @@ describe('csvCell', () => {
     expect(csvCell('-5')).toBe(`"'-5"`);
     expect(csvCell('')).toBe('');
   });
+
+  it('defuses lists entry by entry, and stays linear on hostile text', () => {
+    expect(defuse('web; =cmd|calc; @x')).toBe("web; '=cmd|calc; '@x");
+    expect(defuse('\u0001plain')).toBe("'\u0001plain");
+    expect(defuse('a=b; c - d')).toBe('a=b; c - d');
+    // 100 KB of breaks and spaces with no formula: one pass, not one per position.
+    const started = Date.now();
+    expect(defuse(`${';  '.repeat(35_000)}x`)).toHaveLength(105_001);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
 });
 
-describe('csvResponse', () => {
-  const csv = '\uFEFF"Asset ID"\r\n"x"\r\n';
-
-  it('compresses for a caller that accepts gzip, base64 for the gateway', () => {
-    const res = csvResponse(csv, 'f.csv', 'gzip, deflate, br', 'req-1')!;
+describe('the file and the response', () => {
+  it('compresses for a caller that accepts gzip, base64 for the gateway either way', async () => {
+    const { store } = fakeStore(3);
+    const zipped = await exportAssets(store, { type: 'server' }, { now: NOW, gzip: true });
+    const plain = await exportAssets(store, { type: 'server' }, OPTS);
+    if (!('filename' in zipped) || !('filename' in plain)) throw new Error('refused');
+    expect(gunzipSync(zipped.body).toString('utf8')).toBe(plain.body.toString('utf8'));
+    const res = csvResponse(zipped, 'req-1');
     expect(res.isBase64Encoded).toBe(true);
     expect(res.headers).toMatchObject({
       'content-type': 'text/csv; charset=utf-8',
       'content-encoding': 'gzip',
-      'content-disposition': 'attachment; filename="f.csv"',
+      'content-disposition': 'attachment; filename="muster-server-2026-10-26T1405Z.csv"',
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
       'x-request-id': 'req-1',
     });
-    expect(gunzipSync(Buffer.from(res.body, 'base64')).toString('utf8')).toBe(csv);
+    expect(Buffer.from(res.body, 'base64').equals(zipped.body)).toBe(true);
+    const unzipped = csvResponse(plain, 'req-1');
+    expect(unzipped.isBase64Encoded).toBe(true);
+    expect(unzipped.headers['content-encoding']).toBeUndefined();
+    expect(Buffer.from(unzipped.body, 'base64').toString('utf8')).toBe(plain.body.toString('utf8'));
   });
 
-  it('sends plain text otherwise, and nothing when the file is too large', () => {
-    const plain = csvResponse(csv, 'f.csv', undefined, 'req-1')!;
-    expect(plain.body).toBe(csv);
-    expect(plain.isBase64Encoded).toBeUndefined();
-    expect(plain.headers['content-encoding']).toBeUndefined();
-    expect(
-      csvResponse('x'.repeat(MAX_RESPONSE_BYTES + 1), 'f.csv', undefined, 'r'),
-    ).toBeUndefined();
-    // Random text barely compresses, so it is too large compressed as well.
-    const noise = randomBytes(4_000_000).toString('base64');
-    expect(csvResponse(noise, 'f.csv', 'gzip', 'r')).toBeUndefined();
+  it('stops reading as soon as the file outgrows the body limit, compressed or not', async () => {
+    // Quote-heavy text doubles in the file; 1 KB of noise barely compresses.
+    for (const [gzip, make] of [
+      [false, () => '"'.repeat(1_000)],
+      [true, () => randomBytes(750).toString('base64')],
+    ] as const) {
+      const big = fakeStore(20_000, (n) => record(n, { hostname: v(make()) }));
+      const r = await exportAssets(
+        big.store,
+        { type: 'server', columns: 'hostname' },
+        {
+          now: NOW,
+          gzip,
+        },
+      );
+      expect(r.statusCode, `gzip ${gzip}`).toBe(413);
+      expect((r.body as { error: string }).error).toMatch(/too large/);
+      // Stopped within a window or two of the limit, not after reading everything.
+      expect(big.reads.flat().length).toBeLessThan(12_000);
+    }
+    expect(MAX_BODY_BYTES * (4 / 3)).toBeLessThanOrEqual(5_000_000);
+  });
+
+  it('gives up with 413 once the time budget is spent', async () => {
+    const { store, reads } = fakeStore(1_000);
+    let t = 0;
+    const clock = () => {
+      const now = t;
+      t += EXPORT_TIME_BUDGET_MS / 2 + 1;
+      return now;
+    };
+    const r = await exportAssets(store, { type: 'server' }, { ...OPTS, clock });
+    expect(r.statusCode).toBe(413);
+    expect((r.body as { error: string }).error).toMatch(/did not finish in time/);
+    expect(reads.flat().length).toBeLessThan(1_000);
   });
 
   it('reads Accept-Encoding: gzip unless refused with q=0', () => {
@@ -353,7 +411,7 @@ describe('export route', () => {
       child: (f) => make({ ...base, ...f }),
       debug: () => undefined,
       info: (message, fields = {}) => void lines.push({ message, fields: { ...base, ...fields } }),
-      warn: () => undefined,
+      warn: (message, fields = {}) => void lines.push({ message, fields: { ...base, ...fields } }),
       error: () => undefined,
     });
     return { log: make({}), lines };
@@ -400,12 +458,13 @@ describe('export route', () => {
     expect(anon.statusCode).toBe(401);
   });
 
-  it('answers a refusal as JSON with the request id, and 413 when the file is too large', async () => {
+  it('answers a refusal as JSON with the request id and audits it, and 413 when too large', async () => {
+    const { log, lines: logged } = recordingLog();
     const handler = createHandler({
       store: fakeStore(6_000, (n) => record(n, { hostname: v(`h${n}-${'x'.repeat(1_000)}`) }))
         .store,
       access: { issuer, clientIds: ['web'] },
-      log: silentLog,
+      log,
     });
     const refused = (await handler(
       event('muster-reader', { type: 'server', columns: 'owner' }),
@@ -413,6 +472,14 @@ describe('export route', () => {
     expect(refused.statusCode).toBe(403);
     expect(refused.headers?.['content-type']).toBe('application/json');
     expect(JSON.parse(refused.body!)).toMatchObject({ requestId: 'gw-1' });
+    expect(logged.find((l) => l.message === 'audit')?.fields).toMatchObject({
+      action: 'inventory.export.refused',
+      actor: 'user:u1',
+      status: 403,
+      assetType: 'server',
+      columns: 'owner',
+      problems: ['columns'],
+    });
     // About 6 MB uncompressed, for a caller that does not take gzip.
     const big = (await handler(
       event('muster-reader', { type: 'server', columns: 'hostname' }),

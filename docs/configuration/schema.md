@@ -175,9 +175,10 @@ add others and change the order. `display` does not affect exports.
 
 Until ADR-0012 is decided, `confidential` and `restricted` fields are withheld from every role,
 on screen and in exports, so an export never contains them; asking for one is refused. Every
-cell is escaped on the server, including a leading apostrophe on text a spreadsheet would run as
-a formula. Lists are written as their entries joined with "; ", and objects and artifact
-references as JSON.
+cell is escaped on the server: an apostrophe goes before anything a spreadsheet could run as a
+formula, at the start of a cell and after a `;`, `,`, tab or line break inside it (so a list
+entry `=x` comes out as `'=x`). Lists are written as their entries joined with "; ", and objects
+and artifact references as JSON.
 
 ### `required` does not reject observations
 
