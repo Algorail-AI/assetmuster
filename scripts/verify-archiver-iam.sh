@@ -377,6 +377,18 @@ wait_until() {
     waited=$((waited + 3))
   done
 }
+# wait_until_denied COMMAND...: retry an action the previous role's policies allowed and this
+# role's must refuse, until it is refused. IAM takes seconds to drop the last copy's policies as
+# well as to apply the new ones, and wait_until cannot see that when both roles allow its action.
+# Still allowed after IAM_WAIT seconds: go on, and the probes report the allow as a finding.
+wait_until_denied() {
+  local waited=0
+  while "$@" >/dev/null 2>&1; do
+    ((waited >= IAM_WAIT)) && return 0
+    sleep 3
+    waited=$((waited + 3))
+  done
+}
 # skipped NAME: true, after printing a skip, while the current role is unsettled.
 skipped() {
   [[ -n "$UNSETTLED" ]] || return 1
@@ -672,6 +684,8 @@ if [[ -n "$EXPORT_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   use_policies "$EXPORT_ROLE" export
   CUR_KEY=$(key "ASSET#IAMPROBE-$RUN" CURRENT)
   wait_until batch "$CUR_KEY" 'pk, sk, assetId, attributes'
+  # The read role, probed just before, may read reports; wait until its policies are gone too.
+  wait_until_denied rget "$TABLE" "$OBS_KEY" 'pk, sk, instance, receivedAt, observation'
   probe "export: a current record's own attributes" allowed batch "$CUR_KEY" 'pk, sk, assetId, attributes'
   probe "export: a request without a projection (everything)" denied batch "$CUR_KEY"
   probe "export: a source view's unmasked values" denied \
