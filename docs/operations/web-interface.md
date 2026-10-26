@@ -9,7 +9,10 @@ What it does today:
 
 - sign-in and sign-out;
 - managing sources and collectors, including the screen that shows a new collector's secret once;
-- viewing the active schema, and uploading and activating a new version.
+- viewing the active schema, and uploading and activating a new version;
+- with the processing pipeline: the inventory list and asset detail, and the review queue
+  (read-only), which shows administrators, stewards and auditors the reports Muster could not
+  match to one asset, why, and the assets each might belong to.
 
 The inventory screens come with the processing pipeline. The screen-by-screen contract is
 [`docs/design/web-ui.md`](../design/web-ui.md).

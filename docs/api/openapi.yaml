@@ -328,6 +328,49 @@ paths:
       responses:
         '200': { description: Asset }
         '404': { description: Unknown asset id, or no active schema }
+  /v1/review:
+    get:
+      summary: List the open review items, newest first (data-model access pattern A10)
+      description: >-
+        Reports the pipeline held back for a person because it could not match them to one asset
+        with confidence (ADR-0017 section 3). Read-only; deciding an item is Phase 3. Each item
+        carries its `itemId`, the source and observation, when it arrived, the reason
+        (`ambiguous`, `other-asset-type`, `holder-overflow`, `ambiguous-raw`, `source-limit`,
+        `retired-asset-type`), and the candidate count (`candidateCountIsMinimum` when more
+        assets share an identifier than were read). Newest first by when the item was set aside.
+        Cursor-paged, no totals; if many open items of other kinds ever share the index, a page
+        can come back empty with a `nextCursor` to continue from.
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator, steward, auditor]
+      parameters:
+        - { in: query, name: cursor, required: false, schema: { type: string } }
+        - {
+            in: query,
+            name: limit,
+            required: false,
+            schema: { type: integer, minimum: 1, maximum: 100, default: 25 },
+          }
+      responses:
+        '200': { description: 'Items, and nextCursor when another page may exist' }
+        '400': { description: Bad limit, or a cursor that is not one }
+  /v1/review/{itemId}:
+    parameters:
+      - { in: path, name: itemId, required: true, schema: { type: string } }
+    get:
+      summary: Get one review item, its report, and its candidate assets
+      description: >-
+        The item as listed, plus the matching rules that ran and their candidate counts; the
+        report itself (identifiers, fields, observed time) while it is still in the observations
+        table, or `reportUnavailable: true` once only the archive holds it (it aged out, or a
+        later report with the same observation id took its key); and up to 25 candidate
+        assets as list summaries, `pending: true` for one not merged yet. Report fields are masked
+        as on the asset page. Identifiers are shown, except a namespace taken from a masked
+        field's value.
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator, steward, auditor]
+      responses:
+        '200': { description: 'Item, report or reportUnavailable, and candidates' }
+        '404': { description: Unknown or malformed item id, or no active schema }
   /v1/schema:
     get:
       summary: Get the active inventory schema

@@ -31,9 +31,9 @@ export const MAX_PAGE = 100;
 /** The list returns at most this many display fields per asset: enough for the table's columns. */
 export const LIST_FIELDS = 8;
 
-const MASKED = { masked: true } as const;
+export const MASKED = { masked: true } as const;
 
-function maskedFields(schema: CompiledSchema): (field: string) => boolean {
+export function maskedFields(schema: CompiledSchema): (field: string) => boolean {
   return (field) => {
     const def = schema.fields.get(field);
     return !def || def.sensitivity === 'confidential' || def.sensitivity === 'restricted';
@@ -56,6 +56,38 @@ export function presentAsset(record: Record<string, unknown>, schema: CompiledSc
     attributes: out,
     sources: Array.isArray(record.sources) ? record.sources : [],
     artifacts: Array.isArray(record.artifacts) ? record.artifacts : [],
+  };
+}
+
+/** The display fields of an asset type that a summary carries, in schema order. */
+export function displayColumns(schema: CompiledSchema, assetType: string): string[] {
+  return (schema.fieldsByAssetType.get(assetType) ?? [])
+    .filter((f) => f.display)
+    .slice(0, LIST_FIELDS)
+    .map((f) => f.name);
+}
+
+/** A current record as a list row: the named columns' values without provenance, masked. */
+export function assetSummary(
+  r: Record<string, unknown>,
+  schema: CompiledSchema,
+  columns: string[],
+) {
+  const isMasked = maskedFields(schema);
+  const attributes = (r.attributes ?? {}) as Record<string, { value?: unknown }>;
+  const summary: Record<string, unknown> = {};
+  for (const c of columns) {
+    if (!(c in attributes)) continue;
+    summary[c] = isMasked(c) ? MASKED : { value: attributes[c]?.value };
+  }
+  return {
+    assetId: String(r.assetId),
+    assetType: String(r.assetType),
+    ...(r.blocked ? { blocked: true } : {}),
+    ...(typeof r.lastObservedAt === 'string' ? { lastObservedAt: r.lastObservedAt } : {}),
+    ...(typeof r.updatedAt === 'string' ? { updatedAt: r.updatedAt } : {}),
+    sourceCount: Array.isArray(r.sources) ? r.sources.length : 0,
+    attributes: summary,
   };
 }
 
@@ -128,30 +160,12 @@ export async function listAssets(
 
   const page = await store.listType(assetType, startAfter, limit);
   const records = await store.getCurrent(page.assetIds);
-  const isMasked = maskedFields(schema);
-  const columns = (schema.fieldsByAssetType.get(assetType) ?? [])
-    .filter((f) => f.display)
-    .slice(0, LIST_FIELDS)
-    .map((f) => f.name);
+  const columns = displayColumns(schema, assetType);
   const assets = page.assetIds.map((assetId) => {
     const r = records.get(assetId);
     // Listed but not merged yet (the decision committed; projection is moments behind).
     if (!r) return { assetId, assetType, pending: true };
-    const attributes = (r.attributes ?? {}) as Record<string, { value?: unknown }>;
-    const summary: Record<string, unknown> = {};
-    for (const c of columns) {
-      if (!(c in attributes)) continue;
-      summary[c] = isMasked(c) ? MASKED : { value: attributes[c]?.value };
-    }
-    return {
-      assetId,
-      assetType,
-      ...(r.blocked ? { blocked: true } : {}),
-      ...(typeof r.lastObservedAt === 'string' ? { lastObservedAt: r.lastObservedAt } : {}),
-      ...(typeof r.updatedAt === 'string' ? { updatedAt: r.updatedAt } : {}),
-      sourceCount: Array.isArray(r.sources) ? r.sources.length : 0,
-      attributes: summary,
-    };
+    return { ...assetSummary(r, schema, columns), assetId, assetType };
   });
   const last = page.assetIds.at(-1);
   return {

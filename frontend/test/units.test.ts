@@ -115,6 +115,12 @@ describe('router', () => {
     ['#/inventory/virtual-system', { screen: 'inventory', assetType: 'virtual-system' }],
     ['#/assets/01JA', { screen: 'asset', assetId: '01JA' }],
     ['#/assets/%E0%A4%A', { screen: 'unknown', path: '/assets/%E0%A4%A' }],
+    ['#/review', { screen: 'review' }],
+    [
+      '#/review/2026-10-17T11%3A00%3A00.000Z~Rab',
+      { screen: 'review-item', itemId: '2026-10-17T11:00:00.000Z~Rab' },
+    ],
+    ['#/review/%E0%A4%A', { screen: 'unknown', path: '/review/%E0%A4%A' }],
     ['#/add-source', { screen: 'source-new' }],
     ['#/sources/example-cmdb', { screen: 'source', sourceId: 'example-cmdb' }],
     ['#/collectors', { screen: 'collectors' }],
@@ -137,6 +143,8 @@ describe('router', () => {
       '#/inventory',
       '#/inventory/t',
       '#/assets/01JA',
+      '#/review',
+      '#/review/2026-10-17T11%3A00%3A00.000Z~Rab',
     ])
       expect(href(parseRoute(hash))).toBe(hash);
     expect(href({ screen: 'source', sourceId: 'a/b' })).toBe('#/sources/a%2Fb');

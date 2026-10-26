@@ -64,6 +64,17 @@ GSI (A5), `/changes` from `CHANGE#` (A5), `/assignments` from `ASSIGN#` (A8), `/
 the claim and lookup items (A4), `GET /v1/review` from the control GSI (A10), `GET /v1/audit` from
 `AUDIT#date` (A12).
 
+Built 2026-10-25, read-only: `GET /v1/review` and `GET /v1/review/{itemId}`. The list reads the
+control GSI's `open` partition (A10), newest first; the read role may query that partition and no
+other (not `enabled` or `disabled`, which list sources and collectors). The item read also fetches
+the held-back report at its observation key, so the read role may get those items, projected to
+their own attributes, and nothing else in the observations table. IAM cannot tell a held-back report from any other, so the
+role can fetch any report still in the table by key, with values unmasked: masking is done by the
+read code, as it already is for current records, which also hold confidential values. The
+stricter alternative, copying the report into the review item when the worker parks it, would
+change the pipeline's write path, rebuild and restore, and was not taken (security review,
+2026-10-25).
+
 ## Alternatives considered
 
 - **One fat asset endpoint** returning the record, identifiers, per-source views, observations and

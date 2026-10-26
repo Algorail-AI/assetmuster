@@ -217,14 +217,17 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
 (
   lib
   SRC_A=smoke-test-a; ABSENT_COLLECTOR=smoke-1-absent-beef; ABSENT_ASSET=01ZZZZZZZZZZZZZZZZZZZZZZZZ
+  ABSENT_REVIEW=2000-01-01T00%3A00%3A00.000Z~R00000000000000000000000000000000
   rows=$(role_matrix)
   grep -q '^DELETE|/v1/collectors/smoke-1-absent-beef||administrator|404$' <<<"$rows" || exit 1
   ! grep -q 'no-such-collector' <<<"$rows" || exit 1
-  [[ $(wc -l <<<"$rows") -eq 11 ]] && [[ $(grep -c '|administrator|' <<<"$rows") -eq 5 ]] &&
+  [[ $(wc -l <<<"$rows") -eq 13 ]] && [[ $(grep -c '|administrator|' <<<"$rows") -eq 5 ]] &&
     grep -q '^GET|/v1/schema||administrator steward operator auditor reader|200$' <<<"$rows" &&
     grep -q '^GET|/v1/assets?type=virtual-system||administrator steward operator auditor reader|200$' <<<"$rows" &&
-    grep -q '^GET|/v1/assets/01ZZZZZZZZZZZZZZZZZZZZZZZZ||administrator steward operator auditor reader|404$' <<<"$rows"
-) && ok "the role matrix covers all eleven routes" || bad "role matrix"
+    grep -q '^GET|/v1/assets/01ZZZZZZZZZZZZZZZZZZZZZZZZ||administrator steward operator auditor reader|404$' <<<"$rows" &&
+    grep -q '^GET|/v1/review||administrator steward auditor|200$' <<<"$rows" &&
+    grep -q '^GET|/v1/review/2000-01-01T00%3A00%3A00.000Z~R0\{32\}||administrator steward auditor|404$' <<<"$rows"
+) && ok "the role matrix covers all thirteen routes" || bad "role matrix"
 (
   lib
   cleanup() { return 1; }

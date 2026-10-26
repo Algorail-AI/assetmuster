@@ -116,6 +116,68 @@ export interface Asset {
   registryVersion?: string;
 }
 
+/** Why the pipeline held a report back (backend ParkedSummary reasons; ADR-0017 section 3). */
+export type ReviewReason =
+  | 'ambiguous'
+  | 'other-asset-type'
+  | 'holder-overflow'
+  | 'ambiguous-raw'
+  | 'source-limit'
+  | 'retired-asset-type'
+  | 'unknown';
+
+/** A review item as listed. */
+export interface ReviewSummary {
+  itemId: string;
+  reviewId: string;
+  status: string;
+  createdAt?: string;
+  sourceId: string;
+  observationId: string;
+  receivedAt: string;
+  reason: ReviewReason;
+  candidateCount: number;
+  /** More assets share an identifier than were read: the count is a lower bound. */
+  candidateCountIsMinimum?: true;
+}
+
+export interface ReviewPage {
+  items: ReviewSummary[];
+  nextCursor?: string;
+}
+
+export interface ReviewIdentifier {
+  type: string;
+  strength: 'strong' | 'weak';
+  value: string;
+  normalized?: string;
+  namespace?: string | { masked: true };
+}
+
+export interface ReviewReport {
+  observedAt: string;
+  receivedAt?: string;
+  assetType: string;
+  observationMode: string;
+  schemaRevision: string;
+  identifiers: ReviewIdentifier[];
+  attributes: Record<string, AssetField>;
+  artifactCount: number;
+}
+
+export interface ReviewDetail {
+  item: ReviewSummary & {
+    instance: string;
+    updatedAt?: string;
+    rules: { rule: string; count: number; truncated?: true; ambiguousRaw?: true }[];
+  };
+  report?: ReviewReport;
+  /** The report is no longer in the observations table; only the archive holds it. */
+  reportUnavailable?: true;
+  /** A candidate not merged yet comes back as `{assetId, pending: true}`. */
+  candidates: (Omit<AssetSummary, 'assetType'> & { assetType?: string })[];
+}
+
 export class Api {
   constructor(
     private readonly baseUrl: string,
@@ -177,6 +239,13 @@ export class Api {
   }
   getAsset(assetId: string) {
     return this.call<{ asset: Asset }>('GET', `/v1/assets/${enc(assetId)}`).then((b) => b.asset);
+  }
+  listReviews(cursor?: string) {
+    const q = cursor ? `?${new URLSearchParams({ cursor })}` : '';
+    return this.call<ReviewPage>('GET', `/v1/review${q}`);
+  }
+  getReview(itemId: string) {
+    return this.call<ReviewDetail>('GET', `/v1/review/${enc(itemId)}`);
   }
   /** The active schema, or undefined when none has been activated yet. */
   async getSchema(): Promise<ActiveSchema | undefined> {

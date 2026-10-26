@@ -57,7 +57,7 @@ the phase that completes it. Role names are from §12.2 of the requirements.
 | Manual override set / edit / release | `AssetDetail` | steward | 3 | `PUT`/`DELETE /v1/assets/{assetId}/manual/{field}` (proposed) |
 | Identifiers, per-source view | `AssetHistory` | read-only + | 2 | `/identifiers`, `/sources` (proposed) |
 | Observations, change log, assignments | `AssetHistory` | auditor + | 2 | `/observations`, `/changes`, `/assignments` (proposed) |
-| Review queue list | `ReviewQueue` | steward | 2 | `GET /v1/review` (proposed), control GSI A10 |
+| Review queue list | `ReviewQueue` | steward, auditor | 2 | `GET /v1/review` and `GET /v1/review/{itemId}`, read-only, from the control `byStatus` index (A10) — **exist today** |
 | Review decision | `ReviewItem` | steward | 3 | `POST /v1/review/{itemId}/decision` (proposed) |
 | Findings list | `Findings` | steward, operator | 2 | `GET /v1/findings` (proposed) |
 | Acknowledge a finding | `Findings` | steward | 3 | `POST /v1/findings/{id}/acknowledge` (proposed) |
@@ -130,6 +130,15 @@ In scope:
   fields, cursor paging, masked fields shown as masked;
 - asset detail, thin first version: every field with its value and the source and observation
   that supplied it, schema defaults marked, sources, artifacts.
+- review queue, read-only first version (2026-10-25): the reports the pipeline held back for a
+  person, with why each is here, and for each one the report's identifiers and fields (masked as
+  on the asset page) and the assets it might belong to. Administrators, stewards and auditors
+  see it. It lists newest first, from the control table's `byStatus` index, where the prototype
+  opens on the oldest ("the queue is work, not a log"). Until a person can close an item, oldest
+  first would open on reports that may never be dealt with; the batch that adds decisions
+  (Phase 3) should switch the order, which is one query setting. The report is
+  read from the observations table, so once it ages out (`retention.observationHotDays`) the
+  screen says only the archive holds it.
 
 Still to come in Phase 1: search, sort, filters and the column chooser (they need the field
 index), and CSV export.
@@ -141,7 +150,7 @@ Deliberately absent in Phase 1, because the backend does not produce it yet:
 | Freshness chips, the freshness filter, and "last observed" thresholds | 2 — freshness is a scheduled evaluation |
 | The provenance panel, "other sources say", the Manual badge | 2 — per-field precedence and provenance |
 | Findings columns and indicators | 2 |
-| Review queue and its navigation count | 2 |
+| The review queue's navigation count, and the report's key identifiers on each list row | 2 — the count needs a counter kept with each review write; the identifiers need a report read per row |
 | Facet counts beside filter values | 2, and only if ADR-0015 is accepted |
 | Manual overrides, lifecycle changes, confirm, merge, split | 3 |
 | Saved views (the Phase 1 substitute is a copyable URL that carries the view state) | 3 or later; not in the requirements at all today |

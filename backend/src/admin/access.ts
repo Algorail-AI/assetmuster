@@ -23,6 +23,8 @@ export const GROUP_ROLES: Readonly<Record<string, Role>> = {
 
 const VIEWERS: readonly Role[] = ['administrator', 'operator', 'auditor'];
 const ADMIN: readonly Role[] = ['administrator'];
+/** The review queue: stewards work it, auditors oversee it (web-ui.md §2). */
+const REVIEWERS: readonly Role[] = ['administrator', 'steward', 'auditor'];
 
 /**
  * The permission table, keyed by the gateway's route key without the `/iam` prefix. Every route
@@ -42,6 +44,9 @@ export const PERMISSIONS: Readonly<Record<string, readonly Role[]>> = {
   // fields above `internal` sensitivity are masked in the response.
   'GET /v1/assets': ROLES,
   'GET /v1/assets/{assetId}': ROLES,
+  // The review queue, read-only; also served by the read function.
+  'GET /v1/review': REVIEWERS,
+  'GET /v1/review/{itemId}': REVIEWERS,
 };
 
 export interface AccessConfig {

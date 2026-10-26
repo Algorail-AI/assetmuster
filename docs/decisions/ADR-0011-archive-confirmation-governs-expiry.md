@@ -196,7 +196,11 @@ Recorded when the decision was implemented. They refine the decision without cha
   `SPECIFIC_ATTRIBUTES`. Without a projection, a request carries no `dynamodb:Attributes` at
   all, which a `ForAllValues` condition would pass. `GetItem` does not carry `dynamodb:Select`,
   so it can't be limited the same way, a fact the live probe found. The conversion role
-  therefore has no item reads. After a failed conversion, it tells "gone" from "already
+  therefore has no item reads. *Correction, 2026-10-25:* the read role's live probes
+  (`scripts/verify-archiver-iam.sh`) show that a strict `StringEquals` on `dynamodb:Select` =
+  `SPECIFIC_ATTRIBUTES` does limit `GetItem`: a projected read is allowed and an unprojected one
+  is refused. What fails is `StringEqualsIfExists`, which lets an unprojected `GetItem` through
+  with the whole item. Use strict `StringEquals` for any read limited by attributes. After a failed conversion, it tells "gone" from "already
   converted" with a conditional update that changes nothing.
 - **Sweep budgets.** Both budgets are split per shard, so one shard full of slow or stuck items
   cannot take another shard's share:

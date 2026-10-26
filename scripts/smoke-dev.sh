@@ -308,6 +308,16 @@ next_obs() {
 
 # ---- Processing helpers (ADR-0017).
 ABSENT_ASSET=01ZZZZZZZZZZZZZZZZZZZZZZZZ
+# A well-formed review item id that cannot exist (before any schema), colons encoded as a browser
+# sends them: the read role's review-item read answers 404, not a refusal.
+ABSENT_REVIEW="2000-01-01T00%3A00%3A00.000Z~R$(printf '0%.0s' {1..32})"
+review_listed() { # review_listed ITEM-ID: 200 when the queue's first page opens with that item
+  local code
+  code=$(admin GET /v1/review)
+  [[ "$code" == 200 ]] && ! jq -e --arg i "$1" '.items[0].itemId == $i' "$TMP/body" >/dev/null 2>&1 &&
+    code=200-not-first
+  echo "$code"
+}
 instance_of() { # instance_of SOURCE OBSERVATION-ID: the stored occurrence's instance
   aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
     --key "{\"pk\":{\"S\":\"SRC#$1\"},\"sk\":{\"S\":\"OBS#$2\"}}" --projection-expression 'instance' \
@@ -424,7 +434,7 @@ token_of() { jq -r ".$2" "$TMP/tokens-$1.json"; } # token_of USERNAME AccessToke
 # Writes are harmless: an administrator's bodies are either the current state or invalid, and
 # the collector writes name $ABSENT_COLLECTOR, a per-run id checked absent before the matrix.
 role_matrix() {
-  local viewers="administrator operator auditor"
+  local viewers="administrator operator auditor" reviewers="administrator steward auditor"
   cat <<ROWS
 GET|/v1/schema||administrator steward operator auditor reader|200
 GET|/v1/sources||$viewers|200
@@ -437,6 +447,8 @@ DELETE|/v1/collectors/$ABSENT_COLLECTOR||administrator|404
 PUT|/v1/schema|{}|administrator|400
 GET|/v1/assets?type=virtual-system||administrator steward operator auditor reader|200
 GET|/v1/assets/$ABSENT_ASSET||administrator steward operator auditor reader|404
+GET|/v1/review||$reviewers|200
+GET|/v1/review/$ABSENT_REVIEW||$reviewers|404
 ROWS
 }
 
@@ -725,6 +737,16 @@ else
       --key "{\"pk\":{\"S\":\"REVIEW#${RECEIVED:0:7}\"},\"sk\":{\"S\":\"$RECEIVED#$REVIEW_ID\"}}" \
       --output json 2>/dev/null | jq -e '.Item.status.S == "open"' >/dev/null
     expect "the parked observation has an open review item"
+    # The review queue's read routes (read-only, web-ui.md section 2). The list is read without
+    # strong consistency, so give it a moment to show the item.
+    settle "the review queue lists the parked observation first" 200 "" -- review_listed "$RECEIVED~$REVIEW_ID"
+    check "the review item reads back through the API" 200 \
+      "$(admin GET "/v1/review/$(jq -rn --arg s "$RECEIVED~$REVIEW_ID" '$s | @uri')")" "$(body)"
+    jq -e --arg a "$ASSET_A" --arg b "$ASSET_B" '
+      .item.reason == "ambiguous" and .item.status == "open" and .item.candidateCount == 2
+      and ([.candidates[].assetId] | sort) == ([$a, $b] | sort)
+      and ([.report.identifiers[].type] | sort) == ["source-native-id", "vm-id"]' "$TMP/body" >/dev/null
+    expect "it names both candidate assets and shows the report's identifiers" "$(head -c 400 "$TMP/body")"
   fi
 
   check "the inventory list for virtual-system answers" 200 "$(admin GET '/v1/assets?type=virtual-system')" "$(body)"

@@ -320,6 +320,11 @@ checks.
 The inventory pages of the web interface and `GET /v1/assets` read the result. Fields marked
 confidential or restricted are masked for everyone until ADR-0012 is decided.
 
+A report the worker could not match to one asset is held back, not merged, and waits in the
+review queue (`GET /v1/review`, and the Review queue screen for administrators, stewards and
+auditors). Deciding where it belongs is not built yet, so for now the queue only shows each
+report, why it is there, and the assets it might belong to.
+
 Alarms (`<prefix>-<env>-processing-*`), each meaning a person should look:
 
 | Alarm | Meaning |

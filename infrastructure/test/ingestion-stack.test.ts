@@ -94,6 +94,9 @@ describe('ingestion stack', () => {
       // ADR-0015 read routes, served by the read function behind the same authorizers.
       'GET /v1/assets',
       'GET /v1/assets/{assetId}',
+      // The read-only review queue, on the read function too.
+      'GET /v1/review',
+      'GET /v1/review/{itemId}',
     ];
     const jwtAuthorizers = template.findResources('AWS::ApiGatewayV2::Authorizer', {
       Properties: { AuthorizerType: 'JWT' },
@@ -304,7 +307,7 @@ describe('ingestion stack', () => {
     ).toBe(false);
   });
 
-  it('gives the read function read-only access to asset records, type listings and the schema', () => {
+  it('gives the read function read-only access to asset records, type listings, the schema, reviews and reports', () => {
     const policy = Object.values(template.findResources('AWS::IAM::Policy')).find((p) =>
       String(p.Properties.PolicyName).startsWith('ReadRoleDefaultPolicy'),
     )!;
@@ -346,6 +349,66 @@ describe('ingestion stack', () => {
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SCHEMA'] },
       Null: { 'dynamodb:LeadingKeys': 'false' },
     });
+    // One review item by key, in the control table, with a projection of its own attributes.
+    const reviews = st.find((s) => s.Sid === 'ReadReviews') as unknown as {
+      Action: string;
+      Resource: unknown;
+      Condition: Record<string, Record<string, unknown>>;
+    };
+    expect(reviews.Action).toBe('dynamodb:GetItem');
+    expect(JSON.stringify(reviews.Resource)).toContain('-control');
+    expect(JSON.stringify(reviews.Resource)).not.toContain('index');
+    expect(reviews.Condition).toEqual({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['REVIEW#*'] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': expect.any(Array) },
+      StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+    });
+    const reviewAttributes = reviews.Condition['ForAllValues:StringEquals']![
+      'dynamodb:Attributes'
+    ] as string[];
+    // Both key pairs, the table's and the index's, as DynamoDB requires, and the review's body.
+    for (const a of ['pk', 'sk', 'status', 'updatedAt', 'kind', 'parked'])
+      expect(reviewAttributes).toContain(a);
+    // The queue: only the byStatus index's open partition, never enabled or disabled (sources and
+    // collectors), with the same attributes and a mandatory projection.
+    const queue = st.find((s) => s.Sid === 'ListOpenReviews') as unknown as {
+      Action: string;
+      Resource: unknown;
+      Condition: Record<string, Record<string, unknown>>;
+    };
+    expect(queue.Action).toBe('dynamodb:Query');
+    expect(JSON.stringify(queue.Resource)).toMatch(/-control\/index\/byStatus/);
+    expect(queue.Condition).toEqual({
+      'ForAllValues:StringEquals': {
+        'dynamodb:LeadingKeys': ['open'],
+        'dynamodb:Attributes': reviewAttributes,
+      },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+      StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+    });
+    // Reports one at a time at their observation keys: no query, and never the decisions,
+    // to-dos, assignments or receipts that share the table, nor the archive housekeeping.
+    const reports = st.find((s) => s.Sid === 'ReadReports') as unknown as {
+      Action: string;
+      Resource: unknown;
+      Condition: Record<string, Record<string, unknown>>;
+    };
+    expect(reports.Action).toBe('dynamodb:GetItem');
+    expect(JSON.stringify(reports.Resource)).toContain('-observations');
+    expect(reports.Condition).toEqual({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['SRC#*'] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+      'ForAllValues:StringEquals': {
+        'dynamodb:Attributes': ['pk', 'sk', 'instance', 'receivedAt', 'observation'],
+      },
+      StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+    });
+    // Nothing else reaches the observations table.
+    const onObservations = st.filter((s) =>
+      JSON.stringify((s as { Resource?: unknown }).Resource ?? '').includes('-observations'),
+    );
+    expect(onObservations.map((s) => s.Sid)).toEqual(['ReadReports']);
   });
 
   it('denies the admin function writes to merge-engine, sweep and rebuild bookkeeping (ADR-0017 section 11)', () => {
@@ -396,12 +459,12 @@ describe('ingestion stack', () => {
     const routes = template.findResources('AWS::ApiGatewayV2::Route');
     const adminRouteIds = Object.entries(routes)
       .filter(([, r]) =>
-        /^(GET|PUT|POST|DELETE) \/v1\/(sources|collectors|schema|assets)/.test(
+        /^(GET|PUT|POST|DELETE) \/v1\/(sources|collectors|schema|assets|review)/.test(
           String((r as { Properties: { RouteKey: string } }).Properties.RouteKey),
         ),
       )
       .map(([id]) => id);
-    expect(adminRouteIds).toHaveLength(11);
+    expect(adminRouteIds).toHaveLength(13);
     const iamRouteIds = Object.entries(routes)
       .filter(([, r]) =>
         String((r as { Properties: { RouteKey: string } }).Properties.RouteKey).includes(
@@ -409,7 +472,7 @@ describe('ingestion stack', () => {
         ),
       )
       .map(([id]) => id);
-    expect(iamRouteIds).toHaveLength(11);
+    expect(iamRouteIds).toHaveLength(13);
     for (const id of iamRouteIds) expect(stage.DependsOn).toContain(id);
     for (const id of adminRouteIds) expect(stage.DependsOn).toContain(id);
   });
