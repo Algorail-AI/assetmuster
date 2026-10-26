@@ -463,6 +463,9 @@ deployed runner's (and, when resuming, the run's).
      run. Fix the cause and start a new run into a fresh generation.
    - A **report** does not stop the run: a review whose decision is missing or not parked, a
      parked decision without its review, a to-do that already has a decision. Look at each.
+     `unchecked-reviews` appears only on a run that had passed its review check before you
+     upgraded to a version that also checks the month before the first schema activation; start
+     a new run if you want that month checked.
 3. **Compare.** `pnpm --filter @muster/backend exec tsx src/rebuild/compare-cli.ts <region>
    <prefix>-<env>-inventory-g1 <prefix>-<env>-inventory-g2` compares the two tables' content,
    ignoring housekeeping counters. An asset last merged under older rules (an earlier schema

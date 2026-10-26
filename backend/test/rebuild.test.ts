@@ -136,13 +136,15 @@ const decisionOf = (o: { sourceId: string; observationId: string; instance: stri
 /**
  * Run the rebuild to the end like scripts/rebuild.sh: start it on shard 0, then invoke every
  * shard, round after round, until the run is done or stopped. `order` picks the shards of each
- * round (all of them, in order, by default), so a test can interleave them.
+ * round (all of them, in order, by default), so a test can interleave them. With `until`, it
+ * returns as soon as the run reaches that phase.
  */
 async function rebuild(
   callsPerInvocation = 1_000_000,
   runId = 'run-1',
   shards = 1,
   order: (round: number) => number[] = () => [...Array(shards).keys()],
+  until?: string,
 ): Promise<RunSummary> {
   for (let round = 0; round < 5_000; round++) {
     for (const shard of rb.runs.has(runId) ? order(round) : [0]) {
@@ -164,7 +166,7 @@ async function rebuild(
         if ((err as Error).message !== 'simulated lost response') throw err;
         continue;
       }
-      if (s.done || s.stopped) return s;
+      if (s.done || s.stopped || rb.runs.get(runId)?.phase === until) return s;
     }
   }
   throw new Error('rebuild did not finish');
@@ -358,6 +360,47 @@ describe('repair rebuild: acceptance', () => {
     const y = await rebuild(1_000_000, 'run-2');
     expect(y.done).toBe(true);
     expect(y.reports.map((r) => r.detail)).toEqual([expect.stringContaining('REVIEW#2025-12')]);
+  });
+
+  it('reaches the month before the activation on a run checkpointed by the earlier walk', async () => {
+    for (const month of ['2026-08', '2026-09', '2026-10'])
+      store.reviews.set(`REVIEW#${month}|${month}-02T00:00:00.000Z#R0`, { status: 'open' });
+    // Partway through the check, as the walk that started at the activation month left it: it
+    // had finished September and was about to page October.
+    await rebuild(4, 'run-1', 1, undefined, 'reviews');
+    const key = 'run-1|0';
+    rb.shardStates.set(key, {
+      ...rb.shardStates.get(key)!,
+      phase: 'reviews',
+      finished: false,
+      cursor: { month: '2026-10' },
+      counts: {},
+      reports: [],
+      reportCount: 0,
+    });
+    const s = await rebuild();
+    expect(s.done).toBe(true);
+    expect(s.reports.map((r) => r.detail)).toEqual([
+      expect.stringContaining('REVIEW#2026-10'),
+      expect.stringContaining('REVIEW#2026-08'),
+    ]);
+  });
+
+  it('reports the month before the activation on a run that finished the earlier check', async () => {
+    await rebuild(4, 'run-1', 1, undefined, 'identity');
+    const run = rb.runs.get('run-1')!;
+    expect(run.reviewsCheckedFrom).toBe('2026-08');
+    // As the earlier code left it: past the check, which never looked at August.
+    delete run.reviewsCheckedFrom;
+    store.reviews.set('REVIEW#2026-08|2026-08-31T23:59:59.900Z#R0', { status: 'open' });
+    const s = await rebuild();
+    expect(s.done).toBe(true);
+    expect(s.reports).toEqual([
+      {
+        kind: 'unchecked-reviews',
+        detail: expect.stringMatching(/^REVIEW#2026-08 was not checked: .*start a new run/),
+      },
+    ]);
   });
 
   it('reports an open review whose decision is assigned, and a to-do that already has a decision', async () => {
