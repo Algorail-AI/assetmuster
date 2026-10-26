@@ -109,13 +109,11 @@ function decodeCursor(cursor: string, assetType: string): string | undefined {
   }
 }
 
-export async function listAssets(
-  store: ReadStore,
-  query: { type?: string; cursor?: string; limit?: string },
-): Promise<ReadResult> {
-  const schema = await store.getActiveSchema();
-  if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
-  const assetType = query.type;
+/** A 400 for a missing type or one the active schema does not define; undefined when it is fine. */
+export function typeProblem(
+  schema: CompiledSchema,
+  assetType: string | undefined,
+): ReadResult | undefined {
   if (!assetType)
     return {
       statusCode: 400,
@@ -132,6 +130,18 @@ export async function listAssets(
         problems: [{ path: 'type', message: 'not an asset type in the active schema' }],
       },
     };
+  return undefined;
+}
+
+export async function listAssets(
+  store: ReadStore,
+  query: { type?: string; cursor?: string; limit?: string },
+): Promise<ReadResult> {
+  const schema = await store.getActiveSchema();
+  if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
+  const refused = typeProblem(schema, query.type);
+  if (refused) return refused;
+  const assetType = query.type!;
   let limit = DEFAULT_PAGE;
   if (query.limit !== undefined) {
     const n = Number(query.limit);

@@ -15,6 +15,8 @@ export interface HttpResponse {
   statusCode: number;
   headers: Record<string, string>;
   body: string;
+  /** The body is base64 of binary content (a compressed download); the gateway decodes it. */
+  isBase64Encoded?: boolean;
 }
 
 const BASE_HEADERS: Record<string, string> = {
@@ -93,5 +95,10 @@ export type Handler = (event: APIGatewayProxyEventV2) => Promise<HttpResponse>;
 
 /** Convert to the shape API Gateway expects. */
 export function toResult(res: HttpResponse): APIGatewayProxyResultV2 {
-  return { statusCode: res.statusCode, headers: res.headers, body: res.body };
+  return {
+    statusCode: res.statusCode,
+    headers: res.headers,
+    body: res.body,
+    ...(res.isBase64Encoded ? { isBase64Encoded: true } : {}),
+  };
 }

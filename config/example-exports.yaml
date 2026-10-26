@@ -1,4 +1,5 @@
-# Illustrative export profile from PRODUCT_REQUIREMENTS.md section 11.1. Draft.
+# Illustrative export profile from PRODUCT_REQUIREMENTS.md section 11.1. Draft: named profiles
+# are Phase 3. The Phase 1 export uses the schema's includeInDefaultExport and field order.
 exports:
   - name: default-inventory
     format: csv

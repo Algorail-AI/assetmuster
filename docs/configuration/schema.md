@@ -166,6 +166,20 @@ not adjustable in the schema.
 A field name may not also be a prefix of another field (`os` and `os.release` cannot both
 exist), because attributes are a flat map.
 
+### What the export settings do
+
+The inventory's CSV export (`GET /v1/assets.csv`, and **Export CSV** on the Inventory page)
+offers every field of the asset type except those marked `exportable: false`. The fields marked
+`includeInDefaultExport: true` start ticked, in the order the schema lists them; a person can
+add others and change the order. `display` does not affect exports.
+
+Until ADR-0012 is decided, `confidential` and `restricted` fields are withheld from every role,
+on screen and in exports, so an export never contains them; asking for one is refused. Every
+cell is escaped on the server: an apostrophe goes before anything a spreadsheet could run as a
+formula, at the start of a cell and after a `;`, `,`, tab or line break inside it (so a list
+entry `=x` comes out as `'=x`). Lists are written as their entries joined with "; ", and objects
+and artifact references as JSON.
+
 ### `required` does not reject observations
 
 Collectors rarely know every field. `required: true` means "the merged record should have

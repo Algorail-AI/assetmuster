@@ -44,6 +44,8 @@ export const PERMISSIONS: Readonly<Record<string, readonly Role[]>> = {
   // fields above `internal` sensitivity are masked in the response.
   'GET /v1/assets': ROLES,
   'GET /v1/assets/{assetId}': ROLES,
+  // CSV export of one asset type (requirements §12.2: read-only users may export).
+  'GET /v1/assets.csv': ROLES,
   // The review queue, read-only; also served by the read function.
   'GET /v1/review': REVIEWERS,
   'GET /v1/review/{itemId}': REVIEWERS,

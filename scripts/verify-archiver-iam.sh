@@ -173,6 +173,8 @@ WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$
   "$(key "PENDING#IAMPROBE-$RUN" 000000000001)" "$(key "PENDING#IAMPROBE-$RUN" STANDALONE)")
 READ_ROLE=$(output ingestion ReadRoleName 2>/dev/null) || READ_ROLE=""
 [[ "$READ_ROLE" == None ]] && READ_ROLE=""
+EXPORT_ROLE=$(output ingestion ExportRoleName 2>/dev/null) || EXPORT_ROLE=""
+[[ "$EXPORT_ROLE" == None ]] && EXPORT_ROLE=""
 WORKER_STRAY_CTL=("$(key "SWEEP#$RUN" worker)" "$(key "REVIEW#IAMPROBE-$RUN" "standalone")")
 REBUILD_ROLE=$(output processing RebuildRoleName 2>/dev/null) || REBUILD_ROLE=""
 [[ "$REBUILD_ROLE" == None ]] && REBUILD_ROLE=""
@@ -371,6 +373,18 @@ wait_until() {
       fi
       return 1
     fi
+    sleep 3
+    waited=$((waited + 3))
+  done
+}
+# wait_until_denied COMMAND...: retry an action the previous role's policies allowed and this
+# role's must refuse, until it is refused. IAM takes seconds to drop the last copy's policies as
+# well as to apply the new ones, and wait_until cannot see that when both roles allow its action.
+# Still allowed after IAM_WAIT seconds: go on, and the probes report the allow as a finding.
+wait_until_denied() {
+  local waited=0
+  while "$@" >/dev/null 2>&1; do
+    ((waited >= IAM_WAIT)) && return 0
     sleep 3
     waited=$((waited + 3))
   done
@@ -574,18 +588,27 @@ else
   echo "verify-archiver-iam: processing stack not deployed; worker probes skipped"
 fi
 
+# Reads as the role being probed, for the read and export roles below.
+batch() { # batch KEY [projection]: one BatchGetItem as the role being probed
+  local req
+  if [[ -n "${2:-}" ]]; then
+    req=$(jq -cn --arg t "$INVENTORY" --argjson k "$1" --arg p "$2" '{($t): {Keys: [$k], ProjectionExpression: $p}}')
+  else
+    req=$(jq -cn --arg t "$INVENTORY" --argjson k "$1" '{($t): {Keys: [$k]}}')
+  fi
+  as_role dynamodb batch-get-item --region "$REGION" --request-items "$req"
+}
+rget() { # rget TABLE KEY [projection]: one GetItem as the role being probed
+  local args=(dynamodb get-item --region "$REGION" --table-name "$1" --key "$2")
+  [[ -n "${3:-}" ]] && args+=(--projection-expression "$3")
+  # status is a reserved word; name it only when the projection uses it (unused names are refused).
+  [[ "${3:-}" == *'#s'* ]] && args+=(--expression-attribute-names '{"#s":"status"}')
+  as_role "${args[@]}"
+}
+
 # ---- The read role: current records' own attributes and type listings only.
 if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   use_policies "$READ_ROLE" read
-  batch() { # batch KEY [projection]: one BatchGetItem as the read role
-    local req
-    if [[ -n "${2:-}" ]]; then
-      req=$(jq -cn --arg t "$INVENTORY" --argjson k "$1" --arg p "$2" '{($t): {Keys: [$k], ProjectionExpression: $p}}')
-    else
-      req=$(jq -cn --arg t "$INVENTORY" --argjson k "$1" '{($t): {Keys: [$k]}}')
-    fi
-    as_role dynamodb batch-get-item --region "$REGION" --request-items "$req"
-  }
   CUR_KEY=$(key "ASSET#IAMPROBE-$RUN" CURRENT)
   VIEW_KEY=$(key "ASSET#IAMPROBE-$RUN" "SRC#x#VALUES")
   wait_until batch "$CUR_KEY" 'pk, sk, assetId, attributes'
@@ -605,13 +628,6 @@ if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   # The review queue: a review item by key, the byStatus index's open partition, and a report at
   # its observation key, each only with a projection of its own attributes. Reads of missing keys
   # still prove the grant.
-  rget() { # rget TABLE KEY [projection]: one GetItem as the read role
-    local args=(dynamodb get-item --region "$REGION" --table-name "$1" --key "$2")
-    [[ -n "${3:-}" ]] && args+=(--projection-expression "$3")
-    # status is a reserved word; name it only when the projection uses it (unused names are refused).
-    [[ "${3:-}" == *'#s'* ]] && args+=(--expression-attribute-names '{"#s":"status"}')
-    as_role "${args[@]}"
-  }
   REVIEW_KEY=$(key "REVIEW#IAMPROBE-$RUN" probe)
   probe "read: a review item's own attributes" allowed \
     rget "$CONTROL" "$REVIEW_KEY" 'pk, sk, reviewId, #s, occurrence, parked'
@@ -660,6 +676,41 @@ if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   probe "read: a batch receipt" denied rget "$TABLE" "$BATCH_KEY" 'pk, sk'
 else
   echo "verify-archiver-iam: read role not found; read probes skipped"
+fi
+
+# ---- The export role (CSV export): the read role's inventory grants and nothing else, so never a
+# review item, a report or the queue, and no writes.
+if [[ -n "$EXPORT_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
+  use_policies "$EXPORT_ROLE" export
+  CUR_KEY=$(key "ASSET#IAMPROBE-$RUN" CURRENT)
+  wait_until batch "$CUR_KEY" 'pk, sk, assetId, attributes'
+  # The read role, probed just before, may read reports; wait until its policies are gone too.
+  wait_until_denied rget "$TABLE" "$OBS_KEY" 'pk, sk, instance, receivedAt, observation'
+  probe "export: a current record's own attributes" allowed batch "$CUR_KEY" 'pk, sk, assetId, attributes'
+  probe "export: a request without a projection (everything)" denied batch "$CUR_KEY"
+  probe "export: a source view's unmasked values" denied \
+    batch "$(key "ASSET#IAMPROBE-$RUN" "SRC#x#VALUES")" 'pk, sk, origins'
+  probe "export: a type listing's asset ids" allowed \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"TYPE#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk, assetId'
+  probe "export: a review item" denied \
+    rget "$CONTROL" "$(key "REVIEW#IAMPROBE-$RUN" probe)" 'pk, sk, reviewId, occurrence, parked'
+  probe "export: a report" denied rget "$TABLE" "$OBS_KEY" 'pk, sk, instance, receivedAt, observation'
+  probe "export: a source record in the control table" denied \
+    rget "$CONTROL" "$(key "SOURCE#$RUN" META)" 'pk, sk'
+  probe "export: a query of an asset's items" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"ASSET#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk'
+  probe "export: a single-item read of the inventory" denied \
+    as_role dynamodb get-item --region "$REGION" --table-name "$INVENTORY" --key "$CUR_KEY" --projection-expression 'pk'
+  probe "export: the open review queue" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$CONTROL" --index-name byStatus \
+    --key-condition-expression '#s = :v' --expression-attribute-names '{"#s":"status"}' \
+    --expression-attribute-values '{":v":{"S":"open"}}' --projection-expression 'pk, sk, #s, updatedAt' --max-items 1
+  probe "export: any write" denied \
+    as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
+else
+  echo "verify-archiver-iam: export role not found; export probes skipped"
 fi
 
 # rebuild_trust: the runner's role trusts only Lambda for its function, and nothing else invokes it.

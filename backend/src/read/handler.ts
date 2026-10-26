@@ -28,6 +28,7 @@ import {
   type StoredReport,
   type StoredReview,
 } from './review.js';
+import { acceptsGzip, csvResponse, exportAssets, type ExportResult } from './export.js';
 import { getAsset, listAssets, type ReadStore } from './service.js';
 
 /** Attributes of a current record: the only ones the read role may fetch (section 11 spirit). */
@@ -122,7 +123,11 @@ export class DynamoReadStore implements ReadStore, ReviewStore {
       }),
     );
     const ids = (r.Items ?? []).map((i) => String(i.assetId));
-    return { assetIds: ids.slice(0, limit), more: ids.length > limit };
+    // A query also stops at 1 MB read; its LastEvaluatedKey then says another page exists.
+    return {
+      assetIds: ids.slice(0, limit),
+      more: ids.length > limit || r.LastEvaluatedKey !== undefined,
+    };
   }
 
   async getCurrent(assetIds: string[]) {
@@ -234,6 +239,9 @@ export interface ReadHandlerDeps {
   store: ReadStore & ReviewStore;
   access: AccessConfig;
   log?: Logger;
+  now?: () => Date;
+  /** Milliseconds, for the export's time budget; tests set it. */
+  clock?: () => number;
 }
 
 export function createHandler(deps: ReadHandlerDeps) {
@@ -248,7 +256,26 @@ export function createHandler(deps: ReadHandlerDeps) {
     const log = baseLog.child({ requestId, actor: access.principal.actor });
     try {
       let result;
-      if (access.route === 'GET /v1/assets') {
+      if (access.route === 'GET /v1/assets.csv') {
+        const q = event.queryStringParameters ?? {};
+        const exported = await exportAssets(
+          deps.store,
+          {
+            ...(q.type !== undefined ? { type: q.type } : {}),
+            ...(q.columns !== undefined ? { columns: q.columns } : {}),
+            ...(q.header !== undefined ? { header: q.header } : {}),
+            ...(q.system !== undefined ? { system: q.system } : {}),
+          },
+          {
+            now: deps.now?.() ?? new Date(),
+            gzip: acceptsGzip(event.headers?.['accept-encoding']),
+            ...(deps.clock ? { clock: deps.clock } : {}),
+          },
+        );
+        auditExport(exported, q, log);
+        if ('filename' in exported) return toResult(csvResponse(exported, requestId));
+        result = exported;
+      } else if (access.route === 'GET /v1/assets') {
         const q = event.queryStringParameters ?? {};
         result = await listAssets(deps.store, {
           ...(q.type !== undefined ? { type: q.type } : {}),
@@ -280,6 +307,36 @@ export function createHandler(deps: ReadHandlerDeps) {
       );
     }
   };
+}
+
+/**
+ * Who exported what, or tried to, is an audit event (requirements §13): names and counts only,
+ * never a value. Masking is the interim rule in service.ts: confidential and restricted fields
+ * are withheld from every role.
+ */
+function auditExport(exported: ExportResult, q: Record<string, string | undefined>, log: Logger) {
+  if ('filename' in exported)
+    log.info('audit', {
+      action: 'inventory.export',
+      assetType: exported.assetType,
+      columns: exported.columns,
+      header: exported.header,
+      system: exported.system,
+      rows: exported.rows,
+      bytes: exported.body.length,
+      masking: 'confidential-and-restricted-withheld',
+    });
+  else
+    log.warn('audit', {
+      action: 'inventory.export.refused',
+      status: exported.statusCode,
+      // As asked for, cut short: field and type names, which the caller chose.
+      assetType: q.type?.slice(0, 64),
+      columns: q.columns?.slice(0, 1024),
+      problems: ((exported.body as { problems?: { path: string }[] }).problems ?? []).map(
+        (p) => p.path,
+      ),
+    });
 }
 
 /** A path parameter, percent-decoded; '' when it is absent or malformed, which no id matches. */
