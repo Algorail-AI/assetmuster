@@ -1037,6 +1037,9 @@ next starts. Every write is idempotent, so a lost response or a resumed run repe
      strongly, and reports any that is missing.
    - **Extra:** it pages every `REVIEW#<yyyy-mm>` partition, strongly, from the month of schema revision 1's `activatedAt` through the cutoff month.
      Ingestion refuses every observation until a schema is active, so no review can be older.
+     *Correction, 2026-10-26:* ingestion stamps `receivedAt` before it reads the schema, so a
+     request in flight across the first activation can carry the previous month. The walk starts
+     one month before the activation month; nothing can be older than that.
      That bound does not depend on any decision existing. For each open review, it finds
      the occurrence's current decision from the deterministic S3 decision keys (after the drain,
      every decision is in S3) and reports the review if that decision is absent or not parked.

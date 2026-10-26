@@ -135,7 +135,11 @@ export interface RunState {
   /** The pointers at the start; the publish requires them unchanged. */
   schemaRevision?: string;
   registryVersion?: string;
-  /** Month of schema revision 1's activation: no review can be older. */
+  /**
+   * The month before schema revision 1's activation: ingestion stamps `receivedAt` before it reads
+   * the schema, so a request in flight across the activation can carry the previous month, and no
+   * review can be older.
+   */
   reviewsFrom?: string;
   /** Asset types the identity phase listed: the views and publish phases enumerate exactly these. */
   assetTypes: string[];
@@ -662,7 +666,11 @@ const config: Runner = async (deps, run, s) => {
     throw new StopRun(`the active schema revision ${pointers.schemaRevision} is missing`);
   const first = await deps.store.schemaActivatedAt(1);
   if (!first) throw new StopRun('schema revision 1 is missing, so reviews cannot be bounded');
-  s.config = { ...pointers, reviewsFrom: first.slice(0, 7) };
+  if (!MONTH.test(first.slice(0, 7)))
+    throw new StopRun(
+      `schema revision 1's activatedAt is not a timestamp, so reviews cannot be bounded`,
+    );
+  s.config = { ...pointers, reviewsFrom: previousMonth(first.slice(0, 7)) };
   return true;
 };
 
@@ -1245,14 +1253,21 @@ const verifyEnd: PhaseEnd = (run) => {
 
 // ----- Phase 5: open reviews have parked decisions (shard 0)
 
+const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
+
 function nextMonth(m: string): string {
   const [y, mo] = m.split('-').map(Number) as [number, number];
   return mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, '0')}`;
 }
 
+function previousMonth(m: string): string {
+  const [y, mo] = m.split('-').map(Number) as [number, number];
+  return mo === 1 ? `${y - 1}-12` : `${y}-${String(mo - 1).padStart(2, '0')}`;
+}
+
 /**
- * Page every `REVIEW#<yyyy-mm>` partition from the month schema revision 1 was activated through
- * the cutoff month. An open review whose occurrence's decision is absent or not parked is an
+ * Page every `REVIEW#<yyyy-mm>` partition from the month before schema revision 1 was activated
+ * through the cutoff month. An open review whose occurrence's decision is absent or not parked is an
  * orphan that would otherwise stay available for steward action.
  */
 const reviews: Runner = async (deps, run, s) => {

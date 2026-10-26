@@ -336,6 +336,30 @@ describe('repair rebuild: acceptance', () => {
     expect(rb.target.size).toBe(0);
   });
 
+  it('checks the month before schema revision 1 was activated, and nothing older', async () => {
+    // Ingestion stamps receivedAt before it reads the schema, so a request in flight across the
+    // first activation (2026-09-01) carries August.
+    store.reviews.set('REVIEW#2026-08|2026-08-31T23:59:59.900Z#R0', { status: 'open' });
+    store.reviews.set('REVIEW#2026-07|2026-07-31T23:59:59.900Z#R1', { status: 'open' });
+    const s = await rebuild();
+    expect(s.done).toBe(true);
+    expect(s.reports).toEqual([
+      expect.objectContaining({
+        kind: 'orphaned-review',
+        detail: expect.stringContaining('REVIEW#2026-08'),
+      }),
+    ]);
+
+    // Across a year: a January activation reaches back to December.
+    store.reviews.clear();
+    rb.activatedAt.set(1, '2026-01-05T00:00:00.000Z');
+    store.reviews.set('REVIEW#2025-12|2025-12-31T23:59:59.900Z#R2', { status: 'open' });
+    store.reviews.set('REVIEW#2025-11|2025-11-30T23:59:59.900Z#R3', { status: 'open' });
+    const y = await rebuild(1_000_000, 'run-2');
+    expect(y.done).toBe(true);
+    expect(y.reports.map((r) => r.detail)).toEqual([expect.stringContaining('REVIEW#2025-12')]);
+  });
+
   it('reports an open review whose decision is assigned, and a to-do that already has a decision', async () => {
     const occ = await process(observe('cmdb'));
     const d = decisionOf(occ);
@@ -983,6 +1007,8 @@ describe('repair rebuild: conditions that stop the run', () => {
     await oneAsset();
     rb.activatedAt.clear();
     expect((await rebuild(1_000_000, 'a')).stopped?.reason).toMatch(/schema revision 1 is missing/);
+    rb.activatedAt.set(1, 'not a date');
+    expect((await rebuild(1_000_000, 'a2')).stopped?.reason).toMatch(/is not a timestamp/);
     rb.activatedAt.set(1, '2026-09-01T00:00:00.000Z');
     store.pointers = { schemaRevision: '7', registryVersion: REGISTRY };
     expect((await rebuild(1_000_000, 'b')).stopped?.reason).toMatch(
