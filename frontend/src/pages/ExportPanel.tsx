@@ -77,14 +77,16 @@ export function ExportPanel({
       saveFile(file.blob, file.filename);
       setSaved(file.filename);
     } catch (err) {
-      // Two exports already running, or exports starting too fast: the gateway refuses.
+      // Exports starting too fast (429), or two already running: the gateway answers 503, or 500
+      // without Muster's request id when the export function itself is at capacity.
+      const busy =
+        err instanceof ApiError &&
+        (err.status === 429 || err.status === 503 || (err.status === 500 && !err.requestId));
       setError(
-        err instanceof ApiError && (err.status === 429 || err.status === 503)
+        busy
           ? new ApiError(
               err.status,
-              'Muster is busy with other exports. Try again in a minute.',
-              [],
-              err.requestId,
+              'The export could not start, most likely because other exports are running. Try again in a minute.',
             )
           : fail(err),
       );

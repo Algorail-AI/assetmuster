@@ -684,6 +684,15 @@ if [[ -n "$EXPORT_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   probe "export: a report" denied rget "$TABLE" "$OBS_KEY" 'pk, sk, instance, receivedAt, observation'
   probe "export: a source record in the control table" denied \
     rget "$CONTROL" "$(key "SOURCE#$RUN" META)" 'pk, sk'
+  probe "export: a query of an asset's items" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"ASSET#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk'
+  probe "export: a single-item read of the inventory" denied \
+    as_role dynamodb get-item --region "$REGION" --table-name "$INVENTORY" --key "$CUR_KEY" --projection-expression 'pk'
+  probe "export: the open review queue" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$CONTROL" --index-name byStatus \
+    --key-condition-expression '#s = :v' --expression-attribute-names '{"#s":"status"}' \
+    --expression-attribute-values '{":v":{"S":"open"}}' --projection-expression 'pk, sk, #s, updatedAt' --max-items 1
   probe "export: any write" denied \
     as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
 else

@@ -475,6 +475,10 @@ describe('ingestion stack', () => {
       ],
     );
     expect(reserved.find(([id]) => String(id).startsWith('Export'))?.[1]).toBe(2);
+    const exportFn = Object.entries(template.findResources('AWS::Lambda::Function')).find(([id]) =>
+      id.startsWith('Export'),
+    )![1];
+    expect((exportFn.Properties as { MemorySize: number }).MemorySize).toBe(2048);
     expect(reserved.find(([id]) => String(id).startsWith('Read'))?.[1]).toBe(5);
     // The export role can list types, read current records' own attributes and the schema, and
     // nothing else: no review items, no reports, no writes.

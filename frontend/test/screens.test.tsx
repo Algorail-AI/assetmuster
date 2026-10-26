@@ -513,11 +513,21 @@ describe('CSV export', () => {
     expect(await screen.findByText(/more than 25000 assets/)).toBeTruthy();
     expect(screen.getByText('req-413')).toBeTruthy();
     expect(saved).toEqual([]);
-    b.override['GET /v1/assets.csv'] = () => jsonResponse(429, { message: 'Too Many Requests' });
+    const busy = /could not start, most likely because other exports are running/;
+    for (const [status, message] of [
+      [429, 'Too Many Requests'],
+      [500, 'Internal Server Error'],
+    ] as const) {
+      b.override['GET /v1/assets.csv'] = () => jsonResponse(status, { message });
+      fireEvent.click(screen.getByRole('button', { name: 'Download CSV' }));
+      expect(await screen.findByText(busy)).toBeTruthy();
+    }
+    // Muster's own 500 carries a request id: that is a failure to report, not a busy signal.
+    b.override['GET /v1/assets.csv'] = () =>
+      jsonResponse(500, { requestId: 'req-500', error: 'internal error; quote the request id' });
     fireEvent.click(screen.getByRole('button', { name: 'Download CSV' }));
-    expect(
-      await screen.findByText('Muster is busy with other exports. Try again in a minute.'),
-    ).toBeTruthy();
+    expect(await screen.findByText('req-500')).toBeTruthy();
+    expect(screen.queryByText(busy)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(screen.queryByRole('region', { name: /as CSV/ })).toBeNull();
     expect(screen.getByRole('button', { name: 'Export CSV' })).toBeTruthy();

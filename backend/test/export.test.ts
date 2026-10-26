@@ -209,7 +209,7 @@ describe('exportAssets', () => {
     expect((await exportAssets(none, { type: 'server' }, OPTS)).statusCode).toBe(404);
   });
 
-  it('pages through a large type in key order, reading at most 100 records per batch', async () => {
+  it('pages through a large type in key order, reading at most 25 records per batch', async () => {
     const { store, reads, lists } = fakeStore(2_345);
     const r = await csvOf(store, { type: 'server', columns: 'hostname' });
     const rows = lines(r.csv).slice(1);
@@ -217,7 +217,7 @@ describe('exportAssets', () => {
     expect(rows[0]).toBe(`"${id(1)}","server","h1"`);
     expect(rows.at(-1)).toBe(`"${id(2345)}","server","h2345"`);
     expect(lists.map((l) => l.startAfter)).toEqual([undefined, id(1000), id(2000)]);
-    expect(Math.max(...reads.map((x) => x.length))).toBe(100);
+    expect(Math.max(...reads.map((x) => x.length))).toBe(25);
     expect(reads.flat()).toHaveLength(2_345);
   });
 
@@ -249,6 +249,8 @@ describe('exportAssets', () => {
       'x;=1+1;y',
       'a, -5',
       'line1\n@SUM(A1)',
+      'x;"=1+1;z',
+      'x;" =1;',
       'plain',
       'a,b',
       'say "hi"',
@@ -280,6 +282,9 @@ describe('exportAssets', () => {
       `"x;'=1+1;y"`,
       `"a, '-5"`,
       `"line1\n'@SUM(A1)"`,
+      // A quote a confused parser consumes is skipped too.
+      `"x;""'=1+1;z"`,
+      `"x;"" '=1;"`,
       `"plain"`,
       `"a,b"`,
       `"say ""hi"""`,
@@ -300,6 +305,7 @@ describe('csvCell', () => {
   it('defuses lists entry by entry, and stays linear on hostile text', () => {
     expect(defuse('web; =cmd|calc; @x')).toBe("web; '=cmd|calc; '@x");
     expect(defuse('\u0001plain')).toBe("'\u0001plain");
+    expect(defuse('"=1')).toBe(`'"=1`);
     expect(defuse('a=b; c - d')).toBe('a=b; c - d');
     // 100 KB of breaks and spaces with no formula: one pass, not one per position.
     const started = Date.now();
@@ -353,6 +359,32 @@ describe('the file and the response', () => {
       expect(big.reads.flat().length).toBeLessThan(12_000);
     }
     expect(MAX_BODY_BYTES * (4 / 3)).toBeLessThanOrEqual(5_000_000);
+  });
+
+  it('checks the time budget while listing and after the last read, not only between windows', async () => {
+    let t = 0;
+    const clock = () => t;
+    // Listing: three pages, the second starts after the budget.
+    const listing = fakeStore(2_500);
+    const listType = listing.store.listType.bind(listing.store);
+    listing.store.listType = async (...a) => {
+      t += EXPORT_TIME_BUDGET_MS * 0.6;
+      return listType(...a);
+    };
+    const r1 = await exportAssets(listing.store, { type: 'server' }, { ...OPTS, clock });
+    expect(r1.statusCode).toBe(413);
+    expect(listing.reads).toHaveLength(0);
+    // The only window's read runs past the budget: no file, though every row was read.
+    t = 0;
+    const last = fakeStore(50);
+    const getCurrent = last.store.getCurrent.bind(last.store);
+    last.store.getCurrent = async (ids) => {
+      t = EXPORT_TIME_BUDGET_MS + 10_000;
+      return getCurrent(ids);
+    };
+    const r2 = await exportAssets(last.store, { type: 'server' }, { ...OPTS, clock });
+    expect(r2.statusCode).toBe(413);
+    expect((r2.body as { error: string }).error).toMatch(/did not finish in time/);
   });
 
   it('gives up with 413 once the time budget is spent', async () => {

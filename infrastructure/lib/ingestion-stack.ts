@@ -230,8 +230,10 @@ export class IngestionStack extends Stack {
       environment: readEnvironment,
     });
     // The CSV export: the same code, its own capacity, and only the inventory grants below.
+    // 2 GB: a window of 100 records, each up to about 10 MB once read (export.ts).
     this.exportFunction = fn('Export', 'read/handler.ts', {
       reservedConcurrentExecutions: EXPORT_CONCURRENCY,
+      memorySize: 2048,
       environment: readEnvironment,
     });
     // Only the type listings' asset ids, and only a current record's own attributes: the roles

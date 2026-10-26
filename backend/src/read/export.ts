@@ -33,9 +33,10 @@ export const EXPORT_TIME_BUDGET_MS = 20_000;
 const LIST_PAGE = 1000;
 /**
  * Current records per batch read, and batch reads in flight at once. A record can approach
- * DynamoDB's 400 KB item limit, so one window of 400 records stays well inside the memory.
+ * DynamoDB's 400 KB item limit, and one made of many tiny nested values can take about 10 MB of
+ * memory once read, so a window of 100 records stays inside the export function's 2 GB.
  */
-const FETCH_CHUNK = 100;
+const FETCH_CHUNK = 25;
 const FETCH_PARALLEL = 4;
 
 /** Columns every row starts with, and the optional system columns, as [name, label]. */
@@ -75,8 +76,11 @@ const HAS_TRIGGER = /[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/;
  * track of the quoting: Excel set to a semicolon list separator splits on `;`, for example.
  */
 const BREAKS = new Set([';', ',', '\t', '\r', '\n']);
-/** Characters a spreadsheet skips or drops before a formula: spaces, controls (NUL), invisibles. */
-const IGNORABLE = /^[\s\p{Z}\p{Cc}\p{Cf}]$/u;
+/**
+ * Characters a spreadsheet skips or drops before a formula: spaces, controls (NUL), invisibles,
+ * and the double quote, which a parser that lost track of the quoting consumes.
+ */
+const IGNORABLE = /^[\s\p{Z}\p{Cc}\p{Cf}"]$/u;
 const CONTROL_START = /^[\p{Cc}\p{Cf}]/u;
 
 /**
@@ -235,14 +239,24 @@ function chooseColumns(
   return names;
 }
 
-/** The asset ids of a type in key order, or undefined when there are more than the cap. */
-async function listAll(store: ReadStore, assetType: string): Promise<string[] | undefined> {
+/** The asset ids of a type in key order; a refusal when there are too many or time runs out. */
+async function listAll(
+  store: ReadStore,
+  assetType: string,
+  late: () => boolean,
+): Promise<string[] | ReadResult> {
   const ids: string[] = [];
   let startAfter: string | undefined;
   for (;;) {
+    if (late()) return tooSlow;
     const page = await store.listType(assetType, startAfter, LIST_PAGE);
     ids.push(...page.assetIds);
-    if (ids.length > EXPORT_MAX_ROWS) return undefined;
+    if (ids.length > EXPORT_MAX_ROWS)
+      return bad(
+        'type',
+        `${assetType} has more than ${EXPORT_MAX_ROWS} assets, the most a direct export reads`,
+        413,
+      );
     if (!page.more || page.assetIds.length === 0) return ids;
     startAfter = page.assetIds.at(-1);
   }
@@ -253,6 +267,11 @@ const tooLarge = bad(
   'the file is too large for a direct download; choose fewer columns',
   413,
 );
+const tooSlow = bad(
+  'type',
+  'the export did not finish in time; the type is too large for a direct download',
+  413,
+);
 
 export async function exportAssets(
   store: ReadStore,
@@ -261,6 +280,7 @@ export async function exportAssets(
 ): Promise<ExportResult> {
   const clock = options.clock ?? Date.now;
   const began = clock();
+  const late = () => clock() - began > EXPORT_TIME_BUDGET_MS;
   const schema = await store.getActiveSchema();
   if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
   const refused = typeProblem(schema, query.type);
@@ -273,13 +293,8 @@ export async function exportAssets(
   const columns = chooseColumns(schema, assetType, query.columns);
   if (!Array.isArray(columns)) return columns;
 
-  const ids = await listAll(store, assetType);
-  if (!ids)
-    return bad(
-      'type',
-      `${assetType} has more than ${EXPORT_MAX_ROWS} assets, the most a direct export reads`,
-      413,
-    );
+  const ids = await listAll(store, assetType, late);
+  if (!Array.isArray(ids)) return ids;
 
   const heading = [
     ...FIXED_COLUMNS.map(([name, label]) => (header === 'name' ? name : label)),
@@ -291,13 +306,9 @@ export async function exportAssets(
   sink.write('\uFEFF' + line(heading.map((h) => csvCell(h))));
   const window = FETCH_CHUNK * FETCH_PARALLEL;
   for (let i = 0; i < ids.length; i += window) {
-    if (clock() - began > EXPORT_TIME_BUDGET_MS) {
+    if (late()) {
       sink.discard();
-      return bad(
-        'type',
-        'the export did not finish in time; the type is too large for a direct download',
-        413,
-      );
+      return tooSlow;
     }
     const slice = ids.slice(i, i + window);
     const chunks: string[][] = [];
@@ -327,6 +338,11 @@ export async function exportAssets(
       sink.discard();
       return tooLarge;
     }
+  }
+  // The last window's reads count too: a reply after the budget could miss the function's timeout.
+  if (late()) {
+    sink.discard();
+    return tooSlow;
   }
   const body = await sink.finish();
   if (body.length > MAX_BODY_BYTES) return tooLarge;
