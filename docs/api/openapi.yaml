@@ -313,6 +313,51 @@ paths:
         '200': { description: 'Assets, columns, and nextCursor when another page exists' }
         '400': { description: Missing or unknown type, bad limit, or a cursor from another list }
         '404': { description: No active schema }
+  /v1/assets.csv:
+    get:
+      summary: Export every asset of one type as CSV (requirements 11.1, Phase 1)
+      description: >-
+        Synchronous: the whole file in one response, so at most 25,000 assets and 5,000,000
+        bytes on the wire (gzip-compressed when the caller accepts it). Larger exports run in
+        the background in Phase 3. Each row starts with the asset id and type, then the chosen
+        fields; an asset whose record is not merged yet has empty values. The server escapes
+        every cell: RFC 4180 quoting, and a leading apostrophe on text a spreadsheet would run as
+        a formula. UTF-8 with a byte-order mark, CRLF line endings. Lists are joined with "; ",
+        objects and artifact references are JSON. Confidential and restricted fields are never
+        exported until ADR-0012 is accepted, and fields marked `exportable: false` never are.
+        Each export is logged as an audit event. Throttled to 1 request a second, burst 3.
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator, steward, operator, auditor, reader]
+      parameters:
+        - { in: query, name: type, required: true, schema: { type: string } }
+        - in: query
+          name: columns
+          required: false
+          description: >-
+            Comma-separated field names in column order. Absent means the fields marked
+            `includeInDefaultExport`, in schema order; empty means no fields.
+          schema: { type: string }
+        - in: query
+          name: header
+          required: false
+          description: Header row shows field labels or field names.
+          schema: { type: string, enum: [label, name], default: label }
+        - in: query
+          name: system
+          required: false
+          description: Add the last observed, last updated and source count columns.
+          schema: { type: string, enum: ['true', 'false'], default: 'false' }
+      responses:
+        '200':
+          description: The file, as an attachment named muster-<type>-<UTC time>.csv
+          content: { text/csv: { schema: { type: string } } }
+        '400':
+          description: >-
+            Missing or unknown type, a column that is not an exportable field of the type or is
+            named twice, or a bad header or system value
+        '403': { description: A column the caller may not read (masked) }
+        '404': { description: No active schema }
+        '413': { description: 'More than 25,000 assets, or the file is too large to send' }
   /v1/assets/{assetId}:
     parameters:
       - { in: path, name: assetId, required: true, schema: { type: string } }

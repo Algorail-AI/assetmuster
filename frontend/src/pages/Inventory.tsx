@@ -1,7 +1,7 @@
 /**
  * Inventory list (web-ui.md §3, `Inventory` artboard), thin first version: one asset type at a
- * time, columns from the schema's display fields, cursor paging. Search, sort, filters and the
- * column chooser come later, with the field index (ADR-0015).
+ * time, columns from the schema's display fields, cursor paging, and CSV export of the type.
+ * Search, sort, filters and the column chooser come later, with the field index (ADR-0015).
  */
 import { useState } from 'react';
 import { useApp, useFailure } from '../App.js';
@@ -9,6 +9,7 @@ import type { AssetField } from '../api.js';
 import { href } from '../router.js';
 import { summarize } from '../schemaDoc.js';
 import { Chip, Empty, ErrorBox, Loading, Time, useLoad } from '../ui/parts.js';
+import { ExportPanel } from './ExportPanel.js';
 
 /** One cell's text: a value, "empty" for an explicit null, or masked. */
 export function FieldValue({ field }: { field: AssetField | undefined }) {
@@ -29,10 +30,11 @@ export function InventoryPage({ assetType }: { assetType?: string }) {
   const { api } = useApp();
   const fail = useFailure();
   const schema = useLoad(() => api.getSchema().catch((e) => Promise.reject(fail(e))));
-  const types =
-    schema.state.status === 'ok' && schema.state.value
-      ? summarize(schema.state.value.document).assetTypes
-      : [];
+  const [exporting, setExporting] = useState(false);
+  const summary = summarize(
+    schema.state.status === 'ok' ? schema.state.value?.document : undefined,
+  );
+  const types = schema.state.status === 'ok' && schema.state.value ? summary.assetTypes : [];
   const current = assetType ?? types[0]?.name;
 
   return (
@@ -43,6 +45,11 @@ export function InventoryPage({ assetType }: { assetType?: string }) {
           Every asset Muster has assembled from its sources. Open one to see each value and the
           source and observation that supplied it.
         </p>
+        {types.length > 0 && current && !exporting && (
+          <button type="button" className="btn head-action" onClick={() => setExporting(true)}>
+            Export CSV
+          </button>
+        )}
       </header>
       <div className="page-body stack">
         {schema.state.status === 'loading' && <Loading what="the schema" />}
@@ -67,16 +74,19 @@ export function InventoryPage({ assetType }: { assetType?: string }) {
                 </a>
               ))}
             </nav>
+            {exporting && (
+              <ExportPanel
+                key={`export-${current}`}
+                assetType={current}
+                typeLabel={types.find((t) => t.name === current)?.label ?? current}
+                fields={summary.fields}
+                onClose={() => setExporting(false)}
+              />
+            )}
             <AssetTable
               key={current}
               assetType={current}
-              labels={
-                new Map(
-                  summarize(
-                    schema.state.status === 'ok' ? schema.state.value?.document : undefined,
-                  ).fields.map((f) => [f.name, f.label]),
-                )
-              }
+              labels={new Map(summary.fields.map((f) => [f.name, f.label]))}
             />
           </>
         )}

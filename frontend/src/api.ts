@@ -260,7 +260,41 @@ export class Api {
     return this.call<{ version: number; activatedAt: string }>('PUT', '/v1/schema', document);
   }
 
-  private async call<T>(method: string, path: string, body?: unknown, retried = false): Promise<T> {
+  /**
+   * Every asset of one type as a CSV file. The API builds and escapes it (web-ui.md R12); the
+   * browser only saves it.
+   */
+  async exportAssets(
+    assetType: string,
+    options: { columns: string[]; header: 'label' | 'name'; system: boolean },
+  ): Promise<{ blob: Blob; filename: string }> {
+    const q = new URLSearchParams({
+      type: assetType,
+      columns: options.columns.join(','),
+      header: options.header,
+      system: String(options.system),
+    });
+    const res = await this.send('GET', `/v1/assets.csv?${q}`);
+    const named = /filename="([A-Za-z0-9._-]+)"/.exec(res.headers.get('content-disposition') ?? '');
+    return { blob: await res.blob(), filename: named?.[1] ?? `muster-${assetType}.csv` };
+  }
+
+  private async call<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const res = await this.send(method, path, body);
+    if (res.status === 204) return undefined as T;
+    const parsed = (await res.json().catch(() => undefined)) as T | undefined;
+    if (parsed === undefined)
+      throw new ApiError(res.status, 'The API returned an unreadable reply.');
+    return parsed;
+  }
+
+  /** A successful response. A refusal becomes an ApiError, and an ended session SessionExpired. */
+  private async send(
+    method: string,
+    path: string,
+    body?: unknown,
+    retried = false,
+  ): Promise<Response> {
     const token = await this.session.accessToken();
     if (!token) throw new SessionExpired();
     let res: Response;
@@ -279,31 +313,26 @@ export class Api {
     }
     // The gateway refused the token (revoked, or expired early): refresh once, then give up.
     if (res.status === 401) {
-      if (!retried && (await this.session.refresh())) return this.call(method, path, body, true);
+      if (!retried && (await this.session.refresh())) return this.send(method, path, body, true);
       this.session.forget();
       throw new SessionExpired();
     }
-    if (res.status === 204) return undefined as T;
+    if (res.ok) return res;
     const parsed = (await res.json().catch(() => undefined)) as Record<string, unknown> | undefined;
-    if (!res.ok) {
-      const requestId =
-        typeof parsed?.requestId === 'string'
-          ? parsed.requestId
-          : (res.headers.get('x-request-id') ?? undefined);
-      throw new ApiError(
-        res.status,
-        typeof parsed?.error === 'string'
-          ? parsed.error
-          : typeof parsed?.message === 'string'
-            ? parsed.message
-            : `The API answered HTTP ${res.status}.`,
-        Array.isArray(parsed?.problems) ? (parsed.problems as Problem[]) : [],
-        requestId,
-      );
-    }
-    if (parsed === undefined)
-      throw new ApiError(res.status, 'The API returned an unreadable reply.');
-    return parsed as T;
+    const requestId =
+      typeof parsed?.requestId === 'string'
+        ? parsed.requestId
+        : (res.headers.get('x-request-id') ?? undefined);
+    throw new ApiError(
+      res.status,
+      typeof parsed?.error === 'string'
+        ? parsed.error
+        : typeof parsed?.message === 'string'
+          ? parsed.message
+          : `The API answered HTTP ${res.status}.`,
+      Array.isArray(parsed?.problems) ? (parsed.problems as Problem[]) : [],
+      requestId,
+    );
   }
 }
 

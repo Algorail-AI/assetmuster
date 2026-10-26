@@ -139,9 +139,20 @@ In scope:
   (Phase 3) should switch the order, which is one query setting. The report is
   read from the observations table, so once it ages out (`retention.observationHotDays`) the
   screen says only the archive holds it.
+- CSV export (2026-10-26): **Export CSV** on the Inventory page downloads every asset of the type
+  on screen, one row each, asset ID and type first. The picker lists the type's exportable fields
+  in schema order with `includeInDefaultExport` ticked; a person can tick others, reorder them,
+  choose labels or field names for the header row, and add last observed, last updated and the
+  source count. Confidential and restricted fields are listed disabled, because the API withholds
+  them from every role until ADR-0012 is decided. The API builds and escapes the file
+  (`GET /v1/assets.csv`, R12); the browser only saves it. It is synchronous, so a type over
+  25,000 assets is refused with a clear message (background exports are Phase 3), and the route
+  allows one request a second so exports cannot crowd out the inventory pages. Each export is an
+  audit line in the read function's log. When search and filters arrive, the export should take
+  the same filter as the list.
 
 Still to come in Phase 1: search, sort, filters and the column chooser (they need the field
-index), and CSV export.
+index).
 
 Deliberately absent in Phase 1, because the backend does not produce it yet:
 
@@ -252,4 +263,6 @@ Recorded so nobody resolves these by accident.
   leave Phase 2 with a queue you can read but not clear. The table above assumes Phase 3 and
   flags it here rather than deciding quietly.
 - Is masking (ADR-0012) wanted at all for version 1, or is "confidential" documentation-only
-  until there is a customer who needs it? Phase 1 CSV export is what forces the question.
+  until there is a customer who needs it? Phase 1 CSV export is what forces the question. As
+  built, exports follow the interim rule (confidential and restricted withheld from every role),
+  so nothing leaks while the question is open.

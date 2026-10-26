@@ -152,6 +152,10 @@ ingest() { # ingest PATH BODY-FILE [TOKEN]
     curl "${args[@]}"
   fi
 }
+export_csv() { # export_csv QUERY: the CSV export, IAM-signed, compressed; file and headers in $TMP
+  curl -K <(curl_secrets) -sS --proto =https --compressed -D "$TMP/export.h" -o "$TMP/export.csv" \
+    -w '%{http_code}' "$API/iam/v1/assets.csv?$1" --aws-sigv4 "aws:amz:$REGION:execute-api"
+}
 body() { [[ -f "$TMP/body" ]] && redact < "$TMP/body"; }
 error_is() { jq -e --arg p "$1" '(.error // .message // "") | test($p)' "$TMP/body" >/dev/null 2>&1; }
 token_request() { # token_request CLIENT-ID CLIENT-SECRET: body to $TMP/token, status code to stdout
@@ -447,6 +451,7 @@ DELETE|/v1/collectors/$ABSENT_COLLECTOR||administrator|404
 PUT|/v1/schema|{}|administrator|400
 GET|/v1/assets?type=virtual-system||administrator steward operator auditor reader|200
 GET|/v1/assets/$ABSENT_ASSET||administrator steward operator auditor reader|404
+GET|/v1/assets.csv?type=virtual-system&columns=||administrator steward operator auditor reader|200
 GET|/v1/review||$reviewers|200
 GET|/v1/review/$ABSENT_REVIEW||$reviewers|404
 ROWS
@@ -597,6 +602,8 @@ else
       expected=403
       [[ " $allowed " == *" $role "* ]] && expected=$want
       tok=$(token_of "smoke-$RUN-$role" AccessToken)
+      # The export route allows 1 request a second (burst 3): keep under it.
+      [[ "$path" == *.csv* ]] && sleep 1
       if [[ -n "$data" ]]; then code=$(person "$method" "$path" "$tok" "$data"); else code=$(person "$method" "$path" "$tok"); fi
       check "$role: $method $path" "$expected" "$code" "$(body)"
     done
@@ -752,6 +759,30 @@ else
   check "the inventory list for virtual-system answers" 200 "$(admin GET '/v1/assets?type=virtual-system')" "$(body)"
   jq -e '.assets | length > 0' "$TMP/body" >/dev/null
   expect "the list holds assets"
+
+  # CSV export (requirements 11.1): the gateway passes the compressed file through unchanged,
+  # the file holds the smoke asset's row, and a masked field cannot be asked for.
+  if [[ -n "$ASSET_A" ]]; then
+    sleep 1
+    check "the CSV export of virtual-system downloads" 200 \
+      "$(export_csv 'type=virtual-system&columns=deviceName,cpuCount&header=name')" "$(redact < "$TMP/export.csv")"
+    grep -qi '^content-encoding: gzip' "$TMP/export.h" && grep -qi '^content-type: text/csv' "$TMP/export.h" &&
+      grep -qi '^content-disposition: attachment; filename="muster-virtual-system-' "$TMP/export.h"
+    expect "it arrives as a compressed CSV attachment" "$(tr -d '\r' < "$TMP/export.h" | grep -i '^content-' | tr '\n' ' ')"
+    [[ "$(head -1 "$TMP/export.csv" | tr -d '\r')" == $'\xef\xbb\xbf"assetId","assetType","deviceName","cpuCount"' ]]
+    expect "it starts with a byte-order mark and the chosen columns" "$(head -1 "$TMP/export.csv" | od -c | head -2)"
+    grep -qF "\"$ASSET_A\",\"virtual-system\",\"smoke-vm01\",\"2\"" "$TMP/export.csv"
+    expect "it holds the smoke asset's row" "$(grep -F "$ASSET_A" "$TMP/export.csv" | head -1)"
+    MASKED_FIELD=$(jq -r '[.fields[] | select(.sensitivity == "confidential" or .sensitivity == "restricted")
+      | select((.appliesTo // ["virtual-system"]) | index("virtual-system"))][0].name // empty' "$TMP/schema.json")
+    if [[ -n "$MASKED_FIELD" ]]; then
+      sleep 1
+      check "the export refuses masked field $MASKED_FIELD" 403 \
+        "$(export_csv "type=virtual-system&columns=$MASKED_FIELD")" "$(redact < "$TMP/export.csv")"
+    else
+      echo "SKIPPED: the live schema has no confidential or restricted virtual-system field"
+    fi
+  fi
 fi
 
 observation "$SRC_A" "smoke-$RUN-bad" '.attributes.cpuCount = 0 | .attributes.environment = "bogus"' > "$TMP/bad.json"

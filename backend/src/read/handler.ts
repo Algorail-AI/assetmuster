@@ -28,6 +28,7 @@ import {
   type StoredReport,
   type StoredReview,
 } from './review.js';
+import { csvResponse, exportAssets, type ExportResult } from './export.js';
 import { getAsset, listAssets, type ReadStore } from './service.js';
 
 /** Attributes of a current record: the only ones the read role may fetch (section 11 spirit). */
@@ -122,7 +123,11 @@ export class DynamoReadStore implements ReadStore, ReviewStore {
       }),
     );
     const ids = (r.Items ?? []).map((i) => String(i.assetId));
-    return { assetIds: ids.slice(0, limit), more: ids.length > limit };
+    // A query also stops at 1 MB read; its LastEvaluatedKey then says another page exists.
+    return {
+      assetIds: ids.slice(0, limit),
+      more: ids.length > limit || r.LastEvaluatedKey !== undefined,
+    };
   }
 
   async getCurrent(assetIds: string[]) {
@@ -234,6 +239,7 @@ export interface ReadHandlerDeps {
   store: ReadStore & ReviewStore;
   access: AccessConfig;
   log?: Logger;
+  now?: () => Date;
 }
 
 export function createHandler(deps: ReadHandlerDeps) {
@@ -248,7 +254,21 @@ export function createHandler(deps: ReadHandlerDeps) {
     const log = baseLog.child({ requestId, actor: access.principal.actor });
     try {
       let result;
-      if (access.route === 'GET /v1/assets') {
+      if (access.route === 'GET /v1/assets.csv') {
+        const q = event.queryStringParameters ?? {};
+        const exported = await exportAssets(
+          deps.store,
+          {
+            ...(q.type !== undefined ? { type: q.type } : {}),
+            ...(q.columns !== undefined ? { columns: q.columns } : {}),
+            ...(q.header !== undefined ? { header: q.header } : {}),
+            ...(q.system !== undefined ? { system: q.system } : {}),
+          },
+          deps.now?.() ?? new Date(),
+        );
+        if ('csv' in exported) return toResult(exportReply(exported, event, requestId, log));
+        result = exported;
+      } else if (access.route === 'GET /v1/assets') {
         const q = event.queryStringParameters ?? {};
         result = await listAssets(deps.store, {
           ...(q.type !== undefined ? { type: q.type } : {}),
@@ -280,6 +300,39 @@ export function createHandler(deps: ReadHandlerDeps) {
       );
     }
   };
+}
+
+/** A finished export as the response, with its audit line; 413 when it is too large to send. */
+function exportReply(
+  exported: Extract<ExportResult, { csv: string }>,
+  event: APIGatewayProxyEventV2,
+  requestId: string,
+  log: Logger,
+) {
+  const res = csvResponse(
+    exported.csv,
+    exported.filename,
+    event.headers?.['accept-encoding'],
+    requestId,
+  );
+  if (!res)
+    return problem(
+      413,
+      requestId,
+      'the file is too large for a direct download; choose fewer columns',
+    );
+  // Who exported what is an audit event (requirements §13). Masking is the interim rule in
+  // service.ts: confidential and restricted fields are withheld from every role.
+  log.info('audit', {
+    action: 'inventory.export',
+    assetType: exported.assetType,
+    columns: exported.columns,
+    header: exported.header,
+    system: exported.system,
+    rows: exported.rows,
+    masking: 'confidential-and-restricted-withheld',
+  });
+  return res;
 }
 
 /** A path parameter, percent-decoded; '' when it is absent or malformed, which no id matches. */

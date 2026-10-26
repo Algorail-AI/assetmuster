@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App.js';
 import { Api } from '../src/api.js';
 import { config, fakeFetch, jsonResponse, makeSession, signedInSession } from './helpers.js';
@@ -179,16 +179,37 @@ function newBackend(): Backend {
 }
 
 /** A small in-memory stand-in for the administration API, enough for the screens. */
-function apiHandler(b: Backend, requests: { method: string; path: string; body?: unknown }[]) {
+interface Request {
+  method: string;
+  path: string;
+  query?: string;
+  body?: unknown;
+}
+
+function apiHandler(b: Backend, requests: Request[]) {
   return (url: string, init?: RequestInit) => {
     const u = new URL(url);
     const method = init?.method ?? 'GET';
     const body = init?.body
       ? (JSON.parse(String(init.body)) as Record<string, unknown>)
       : undefined;
-    requests.push({ method, path: u.pathname, ...(body ? { body } : {}) });
+    requests.push({
+      method,
+      path: u.pathname,
+      ...(u.search ? { query: u.search } : {}),
+      ...(body ? { body } : {}),
+    });
     const key = `${method} ${u.pathname}`;
     if (b.override[key]) return b.override[key]!();
+    if (key === 'GET /v1/assets.csv')
+      return new Response('\uFEFF"Asset ID","Asset type"\r\n', {
+        status: 200,
+        headers: {
+          'content-type': 'text/csv; charset=utf-8',
+          'content-disposition':
+            'attachment; filename="muster-virtual-system-2026-10-26T1405Z.csv"',
+        },
+      });
     if (key === 'GET /v1/assets') {
       const type = u.searchParams.get('type');
       const cursor = u.searchParams.get('cursor');
@@ -276,7 +297,7 @@ function apiHandler(b: Backend, requests: { method: string; path: string; body?:
 async function start(groups: string[], hash = '#/', backend = newBackend()) {
   window.location.hash = hash;
   const s = await signedInSession(groups);
-  const requests: { method: string; path: string; body?: unknown }[] = [];
+  const requests: Request[] = [];
   const f = fakeFetch(apiHandler(backend, requests));
   const api = new Api(config.apiUrl, s.session, f.fn);
   render(<App services={{ config, session: s.session, api }} />);
@@ -395,6 +416,106 @@ describe('inventory', () => {
   it('shows not found for an unknown asset', async () => {
     await start(['muster-reader'], '#/assets/01JNOPE000000000000000000');
     expect(await screen.findByText('Not found')).toBeTruthy();
+  });
+});
+
+describe('CSV export', () => {
+  function exportBackend() {
+    const b = newBackend();
+    b.schema = {
+      version: 4,
+      activatedAt: NOW,
+      document: {
+        name: 'Example inventory',
+        assetTypes: [
+          { name: 'virtual-system', label: 'Virtual system' },
+          { name: 'printer', label: 'Printer' },
+        ],
+        identifierTypes: [],
+        fields: [
+          { name: 'hostname', label: 'Hostname', type: 'string', includeInDefaultExport: true },
+          { name: 'site', label: 'Site', type: 'string' },
+          {
+            name: 'owner',
+            label: 'Owner',
+            type: 'email',
+            sensitivity: 'confidential',
+            includeInDefaultExport: true,
+          },
+          { name: 'cpus', label: 'CPUs', type: 'integer', includeInDefaultExport: true },
+          { name: 'internalRef', label: 'Internal ref', type: 'string', exportable: false },
+          { name: 'toner', label: 'Toner', type: 'string', appliesTo: ['printer'] },
+        ],
+      },
+    };
+    return b;
+  }
+  let saved: { href: string; download: string }[];
+  beforeEach(() => {
+    saved = [];
+    URL.createObjectURL = vi.fn(() => 'blob:muster/1');
+    URL.revokeObjectURL = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      saved.push({ href: this.href, download: this.download });
+    });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("offers the type's exportable fields, defaults ticked, and downloads the chosen columns in order", async () => {
+    const t = await start(['muster-reader'], '#/inventory/virtual-system', exportBackend());
+    fireEvent.click(await screen.findByRole('button', { name: 'Export CSV' }));
+    const panel = screen.getByRole('region', { name: 'Export Virtual system as CSV' });
+    const box = (name: string) => within(panel).getByRole('checkbox', { name: new RegExp(name) });
+    expect((box('Hostname') as HTMLInputElement).checked).toBe(true);
+    expect((box('CPUs') as HTMLInputElement).checked).toBe(true);
+    expect((box('Site') as HTMLInputElement).checked).toBe(false);
+    // Withheld for every role: listed, never choosable.
+    expect((box('Owner') as HTMLInputElement).disabled).toBe(true);
+    expect(within(panel).getByText('Withheld: confidential fields are not exported.')).toBeTruthy();
+    // Not exportable, and another type's field: not offered at all.
+    expect(within(panel).queryByText('Internal ref')).toBeNull();
+    expect(within(panel).queryByText('Toner')).toBeNull();
+
+    fireEvent.click(box('Site'));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Move CPUs up' }));
+    fireEvent.click(within(panel).getByRole('radio', { name: /Field names/ }));
+    fireEvent.click(within(panel).getByRole('checkbox', { name: /last observed/ }));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Download CSV' }));
+
+    expect(
+      await within(panel).findByText('muster-virtual-system-2026-10-26T1405Z.csv'),
+    ).toBeTruthy();
+    const call = t.requests.find((r) => r.path === '/v1/assets.csv')!;
+    expect(Object.fromEntries(new URLSearchParams(call.query))).toEqual({
+      type: 'virtual-system',
+      columns: 'hostname,cpus,site',
+      header: 'name',
+      system: 'true',
+    });
+    expect(saved).toEqual([
+      { href: 'blob:muster/1', download: 'muster-virtual-system-2026-10-26T1405Z.csv' },
+    ]);
+  });
+
+  it("shows the API's refusal with its request id, and closes", async () => {
+    const b = exportBackend();
+    b.override['GET /v1/assets.csv'] = () =>
+      jsonResponse(413, {
+        requestId: 'req-413',
+        error: 'virtual-system has more than 25000 assets, the most a direct export reads',
+        problems: [],
+      });
+    await start(['muster-operator'], '#/inventory/virtual-system', b);
+    fireEvent.click(await screen.findByRole('button', { name: 'Export CSV' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Download CSV' }));
+    expect(await screen.findByText(/more than 25000 assets/)).toBeTruthy();
+    expect(screen.getByText('req-413')).toBeTruthy();
+    expect(saved).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('region', { name: /as CSV/ })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Export CSV' })).toBeTruthy();
   });
 });
 

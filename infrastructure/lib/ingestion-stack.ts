@@ -94,9 +94,18 @@ export const REPORT_ITEM_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'ob
 export const READ_ROUTES = [
   ['/v1/assets', ['GET']],
   ['/v1/assets/{assetId}', ['GET']],
+  ['/v1/assets.csv', ['GET']],
   ['/v1/review', ['GET']],
   ['/v1/review/{itemId}', ['GET']],
 ] as const;
+
+/**
+ * A CSV export reads every asset of a type and holds one of the read function's five reserved
+ * slots for seconds, so its routes get a lower limit than the other people routes: a burst of
+ * exports cannot crowd out the inventory pages.
+ */
+const EXPORT_ROUTE_KEYS = new Set(['GET /v1/assets.csv']);
+export const EXPORT_THROTTLE = { ThrottlingRateLimit: 1, ThrottlingBurstLimit: 3 };
 
 /**
  * The API (ADR-0004, ADR-0007, ADR-0010, ADR-0016): a Cognito user pool that issues machine
@@ -483,7 +492,8 @@ export class IngestionStack extends Stack {
                 apigwv2.CorsHttpMethod.POST,
                 apigwv2.CorsHttpMethod.DELETE,
               ],
-              exposeHeaders: ['x-request-id'],
+              // The CSV export names its file in content-disposition.
+              exposeHeaders: ['x-request-id', 'content-disposition'],
               allowCredentials: false,
               maxAge: Duration.hours(1),
             },
@@ -577,7 +587,9 @@ export class IngestionStack extends Stack {
       { ThrottlingRateLimit: number; ThrottlingBurstLimit: number }
     > = {};
     for (const key of adminRouteKeys) {
-      adminRouteSettings[key] = { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 };
+      adminRouteSettings[key] = EXPORT_ROUTE_KEYS.has(key.replace(' /iam/', ' /'))
+        ? EXPORT_THROTTLE
+        : { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 };
     }
     cfnStage.addPropertyOverride('RouteSettings', adminRouteSettings);
 

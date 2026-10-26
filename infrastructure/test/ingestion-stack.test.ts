@@ -94,6 +94,7 @@ describe('ingestion stack', () => {
       // ADR-0015 read routes, served by the read function behind the same authorizers.
       'GET /v1/assets',
       'GET /v1/assets/{assetId}',
+      'GET /v1/assets.csv',
       // The read-only review queue, on the read function too.
       'GET /v1/review',
       'GET /v1/review/{itemId}',
@@ -439,6 +440,10 @@ describe('ingestion stack', () => {
         'PUT /v1/schema': { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 },
         'PUT /iam/v1/schema': { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 },
         'DELETE /v1/collectors/{collectorId}': Match.anyValue(),
+        // Exports hold a read slot for seconds, so they get a lower limit than the other routes.
+        'GET /v1/assets.csv': { ThrottlingRateLimit: 1, ThrottlingBurstLimit: 3 },
+        'GET /iam/v1/assets.csv': { ThrottlingRateLimit: 1, ThrottlingBurstLimit: 3 },
+        'GET /v1/assets': { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 },
       }),
     });
     const keys = Object.values(template.findResources('AWS::ApiGatewayV2::Route')).map(
@@ -450,6 +455,17 @@ describe('ingestion stack', () => {
         'DELETE /v1/collectors/{collectorId}',
       ]),
     );
+  });
+
+  it('serves the CSV export from the read function, like the inventory list', () => {
+    const targets = Object.fromEntries(
+      Object.values(template.findResources('AWS::ApiGatewayV2::Route')).map((r) => {
+        const p = r.Properties as { RouteKey: string; Target: unknown };
+        return [p.RouteKey, JSON.stringify(p.Target)];
+      }),
+    );
+    expect(targets['GET /v1/assets.csv']).toBe(targets['GET /v1/assets']);
+    expect(targets['GET /v1/assets.csv']).not.toBe(targets['GET /v1/sources']);
   });
 
   it('creates the admin routes before the stage that names them in its route settings', () => {
@@ -464,7 +480,7 @@ describe('ingestion stack', () => {
         ),
       )
       .map(([id]) => id);
-    expect(adminRouteIds).toHaveLength(13);
+    expect(adminRouteIds).toHaveLength(14);
     const iamRouteIds = Object.entries(routes)
       .filter(([, r]) =>
         String((r as { Properties: { RouteKey: string } }).Properties.RouteKey).includes(
@@ -472,7 +488,7 @@ describe('ingestion stack', () => {
         ),
       )
       .map(([id]) => id);
-    expect(iamRouteIds).toHaveLength(13);
+    expect(iamRouteIds).toHaveLength(14);
     for (const id of iamRouteIds) expect(stage.DependsOn).toContain(id);
     for (const id of adminRouteIds) expect(stage.DependsOn).toContain(id);
   });
@@ -603,7 +619,7 @@ describe('ingestion stack (web interface configured, test sign-in, IAM routes of
         AllowHeaders: ['authorization', 'content-type', 'x-request-id'],
         AllowMethods: ['GET', 'PUT', 'POST', 'DELETE'],
         AllowCredentials: false,
-        ExposeHeaders: ['x-request-id'],
+        ExposeHeaders: ['x-request-id', 'content-disposition'],
         MaxAge: 3600,
       },
     });

@@ -22,7 +22,7 @@ Phases follow section 19 of the requirements.
 | Phase | Scope | Status |
 |---|---|---|
 | 0. Scaffold | Repository structure, governance, CI, design documents, base storage stack | done |
-| 1. Foundation | Schema format, deployment, authentication and roles, source registration, ingestion, storage, basic UI, CSV export | in progress (schema, storage, source registration, and ingestion done) |
+| 1. Foundation | Schema format, deployment, authentication and roles, source registration, ingestion, storage, basic UI, CSV export | in progress (schema, storage, source registration, ingestion, and CSV export done) |
 | 2. Correlation and quality | Correlation rules, duplicate detection, precedence and provenance, freshness, findings, source health | planned |
 | 3. Operational maturity | Steward workflows, dashboards, async exports, backup automation, accessibility and performance testing, hardening | planned |
 | 4. Extensibility | More export formats, query API, notifications, additional collectors including AWS discovery, optional AI query layer | later |

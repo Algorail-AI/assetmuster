@@ -243,6 +243,19 @@ describe('DynamoReadStore', () => {
       async () => undefined,
     );
     expect(await last.listType('server', undefined, 2)).toEqual({ assetIds: [id(1)], more: false });
+    // A query that stopped at 1 MB read before its limit still has another page.
+    const capped = new DynamoReadStore(
+      doc(() => ({
+        Items: [{ assetId: id(1) }],
+        LastEvaluatedKey: { pk: 'TYPE#server', sk: `ASSET#${id(1)}` },
+      })).client as never,
+      TABLES,
+      async () => undefined,
+    );
+    expect(await capped.listType('server', undefined, 2)).toEqual({
+      assetIds: [id(1)],
+      more: true,
+    });
   });
 
   it('batch-reads current records and retries unprocessed keys', async () => {
