@@ -29,8 +29,13 @@ export interface ProjectDeps {
   store: ProcessingStore;
   log: Logger;
   metrics: ProcessingMetrics;
-  /** Stop folding once `now()` reaches `at` (the re-merge pass, inside Lambda's time limit). */
+  /**
+   * Stop once `now()` reaches `at`: before each occurrence a fold loads and before a merge (the
+   * re-merge pass, inside Lambda's time limit).
+   */
   deadline?: { at: number; now: () => number };
+  /** Wait before retrying a lost compare-and-swap; `attempt` counts from 0. */
+  backoff?: (attempt: number) => Promise<void>;
   /**
    * Leave a record a newer merge engine published (the re-merge pass): during a deploy, a run of
    * the old code must not merge it back under the old engine.
@@ -47,11 +52,19 @@ export async function project(
 ): Promise<'merged' | 'blocked' | 'current'> {
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     await fold(deps, assetId);
+    stopAtDeadline(deps, `merge of ${assetId}`);
     const outcome = await merge(deps, assetId);
     if (outcome !== 'retry') return outcome;
     count(deps.metrics, ProcessingMetric.retries);
+    await deps.backoff?.(attempt);
   }
   throw new ProjectionError(`projection of ${assetId} kept losing races`);
+}
+
+/** Throw ProjectionDeadline when the caller's deadline has passed. Nothing is half-written then. */
+function stopAtDeadline(deps: ProjectDeps, what: string): void {
+  if (deps.deadline && deps.deadline.now() >= deps.deadline.at)
+    throw new ProjectionDeadline(`${what} stopped at its deadline`);
 }
 
 /** Fold until `foldedGen` reaches `assignGen`, in chunks of at most 100 generations. */
@@ -63,11 +76,6 @@ export async function fold(deps: ProjectDeps, assetId: string): Promise<void> {
     const G = head.assignGen;
     const F = head.foldedGen;
     if (G === F) return;
-    // Each chunk commits on its own, so stopping here loses nothing: the next call continues.
-    if (deps.deadline && deps.deadline.now() >= deps.deadline.at)
-      throw new ProjectionDeadline(
-        `fold of ${assetId} stopped at its deadline, at generation ${F}`,
-      );
     const to = Math.min(G, F + FOLD_CHUNK);
     const markers = await store.queryPending(assetId, F + 1, to);
     const gens = new Set(markers.map((m) => m.gen));
@@ -89,6 +97,9 @@ export async function fold(deps: ProjectDeps, assetId: string): Promise<void> {
         views.set(m.sourceId, view);
         changed.set(m.sourceId, new Set());
       }
+      // A chunk writes only after it has loaded every occurrence, and each chunk commits on its
+      // own, so stopping here loses nothing: the next call continues from the head.
+      stopAtDeadline(deps, `fold of ${assetId} at generation ${m.gen}`);
       // A validation failure propagates to the caller, which counts and alarms it once. What is
       // folded must be what was decided: assigned here, from exactly this evidence, hot or archived.
       const occ = await loadOccurrence(store, m.occurrence, m.occurrence.receivedAt);

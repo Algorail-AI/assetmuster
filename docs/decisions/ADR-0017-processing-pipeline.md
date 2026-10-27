@@ -635,8 +635,15 @@ writes nothing to it. It differs from this section as follows:
 - **One checkpoint item** (`SWEEP#process-remerge` / `CHECKPOINT`) holds the target, the shards
   this pass finished, a cursor for each shard part-way, and when a pass was last clean. It is
   saved after every page, so a run that dies loses one page per shard at most. No projection
-  starts after 10 minutes, and a fold still running at 13 stops between its chunks (each commits
-  on its own) and is left for the next run, so a run ends inside Lambda's 15.
+  starts after 10 minutes. At 13, a projection still running stops before its next occurrence
+  load or merge (a fold chunk writes only after loading all of its occurrences, and each chunk
+  commits on its own) and is left for the next run, so a run ends inside Lambda's 15.
+- **Four merges at once, with backoff.** Every merge transaction condition-checks the schema and
+  registry pointers, and DynamoDB cancels concurrent transactions that include the same item. At
+  16 at once, a dev catch-up of 2,600 assets met about 3,000 cancellations and a few assets lost
+  all eight attempts. A lost race now waits a random time (up to 50 ms, doubling, at most 2 s)
+  before retrying. The worker's own merges meet the same contention during a catch-up, and the
+  stream retries them.
 - **A checkpoint that does not parse**, or claims a time to come, is corruption: only the pass
   writes it. The run counts `Corruption`, starts a new pass, and dates the last clean pass at the
   epoch, so the backlog alarm fires until a pass is clean.
@@ -644,6 +651,9 @@ writes nothing to it. It differs from this section as follows:
   record the new engine merged as stale. The pass leaves a head merged, or blocked, under a newer
   engine than its own, both when it picks assets and again inside the merge (`keepNewerEngine`).
   The worker has no such guard; an old-engine merge it publishes is caught by the next pass.
+  Such heads are counted (`newerEngine` in the run's report) and keep the pass unclean, because
+  after a **rollback** of a merge engine they stay as the newer engine left them: rolling back
+  a merge engine needs a repair rebuild, and the backlog alarm fires until one runs.
 - **Quiesce.** `scripts/rebuild.sh` also requires the pass's reserved concurrency to be zero and
   its `ConcurrentExecutions` metric idle; `scripts/restore.sh` waits after the freeze until that
   metric shows no run for five minutes (at most 20).

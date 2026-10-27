@@ -701,6 +701,7 @@ describe('the re-merge store (ADR-0017 section 7)', () => {
       cursors: {},
       changed: 0,
       failed: 0,
+      newer: 0,
       passStartedAt: '2026-10-27T12:00:00.000Z',
       lastCleanAt: '2026-10-27T12:00:00.000Z',
     };

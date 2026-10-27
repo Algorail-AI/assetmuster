@@ -46,6 +46,11 @@ export interface RemergeCheckpoint {
   /** Assets this pass merged (or blocked), and failed: either makes the pass not clean. */
   changed: number;
   failed: number;
+  /**
+   * Heads a newer merge engine published, left alone. Also not clean: after a rollback of that
+   * engine they need a repair rebuild, and the backlog alarm says so.
+   */
+  newer: number;
   passStartedAt: string;
   /** When a full pass last found every asset current, or blocked, under its target. */
   lastCleanAt: string;
@@ -80,9 +85,12 @@ export interface RemergeBudget {
   pageSize: number;
 }
 
+// Four merges at once. Every merge's transaction checks the schema and registry pointers, and
+// DynamoDB cancels concurrent transactions that include the same item: at 16 at once, a dev
+// catch-up of 2,600 assets met about 3,000 conflicts, and a few assets lost all their retries.
 export const DEFAULT_REMERGE_BUDGET: RemergeBudget = {
-  shardsInParallel: 4,
-  perShardInFlight: 4,
+  shardsInParallel: 2,
+  perShardInFlight: 2,
   timeBudgetMs: 10 * 60_000,
   hardStopMs: 13 * 60_000,
   pageSize: 100,
@@ -94,6 +102,7 @@ export interface RemergeDeps {
   metrics: ProcessingMetricsWriter;
   log: Logger;
   now: () => Date;
+  sleep: (ms: number) => Promise<void>;
   budget: RemergeBudget;
 }
 
@@ -109,6 +118,8 @@ export interface RemergeReport {
   merged: number;
   blocked: number;
   failed: number;
+  /** Heads a newer merge engine published, left alone (see the checkpoint's `newer`). */
+  newerEngine: number;
   backlogAgeSeconds: number;
 }
 
@@ -126,6 +137,7 @@ const newPass = (target: string, at: string, lastCleanAt: string): RemergeCheckp
   cursors: {},
   changed: 0,
   failed: 0,
+  newer: 0,
   passStartedAt: at,
   lastCleanAt,
 });
@@ -156,7 +168,7 @@ export async function runRemerge(deps: RemergeDeps): Promise<RemergeReport> {
     // A target change discards the pass in progress: its done shards were current under old rules.
     cp: saved?.target === target ? saved : newPass(target, started.toISOString(), lastCleanAt),
     tally,
-    totals: { scanned: 0, merged: 0, blocked: 0, failed: 0 },
+    totals: { scanned: 0, merged: 0, blocked: 0, failed: 0, newerEngine: 0 },
     softStop: started.getTime() + deps.budget.timeBudgetMs,
     hardStop: started.getTime() + deps.budget.hardStopMs,
     saving: Promise.resolve(),
@@ -169,9 +181,9 @@ export async function runRemerge(deps: RemergeDeps): Promise<RemergeReport> {
     await mapLimit(todo, deps.budget.shardsInParallel, (shard) => remergeShard(run, shard));
     if (run.cp.done.length < HEAD_SHARDS.length) break; // out of time: the next run resumes
     passes++;
-    clean = run.cp.changed === 0 && run.cp.failed === 0;
+    clean = run.cp.changed === 0 && run.cp.failed === 0 && run.cp.newer === 0;
     const at = deps.now().toISOString();
-    const confirm = !clean && run.cp.failed === 0;
+    const confirm = run.cp.changed > 0 && run.cp.failed === 0 && run.cp.newer === 0;
     run.cp = newPass(target, at, clean ? at : run.cp.lastCleanAt);
     // A pass that merged everything it found and failed nothing gets one more pass, to confirm it
     // left nothing behind; one that failed waits for the next run.
@@ -193,6 +205,11 @@ export async function runRemerge(deps: RemergeDeps): Promise<RemergeReport> {
     backlogAgeSeconds,
   };
   deps.log.info('re-merge run finished', { ...report });
+  if (report.newerEngine > 0)
+    deps.log.warn(
+      'records merged by a newer merge engine than this code were left alone; if that engine was rolled back, run a repair rebuild',
+      { newerEngine: report.newerEngine },
+    );
   count(run.tally, ProcessingMetric.remergeRuns);
   run.tally[ProcessingMetric.remergeBacklogAgeSeconds] = backlogAgeSeconds;
   deps.metrics(run.tally);
@@ -205,7 +222,7 @@ interface Run {
   /** The pass in progress; shards update it as they go. */
   cp: RemergeCheckpoint;
   tally: ProcessingMetrics;
-  totals: { scanned: number; merged: number; blocked: number; failed: number };
+  totals: { scanned: number; merged: number; blocked: number; failed: number; newerEngine: number };
   softStop: number;
   hardStop: number;
   /** Checkpoint writes, one at a time, in order. */
@@ -243,6 +260,11 @@ async function remergeShard(run: Run, shard: string): Promise<void> {
           // Checked before every asset, not just between pages, so a slow page cannot overrun.
           if (pastSoftStop()) return 'unreached';
           run.totals.scanned++;
+          if (newerEngine(entry.blockedTarget ?? entry.mergedTarget)) {
+            run.totals.newerEngine++;
+            cp.newer++;
+            return 'done';
+          }
           if (!needsRemerge(entry, run.target)) return 'done';
           try {
             const outcome = await project(
@@ -252,6 +274,9 @@ async function remergeShard(run: Run, shard: string): Promise<void> {
                 metrics: run.tally,
                 deadline: { at: run.hardStop, now: () => deps.now().getTime() },
                 keepNewerEngine: true,
+                // Full jitter: a lost race waits a random time, up to 50 ms doubling to 2 s.
+                backoff: (attempt) =>
+                  deps.sleep(Math.floor(Math.random() * Math.min(2000, 50 * 2 ** attempt))),
               },
               entry.assetId,
             );
@@ -287,7 +312,8 @@ async function remergeShard(run: Run, shard: string): Promise<void> {
       if (!cursor) {
         delete cp.cursors[shard];
         cp.done.push(shard);
-        save(run);
+        // A finished pass is never stored: the run replaces it with the next pass at once.
+        if (cp.done.length < HEAD_SHARDS.length) save(run);
         return;
       }
       cp.cursors[shard] = cursor;
@@ -325,7 +351,9 @@ export function parseCursor(shard: string, v: unknown): HeadCursor | undefined {
 export function parseCheckpoint(v: unknown): RemergeCheckpoint | undefined {
   if (!isObject(v)) return undefined;
   const { target, done, cursors, changed, failed, passStartedAt, lastCleanAt } = v;
-  if (typeof target !== 'string' || !isCount(changed) || !isCount(failed)) return undefined;
+  const newer = v.newer ?? 0; // absent in checkpoints from before it was counted
+  if (typeof target !== 'string' || !isCount(changed) || !isCount(failed) || !isCount(newer))
+    return undefined;
   if (!isTime(passStartedAt) || !isTime(lastCleanAt)) return undefined;
   if (!Array.isArray(done) || !done.every((s) => HEAD_SHARDS.includes(s as string)))
     return undefined;
@@ -344,6 +372,7 @@ export function parseCheckpoint(v: unknown): RemergeCheckpoint | undefined {
     cursors: parsed,
     changed,
     failed,
+    newer,
     passStartedAt,
     lastCleanAt,
   };

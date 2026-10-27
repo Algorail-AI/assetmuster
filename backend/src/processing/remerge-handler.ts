@@ -32,6 +32,7 @@ function fromEnvironment() {
     metrics: processingEmfWriter(config.environment),
     log: createLogger({ service: 'remerge' }),
     now: () => new Date(),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     budget: DEFAULT_REMERGE_BUDGET,
   });
 }

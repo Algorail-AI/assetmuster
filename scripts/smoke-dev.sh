@@ -823,12 +823,16 @@ else
     check "re-save source $SRC_A: new rules, and no new report" 200 \
       "$(admin PUT "/v1/sources/$SRC_A" "$(source_json "$SRC_A" true)")" "$(body)"
     REGISTRY=$(jq -r '.registryVersion // empty' "$TMP/body")
+    # A run cut short by its budget is continued; the merges are counted across the runs.
     R=""
+    MERGED=0
     for _ in 1 2 3; do
       R=$(remerge_run) || { R=""; break; }
+      n=$(jq -r '.merged' <<<"$R" 2>/dev/null)
+      [[ "$n" =~ ^[0-9]+$ ]] && MERGED=$((MERGED + n))
       [[ $(jq -r .passes <<<"$R") != 0 ]] && break
     done
-    jq -e '.passes >= 1 and .failed == 0 and .merged >= 1' <<<"${R:-null}" >/dev/null 2>&1
+    jq -e --argjson m "$MERGED" '.passes >= 1 and .failed == 0 and $m >= 1' <<<"${R:-null}" >/dev/null 2>&1
     expect $? "the re-merge pass merges the stale records, with no failures" \
       "${R:0:300}$(head -c 300 "$TMP/remerge.err" 2>/dev/null)"
     [[ -n "$R" ]] && echo "     re-merge: $(jq -c '{passes, clean, scanned, merged, blocked, failed}' <<<"$R")"

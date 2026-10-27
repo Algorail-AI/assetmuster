@@ -348,6 +348,12 @@ It prints the run's report and says whether the run found every asset current. I
 credentials for another account than the configuration's. Each schema activation or source edit
 recomputes every asset once: about $0.04 at 2,000 assets and $0.20 at 10,000.
 
+**Rolling back a merge engine.** The pass never merges a record back under an older merge
+engine than the one that published it, so after rolling back a deploy that changed the merge
+engine (`MERGE_ENGINE_VERSION`), records the newer engine merged stay as it left them. The run's
+report counts them (`newerEngine`), the pass stays incomplete, and `remerge-incomplete` fires
+after a day. Run a repair rebuild (below) after such a rollback.
+
 **Upgrading to the re-merge pass.** The deploy that brings it adds the `byHead` index to the
 inventory table, and DynamoDB builds it in the background after CloudFormation reports the
 deploy finished: under 15 minutes for 57,000 items in dev. Until it is built, each run logs
