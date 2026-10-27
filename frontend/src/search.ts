@@ -15,8 +15,17 @@ export interface Filter {
   value: string;
 }
 
+/** A filter from an address that Muster cannot read, kept as its text so it is never dropped. */
+export interface Unreadable {
+  unreadable: string;
+}
+
+export type Entry = Filter | Unreadable;
+
+export const isUnreadable = (e: Entry): e is Unreadable => 'unreadable' in e;
+
 export interface Search {
-  filters: Filter[];
+  filters: Entry[];
   sort?: string;
   order?: 'asc' | 'desc';
 }
@@ -63,7 +72,8 @@ export const TOO_LONG_MESSAGE = `This search is too long to send; shorten a valu
 /** The search as the page address and the API both take it; `order` only with a sort. */
 export function writeSearch(s: Search): string {
   const q = new URLSearchParams();
-  for (const f of s.filters) q.append('where', `${f.field}:${f.op}:${f.value}`);
+  for (const f of s.filters)
+    q.append('where', isUnreadable(f) ? f.unreadable : `${f.field}:${f.op}:${f.value}`);
   if (s.sort) {
     q.set('sort', s.sort);
     if (s.order === 'desc') q.set('order', 'desc');
@@ -73,7 +83,11 @@ export function writeSearch(s: Search): string {
 
 export const isEmpty = (s: Search) => s.filters.length === 0 && !s.sort;
 
-/** A search read from an address, and what stops it running (an unreadable filter is named there). */
+/**
+ * A search read from an address, as written: every filter, readable or not, and the sort. The
+ * problems are those of the address as a whole; checkSearch finds the rest. Nothing is dropped or
+ * corrected here, so a search that cannot run as written is shown as written.
+ */
 export interface ReadSearch {
   search: Search;
   problems: string[];
@@ -83,23 +97,32 @@ export function readSearch(text: string): ReadSearch {
   if (text === TOO_LONG || text.length > MAX_SEARCH_CHARS)
     return { search: { filters: [] }, problems: [TOO_LONG_MESSAGE] };
   const q = new URLSearchParams(text);
-  const filters: Filter[] = [];
-  const problems: string[] = [];
-  for (const where of q.getAll('where')) {
+  const filters: Entry[] = q.getAll('where').map((where) => {
     const m = /^([^:]+):(equals|startsWith):([\s\S]*)$/.exec(where);
-    if (m) filters.push({ field: m[1]!, op: m[2] as Operator, value: m[3]! });
-    else problems.push(`“${shorten(where)}” is not a filter Muster can read.`);
-  }
-  const sort = q.get('sort') ?? undefined;
-  // An order without a sort, or one that is not desc, is dropped: it cannot widen the search.
-  const order = sort && q.get('order') === 'desc' ? 'desc' : undefined;
+    return m ? { field: m[1]!, op: m[2] as Operator, value: m[3]! } : { unreadable: where };
+  });
+  const problems: string[] = [];
+  const sorts = q.getAll('sort');
+  const orders = q.getAll('order');
+  const sort = sorts[0] || undefined;
+  const order = orders[0];
+  if (sorts.length > 1) problems.push('The address names more than one sort; choose one.');
+  if (sorts.length === 1 && !sort) problems.push('The address asks for a sort but names no field.');
+  if (orders.length > 1) problems.push('The address gives more than one order; choose one.');
+  if (order !== undefined && order !== 'asc' && order !== 'desc')
+    problems.push(`“${shorten(order)}” is not an order; choose A→Z or Z→A.`);
+  else if (order !== undefined && !sort) problems.push('The address gives an order but no sort.');
   return {
-    search: { filters, ...(sort ? { sort } : {}), ...(order ? { order } : {}) },
+    search: {
+      filters,
+      ...(sort ? { sort } : {}),
+      ...(sort && order === 'desc' ? { order: 'desc' as const } : {}),
+    },
     problems,
   };
 }
 
-function shorten(text: string): string {
+export function shorten(text: string): string {
   return text.length > 60 ? `${text.slice(0, 60)}…` : text;
 }
 
@@ -154,6 +177,8 @@ export function checkSearch(
     );
   if (writeSearch(search).length > MAX_SEARCH_CHARS) general.push(TOO_LONG_MESSAGE);
   const filters = search.filters.map((filter) => {
+    if (isUnreadable(filter))
+      return `“${shorten(filter.unreadable)}” is not a filter Muster can read. Remove it, then add the one you meant.`;
     const f = byName.get(filter.field);
     if (!f || !applies(f)) return `“${shorten(filter.field)}” is not a field of ${typeLabel}.`;
     const blocked = unusable(f, 'search');
@@ -194,7 +219,7 @@ function valueProblem(f: FieldSummary, filter: Filter): string | undefined {
   return undefined;
 }
 
-/** Thrown in place of a list request that a newer one replaced before it was sent. */
+/** Thrown in place of a list request that was replaced, or abandoned, before it was sent. */
 export class Superseded extends Error {
   constructor() {
     super('replaced by a newer request');
@@ -205,16 +230,21 @@ const queues = new WeakMap<object, { running: Promise<unknown>; latest: number }
 
 /**
  * One list request at a time per API client, whatever starts it. A request asked for while
- * another runs waits for it; if a newer one is asked for meanwhile, it is never sent. The browser
- * cannot stop the API's work by abandoning a request, so this is what keeps searches from
+ * another runs waits for it, and is never sent if a newer one is asked for meanwhile, or if
+ * `abandoned` fires first (its screen went away). A request already sent is left to finish: the
+ * browser cannot stop the API's work by abandoning it, so this is what keeps searches from
  * stacking up.
  */
-export function oneAtATime<T>(owner: object, send: () => Promise<T>): Promise<T> {
+export function oneAtATime<T>(
+  owner: object,
+  send: () => Promise<T>,
+  abandoned?: AbortSignal,
+): Promise<T> {
   const queue = queues.get(owner) ?? { running: Promise.resolve(), latest: 0 };
   queues.set(owner, queue);
   const ticket = ++queue.latest;
   const run = queue.running.then(() =>
-    ticket === queue.latest ? send() : Promise.reject(new Superseded()),
+    ticket === queue.latest && !abandoned?.aborted ? send() : Promise.reject(new Superseded()),
   );
   queue.running = run.catch(() => undefined);
   return run;

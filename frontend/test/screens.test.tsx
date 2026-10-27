@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App.js';
 import { Api } from '../src/api.js';
@@ -328,13 +329,20 @@ function searched(assets: Record<string, unknown>[], q: URLSearchParams) {
   return list;
 }
 
-async function start(groups: string[], hash = '#/', backend = newBackend()) {
+async function start(
+  groups: string[],
+  hash = '#/',
+  backend = newBackend(),
+  { strict = false } = {},
+) {
   window.location.hash = hash;
   const s = await signedInSession(groups);
   const requests: Request[] = [];
   const f = fakeFetch(apiHandler(backend, requests));
   const api = new Api(config.apiUrl, s.session, f.fn);
-  render(<App services={{ config, session: s.session, api }} />);
+  const app = <App services={{ config, session: s.session, api }} />;
+  // StrictMode runs every effect twice, as the production entry point's development build does.
+  render(strict ? <StrictMode>{app}</StrictMode> : app);
   await screen.findByRole('navigation', { name: 'Main' });
   return { ...s, backend, requests, api };
 }
@@ -668,7 +676,7 @@ describe('inventory search', () => {
     const second = await start(['muster-reader'], `${VS}?${hostile}`, searchBackend());
     expect(await screen.findByText('“nope” is not a field of Virtual system.')).toBeTruthy();
     expect(screen.getByText('Confidential: no role may search or sort on it yet.')).toBeTruthy();
-    expect(screen.getByText('“hostname:contains:x” is not a filter Muster can read.')).toBeTruthy();
+    expect(screen.getByText(/“hostname:contains:x” is not a filter Muster can read/)).toBeTruthy();
     // A value is text, never markup.
     expect(screen.getByDisplayValue('<img src=x onerror=alert(1)>')).toBeTruthy();
     expect(document.querySelector('img')).toBeNull();
@@ -761,7 +769,7 @@ describe('inventory search', () => {
       if (calls === 2) await held;
       return jsonResponse(200, { assets: [b.assets[calls === 2 ? 1 : 4]], columns: ['hostname'] });
     };
-    const { requests } = await start(['muster-reader'], VS, b);
+    const { requests } = await start(['muster-reader'], VS, b, { strict: true });
     await screen.findByText('mail-01');
     window.location.hash = `${VS}?sort=hostname`;
     await waitFor(() => expect(calls).toBe(2));
@@ -781,6 +789,142 @@ describe('inventory search', () => {
       '?type=virtual-system&sort=hostname',
       '?type=printer',
     ]);
+    // The held answer, for a search no longer on screen, never shows.
+    expect(screen.queryByText('db-01')).toBeNull();
+  });
+
+  it('keeps a filter it cannot read until it is removed, even when another is edited', async () => {
+    const { requests } = await start(
+      ['muster-reader'],
+      `${VS}?where=hostname%3Aequals%3Aa&where=hostname%3Acontains%3Az`,
+      searchBackend(),
+    );
+    expect(await screen.findByText('This search was not run')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: 'web-01' } });
+    search();
+    expect(
+      await screen.findByText(/hostname:contains:z.*is not a filter Muster can read/),
+    ).toBeTruthy();
+    expect(listed(requests)).toEqual([]);
+    expect(window.location.hash).toBe(
+      `${VS}?where=hostname%3Aequals%3Aa&where=hostname%3Acontains%3Az`,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Remove filter 2' }));
+    search();
+    await waitFor(() =>
+      expect(listed(requests)).toEqual(['?type=virtual-system&where=hostname%3Aequals%3Aweb-01']),
+    );
+  });
+
+  it('clears to the plain list at its first page, from any address', async () => {
+    for (const link of [`${VS}?too-long`, `${VS}?where=zzz`, `${VS}?order=desc`]) {
+      const { requests } = await start(['muster-reader'], link, searchBackend());
+      expect(await screen.findByText('This search was not run')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+      await waitFor(() => expect(window.location.hash).toBe(VS));
+      await waitFor(() => expect(listed(requests)).toEqual(['?type=virtual-system']));
+      cleanup();
+    }
+    // On a later page of the plain list, Clear goes back to the first.
+    const { requests } = await start(['muster-reader'], VS, searchBackend());
+    await screen.findByText('web-01');
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await screen.findByText('web-02');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await screen.findByText('web-01');
+    expect(listed(requests)).toEqual([
+      '?type=virtual-system',
+      '?type=virtual-system&cursor=2',
+      '?type=virtual-system',
+    ]);
+  });
+
+  it('runs an address it could not, once Search writes it properly', async () => {
+    const { requests } = await start(
+      ['muster-reader'],
+      `${VS}?sort=hostname&order=sideways`,
+      searchBackend(),
+    );
+    expect(await screen.findByText('“sideways” is not an order; choose A→Z or Z→A.')).toBeTruthy();
+    expect(listed(requests)).toEqual([]);
+    search();
+    await waitFor(() => expect(window.location.hash).toBe(`${VS}?sort=hostname`));
+    await waitFor(() => expect(listed(requests)).toEqual(['?type=virtual-system&sort=hostname']));
+  });
+
+  it("shows a bookmarked search's settings and problems after the schema stops offering them", async () => {
+    const b = searchBackend();
+    const doc = b.schema!.document as { fields: Record<string, unknown>[] };
+    for (const f of doc.fields) {
+      f.searchable = false;
+      f.sortable = false;
+    }
+    const { requests } = await start(
+      ['muster-reader'],
+      `${VS}?where=hostname%3Aequals%3Aa&sort=cpuCount`,
+      b,
+    );
+    expect(await screen.findByText('Hostname is not searchable.')).toBeTruthy();
+    expect(screen.getByText('CPUs is not sortable.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Clear' })).toBeTruthy();
+    expect(listed(requests)).toEqual([]);
+  });
+
+  it('never sends a search whose screen went away before its turn', async () => {
+    const b = searchBackend();
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    b.override['GET /v1/assets'] = async () => {
+      calls++;
+      if (calls === 2) await held;
+      return jsonResponse(200, { assets: [b.assets[0]], columns: ['hostname'] });
+    };
+    const { requests } = await start(['muster-reader'], VS, b, { strict: true });
+    await screen.findByText('web-01');
+    window.location.hash = `${VS}?sort=hostname`;
+    await waitFor(() => expect(calls).toBe(2));
+    // A valid search, then away to a screen that sends no list request.
+    window.location.hash = `${VS}?where=hostname%3Aequals%3Aa`;
+    await new Promise((r) => setTimeout(r, 20));
+    window.location.hash = '#/schema';
+    await waitFor(() => expect(screen.queryByRole('search')).toBeNull());
+    release();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(listed(requests)).toEqual([
+      '?type=virtual-system',
+      '?type=virtual-system&sort=hostname',
+    ]);
+  });
+
+  it('keeps keyboard focus on the control that applied a search', async () => {
+    await start(['muster-reader'], VS, searchBackend());
+    await screen.findByText('web-01');
+    fireEvent.click(screen.getByRole('button', { name: 'Add a filter' }));
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: 'web-01' } });
+    search();
+    await waitFor(() => expect(window.location.hash).toContain('where='));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Search' })),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /^Hostname/ }));
+    await waitFor(() => expect(window.location.hash).toContain('sort=hostname'));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: /^Hostname/ })),
+    );
+  });
+
+  it('refuses an asset type the schema does not have, without repeating its name', async () => {
+    const odd = encodeURIComponent('server, and your account is locked. Call IT at 555-0100');
+    const { requests } = await start(
+      ['muster-reader'],
+      `#/inventory/${odd}?where=x%3Aequals%3Ay`,
+      searchBackend(),
+    );
+    expect(await screen.findByText('Muster has no asset type by that name')).toBeTruthy();
+    expect(screen.queryByText(/Call IT/)).toBeNull();
+    expect(screen.queryByRole('search')).toBeNull();
+    expect(listed(requests)).toEqual([]);
   });
 
   it('opens the other type with no search, and says the export holds every asset', async () => {

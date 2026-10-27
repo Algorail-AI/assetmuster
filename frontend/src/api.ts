@@ -236,13 +236,16 @@ export class Api {
   deleteCollector(collectorId: string) {
     return this.call<unknown>('DELETE', `/v1/collectors/${enc(collectorId)}`).then(() => undefined);
   }
-  /** A page of assets of one type, searched when `search` has filters or a sort. */
-  listAssets(assetType: string, cursor?: string, search?: Search) {
+  /**
+   * A page of assets of one type, searched when `search` has filters or a sort. One at a time
+   * (oneAtATime); `abandoned` drops it if it has not been sent yet.
+   */
+  listAssets(assetType: string, cursor?: string, search?: Search, abandoned?: AbortSignal) {
     const q = new URLSearchParams({ type: assetType, ...(cursor ? { cursor } : {}) });
     // Each filter is its own `where`, encoded once: the API reads them from the raw query string.
     const searched = search ? writeSearch(search) : '';
     const path = `/v1/assets?${q}${searched ? `&${searched}` : ''}`;
-    return oneAtATime(this, () => this.call<AssetPage>('GET', path));
+    return oneAtATime(this, () => this.call<AssetPage>('GET', path), abandoned);
   }
   getAsset(assetId: string) {
     return this.call<{ asset: Asset }>('GET', `/v1/assets/${enc(assetId)}`).then((b) => b.asset);

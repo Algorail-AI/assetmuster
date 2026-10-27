@@ -5,7 +5,7 @@
  * shared. A search runs only when asked for, and a partial page continues only on a click: never
  * in a loop (search part 3's security review, S2). The column chooser comes later.
  */
-import { useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useApp, useFailure } from '../App.js';
 import { ApiError, type AssetField } from '../api.js';
 import { href, navigate } from '../router.js';
@@ -14,17 +14,21 @@ import {
   acceptsPrefix,
   checkSearch,
   isEmpty,
+  isUnreadable,
   MAX_FILTERS,
   passes,
   readSearch,
   searchFields,
+  shorten,
   Superseded,
   unusable,
   writeSearch,
+  type Entry,
   type Filter,
   type Operator,
   type Search,
   type SearchCheck,
+  type Unreadable,
 } from '../search.js';
 import { Chip, Empty, ErrorBox, Loading, Problems, Time, useLoad } from '../ui/parts.js';
 import { ExportPanel } from './ExportPanel.js';
@@ -54,7 +58,9 @@ export function InventoryPage({ assetType, search }: { assetType?: string; searc
   );
   const types = schema.state.status === 'ok' && schema.state.value ? summary.assetTypes : [];
   const current = assetType ?? types[0]?.name;
-  const typeLabel = types.find((t) => t.name === current)?.label ?? current ?? '';
+  // The address names the type: one the schema does not have is never echoed back.
+  const known = types.find((t) => t.name === current);
+  const typeLabel = known?.label ?? '';
   const text = current === assetType ? (search ?? '') : '';
 
   return (
@@ -65,7 +71,7 @@ export function InventoryPage({ assetType, search }: { assetType?: string; searc
           Every asset Muster has assembled from its sources. Open one to see each value and the
           source and observation that supplied it.
         </p>
-        {types.length > 0 && current && !exporting && (
+        {known && !exporting && (
           <button type="button" className="btn head-action" onClick={() => setExporting(true)}>
             Export CSV
           </button>
@@ -94,7 +100,13 @@ export function InventoryPage({ assetType, search }: { assetType?: string; searc
                 </a>
               ))}
             </nav>
-            {exporting && (
+            {!known && (
+              <div className="state" role="alert">
+                <h2>Muster has no asset type by that name</h2>
+                <p>Choose one of the types above.</p>
+              </div>
+            )}
+            {known && exporting && (
               <ExportPanel
                 key={`export-${current}`}
                 assetType={current}
@@ -104,19 +116,27 @@ export function InventoryPage({ assetType, search }: { assetType?: string; searc
                 onClose={() => setExporting(false)}
               />
             )}
-            <SearchArea
-              key={`${current}?${text}`}
-              assetType={current}
-              typeLabel={typeLabel}
-              fields={summary.fields}
-              text={text}
-            />
+            {known && (
+              <SearchArea
+                key={`${current}?${text}`}
+                assetType={current}
+                typeLabel={typeLabel}
+                fields={summary.fields}
+                text={text}
+              />
+            )}
           </>
         )}
       </div>
     </>
   );
 }
+
+/**
+ * Where keyboard focus goes once a new search is on screen: applying a search replaces the
+ * search bar and the table, so the control that applied it is focused again.
+ */
+let focusAfter: { search: true } | { sort: string } | undefined;
 
 /** Go to a search of this type; an empty one is the plain list. */
 function go(assetType: string, search: Search) {
@@ -152,6 +172,7 @@ function SearchArea({
       .map((f) => f.name),
   );
   const onSort = (field: string) => {
+    focusAfter = { sort: field };
     if (applied.sort !== field) go(assetType, { ...applied, sort: field, order: 'asc' });
     else if (applied.order !== 'desc') go(assetType, { ...applied, sort: field, order: 'desc' });
     else go(assetType, { filters: applied.filters });
@@ -163,6 +184,7 @@ function SearchArea({
         typeLabel={typeLabel}
         fields={fields}
         applied={applied}
+        text={text}
         {...(runnable ? {} : { linkCheck })}
         onSame={() => setRerun((n) => n + 1)}
       />
@@ -186,16 +208,15 @@ function SearchArea({
   );
 }
 
-interface Row extends Filter {
-  id: number;
-  problem?: string;
-}
+/** A filter on screen: one the person can edit, or one from the address Muster cannot read. */
+type Row = (Filter | Unreadable) & { id: number; problem?: string };
+type FilterRowData = Filter & { id: number; problem?: string };
 
 let nextRowId = 1;
-const toRow = (f: Filter, problem?: string): Row => ({
-  field: f.field,
-  op: f.op,
-  value: f.value,
+const toRow = (e: Entry, problem?: string): Row => ({
+  ...(isUnreadable(e)
+    ? { unreadable: e.unreadable }
+    : { field: e.field, op: e.op, value: e.value }),
   id: nextRowId++,
   ...(problem ? { problem } : {}),
 });
@@ -208,6 +229,7 @@ function SearchBar({
   typeLabel,
   fields,
   applied,
+  text,
   linkCheck,
   onSame,
 }: {
@@ -215,6 +237,8 @@ function SearchBar({
   typeLabel: string;
   fields: FieldSummary[];
   applied: Search;
+  /** The search in the address, as written. */
+  text: string;
   /** What is wrong with the search in the address, when it cannot run. */
   linkCheck?: SearchCheck;
   /** Search pressed with the search already on screen: run it again. */
@@ -231,25 +255,38 @@ function SearchBar({
   const [order, setOrder] = useState<'asc' | 'desc'>(applied.order ?? 'asc');
   const [general, setGeneral] = useState<string[]>(linkCheck?.general ?? []);
   const [sortProblem, setSortProblem] = useState(linkCheck?.sort);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (focusAfter && 'search' in focusAfter) {
+      focusAfter = undefined;
+      searchButton.current?.focus();
+    }
+  }, []);
 
-  if (searchable.length === 0 && sortable.length === 0)
+  // Whatever the address asked for stays visible with its problems, even if the schema no
+  // longer offers anything to choose.
+  if (
+    searchable.length === 0 &&
+    sortable.length === 0 &&
+    rows.length === 0 &&
+    !sort &&
+    general.length === 0
+  )
     return <p className="field-hint">No field of this type is searchable or sortable yet.</p>;
 
   const draft = (): Search => ({
-    filters: rows.map(({ field, op, value }) => ({ field, op, value })),
+    filters: rows.map((r) =>
+      isUnreadable(r) ? { unreadable: r.unreadable } : { field: r.field, op: r.op, value: r.value },
+    ),
     ...(sort ? { sort, order } : {}),
   });
   const change = (id: number, patch: Partial<Filter>) =>
-    setRows((rs) =>
-      rs.map((r) => {
-        return r.id === id ? marked({ ...r, ...patch }) : r;
-      }),
-    );
+    setRows((rs) => rs.map((r) => (r.id === id ? marked({ ...r, ...patch } as Row) : r)));
   const pickField = (id: number, name: string) => {
     const f = byName.get(name);
     setRows((rs) =>
       rs.map((r) =>
-        r.id === id
+        r.id === id && !isUnreadable(r)
           ? {
               id,
               field: name,
@@ -272,16 +309,25 @@ function SearchBar({
     setGeneral(check.general);
     setSortProblem(check.sort);
     if (!passes(check)) return;
-    if (writeSearch(search) === writeSearch(applied)) onSame();
-    else go(assetType, search);
+    if (writeSearch(search) === text) onSame();
+    else {
+      focusAfter = { search: true };
+      go(assetType, search);
+    }
   };
+  // Back to the plain list at its first page, whatever the address held.
   const clear = () => {
-    if (isEmpty(applied)) {
-      setRows([]);
-      setSort('');
-      setGeneral([]);
-      setSortProblem(undefined);
-    } else go(assetType, { filters: [] });
+    if (text !== '') {
+      focusAfter = { search: true };
+      go(assetType, { filters: [] });
+      return;
+    }
+    setRows([]);
+    setSort('');
+    setOrder('asc');
+    setGeneral([]);
+    setSortProblem(undefined);
+    onSame();
   };
 
   return (
@@ -304,23 +350,42 @@ function SearchBar({
           </ul>
         </div>
       )}
-      {searchable.length > 0 && (
+      {(searchable.length > 0 || rows.length > 0) && (
         <fieldset className="choices">
           <legend>All of these must match</legend>
           {rows.length === 0 && <p className="field-hint">No filters.</p>}
-          {rows.map((r, i) => (
-            <FilterRow
-              key={r.id}
-              row={r}
-              n={i + 1}
-              field={byName.get(r.field)}
-              searchable={searchable}
-              typeLabel={typeLabel}
-              onField={(name) => pickField(r.id, name)}
-              onChange={(patch) => change(r.id, patch)}
-              onRemove={() => setRows((rs) => rs.filter((x) => x.id !== r.id))}
-            />
-          ))}
+          {rows.map((r, i) => {
+            const remove = () => setRows((rs) => rs.filter((x) => x.id !== r.id));
+            return isUnreadable(r) ? (
+              <div key={r.id} className="form-row search-filter">
+                <p className="field">
+                  <span className="field-label">Filter {i + 1}</span>
+                  <code>{shorten(r.unreadable)}</code>
+                  {r.problem && <span className="field-error">{r.problem}</span>}
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-small search-remove"
+                  aria-label={`Remove filter ${i + 1}`}
+                  onClick={remove}
+                >
+                  Remove
+                </button>
+              </div>
+            ) : (
+              <FilterRow
+                key={r.id}
+                row={r}
+                n={i + 1}
+                field={byName.get(r.field)}
+                searchable={searchable}
+                typeLabel={typeLabel}
+                onField={(name) => pickField(r.id, name)}
+                onChange={(patch) => change(r.id, patch)}
+                onRemove={remove}
+              />
+            );
+          })}
           <button
             type="button"
             className="btn btn-small"
@@ -331,7 +396,7 @@ function SearchBar({
           </button>
         </fieldset>
       )}
-      {sortable.length > 0 && (
+      {(sortable.length > 0 || sort !== '') && (
         <div className="form-row">
           <label className="field">
             <span className="field-label">Sort by</span>
@@ -374,7 +439,7 @@ function SearchBar({
         </div>
       )}
       <div className="form-actions">
-        <button type="submit" className="btn btn-primary">
+        <button type="submit" className="btn btn-primary" ref={searchButton}>
           Search
         </button>
         <button type="button" className="btn" onClick={clear}>
@@ -400,7 +465,7 @@ function FilterRow({
   onChange,
   onRemove,
 }: {
-  row: Row;
+  row: FilterRowData;
   n: number;
   field: FieldSummary | undefined;
   searchable: FieldSummary[];
@@ -420,7 +485,7 @@ function FilterRow({
         <select value={row.field} onChange={(e) => onField(e.target.value)}>
           {!listed && (
             <option value={row.field} disabled>
-              {row.field} (not a searchable field of {typeLabel})
+              {shorten(row.field)} (not a searchable field of {typeLabel})
             </option>
           )}
           {searchable.map((f) => {
@@ -518,9 +583,9 @@ function AssetTable({
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
   const cursor = cursors.at(-1);
   const page = useLoad(
-    () =>
+    (abandoned) =>
       api
-        .listAssets(assetType, cursor, searching ? search : undefined)
+        .listAssets(assetType, cursor, searching ? search : undefined, abandoned)
         .catch((e) => Promise.reject(fail(e))),
     [assetType, cursor, writeSearch(search)],
   );
@@ -617,6 +682,7 @@ function AssetTable({
             {columns.map((c) => (
               <ColumnHead
                 key={c}
+                field={c}
                 label={labels.get(c) ?? c}
                 {...(sortable.has(c)
                   ? {
@@ -680,20 +746,35 @@ function AssetTable({
 
 /** A column header; a sortable one is a button that cycles A→Z, Z→A and off. */
 function ColumnHead({
+  field,
   label,
   sorted,
   onSort,
 }: {
+  field: string;
   label: string;
   sorted?: 'asc' | 'desc' | 'none';
   onSort?: () => void;
 }) {
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (focusAfter && 'sort' in focusAfter && focusAfter.sort === field && button.current) {
+      focusAfter = undefined;
+      button.current.focus();
+    }
+  }, [field]);
   if (!onSort || !sorted) return <th scope="col">{label}</th>;
   const ariaSort = sorted === 'asc' ? 'ascending' : sorted === 'desc' ? 'descending' : 'none';
   const next = sorted === 'none' ? 'A to Z' : sorted === 'asc' ? 'Z to A' : 'no sort';
   return (
     <th scope="col" aria-sort={ariaSort}>
-      <button type="button" className="th-sort" title={`Sort ${next}`} onClick={onSort}>
+      <button
+        type="button"
+        className="th-sort"
+        title={`Sort ${next}`}
+        onClick={onSort}
+        ref={button}
+      >
         {label}
         <span aria-hidden="true">{sorted === 'asc' ? ' ▲' : sorted === 'desc' ? ' ▼' : ''}</span>
       </button>

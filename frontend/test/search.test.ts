@@ -66,14 +66,40 @@ describe('the search in the page address', () => {
   it('sends an order only with a sort, and only when it is not the default', () => {
     expect(writeSearch({ filters: [], sort: 'hostname', order: 'asc' })).toBe('sort=hostname');
     expect(writeSearch({ filters: [], order: 'desc' })).toBe('');
-    expect(readSearch('order=desc').search).toEqual({ filters: [] });
-    expect(readSearch('sort=a&order=sideways').search).toEqual({ filters: [], sort: 'a' });
+    expect(readSearch('sort=a&order=asc')).toEqual({
+      search: { filters: [], sort: 'a' },
+      problems: [],
+    });
   });
 
-  it('names a filter it cannot read rather than drop it', () => {
+  it('reads a sort or order it cannot use as a problem, never as a different search', () => {
+    for (const [text, problem] of [
+      ['order=desc', 'The address gives an order but no sort.'],
+      ['sort=a&order=sideways', '“sideways” is not an order; choose A→Z or Z→A.'],
+      ['sort=', 'The address asks for a sort but names no field.'],
+      ['sort=a&sort=b', 'The address names more than one sort; choose one.'],
+      ['sort=a&order=asc&order=desc', 'The address gives more than one order; choose one.'],
+    ] as const)
+      expect(readSearch(text).problems).toEqual([problem]);
+  });
+
+  it('keeps a filter it cannot read, in its place, and will not run until it is removed', () => {
     const r = readSearch('where=hostname%3Acontains%3Aweb&where=hostname%3Aequals%3Aa');
-    expect(r.search.filters).toEqual([{ field: 'hostname', op: 'equals', value: 'a' }]);
-    expect(r.problems).toEqual(['“hostname:contains:web” is not a filter Muster can read.']);
+    expect(r.search.filters).toEqual([
+      { unreadable: 'hostname:contains:web' },
+      { field: 'hostname', op: 'equals', value: 'a' },
+    ]);
+    expect(r.problems).toEqual([]);
+    const c = check(r.search);
+    expect(c.filters).toEqual([
+      '“hostname:contains:web” is not a filter Muster can read. Remove it, then add the one you meant.',
+      undefined,
+    ]);
+    expect(passes(c)).toBe(false);
+    // Written back as it was, so it is never lost on the way.
+    expect(writeSearch(r.search)).toBe(
+      'where=hostname%3Acontains%3Aweb&where=hostname%3Aequals%3Aa',
+    );
   });
 
   it('refuses a search too long to send, or one sign-in kept as too long', () => {
@@ -203,6 +229,24 @@ describe('one list request at a time', () => {
       { status: 'fulfilled', value: 'z' },
     ]);
     expect(sent).toEqual(['a', 'c', 'z']);
+    // A request whose screen went away before its turn is never sent.
+    let hold!: () => void;
+    const running = oneAtATime(owner, () => new Promise<string>((r) => (hold = () => r('held'))));
+    await Promise.resolve();
+    const gone = new AbortController();
+    const abandoned = oneAtATime(
+      owner,
+      async () => {
+        sent.push('abandoned');
+        return 'abandoned';
+      },
+      gone.signal,
+    );
+    gone.abort();
+    hold();
+    expect(await running).toBe('held');
+    await expect(abandoned).rejects.toBeInstanceOf(Superseded);
+    expect(sent).not.toContain('abandoned');
     // A failure does not block the next request.
     await expect(oneAtATime(owner, () => Promise.reject(new Error('down')))).rejects.toThrow(
       'down',
