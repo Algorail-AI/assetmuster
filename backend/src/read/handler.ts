@@ -30,7 +30,7 @@ import {
 } from './review.js';
 import { acceptsGzip, csvResponse, exportAssets, type ExportResult } from './export.js';
 import { isSearch, searchAssets, type IndexEntry, type SearchStore } from './search.js';
-import { getAsset, listAssets } from './service.js';
+import { getAsset, listAssets, ReadDeadline } from './service.js';
 
 /** Attributes of a current record: the only ones the read role may fetch (section 11 spirit). */
 export const CURRENT_ATTRIBUTES = [
@@ -165,7 +165,7 @@ export class DynamoReadStore implements SearchStore, ReviewStore {
     throw new Error('the field index returned empty pages; retry');
   }
 
-  async getCurrent(assetIds: string[]) {
+  async getCurrent(assetIds: string[], expired?: () => boolean) {
     const out = new Map<string, Record<string, unknown>>();
     const names = Object.fromEntries(CURRENT_ATTRIBUTES.map((a, i) => [`#a${i}`, a]));
     for (let i = 0; i < assetIds.length; i += 100) {
@@ -177,7 +177,9 @@ export class DynamoReadStore implements SearchStore, ReviewStore {
       for (let attempt = 0; keys.length; attempt++) {
         if (attempt > 0) {
           if (attempt > 5) throw new Error('current records could not all be read; retry');
+          if (expired?.()) throw new ReadDeadline();
           await this.sleep(50 * 2 ** attempt);
+          if (expired?.()) throw new ReadDeadline();
         }
         const r = await this.doc.send(
           new BatchGetCommand({

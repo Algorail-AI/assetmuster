@@ -309,7 +309,8 @@ paths:
         for text and pick-list values. Each result is checked against the asset's current record,
         on its whole value. A request reads at most 500 records and, after 10 seconds, starts no
         further index query or batch of records beyond its first, so every request makes
-        progress; a page not full by then comes back with
+        progress, and after 20 seconds starts no record read or retry at all; a page not full by
+        then comes back with
         `partial: true` and a `nextCursor`, so more may match. Sorting orders values by their
         first 256 bytes. An asset whose index
         entries are not written yet (a field made searchable since it last merged) is found
@@ -358,6 +359,10 @@ paths:
             more than 4 filters, or an order without a sort
         '403': { description: A filter or sort on a field the caller may not read (masked) }
         '404': { description: No active schema }
+        '503':
+          description: >-
+            A search that could read no records within 20 seconds, because the inventory was
+            answering too slowly; try again
   /v1/assets.csv:
     get:
       summary: Export every asset of one type as CSV (requirements 11.1, Phase 1)

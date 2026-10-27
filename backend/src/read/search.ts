@@ -16,7 +16,9 @@
  * starts no further index query or batch of records, except that it always reads its first batch
  * (cut short at the first query it would need), so every request makes progress however slow the
  * index is. A page that is not full by then is returned as it is, marked `partial`, with a cursor
- * to continue.
+ * to continue. After SEARCH_HARD_STOP_MS no read or retry of records starts at all, so only a
+ * call already in flight can outlast it: a batch cut off there goes back unread, and a request
+ * that read nothing by then answers 503, to be tried again.
  *
  * Guards (search part 1's security review): a filter or sort on a masked field (service.ts) is
  * refused with 403, and every other problem with 400, all before the index is read. Filter values
@@ -47,6 +49,7 @@ import {
   MAX_PAGE,
   maskedFields,
   typeProblem,
+  ReadDeadline,
   type ReadResult,
   type ReadStore,
 } from './service.js';
@@ -56,6 +59,8 @@ export const MAX_FILTERS = 4;
 export const MAX_CANDIDATES = 500;
 /** No batch of records starts after this; the gateway gives up at 29 seconds. */
 export const SEARCH_TIME_BUDGET_MS = 10_000;
+/** No record read or retry starts after this, the first batch's included. */
+export const SEARCH_HARD_STOP_MS = 20_000;
 /** Entries per index query; they are about 100 bytes each. */
 export const INDEX_PAGE = 100;
 /** A `where` longer than this is refused before it is parsed. */
@@ -424,6 +429,7 @@ async function runSearch(
   const columns = displayColumns(schema, plan.assetType);
   const found: unknown[] = [];
   const late = () => clock() - started >= SEARCH_TIME_BUDGET_MS;
+  const over = () => clock() - started >= SEARCH_HARD_STOP_MS;
   const putBack = (batch: { walk: Walk; entry: Walk['buffer'][number] }[], from: number) => {
     for (let j = batch.length - 1; j >= from; j--) batch[j]!.walk.buffer.unshift(batch[j]!.entry);
   };
@@ -455,7 +461,17 @@ async function runSearch(
       partial = true;
       break;
     }
-    const records = await store.getCurrent([...new Set(batch.map((b) => b.entry.assetId))]);
+    let records: Map<string, Record<string, unknown>>;
+    try {
+      if (over()) throw new ReadDeadline();
+      records = await store.getCurrent([...new Set(batch.map((b) => b.entry.assetId))], over);
+    } catch (err) {
+      if (!(err instanceof ReadDeadline)) throw err;
+      putBack(batch, 0);
+      if (read === 0) return bad('search', 'the inventory is answering too slowly; try again', 503);
+      partial = true;
+      break;
+    }
     read += batch.length;
     let i = 0;
     for (; i < batch.length && found.length < limit; i++) {

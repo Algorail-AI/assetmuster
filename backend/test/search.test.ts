@@ -9,11 +9,13 @@ import {
   INDEX_PAGE,
   MAX_CANDIDATES,
   MAX_FILTERS,
+  SEARCH_HARD_STOP_MS,
   SEARCH_TIME_BUDGET_MS,
   searchAssets,
   type SearchQuery,
   type SearchStore,
 } from '../src/read/search.js';
+import { ReadDeadline } from '../src/read/service.js';
 import { silentLog } from './fakes.js';
 
 const schema = compileSchema({
@@ -449,6 +451,88 @@ describe('searchAssets', () => {
     expect(slow.reads.slice(0, -1).every((n) => n > 0)).toBe(true);
   });
 
+  it('starts no record read or retry after its hard stop, and answers 503 if it read nothing', async () => {
+    // Codex's case: two six-second index queries, then record reads that DynamoDB keeps
+    // answering in part, three seconds an attempt.
+    let now = 0;
+    const attemptsAt: number[] = [];
+    const base = fakeStore([record(1, { hostname: 'a' })]).store;
+    const slow: SearchStore = {
+      ...base,
+      queryIndex: async (...a) => {
+        now += 6000;
+        return base.queryIndex(...a);
+      },
+      getCurrent: async (ids, expired) => {
+        for (let attempt = 0; attempt < 6; attempt++) {
+          if (attempt > 0 && expired?.()) throw new ReadDeadline();
+          attemptsAt.push(now);
+          now += 3000;
+        }
+        return base.getCurrent(ids);
+      },
+    };
+    const r = await search(slow, { sort: 'hostname' }, () => now);
+    expect(r.statusCode).toBe(503);
+    expect(Math.max(...attemptsAt)).toBeLessThan(SEARCH_HARD_STOP_MS);
+    // One attempt in flight at the stop is all that outlasts it, well inside the 29 seconds.
+    expect(now).toBeLessThanOrEqual(SEARCH_HARD_STOP_MS + 3000);
+  });
+
+  it('starts no record read at all once the hard stop has passed', async () => {
+    // One index query of 21 seconds: the stop passes before the first batch is read.
+    let now = 0;
+    let reads = 0;
+    const base = fakeStore([record(1, { hostname: 'a' })]).store;
+    const slow: SearchStore = {
+      ...base,
+      queryIndex: async (...a) => {
+        now += 21_000;
+        return base.queryIndex(...a);
+      },
+      getCurrent: async (ids) => {
+        reads++;
+        return base.getCurrent(ids);
+      },
+    };
+    expect((await search(slow, { sort: 'hostname' }, () => now)).statusCode).toBe(503);
+    expect(reads).toBe(0);
+  });
+
+  it('puts back the last batch the hard stop cuts off, and the next page reads it', async () => {
+    // Forty assets: the second batch is the walk's last, so losing it would end the search.
+    const many = Array.from({ length: 40 }, (_, i) =>
+      record(i + 1, { hostname: `h${String(i + 1).padStart(3, '0')}`, site: 'bldg-1' }),
+    );
+    for (const n of [30, 35]) many[n - 1] = record(n, { hostname: `h0${n}`, site: 'x' });
+    const { store } = fakeStore(many);
+    let now = 0;
+    let calls = 0;
+    const slow: SearchStore = {
+      ...store,
+      // The first batch reads at once; the second takes ten four-second attempts.
+      getCurrent: async (ids, expired) => {
+        if (calls++ === 0) return store.getCurrent(ids);
+        for (let attempt = 0; attempt < 10; attempt++) {
+          if (attempt > 0 && expired?.()) throw new ReadDeadline();
+          now += 4000;
+        }
+        return store.getCurrent(ids);
+      },
+    };
+    const first = await search(slow, { where: ['site:equals:x'], sort: 'hostname' }, () => now);
+    const body = first.body as { assets: unknown[]; partial?: boolean; nextCursor?: string };
+    expect(first.statusCode).toBe(200);
+    expect(body).toMatchObject({ assets: [], partial: true });
+    expect(
+      await allPages(store, {
+        where: ['site:equals:x'],
+        sort: 'hostname',
+        cursor: body.nextCursor!,
+      }),
+    ).toEqual([id(30), id(35)]);
+  });
+
   it('refuses a startsWith longer than an index entry holds, rather than shorten it', async () => {
     const { store, queries } = fakeStore(fleet());
     // The last: 172 bytes as typed, 258 once lower-cased.
@@ -634,6 +718,35 @@ describe('the list route', () => {
 
 describe('DynamoReadStore.queryIndex', () => {
   const TABLES = { inventory: 'inv', control: 'ctl', observations: 'obs' };
+  it('starts no retry of a record read once its caller says time is up', async () => {
+    const sent: any[] = [];
+    const client = {
+      async send(cmd: any) {
+        sent.push(cmd);
+        return { UnprocessedKeys: { inv: { Keys: [{ pk: `ASSET#${id(1)}`, sk: 'CURRENT' }] } } };
+      },
+    };
+    const slept: number[] = [];
+    const store = new DynamoReadStore(client as never, TABLES, async (ms) => {
+      slept.push(ms);
+    });
+    // Time is up before the retry's pause: no pause, no retry.
+    await expect(store.getCurrent([id(1)], () => sent.length >= 1)).rejects.toBeInstanceOf(
+      ReadDeadline,
+    );
+    expect([sent.length, slept.length]).toEqual([1, 0]);
+    // Time runs out during the pause: still no retry.
+    sent.length = 0;
+    await expect(store.getCurrent([id(1)], () => slept.length >= 1)).rejects.toBeInstanceOf(
+      ReadDeadline,
+    );
+    expect(sent).toHaveLength(1);
+    // Without a deadline it keeps to its own retry limit.
+    sent.length = 0;
+    await expect(store.getCurrent([id(1)])).rejects.toThrow(/could not all be read/);
+    expect(sent).toHaveLength(6);
+  });
+
   it('queries one range for key attributes only, either way, and reads past empty pages', async () => {
     const sent: any[] = [];
     const answers = [

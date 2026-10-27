@@ -16,9 +16,23 @@ export interface ReadStore {
     startAfter: string | undefined,
     limit: number,
   ): Promise<{ assetIds: string[]; more: boolean }>;
-  /** Current records by asset id; absent ids are missing from the map. */
-  getCurrent(assetIds: string[]): Promise<Map<string, Record<string, unknown>>>;
+  /**
+   * Current records by asset id; absent ids are missing from the map. With `expired`, no retry
+   * starts once it returns true: ReadDeadline is thrown instead.
+   */
+  getCurrent(
+    assetIds: string[],
+    expired?: () => boolean,
+  ): Promise<Map<string, Record<string, unknown>>>;
   getActiveSchema(): Promise<CompiledSchema | undefined>;
+}
+
+/** A record read gave up because its caller's deadline passed; nothing it read is returned. */
+export class ReadDeadline extends Error {
+  constructor() {
+    super('the read ran out of time');
+    this.name = 'ReadDeadline';
+  }
 }
 
 export interface ReadResult {
