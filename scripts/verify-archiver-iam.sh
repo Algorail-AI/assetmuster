@@ -169,7 +169,7 @@ WORKER_DEC_KEY=$(key "DECAUTO#$RUN#probe" "$INSTANCE")
 WORKER_HEAD_KEY=$(key "ASSET#IAMPROBE-$RUN" "HEAD")
 WORKER_REVIEW_KEY=$(key "REVIEW#IAMPROBE-$RUN" "probe")
 # Keys a worker write must never reach; removed by cleanup if one is wrongly allowed.
-WORKER_STRAY_OBS=("$(key "DECSTEWARD#$RUN" probe)" "$(key "DECAUTO#$RUN#probe" x)")
+WORKER_STRAY_OBS=("$(key "DECSTEWARD#$RUN" probe)" "$(key "DECAUTO#$RUN#probe" x)" "$(key "SRC#$RUN" "OBS#worker")")
 WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" "STANDALONE")"
   "$(key "ID#IAMPROBE-$RUN" CLAIM)" "$(key "ID#IAMPROBE-$RUN" STANDALONE)"
   "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "TYPE#IAMPROBE-$RUN" STANDALONE)"

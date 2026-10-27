@@ -244,6 +244,15 @@ grep -q "^FAIL update of receivedAt .*got allowed on the second ask, want denied
   ok "a refusal is asked twice, and an allow on the second ask fails" ||
   bad "second ask: $(grep 'update of receivedAt' <<<"$out"); $(grep -c -- 'SET receivedAt' "$AWS_LOG") calls"
 
+# Every key a worker probe may write if wrongly allowed is removed by cleanup, the observation it
+# must not write (SRC#) included: a second ask that is allowed would leave it behind.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_WORKER_ROLE=muster-dev-workerrole bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q '^FAIL worker: transactional write to an observation (SRC#) .*got allowed, want denied' <<<"$out" &&
+  grep -q 'delete-item .*--table-name muster-dev-observations .*"OBS#worker"' "$AWS_LOG" &&
+  ok "cleanup removes the observation a wrongly allowed worker probe wrote" ||
+  bad "worker stray: $(grep -c 'OBS#worker' "$AWS_LOG") mentions"
+
 # The wait must be whole seconds, checked before anything is created; a leading zero is decimal.
 for bad_wait in 3m 1.5 -1 'PASS[$(touch '"$TMPD"'/ran)]'; do
   fresh
