@@ -806,6 +806,49 @@ else
       index_entry "IDX#virtual-system#environment#$SHARD" "=test#ASSET#$ASSET_A"
   fi
 
+  # Search (search part 3): filters and a sort on the asset list, read from the field index.
+  if [[ -n "$ASSET_A" ]]; then
+    found_a() { jq -e --arg a "$ASSET_A" '[.assets[].assetId] | index($a) != null' "$TMP/body" >/dev/null; }
+    check "a search by deviceName answers" 200 \
+      "$(admin GET '/v1/assets?type=virtual-system&where=deviceName:equals:smoke-vm01')" "$(body)"
+    found_a
+    expect $? "it finds the smoke asset" "$(head -c 300 "$TMP/body")"
+    check "a search by the start of a deviceName, in capitals, answers" 200 \
+      "$(admin GET '/v1/assets?type=virtual-system&where=deviceName:startsWith:SMOKE-VM0')" "$(body)"
+    found_a
+    expect $? "it finds the smoke asset too" "$(head -c 300 "$TMP/body")"
+    check "a search on a sharded field and a prefix answers" 200 \
+      "$(admin GET '/v1/assets?type=virtual-system&where=environment:equals:test&where=deviceName:startsWith:smoke-')" "$(body)"
+    found_a
+    expect $? "it finds the smoke asset, every filter applied" "$(head -c 300 "$TMP/body")"
+    # A sharded field alone walks all eight of its partitions; follow the pages until the smoke
+    # asset turns up (dev holds a few thousand assets, so this ends well inside the bound).
+    query='/v1/assets?type=virtual-system&where=environment:equals:test&limit=100'
+    code=$(admin GET "$query")
+    pages=1
+    while [[ "$code" == 200 ]] && ! found_a && ((pages < 40)); do
+      next=$(jq -r '.nextCursor // empty' "$TMP/body")
+      [[ -n "$next" ]] || break
+      code=$(admin GET "$query&cursor=$(jq -rn --arg c "$next" '$c | @uri')")
+      pages=$((pages + 1))
+    done
+    check "a search on a sharded field alone answers, page by page" 200 "$code" "$(body)"
+    found_a
+    expect $? "it finds the smoke asset across the shards ($pages page(s))" "$(head -c 300 "$TMP/body")"
+    for order in asc desc; do
+      check "the list sorted by deviceName ($order) answers" 200 \
+        "$(admin GET "/v1/assets?type=virtual-system&sort=deviceName&order=$order&limit=50")" "$(body)"
+      jq -e --arg o "$order" '[.assets[].attributes.deviceName.value // empty | ascii_downcase] as $v
+        | ($v | length) > 1 and $v == (if $o == "asc" then ($v | sort) else ($v | sort | reverse) end)' \
+        "$TMP/body" >/dev/null
+      expect $? "its names are in $order order" "$(head -c 300 "$TMP/body")"
+    done
+    check "a search on a confidential field is refused" 403 \
+      "$(admin GET '/v1/assets?type=virtual-system&where=pointOfContactEmail:equals:person@example.com')" "$(body)"
+    check "a sort on a field that is not sortable is refused" 400 \
+      "$(admin GET '/v1/assets?type=virtual-system&sort=environment')" "$(body)"
+  fi
+
   # The re-merge pass (ADR-0017 section 7). The deploy that adds its index leaves DynamoDB
   # building it; wait for that once. Then re-saving a source changes the rules without a new
   # report, and one run on demand must merge the smoke asset under the new registry version.

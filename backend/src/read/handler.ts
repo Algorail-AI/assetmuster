@@ -2,8 +2,8 @@
  * Lambda entry point for the inventory read routes and the review queue. The gateway
  * authenticates (a people-pool access token on /v1, IAM on /iam/v1); checkAccess authorizes
  * against the same permission table as the administration routes (ADR-0016). This function has
- * read-only access to current records, the schema, review items, and reports at their
- * observation keys, nothing else.
+ * read-only access to current records, the schema, review items, reports at their observation
+ * keys, and the field index's keys (search), nothing else.
  */
 import {
   BatchGetCommand,
@@ -29,7 +29,8 @@ import {
   type StoredReview,
 } from './review.js';
 import { acceptsGzip, csvResponse, exportAssets, type ExportResult } from './export.js';
-import { getAsset, listAssets, type ReadStore } from './service.js';
+import { isSearch, searchAssets, type IndexEntry, type SearchStore } from './search.js';
+import { getAsset, listAssets, ReadDeadline, type Deadline } from './service.js';
 
 /** Attributes of a current record: the only ones the read role may fetch (section 11 spirit). */
 export const CURRENT_ATTRIBUTES = [
@@ -79,6 +80,18 @@ function projection(attributes: readonly string[]) {
   return { ProjectionExpression: Object.keys(names).join(', '), ExpressionAttributeNames: names };
 }
 
+/** A search's deadline as SDK options: the call is cancelled when it passes. */
+function cancelledBy(deadline: Deadline | undefined) {
+  return deadline ? { abortSignal: deadline.signal } : {};
+}
+
+/** A call the deadline cancelled failed for want of time: ReadDeadline, not an error. */
+function cancelled(deadline: Deadline | undefined) {
+  return (err: unknown): never => {
+    throw deadline?.signal.aborted ? new ReadDeadline() : err;
+  };
+}
+
 /** The placeholder `projection` gives an attribute. */
 function nameOf(attributes: readonly string[], attribute: string): string {
   const i = attributes.indexOf(attribute);
@@ -92,7 +105,7 @@ export interface ReadTables {
   observations: string;
 }
 
-export class DynamoReadStore implements ReadStore, ReviewStore {
+export class DynamoReadStore implements SearchStore, ReviewStore {
   private readonly schemas = new Map<number, CompiledSchema>();
   private readonly inventory: string;
   private readonly control: string;
@@ -130,7 +143,46 @@ export class DynamoReadStore implements ReadStore, ReviewStore {
     };
   }
 
-  async getCurrent(assetIds: string[]) {
+  /** Key attributes only: the read role may query the field index for nothing else. */
+  async queryIndex(
+    partition: string,
+    prefix: string,
+    after: string | undefined,
+    descending: boolean,
+    limit: number,
+    deadline?: Deadline,
+  ) {
+    let start: Record<string, unknown> | undefined = after
+      ? { pk: partition, sk: after }
+      : undefined;
+    // A page can come back empty with more to read; a few such pages in a row is not normal.
+    for (let page = 0; page < 5; page++) {
+      if (deadline?.expired()) throw new ReadDeadline();
+      const r = await this.doc
+        .send(
+          new QueryCommand({
+            TableName: this.inventory,
+            KeyConditionExpression: 'pk = :pk AND begins_with(sk, :p)',
+            ExpressionAttributeValues: { ':pk': partition, ':p': prefix },
+            ProjectionExpression: 'pk, sk, assetId',
+            ScanIndexForward: !descending,
+            Limit: limit,
+            ...(start ? { ExclusiveStartKey: start } : {}),
+          }),
+          cancelledBy(deadline),
+        )
+        .catch(cancelled(deadline));
+      const entries: IndexEntry[] = (r.Items ?? []).map((i) => ({
+        sk: String(i.sk),
+        assetId: String(i.assetId),
+      }));
+      if (entries.length || !r.LastEvaluatedKey) return { entries, done: !r.LastEvaluatedKey };
+      start = r.LastEvaluatedKey;
+    }
+    throw new Error('the field index returned empty pages; retry');
+  }
+
+  async getCurrent(assetIds: string[], deadline?: Deadline) {
     const out = new Map<string, Record<string, unknown>>();
     const names = Object.fromEntries(CURRENT_ATTRIBUTES.map((a, i) => [`#a${i}`, a]));
     for (let i = 0; i < assetIds.length; i += 100) {
@@ -142,19 +194,24 @@ export class DynamoReadStore implements ReadStore, ReviewStore {
       for (let attempt = 0; keys.length; attempt++) {
         if (attempt > 0) {
           if (attempt > 5) throw new Error('current records could not all be read; retry');
+          if (deadline?.expired()) throw new ReadDeadline();
           await this.sleep(50 * 2 ** attempt);
         }
-        const r = await this.doc.send(
-          new BatchGetCommand({
-            RequestItems: {
-              [this.inventory]: {
-                Keys: keys,
-                ProjectionExpression: Object.keys(names).join(', '),
-                ExpressionAttributeNames: names,
+        if (deadline?.expired()) throw new ReadDeadline();
+        const r = await this.doc
+          .send(
+            new BatchGetCommand({
+              RequestItems: {
+                [this.inventory]: {
+                  Keys: keys,
+                  ProjectionExpression: Object.keys(names).join(', '),
+                  ExpressionAttributeNames: names,
+                },
               },
-            },
-          }),
-        );
+            }),
+            cancelledBy(deadline),
+          )
+          .catch(cancelled(deadline));
         for (const item of r.Responses?.[this.inventory] ?? [])
           out.set(String(item.assetId), item as Record<string, unknown>);
         keys = (r.UnprocessedKeys?.[this.inventory]?.Keys as Record<string, unknown>[]) ?? [];
@@ -236,7 +293,7 @@ export class DynamoReadStore implements ReadStore, ReviewStore {
 }
 
 export interface ReadHandlerDeps {
-  store: ReadStore & ReviewStore;
+  store: SearchStore & ReviewStore;
   access: AccessConfig;
   log?: Logger;
   now?: () => Date;
@@ -277,11 +334,22 @@ export function createHandler(deps: ReadHandlerDeps) {
         result = exported;
       } else if (access.route === 'GET /v1/assets') {
         const q = event.queryStringParameters ?? {};
-        result = await listAssets(deps.store, {
+        // The gateway joins repeated parameters with commas, which a filter's value may hold:
+        // read the filters from the raw query string instead.
+        const where = new URLSearchParams(event.rawQueryString ?? '').getAll('where');
+        const search = {
+          where,
+          ...(q.sort !== undefined ? { sort: q.sort } : {}),
+          ...(q.order !== undefined ? { order: q.order } : {}),
+        };
+        const page = {
           ...(q.type !== undefined ? { type: q.type } : {}),
           ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
           ...(q.limit !== undefined ? { limit: q.limit } : {}),
-        });
+        };
+        result = isSearch(search)
+          ? await searchAssets(deps.store, { ...page, ...search }, deps.clock)
+          : await listAssets(deps.store, page);
       } else if (access.route === 'GET /v1/assets/{assetId}') {
         result = await getAsset(deps.store, decoded(event.pathParameters?.assetId));
       } else if (access.route === 'GET /v1/review') {

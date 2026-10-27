@@ -124,6 +124,19 @@ export function indexValue(
   value: unknown,
   normalization: Normalization = 'exact',
 ): string | undefined {
+  const v = foldedValue(type, value, normalization);
+  return v === undefined ? undefined : cut(v, MAX_INDEXED_VALUE_BYTES);
+}
+
+/**
+ * `indexValue` before the 256-byte cut: what a search compares. Two values that differ only past
+ * the cut share an index entry's value, so a reader matches on this, not on the entry.
+ */
+export function foldedValue(
+  type: FieldType,
+  value: unknown,
+  normalization: Normalization = 'exact',
+): string | undefined {
   if (!INDEXED_TYPES.has(type)) return undefined;
   // By the declared type: a value of another kind (never stored; validated at ingestion) has none.
   if (type === 'number' || type === 'integer')
@@ -132,7 +145,30 @@ export function indexValue(
   if (typeof value !== 'string') return undefined;
   const stored = normalizeScalar(type, normalization, value);
   if (typeof stored !== 'string') return undefined;
-  return cut(FOLDED_TYPES.has(type) ? stored.toLowerCase() : stored, MAX_INDEXED_VALUE_BYTES);
+  return FOLDED_TYPES.has(type) ? stored.toLowerCase() : stored;
+}
+
+/** A folded value cut to what an index entry holds. */
+export const cutIndexValue = (v: string) => cut(v, MAX_INDEXED_VALUE_BYTES);
+
+/** Field types a "starts with" search applies to: those indexed as text. */
+export const PREFIX_TYPES: ReadonlySet<FieldType> = new Set([
+  ...FOLDED_TYPES,
+  'ipAddress',
+  'date',
+  'datetime',
+]);
+
+/**
+ * The folded form of the start of a value, for a "starts with" search, or undefined for a type
+ * that is not indexed as text. Only folded: a field's normalization is for whole values, and can
+ * change a partial one (a trailing dot or space is dropped). IP addresses are folded too, which
+ * is safe: their stored form is already lower case. Never cut: a caller refuses one longer than
+ * an index entry's value, rather than search for something shorter than was asked.
+ */
+export function foldedPrefix(type: FieldType, text: string): string | undefined {
+  if (!PREFIX_TYPES.has(type)) return undefined;
+  return FOLDED_TYPES.has(type) || type === 'ipAddress' ? text.toLowerCase() : text;
 }
 
 /**
@@ -145,6 +181,27 @@ export function encodeIndexValue(v: string): string {
     /[\u0000-\u0025]/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`,
   );
+}
+
+/** The value `encodeIndexValue` escaped. */
+export function decodeIndexValue(encoded: string): string {
+  return encoded.replace(/%([0-9A-F]{2})/g, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+}
+
+/**
+ * An entry's position: its indexed value (undefined for a "no value" entry) and asset id, or
+ * undefined when the sort key is not an entry's.
+ */
+export function parseSortKey(sk: string): { value?: string; assetId: string } | undefined {
+  const at = sk.indexOf('#ASSET#');
+  if (at < 0) return undefined;
+  const head = sk.slice(0, at);
+  const assetId = sk.slice(at + '#ASSET#'.length);
+  if (head === '~') return { assetId };
+  if (!head.startsWith('=')) return undefined;
+  return { value: decodeIndexValue(head.slice(1)), assetId };
 }
 
 export const valueSortKey = (v: string, assetId: string) =>

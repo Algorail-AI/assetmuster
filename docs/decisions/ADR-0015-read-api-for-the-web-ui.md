@@ -75,6 +75,14 @@ stricter alternative, copying the report into the review item when the worker pa
 change the pipeline's write path, rebuild and restore, and was not taken (security review,
 2026-10-25).
 
+Built 2026-10-27: search on `GET /v1/assets` (A3), with `where=field:equals:value` or
+`field:startsWith:text` (up to four, all of which must match), `sort` and `order`, read from the
+field index through the planner in data-model 6.5. A filter or sort on a masked field is refused
+with 403 before the index is read. The read role may query `IDX#` partitions for their keys and
+asset ids only (`pk`, `sk`, `assetId`, with a mandatory projection); the export role may not. The
+cursor holds positions, not DynamoDB keys, and the server rebuilds each start key inside the
+range the search may read. The search suggestions and facet counts above wait for `IDXSTAT`.
+
 ## Alternatives considered
 
 - **One fat asset endpoint** returning the record, identifiers, per-source views, observations and

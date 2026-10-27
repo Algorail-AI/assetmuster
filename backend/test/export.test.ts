@@ -16,6 +16,7 @@ import {
 } from '../src/read/export.js';
 import { createHandler } from '../src/read/handler.js';
 import type { ReviewStore } from '../src/read/review.js';
+import type { SearchStore } from '../src/read/search.js';
 import type { ReadStore } from '../src/read/service.js';
 import type { Logger } from '../src/logging.js';
 
@@ -90,8 +91,9 @@ function fakeStore(
   const all = Array.from({ length: count }, (_, i) => id(i + 1));
   const reads: string[][] = [];
   const lists: { startAfter?: string; limit: number }[] = [];
-  const store: ReadStore & ReviewStore = {
+  const store: SearchStore & ReviewStore = {
     ...noReviews,
+    queryIndex: async () => ({ entries: [], done: true }),
     async listType(type, startAfter, limit) {
       lists.push({ ...(startAfter ? { startAfter } : {}), limit });
       if (type !== 'server') return { assetIds: [], more: false };

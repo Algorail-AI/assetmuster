@@ -16,9 +16,30 @@ export interface ReadStore {
     startAfter: string | undefined,
     limit: number,
   ): Promise<{ assetIds: string[]; more: boolean }>;
-  /** Current records by asset id; absent ids are missing from the map. */
-  getCurrent(assetIds: string[]): Promise<Map<string, Record<string, unknown>>>;
+  /**
+   * Current records by asset id; absent ids are missing from the map. With a deadline, no read or
+   * retry starts once it has passed and a read still running is cancelled: ReadDeadline is thrown.
+   */
+  getCurrent(
+    assetIds: string[],
+    deadline?: Deadline,
+  ): Promise<Map<string, Record<string, unknown>>>;
   getActiveSchema(): Promise<CompiledSchema | undefined>;
+}
+
+/** A search's hard stop: no call starts once it has passed, and one still running is cancelled. */
+export interface Deadline {
+  expired(): boolean;
+  /** Fires at the stop; the store hands it to each DynamoDB call. */
+  signal: AbortSignal;
+}
+
+/** A read gave up because its caller's deadline passed; nothing it read is returned. */
+export class ReadDeadline extends Error {
+  constructor() {
+    super('the read ran out of time');
+    this.name = 'ReadDeadline';
+  }
 }
 
 export interface ReadResult {

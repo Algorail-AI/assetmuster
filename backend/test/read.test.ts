@@ -4,7 +4,8 @@ import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { describe, expect, it } from 'vitest';
 import { createHandler, DynamoReadStore } from '../src/read/handler.js';
 import type { ReviewStore } from '../src/read/review.js';
-import { getAsset, listAssets, type ReadStore } from '../src/read/service.js';
+import type { SearchStore } from '../src/read/search.js';
+import { getAsset, listAssets } from '../src/read/service.js';
 import { silentLog } from './fakes.js';
 
 const schema = compileSchema({
@@ -58,12 +59,13 @@ const noReviews: ReviewStore = {
 function fakeStore(
   count: number,
   merged = (n: number) => n % 5 !== 0,
-): ReadStore & ReviewStore & { calls: unknown[] } {
+): SearchStore & ReviewStore & { calls: unknown[] } {
   const all = Array.from({ length: count }, (_, i) => id(i + 1));
   const calls: unknown[] = [];
   return {
     ...noReviews,
     calls,
+    queryIndex: async () => ({ entries: [], done: true }),
     async listType(type, startAfter, limit) {
       calls.push({ type, startAfter, limit });
       const from = startAfter ? all.indexOf(startAfter) + 1 : 0;
@@ -296,6 +298,7 @@ describe('read handler errors', () => {
     const failing = createHandler({
       store: {
         ...fakeStore(1),
+        queryIndex: async () => ({ entries: [], done: true }),
         listType: async () => {
           throw new Error('boom');
         },
