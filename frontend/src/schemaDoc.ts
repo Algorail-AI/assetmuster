@@ -10,7 +10,11 @@ export interface NamedItem {
 }
 
 export interface FieldSummary extends NamedItem {
+  /** For display, such as "enum · 3 values". */
   type: string;
+  /** The schema's type name, such as "enum". */
+  kind: string;
+  allowedValues?: string[];
   appliesTo: string[];
   flags: string[];
   merge?: string;
@@ -75,6 +79,10 @@ function namespaceOf(ns: unknown): string {
   return str(n.kind) ?? 'global';
 }
 
+/** Masked by the API for every role for now (backend read/service.ts), until ADR-0012 is decided. */
+export const withheld = (f: FieldSummary) =>
+  f.sensitivity === 'confidential' || f.sensitivity === 'restricted';
+
 export function summarize(document: unknown): SchemaSummary {
   const d = (typeof document === 'object' && document !== null ? document : {}) as Record<
     string,
@@ -86,9 +94,14 @@ export function summarize(document: unknown): SchemaSummary {
     if (!base) continue;
     const merge = str((f.merge as Record<string, unknown> | undefined)?.strategy);
     const sensitivity = str(f.sensitivity);
+    const allowedValues = Array.isArray(f.allowedValues)
+      ? f.allowedValues.filter((x): x is string => typeof x === 'string')
+      : undefined;
     fields.push({
       ...base,
       type: typeOf(f),
+      kind: str(f.type) ?? 'unknown',
+      ...(allowedValues ? { allowedValues } : {}),
       appliesTo: Array.isArray(f.appliesTo)
         ? f.appliesTo.filter((x): x is string => typeof x === 'string')
         : [],

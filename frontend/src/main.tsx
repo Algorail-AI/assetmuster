@@ -2,7 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.js';
 import { Api } from './api.js';
-import { Session, startSession } from './auth/session.js';
+import { addressAfterSignIn, Session, startSession } from './auth/session.js';
 import { loadConfig } from './config.js';
 import './styles.css';
 
@@ -23,8 +23,11 @@ loadConfig().then(
     const started = await startSession(session, window.location.search);
     const signInError = started.error;
     if (window.location.search || started.returnTo) {
-      const hash = started.returnTo ?? window.location.hash;
-      window.history.replaceState(null, '', window.location.pathname + hash);
+      window.history.replaceState(
+        null,
+        '',
+        addressAfterSignIn(window.location.pathname, started.returnTo, window.location.hash),
+      );
     }
     root.render(
       <StrictMode>

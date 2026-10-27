@@ -1,12 +1,13 @@
 /**
  * Screen addresses live in the URL fragment (`#/collectors`), so the static host needs no
  * rewrite rules and a copied link opens the same screen. The query string is reserved for the
- * sign-in callback, which Cognito returns to the site root.
+ * sign-in callback, which Cognito returns to the site root. The inventory screen keeps its search
+ * inside the fragment, after a `?` (`#/inventory/server?where=…`), still encoded.
  */
 import { useEffect, useState } from 'react';
 
 export type Route =
-  | { screen: 'inventory'; assetType?: string }
+  | { screen: 'inventory'; assetType?: string; search?: string }
   | { screen: 'asset'; assetId: string }
   | { screen: 'review' }
   | { screen: 'review-item'; itemId: string }
@@ -23,10 +24,15 @@ export function parseRoute(hash: string): Route {
   const path = hash.replace(/^#/, '') || '/';
   if (path === '/' || path === '') return { screen: 'home' };
   if (path === '/inventory') return { screen: 'inventory' };
-  const inv = /^\/inventory\/([^/]+)$/.exec(path);
+  const inv = /^\/inventory\/([^/?]+)(?:\?([\s\S]*))?$/.exec(path);
   const asset = /^\/assets\/([^/]+)$/.exec(path);
   try {
-    if (inv) return { screen: 'inventory', assetType: decodeURIComponent(inv[1]!) };
+    if (inv)
+      return {
+        screen: 'inventory',
+        assetType: decodeURIComponent(inv[1]!),
+        ...(inv[2] ? { search: inv[2] } : {}),
+      };
     if (asset) return { screen: 'asset', assetId: decodeURIComponent(asset[1]!) };
   } catch {
     return { screen: 'unknown', path };
@@ -60,7 +66,8 @@ export function parseRoute(hash: string): Route {
 export function href(route: Route): string {
   switch (route.screen) {
     case 'inventory':
-      return route.assetType ? `#/inventory/${encodeURIComponent(route.assetType)}` : '#/inventory';
+      if (!route.assetType) return '#/inventory';
+      return `#/inventory/${encodeURIComponent(route.assetType)}${route.search ? `?${route.search}` : ''}`;
     case 'asset':
       return `#/assets/${encodeURIComponent(route.assetId)}`;
     case 'review-item':

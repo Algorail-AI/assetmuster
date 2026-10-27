@@ -248,7 +248,10 @@ function Screen({ route }: { route: Route }) {
     case 'inventory':
       return (
         <Guard screen="inventory">
-          <InventoryPage {...(route.assetType ? { assetType: route.assetType } : {})} />
+          <InventoryPage
+            {...(route.assetType ? { assetType: route.assetType } : {})}
+            {...(route.search ? { search: route.search } : {})}
+          />
         </Guard>
       );
     case 'asset':

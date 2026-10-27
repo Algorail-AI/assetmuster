@@ -8,22 +8,21 @@ import { useState } from 'react';
 import { useApp, useFailure } from '../App.js';
 import { ApiError } from '../api.js';
 import { saveFile } from '../download.js';
-import type { FieldSummary } from '../schemaDoc.js';
+import { withheld, type FieldSummary } from '../schemaDoc.js';
 import { FormError } from '../ui/parts.js';
-
-/** Masked by the API for every role for now (backend read/service.ts). */
-const withheld = (f: FieldSummary) =>
-  f.sensitivity === 'confidential' || f.sensitivity === 'restricted';
 
 export function ExportPanel({
   assetType,
   typeLabel,
   fields,
+  searching = false,
   onClose,
 }: {
   assetType: string;
   typeLabel: string;
   fields: FieldSummary[];
+  /** A search is on screen: say that the export still holds every asset of the type. */
+  searching?: boolean;
   onClose: () => void;
 }) {
   const { api } = useApp();
@@ -106,6 +105,11 @@ export function ExportPanel({
           One row for every {typeLabel} asset, starting with its asset ID and type. Tick the fields
           you want; the arrows set their order. A direct export holds up to 25,000 assets.
         </p>
+        {searching && (
+          <p className="notice-inline">
+            This exports every {typeLabel} asset, not only the matches of the search on screen.
+          </p>
+        )}
         <fieldset className="choices">
           <legend>Fields, in column order</legend>
           {order.length === 0 && <p className="field-hint">This type has no exportable fields.</p>}
