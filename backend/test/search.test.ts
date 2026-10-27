@@ -15,7 +15,7 @@ import {
   type SearchQuery,
   type SearchStore,
 } from '../src/read/search.js';
-import { ReadDeadline } from '../src/read/service.js';
+import { ReadDeadline, type Deadline } from '../src/read/service.js';
 import { silentLog } from './fakes.js';
 
 const schema = compileSchema({
@@ -116,6 +116,25 @@ function fakeStore(
     },
   };
   return { store, queries, reads, index };
+}
+
+/**
+ * A test clock from 0, and calls that take time on it. A deadline cancels a call still running
+ * at the hard stop, there, as the SDK's abort does; one that ends exactly at the stop completes.
+ */
+function testTime() {
+  const time = {
+    now: 0,
+    clock: () => time.now,
+    async takes(ms: number, deadline?: Deadline) {
+      if (deadline && time.now + ms > SEARCH_HARD_STOP_MS) {
+        time.now = Math.max(time.now, SEARCH_HARD_STOP_MS);
+        throw new ReadDeadline();
+      }
+      time.now += ms;
+    },
+  };
+  return time;
 }
 
 const search = (store: SearchStore, q: Partial<SearchQuery>, clock?: () => number) =>
@@ -451,43 +470,42 @@ describe('searchAssets', () => {
     expect(slow.reads.slice(0, -1).every((n) => n > 0)).toBe(true);
   });
 
-  it('starts no record read or retry after its hard stop, and answers 503 if it read nothing', async () => {
+  it('reads and retries nothing past its hard stop, and answers 503 if it read nothing', async () => {
     // Codex's case: two six-second index queries, then record reads that DynamoDB keeps
     // answering in part, three seconds an attempt.
-    let now = 0;
+    const time = testTime();
     const attemptsAt: number[] = [];
     const base = fakeStore([record(1, { hostname: 'a' })]).store;
     const slow: SearchStore = {
       ...base,
       queryIndex: async (...a) => {
-        now += 6000;
+        await time.takes(6000, a[5]);
         return base.queryIndex(...a);
       },
-      getCurrent: async (ids, expired) => {
+      getCurrent: async (ids, deadline) => {
         for (let attempt = 0; attempt < 6; attempt++) {
-          if (attempt > 0 && expired?.()) throw new ReadDeadline();
-          attemptsAt.push(now);
-          now += 3000;
+          if (attempt > 0 && deadline?.expired()) throw new ReadDeadline();
+          attemptsAt.push(time.now);
+          await time.takes(3000, deadline);
         }
         return base.getCurrent(ids);
       },
     };
-    const r = await search(slow, { sort: 'hostname' }, () => now);
+    const r = await search(slow, { sort: 'hostname' }, time.clock);
     expect(r.statusCode).toBe(503);
     expect(Math.max(...attemptsAt)).toBeLessThan(SEARCH_HARD_STOP_MS);
-    // One attempt in flight at the stop is all that outlasts it, well inside the 29 seconds.
-    expect(now).toBeLessThanOrEqual(SEARCH_HARD_STOP_MS + 3000);
+    // The attempt running at the stop is cancelled there: nothing outlasts it.
+    expect(time.now).toBe(SEARCH_HARD_STOP_MS);
   });
 
-  it('starts no record read at all once the hard stop has passed', async () => {
-    // One index query of 21 seconds: the stop passes before the first batch is read.
-    let now = 0;
+  it('cancels an index query still running at the hard stop, and reads no records', async () => {
+    const time = testTime();
     let reads = 0;
     const base = fakeStore([record(1, { hostname: 'a' })]).store;
     const slow: SearchStore = {
       ...base,
       queryIndex: async (...a) => {
-        now += 21_000;
+        await time.takes(21_000, a[5]);
         return base.queryIndex(...a);
       },
       getCurrent: async (ids) => {
@@ -495,8 +513,60 @@ describe('searchAssets', () => {
         return base.getCurrent(ids);
       },
     };
-    expect((await search(slow, { sort: 'hostname' }, () => now)).statusCode).toBe(503);
-    expect(reads).toBe(0);
+    expect((await search(slow, { sort: 'hostname' }, time.clock)).statusCode).toBe(503);
+    expect([reads, time.now]).toEqual([0, SEARCH_HARD_STOP_MS]);
+  });
+
+  it('starts no index query past its hard stop, not even for the next range', async () => {
+    // No asset has a hostname: the walk's first range is empty, and its query ends at the stop.
+    const time = testTime();
+    const startedAt: number[] = [];
+    const base = fakeStore([record(1, {})]).store;
+    const slow: SearchStore = {
+      ...base,
+      queryIndex: async (...a) => {
+        startedAt.push(time.now);
+        await time.takes(SEARCH_HARD_STOP_MS, a[5]);
+        return base.queryIndex(...a);
+      },
+    };
+    expect((await search(slow, { sort: 'hostname' }, time.clock)).statusCode).toBe(503);
+    expect(startedAt).toEqual([0]);
+  });
+
+  it('cancels a refill the hard stop cuts off, and puts its batch back unread', async () => {
+    // One entry a query: taking the first asset empties the walk, and the refill runs past the stop.
+    const time = testTime();
+    let reads = 0;
+    let queries = 0;
+    const base = fakeStore([record(1, { hostname: 'a' }), record(2, { hostname: 'b' })]).store;
+    const slow: SearchStore = {
+      ...base,
+      queryIndex: async (partition, prefix, after, descending, _limit, deadline) => {
+        if (queries++ > 0) await time.takes(21_000, deadline);
+        return base.queryIndex(partition, prefix, after, descending, 1);
+      },
+      getCurrent: async (ids) => {
+        reads++;
+        return base.getCurrent(ids);
+      },
+    };
+    expect((await search(slow, { sort: 'hostname' }, time.clock)).statusCode).toBe(503);
+    expect([reads, time.now]).toEqual([0, SEARCH_HARD_STOP_MS]);
+  });
+
+  it('counts its hard stop from the start of the request, the schema read included', async () => {
+    const time = testTime();
+    const { store, queries, reads } = fakeStore([record(1, { hostname: 'a' })]);
+    const slow: SearchStore = {
+      ...store,
+      getActiveSchema: async () => {
+        await time.takes(21_000);
+        return store.getActiveSchema();
+      },
+    };
+    expect((await search(slow, { sort: 'hostname' }, time.clock)).statusCode).toBe(503);
+    expect([queries.length, reads.length]).toEqual([0, 0]);
   });
 
   it('puts back the last batch the hard stop cuts off, and the next page reads it', async () => {
@@ -506,21 +576,21 @@ describe('searchAssets', () => {
     );
     for (const n of [30, 35]) many[n - 1] = record(n, { hostname: `h0${n}`, site: 'x' });
     const { store } = fakeStore(many);
-    let now = 0;
+    const time = testTime();
     let calls = 0;
     const slow: SearchStore = {
       ...store,
       // The first batch reads at once; the second takes ten four-second attempts.
-      getCurrent: async (ids, expired) => {
+      getCurrent: async (ids, deadline) => {
         if (calls++ === 0) return store.getCurrent(ids);
         for (let attempt = 0; attempt < 10; attempt++) {
-          if (attempt > 0 && expired?.()) throw new ReadDeadline();
-          now += 4000;
+          if (attempt > 0 && deadline?.expired()) throw new ReadDeadline();
+          await time.takes(4000, deadline);
         }
         return store.getCurrent(ids);
       },
     };
-    const first = await search(slow, { where: ['site:equals:x'], sort: 'hostname' }, () => now);
+    const first = await search(slow, { where: ['site:equals:x'], sort: 'hostname' }, time.clock);
     const body = first.body as { assets: unknown[]; partial?: boolean; nextCursor?: string };
     expect(first.statusCode).toBe(200);
     expect(body).toMatchObject({ assets: [], partial: true });
@@ -716,9 +786,13 @@ describe('the list route', () => {
   });
 });
 
-describe('DynamoReadStore.queryIndex', () => {
+describe('DynamoReadStore search reads', () => {
   const TABLES = { inventory: 'inv', control: 'ctl', observations: 'obs' };
-  it('starts no retry of a record read once its caller says time is up', async () => {
+  const until = (expired: () => boolean): Deadline => ({
+    expired,
+    signal: new AbortController().signal,
+  });
+  it('starts no read or retry of records once its deadline has passed', async () => {
     const sent: any[] = [];
     const client = {
       async send(cmd: any) {
@@ -731,20 +805,91 @@ describe('DynamoReadStore.queryIndex', () => {
       slept.push(ms);
     });
     // Time is up before the retry's pause: no pause, no retry.
-    await expect(store.getCurrent([id(1)], () => sent.length >= 1)).rejects.toBeInstanceOf(
-      ReadDeadline,
-    );
+    await expect(
+      store.getCurrent(
+        [id(1)],
+        until(() => sent.length >= 1),
+      ),
+    ).rejects.toBeInstanceOf(ReadDeadline);
     expect([sent.length, slept.length]).toEqual([1, 0]);
     // Time runs out during the pause: still no retry.
     sent.length = 0;
-    await expect(store.getCurrent([id(1)], () => slept.length >= 1)).rejects.toBeInstanceOf(
-      ReadDeadline,
-    );
+    await expect(
+      store.getCurrent(
+        [id(1)],
+        until(() => slept.length >= 1),
+      ),
+    ).rejects.toBeInstanceOf(ReadDeadline);
     expect(sent).toHaveLength(1);
     // Without a deadline it keeps to its own retry limit.
     sent.length = 0;
     await expect(store.getCurrent([id(1)])).rejects.toThrow(/could not all be read/);
     expect(sent).toHaveLength(6);
+  });
+
+  it('cancels a call still running at its deadline, and reports that as running out of time', async () => {
+    // As the SDK does: a call given an abort signal fails when the signal fires.
+    const client = {
+      send: (_cmd: unknown, options?: { abortSignal?: AbortSignal }) =>
+        new Promise((_, reject) => {
+          const signal = options?.abortSignal;
+          if (!signal) return reject(new Error('the call was not given the deadline'));
+          signal.addEventListener('abort', () =>
+            reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' })),
+          );
+        }),
+    };
+    const store = new DynamoReadStore(client as never, TABLES);
+    for (const call of [
+      (d: Deadline) => store.getCurrent([id(1)], d),
+      (d: Deadline) => store.queryIndex('IDX#server#hostname', '=', undefined, false, 10, d),
+    ]) {
+      const stop = new AbortController();
+      const outcome = call({ expired: () => stop.signal.aborted, signal: stop.signal }).catch(
+        (err: unknown) => err,
+      );
+      // The call is under way before the stop: only its signal can end it.
+      await new Promise((r) => setImmediate(r));
+      stop.abort();
+      expect(await outcome).toBeInstanceOf(ReadDeadline);
+    }
+    // Any other failure is passed on as it is.
+    const failing = new DynamoReadStore(
+      {
+        send: async () => {
+          throw new Error('ProvisionedThroughputExceeded');
+        },
+      } as never,
+      TABLES,
+    );
+    await expect(
+      failing.getCurrent(
+        [id(1)],
+        until(() => false),
+      ),
+    ).rejects.toThrow('ProvisionedThroughputExceeded');
+  });
+
+  it('starts no index query, nor a further page of one, once its deadline has passed', async () => {
+    const sent: any[] = [];
+    const client = {
+      async send(cmd: any) {
+        sent.push(cmd);
+        return { Items: [], LastEvaluatedKey: { pk: 'IDX#server#hostname', sk: '=a#ASSET#x' } };
+      },
+    };
+    const store = new DynamoReadStore(client as never, TABLES);
+    await expect(
+      store.queryIndex(
+        'IDX#server#hostname',
+        '=',
+        undefined,
+        false,
+        10,
+        until(() => sent.length >= 1),
+      ),
+    ).rejects.toBeInstanceOf(ReadDeadline);
+    expect(sent).toHaveLength(1);
   });
 
   it('queries one range for key attributes only, either way, and reads past empty pages', async () => {

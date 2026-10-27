@@ -30,7 +30,7 @@ import {
 } from './review.js';
 import { acceptsGzip, csvResponse, exportAssets, type ExportResult } from './export.js';
 import { isSearch, searchAssets, type IndexEntry, type SearchStore } from './search.js';
-import { getAsset, listAssets, ReadDeadline } from './service.js';
+import { getAsset, listAssets, ReadDeadline, type Deadline } from './service.js';
 
 /** Attributes of a current record: the only ones the read role may fetch (section 11 spirit). */
 export const CURRENT_ATTRIBUTES = [
@@ -78,6 +78,18 @@ export const REPORT_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'observa
 function projection(attributes: readonly string[]) {
   const names = Object.fromEntries(attributes.map((a, i) => [`#a${i}`, a]));
   return { ProjectionExpression: Object.keys(names).join(', '), ExpressionAttributeNames: names };
+}
+
+/** A search's deadline as SDK options: the call is cancelled when it passes. */
+function cancelledBy(deadline: Deadline | undefined) {
+  return deadline ? { abortSignal: deadline.signal } : {};
+}
+
+/** A call the deadline cancelled failed for want of time: ReadDeadline, not an error. */
+function cancelled(deadline: Deadline | undefined) {
+  return (err: unknown): never => {
+    throw deadline?.signal.aborted ? new ReadDeadline() : err;
+  };
 }
 
 /** The placeholder `projection` gives an attribute. */
@@ -138,23 +150,28 @@ export class DynamoReadStore implements SearchStore, ReviewStore {
     after: string | undefined,
     descending: boolean,
     limit: number,
+    deadline?: Deadline,
   ) {
     let start: Record<string, unknown> | undefined = after
       ? { pk: partition, sk: after }
       : undefined;
     // A page can come back empty with more to read; a few such pages in a row is not normal.
     for (let page = 0; page < 5; page++) {
-      const r = await this.doc.send(
-        new QueryCommand({
-          TableName: this.inventory,
-          KeyConditionExpression: 'pk = :pk AND begins_with(sk, :p)',
-          ExpressionAttributeValues: { ':pk': partition, ':p': prefix },
-          ProjectionExpression: 'pk, sk, assetId',
-          ScanIndexForward: !descending,
-          Limit: limit,
-          ...(start ? { ExclusiveStartKey: start } : {}),
-        }),
-      );
+      if (deadline?.expired()) throw new ReadDeadline();
+      const r = await this.doc
+        .send(
+          new QueryCommand({
+            TableName: this.inventory,
+            KeyConditionExpression: 'pk = :pk AND begins_with(sk, :p)',
+            ExpressionAttributeValues: { ':pk': partition, ':p': prefix },
+            ProjectionExpression: 'pk, sk, assetId',
+            ScanIndexForward: !descending,
+            Limit: limit,
+            ...(start ? { ExclusiveStartKey: start } : {}),
+          }),
+          cancelledBy(deadline),
+        )
+        .catch(cancelled(deadline));
       const entries: IndexEntry[] = (r.Items ?? []).map((i) => ({
         sk: String(i.sk),
         assetId: String(i.assetId),
@@ -165,7 +182,7 @@ export class DynamoReadStore implements SearchStore, ReviewStore {
     throw new Error('the field index returned empty pages; retry');
   }
 
-  async getCurrent(assetIds: string[], expired?: () => boolean) {
+  async getCurrent(assetIds: string[], deadline?: Deadline) {
     const out = new Map<string, Record<string, unknown>>();
     const names = Object.fromEntries(CURRENT_ATTRIBUTES.map((a, i) => [`#a${i}`, a]));
     for (let i = 0; i < assetIds.length; i += 100) {
@@ -177,21 +194,24 @@ export class DynamoReadStore implements SearchStore, ReviewStore {
       for (let attempt = 0; keys.length; attempt++) {
         if (attempt > 0) {
           if (attempt > 5) throw new Error('current records could not all be read; retry');
-          if (expired?.()) throw new ReadDeadline();
+          if (deadline?.expired()) throw new ReadDeadline();
           await this.sleep(50 * 2 ** attempt);
-          if (expired?.()) throw new ReadDeadline();
         }
-        const r = await this.doc.send(
-          new BatchGetCommand({
-            RequestItems: {
-              [this.inventory]: {
-                Keys: keys,
-                ProjectionExpression: Object.keys(names).join(', '),
-                ExpressionAttributeNames: names,
+        if (deadline?.expired()) throw new ReadDeadline();
+        const r = await this.doc
+          .send(
+            new BatchGetCommand({
+              RequestItems: {
+                [this.inventory]: {
+                  Keys: keys,
+                  ProjectionExpression: Object.keys(names).join(', '),
+                  ExpressionAttributeNames: names,
+                },
               },
-            },
-          }),
-        );
+            }),
+            cancelledBy(deadline),
+          )
+          .catch(cancelled(deadline));
         for (const item of r.Responses?.[this.inventory] ?? [])
           out.set(String(item.assetId), item as Record<string, unknown>);
         keys = (r.UnprocessedKeys?.[this.inventory]?.Keys as Record<string, unknown>[]) ?? [];

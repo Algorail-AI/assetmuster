@@ -16,9 +16,10 @@
  * starts no further index query or batch of records, except that it always reads its first batch
  * (cut short at the first query it would need), so every request makes progress however slow the
  * index is. A page that is not full by then is returned as it is, marked `partial`, with a cursor
- * to continue. After SEARCH_HARD_STOP_MS no read or retry of records starts at all, so only a
- * call already in flight can outlast it: a batch cut off there goes back unread, and a request
- * that read nothing by then answers 503, to be tried again.
+ * to continue. SEARCH_HARD_STOP_MS, counted from the start of the request, is a deadline on all
+ * of it: after it no index query or record read starts, the first batch's included, and a call
+ * still running is cancelled. A batch cut off there goes back unread, and a request that read
+ * nothing by then answers 503, to be tried again.
  *
  * Guards (search part 1's security review): a filter or sort on a masked field (service.ts) is
  * refused with 403, and every other problem with 400, all before the index is read. Filter values
@@ -50,6 +51,7 @@ import {
   maskedFields,
   typeProblem,
   ReadDeadline,
+  type Deadline,
   type ReadResult,
   type ReadStore,
 } from './service.js';
@@ -59,7 +61,7 @@ export const MAX_FILTERS = 4;
 export const MAX_CANDIDATES = 500;
 /** No batch of records starts after this; the gateway gives up at 29 seconds. */
 export const SEARCH_TIME_BUDGET_MS = 10_000;
-/** No record read or retry starts after this, the first batch's included. */
+/** Nothing starts after this, and a call still running is cancelled; the first batch's included. */
 export const SEARCH_HARD_STOP_MS = 20_000;
 /** Entries per index query; they are about 100 bytes each. */
 export const INDEX_PAGE = 100;
@@ -75,6 +77,7 @@ export interface SearchStore extends ReadStore {
   /**
    * Entries of one index partition whose sort key begins with `prefix`, in key order (reversed
    * when `descending`), after the sort key `after`, at most `limit`; `done` when none follow.
+   * With a deadline, as getCurrent: ReadDeadline once it has passed.
    */
   queryIndex(
     partition: string,
@@ -82,6 +85,7 @@ export interface SearchStore extends ReadStore {
     after: string | undefined,
     descending: boolean,
     limit: number,
+    deadline?: Deadline,
   ): Promise<{ entries: IndexEntry[]; done: boolean }>;
 }
 
@@ -133,11 +137,34 @@ const bad = (path: string, message: string, statusCode = 400, error = message): 
   statusCode,
   body: { error, problems: [{ path, message }] },
 });
+const tooSlow = () => bad('search', 'the inventory is answering too slowly; try again', 503);
 
 export async function searchAssets(
   store: SearchStore,
   query: SearchQuery,
   clock: () => number = Date.now,
+): Promise<ReadResult> {
+  // The hard stop counts from here, so a slow schema read leaves the search less time, not more.
+  const started = clock();
+  const stopping = new AbortController();
+  const timer = setTimeout(() => stopping.abort(), SEARCH_HARD_STOP_MS);
+  const deadline: Deadline = {
+    expired: () => clock() - started >= SEARCH_HARD_STOP_MS,
+    signal: stopping.signal,
+  };
+  try {
+    return await searchWithin(store, query, clock, started, deadline);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function searchWithin(
+  store: SearchStore,
+  query: SearchQuery,
+  clock: () => number,
+  started: number,
+  deadline: Deadline,
 ): Promise<ReadResult> {
   const schema = await store.getActiveSchema();
   if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
@@ -161,7 +188,7 @@ export async function searchAssets(
     if (!decoded) return bad('cursor', 'not a cursor for this search', 400, 'invalid cursor');
     positions = decoded;
   }
-  return runSearch(store, schema, plan, positions, limit, clock);
+  return runSearch(store, schema, plan, positions, limit, clock, started, deadline);
 }
 
 /** The plan for a request, or the refusal; reads nothing. */
@@ -373,8 +400,9 @@ async function runSearch(
   positions: (Position | 'done')[],
   limit: number,
   clock: () => number,
+  started: number,
+  deadline: Deadline,
 ): Promise<ReadResult> {
-  const started = clock();
   const walks: Walk[] = plan.partitions.map((partition, i) => {
     const pos = positions[i]!;
     return pos === 'done'
@@ -400,12 +428,14 @@ async function runSearch(
         if (w.fetchRange >= plan.ranges.length) w.done = true;
         continue;
       }
+      if (deadline.expired()) throw new ReadDeadline();
       const page = await store.queryIndex(
         w.partition,
         plan.ranges[w.fetchRange]!,
         w.fetchAfter,
         plan.descending,
         INDEX_PAGE,
+        deadline,
       );
       for (const e of page.entries) w.buffer.push({ range: w.fetchRange, ...e });
       const last = page.entries.at(-1);
@@ -425,11 +455,16 @@ async function runSearch(
     return best;
   };
 
-  await Promise.all(walks.map(fill));
+  // Every first fill settles before the answer, so none outlives the request.
+  const failed = (await Promise.allSettled(walks.map(fill))).flatMap((f) =>
+    f.status === 'rejected' ? [f.reason as unknown] : [],
+  );
+  const failure = failed.find((e) => !(e instanceof ReadDeadline));
+  if (failure !== undefined) throw failure;
+  if (failed.length) return tooSlow();
   const columns = displayColumns(schema, plan.assetType);
   const found: unknown[] = [];
   const late = () => clock() - started >= SEARCH_TIME_BUDGET_MS;
-  const over = () => clock() - started >= SEARCH_HARD_STOP_MS;
   const putBack = (batch: { walk: Walk; entry: Walk['buffer'][number] }[], from: number) => {
     for (let j = batch.length - 1; j >= from; j--) batch[j]!.walk.buffer.unshift(batch[j]!.entry);
   };
@@ -445,30 +480,31 @@ async function runSearch(
     // Take the next candidates in order; any left unexamined go back where they came from.
     const size = Math.min(MAX_CANDIDATES - read, 100, Math.max(limit - found.length, 25));
     const batch: { walk: Walk; entry: Walk['buffer'][number] }[] = [];
-    while (batch.length < size) {
-      const w = next();
-      if (!w) break;
-      batch.push({ walk: w, entry: w.buffer.shift()! });
-      // An emptied walk must be refilled before the order can go on; past the budget, stop here.
-      if (w.buffer.length === 0 && !w.done) {
-        if (late()) break;
-        await fill(w);
-      }
-    }
-    if (batch.length === 0) break;
-    if (stop()) {
-      putBack(batch, 0);
-      partial = true;
-      break;
-    }
     let records: Map<string, Record<string, unknown>>;
     try {
-      if (over()) throw new ReadDeadline();
-      records = await store.getCurrent([...new Set(batch.map((b) => b.entry.assetId))], over);
+      while (batch.length < size) {
+        const w = next();
+        if (!w) break;
+        batch.push({ walk: w, entry: w.buffer.shift()! });
+        // An emptied walk must be refilled before the order can go on; past the budget, stop here.
+        if (w.buffer.length === 0 && !w.done) {
+          if (late()) break;
+          await fill(w);
+        }
+      }
+      if (batch.length === 0) break;
+      if (stop()) {
+        putBack(batch, 0);
+        partial = true;
+        break;
+      }
+      if (deadline.expired()) throw new ReadDeadline();
+      records = await store.getCurrent([...new Set(batch.map((b) => b.entry.assetId))], deadline);
     } catch (err) {
+      // The hard stop, in a refill or the read: the batch goes back unread.
       if (!(err instanceof ReadDeadline)) throw err;
       putBack(batch, 0);
-      if (read === 0) return bad('search', 'the inventory is answering too slowly; try again', 503);
+      if (read === 0) return tooSlow();
       partial = true;
       break;
     }
