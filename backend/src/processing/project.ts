@@ -161,13 +161,16 @@ async function merge(
   // The published record's index entries, to be replaced. Read after the head: a merge that
   // commits in between changes `mergeGen`, which cancels this one.
   const before = await publishedIndex(deps, await store.getCurrent(assetId));
-  const views = await store.getAllViews(assetId);
+  // A deadline is checked before each further read, so nothing starts after it.
+  const stop = () => stopAtDeadline(deps, `merge of ${assetId}`);
+  const views = await store.getAllViews(assetId, stop);
+  stop();
   const schema = await store.getSchemaRevision(pointers.schemaRevision);
   if (!schema)
     throw new ProjectionError(`active schema revision ${pointers.schemaRevision} is missing`);
-  stopAtDeadline(deps, `merge of ${assetId}`);
   const registrations = new Map();
   for (const v of views) {
+    stop();
     const r = await store.getRegistration(v.sourceId, pointers.registryVersion);
     // A missing expected item is a retryable failure, never "use the previous one".
     if (!r)
@@ -199,7 +202,7 @@ async function merge(
       `merge of ${assetId} would change ${index.put.length + index.delete.length} index entries`,
     );
   // The last point to stop at a deadline: nothing of this merge is written before it.
-  stopAtDeadline(deps, `merge of ${assetId}`);
+  stop();
   const result = await store.commitMerge({
     assetId,
     read: { mergeGen: head.mergeGen, viewsVersion: head.viewsVersion, assignGen: head.assignGen },

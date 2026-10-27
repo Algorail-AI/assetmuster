@@ -1181,6 +1181,26 @@ describe('the re-merge pass (ADR-0017 section 7)', () => {
     expect(await runRemerge(remergeDeps())).toMatchObject({ merged: 1, failed: 0 });
   });
 
+  it("starts none of a merge's reads after its hard deadline", async () => {
+    const occ = ingest(observe('cmdb'));
+    await processTodo(deps, occ);
+    await processTodo(deps, ingest(observe('hv')));
+    const id = (decisionOf(occ) as { assetId: string }).assetId;
+    expect(store.heads.get(id)!.sources).toHaveLength(2);
+    newSchema();
+    // The first source's registration read takes the run past its hard stop: the second is
+    // never asked for.
+    const getRegistration = store.getRegistration.bind(store);
+    let reads = 0;
+    store.getRegistration = async (s, v) => {
+      reads++;
+      clock += 14 * 60_000;
+      return getRegistration(s, v);
+    };
+    expect(await runRemerge(remergeDeps())).toMatchObject({ merged: 0, failed: 0 });
+    expect(reads).toBe(1);
+  });
+
   it('backs off and retries a merge that loses a race, with a random wait that grows', async () => {
     const [id] = await assets(1);
     newSchema();

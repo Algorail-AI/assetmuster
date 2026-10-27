@@ -132,7 +132,8 @@ export interface ProcessingStore extends ResolveReads {
   deleteMarkers(assetId: string, gens: number[]): Promise<void>;
 
   // ----- Merge (section 6)
-  getAllViews(assetId: string): Promise<SourceView[]>;
+  /** Every source view; `beforeNextPage` runs before each page after the first, and may throw. */
+  getAllViews(assetId: string, beforeNextPage?: () => void): Promise<SourceView[]>;
   getPointers(): Promise<{ schemaRevision: string; registryVersion: string } | undefined>;
   /** The latest registration at or before `registryVersion` (the source-registration read). */
   getRegistration(sourceId: string, registryVersion: string): Promise<SourceRecord | undefined>;

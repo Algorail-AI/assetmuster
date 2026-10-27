@@ -164,7 +164,7 @@ export class DynamoControlStore implements ControlStore {
         const e = err as { name?: string; CancellationReasons?: { Code?: string }[] };
         if (e.name !== 'TransactionCanceledException') throw err;
         if (conflictOnly(err)) {
-          await this.backoff(attempt);
+          if (attempt < POINTER_WRITE_ATTEMPTS - 1) await this.backoff(attempt);
           continue;
         }
         const reasons = e.CancellationReasons ?? [];
@@ -394,7 +394,7 @@ export class DynamoControlStore implements ControlStore {
       } catch (err) {
         if ((err as { name?: string }).name !== 'TransactionCanceledException') throw err;
         // Another activation won (re-read and retry at once), or merges hold the pointer.
-        if (conflictOnly(err)) await this.backoff(attempt);
+        if (conflictOnly(err) && attempt < POINTER_WRITE_ATTEMPTS - 1) await this.backoff(attempt);
       }
     }
     throw new Error('schema activation conflicted repeatedly; retry');

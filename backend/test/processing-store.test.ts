@@ -641,6 +641,29 @@ describe('DynamoProcessingStore: reads and recovery paths', () => {
   });
 });
 
+describe("an asset's source views, page by page", () => {
+  it('asks before each page after the first, and stops when told to', async () => {
+    // Two pages: the first says there is more.
+    const { store, sent } = stub((_, n) =>
+      n === 0
+        ? {
+            Items: [{ pk: 'ASSET#a', sk: 'SRC#cmdb#VALUES', sourceId: 'cmdb', version: 1 }],
+            LastEvaluatedKey: { pk: 'ASSET#a', sk: 'SRC#cmdb#VALUES' },
+          }
+        : { Items: [] },
+    );
+    let asked = 0;
+    await expect(
+      store.getAllViews('a', () => {
+        asked++;
+        throw new Error('deadline');
+      }),
+    ).rejects.toThrow('deadline');
+    expect(asked).toBe(1);
+    expect(sent).toHaveLength(1);
+  });
+});
+
 describe('the re-merge store (ADR-0017 section 7)', () => {
   function remergeStub(answer: (cmd: Sent) => unknown = () => ({})) {
     const sent: Sent[] = [];
