@@ -50,6 +50,7 @@ case "$*" in
   *ReadRoleName*) echo "None" ;;
   *ExportRoleName*) echo "${STUB_EXPORT_ROLE:-None}" ;;
   *WorkerRoleName*) echo "${STUB_WORKER_ROLE:-None}" ;;
+  *RemergeRoleName*) echo "${STUB_REMERGE_ROLE:-None}" ;;
   *RebuildRoleName*) echo "${STUB_REBUILD_ROLE:-None}" ;;
   *RebuildFunctionName*) echo "${STUB_REBUILD_ROLE:+muster-dev-rebuild}" ;;
   *RebuildTargetTable*) echo "${STUB_REBUILD_ROLE:+muster-dev-inventory-g2}" ;;
@@ -245,6 +246,18 @@ grep -q '^FAIL worker: transactional write to an observation (SRC#) .*got allowe
   grep -q 'delete-item .*--table-name muster-dev-observations .*"OBS#worker"' "$AWS_LOG" &&
   ok "cleanup removes the observation a wrongly allowed worker probe wrote" ||
   bad "worker stray: $(grep -c 'OBS#worker' "$AWS_LOG") mentions"
+
+# The re-merge pass is probed on a temporary role of its own: its index query names byHead, and
+# cleanup removes the checkpoint item its probe writes beside the real one.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_REMERGE_ROLE=muster-dev-remergerole STUB_INVENTORY=muster-dev-inventory-g1 \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^ok   remerge: a head shard of the byHead index" <<<"$out" &&
+  grep -q "query .*--table-name muster-dev-inventory-g1 --index-name byHead" "$AWS_LOG" &&
+  grep -q "iam create-role --role-name muster-dev-iam-check-remerge" "$AWS_LOG" &&
+  grep -q 'delete-item .*--table-name muster-dev-control .*"SWEEP#process-remerge"},"sk":{"S":"IAMPROBE-' "$AWS_LOG" &&
+  ok "the re-merge role is probed, and its checkpoint probe is cleaned up" ||
+  bad "remerge probes: $(grep -c 'remerge' <<<"$out") lines"
 
 # The wait must be whole seconds, checked before anything is created; a leading zero is decimal.
 for bad_wait in 3m 1.5 -1 'PASS[$(touch '"$TMPD"'/ran)]'; do

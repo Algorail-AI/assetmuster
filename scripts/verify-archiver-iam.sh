@@ -48,6 +48,14 @@
 #            decisions/auto/ or without If-None-Match; listing the bucket outside observations/;
 #            reading raw requests.
 #   and:     listing observations/ is allowed, so a missing occurrence archive reads as 404.
+# Re-merge pass (ADR-0017 section 7), when the processing stack is deployed:
+#   allowed: a query of a head shard of the byHead index; transactional head, field-index and
+#            pending-marker writes; reads of observations, decisions and the schema; its own
+#            checkpoint (SWEEP#process-remerge); listing decisions/ and observations/.
+#   denied:  other indexes; standalone writes; pending-marker puts; claims, type listings,
+#            manual values, reviews, schema writes and other checkpoints; reads of claims and
+#            assignments; any write to the observations table or the bucket.
+#   and:     a read of a missing decision or occurrence archive returns 404, not 403.
 # Rebuild runner (ADR-0017 section 13), while rebuild.enabled has it deployed:
 #   trust:   its role trusts only the Lambda service for this one function; your own credentials
 #            cannot assume it; the function has no resource policy, so nothing else may invoke it.
@@ -151,7 +159,7 @@ BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketNa
 RUN="iam-check-$(date -u +%Y%m%d%H%M%S)-$(printf '%04x' $((RANDOM % 65536)))"
 # One temporary role per probed role, named for it; every name this run may use is checked first.
 TEMP_BASE="$PREFIX-$ENVIRONMENT-iam-check"
-TEMP_LABELS=(archiver ingest admin worker read export restore rebuild)
+TEMP_LABELS=(archiver ingest admin worker remerge read export restore rebuild)
 TMP=$(mktemp -d)
 key() { printf '{"pk":{"S":"%s"},"sk":{"S":"%s"}}' "$1" "$2"; }
 OBS_KEY=$(key "SRC#$RUN" "OBS#probe")
@@ -180,6 +188,12 @@ READ_ROLE=$(output ingestion ReadRoleName 2>/dev/null) || READ_ROLE=""
 EXPORT_ROLE=$(output ingestion ExportRoleName 2>/dev/null) || EXPORT_ROLE=""
 [[ "$EXPORT_ROLE" == None ]] && EXPORT_ROLE=""
 WORKER_STRAY_CTL=("$(key "SWEEP#$RUN" worker)" "$(key "REVIEW#IAMPROBE-$RUN" "standalone")")
+REMERGE_ROLE=$(output processing RemergeRoleName 2>/dev/null) || REMERGE_ROLE=""
+[[ "$REMERGE_ROLE" == None ]] && REMERGE_ROLE=""
+# The re-merge probes write, or must never write, these; its inventory keys are the worker's.
+REMERGE_CTL_KEYS=("$(key "SWEEP#process-remerge" "IAMPROBE-$RUN")" "$(key "SWEEP#$RUN" remerge)"
+  "$(key "REVIEW#IAMPROBE-$RUN" remerge)" "$(key SCHEMA "PROBE-$RUN")")
+REMERGE_STRAY_OBS=("$(key "DECAUTO#$RUN#remerge" "$INSTANCE")")
 REBUILD_ROLE=$(output processing RebuildRoleName 2>/dev/null) || REBUILD_ROLE=""
 [[ "$REBUILD_ROLE" == None ]] && REBUILD_ROLE=""
 REBUILD_FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || REBUILD_FUNCTION=""
@@ -215,10 +229,11 @@ cleanup() {
       "$INGEST_OBS_KEY" "$INGEST_TODO_KEY" "$INGEST_BATCH_KEY" "${STRAY_KEYS[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
     done
-    for k in "$ADMIN_OK_KEY" "${ADMIN_DENIED_KEYS[@]}" "$WORKER_REVIEW_KEY" "${WORKER_STRAY_CTL[@]}"; do
+    for k in "$ADMIN_OK_KEY" "${ADMIN_DENIED_KEYS[@]}" "$WORKER_REVIEW_KEY" "${WORKER_STRAY_CTL[@]}" \
+      "${REMERGE_CTL_KEYS[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$CONTROL" --key "$k" || ok=1
     done
-    for k in "$WORKER_DEC_KEY" "${WORKER_STRAY_OBS[@]}"; do
+    for k in "$WORKER_DEC_KEY" "${WORKER_STRAY_OBS[@]}" "${REMERGE_STRAY_OBS[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
     done
     if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
@@ -463,6 +478,9 @@ probe "query of a decision shard (D00) of the pending index" denied query_shard 
 # ---- The ingest role (ADR-0017 section 11).
 use_policies "$INGEST_ROLE" ingest
 transact() { as_role dynamodb transact-write-items --region "$REGION" --transact-items "$1" "${@:2}"; }
+put_tx() { # put_tx TABLE ITEM: a one-item transaction
+  transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$1" "$2")"
+}
 item() { # item PK SK: a minimal observation-shaped item for TransactItems
   printf '{"pk":{"S":"%s"},"sk":{"S":"%s"},"note":{"S":"synthetic IAM probe"}}' "$1" "$2"
 }
@@ -536,9 +554,6 @@ probe "admin: a transaction mixing an allowed key with SWEEP#" denied \
 # ---- The processing worker (ADR-0017 section 11), while it is deployed.
 if [[ -n "$WORKER_ROLE" ]]; then
   use_policies "$WORKER_ROLE" worker
-  put_tx() { # put_tx TABLE ITEM: a one-item transaction
-    transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$1" "$2")"
-  }
   DECISION_TX=$(printf '[{"Put":{"TableName":"%s","Item":%s}},{"Delete":{"TableName":"%s","Key":%s}}]' \
     "$TABLE" "$(item "DECAUTO#$RUN#probe" "$INSTANCE")" "$TABLE" "$(key "TODO#$RUN#probe" "$INSTANCE")")
   if wait_until transact "$DECISION_TX"; then
@@ -610,6 +625,53 @@ if [[ -n "$WORKER_ROLE" ]]; then
     as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "raw/$RUN/missing.json" "$TMP/out"
 else
   echo "verify-archiver-iam: processing stack not deployed; worker probes skipped"
+fi
+
+# ---- The re-merge pass (ADR-0017 section 7): fold and merge, the byHead index, its checkpoint.
+if [[ -n "$REMERGE_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
+  use_policies "$REMERGE_ROLE" remerge
+  index_query() { # index_query INDEX KEY-ATTRIBUTE VALUE
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --index-name "$1" \
+      --key-condition-expression '#k = :v' --expression-attribute-names "{\"#k\":\"$2\"}" \
+      --expression-attribute-values "{\":v\":{\"S\":\"$3\"}}" --max-items 1
+  }
+  tx_delete() { transact "$(printf '[{"Delete":{"TableName":"%s","Key":%s}}]' "$1" "$2")"; }
+  standalone() { as_role dynamodb put-item --region "$REGION" --table-name "$1" --item "$2"; }
+  wait_until index_query byHead headShard H00
+  probe "remerge: a head shard of the byHead index" allowed index_query byHead headShard H00
+  probe "remerge: another index (byFreshness)" denied index_query byFreshness freshnessStatus fresh
+  probe "remerge: transactional head put" allowed put_tx "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
+  probe "remerge: standalone head put" denied standalone "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
+  probe "remerge: transactional IDX# put" allowed put_tx "$INVENTORY" "$(item "IDX#IAMPROBE-$RUN" "ASSET#probe")"
+  probe "remerge: transactional IDX# delete" allowed tx_delete "$INVENTORY" "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")"
+  probe "remerge: transactional pending-marker delete" allowed \
+    tx_delete "$INVENTORY" "$(key "PENDING#IAMPROBE-$RUN" 000000000001)"
+  probe "remerge: a pending-marker put" denied put_tx "$INVENTORY" "$(item "PENDING#IAMPROBE-$RUN" 000000000001)"
+  probe "remerge: a claim (ID#)" denied put_tx "$INVENTORY" "$(item "ID#IAMPROBE-$RUN" CLAIM)"
+  probe "remerge: a type listing (TYPE#)" denied put_tx "$INVENTORY" "$(item "TYPE#IAMPROBE-$RUN" "ASSET#probe")"
+  probe "remerge: a manual value (MANUAL#)" denied put_tx "$INVENTORY" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
+  probe "remerge: read of a claim (ID#)" denied get --table-name "$INVENTORY" --key "$(key "ID#IAMPROBE-$RUN" CLAIM)"
+  probe "remerge: read of an observation" allowed get --table-name "$TABLE" --key "$OBS_KEY"
+  probe "remerge: read of a decision" allowed get --table-name "$TABLE" --key "$WORKER_DEC_KEY"
+  probe "remerge: read of an assignment (OBS# partition)" denied get --table-name "$TABLE" --key "$ASSIGN_KEY"
+  probe "remerge: any write to the observations table" denied \
+    put_tx "$TABLE" "$(item "DECAUTO#$RUN#remerge" "$INSTANCE")"
+  probe "remerge: its own checkpoint (SWEEP#process-remerge)" allowed \
+    standalone "$CONTROL" "$(item "SWEEP#process-remerge" "IAMPROBE-$RUN")"
+  probe "remerge: another sweep's checkpoint" denied standalone "$CONTROL" "$(item "SWEEP#$RUN" remerge)"
+  probe "remerge: a review put" denied put_tx "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" remerge)"
+  probe "remerge: read of the active schema" allowed \
+    get --table-name "$CONTROL" --key '{"pk":{"S":"SCHEMA"},"sk":{"S":"ACTIVE"}}'
+  probe "remerge: a schema write" denied standalone "$CONTROL" "$(item SCHEMA "PROBE-$RUN")"
+  probe "remerge: S3 read of a missing decision archive is not-found" NoSuchKey \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "decisions/auto/$RUN/missing.json" "$TMP/out"
+  probe "remerge: S3 read of a missing occurrence archive is not-found" NoSuchKey \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
+  probe "remerge: S3 write" denied put --key "decisions/auto/$RUN/remerge.json" --if-none-match '*'
+  probe "remerge: listing raw/" denied \
+    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix raw/ --max-items 1
+else
+  echo "verify-archiver-iam: re-merge pass not deployed; its probes skipped"
 fi
 
 # Reads as the role being probed, for the read and export roles below.

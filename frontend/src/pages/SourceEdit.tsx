@@ -320,7 +320,8 @@ function SourceForm({ source, schema }: { source?: SourceRecord; schema?: Schema
           </a>
           {saved && (
             <span role="status" className="caption">
-              Saved.
+              Saved. Asset records are recomputed with this change as each asset next reports, and
+              within about an hour for the rest.
             </span>
           )}
           {!saving && (

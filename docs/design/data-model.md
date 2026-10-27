@@ -479,7 +479,7 @@ own decision record.
 
 Records merged before the index existed (`mergeEngineVersion` `merge-1`) have no entries; their
 next merge puts every entry. An asset that never reports again gets its entries from the re-merge
-pass (ADR-0017 section 7) or a repair rebuild. During the deploy that introduces the index, a
+pass (ADR-0017 section 7), within the hour, or from a repair rebuild. During the deploy that introduces the index, a
 worker still running the old code can publish a record without touching its entries, which can
 leave an entry for a value since replaced. Readers check every candidate against its current
 record, so such an entry costs a read, never a wrong answer, and a rebuild removes it.

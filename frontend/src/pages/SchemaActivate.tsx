@@ -170,6 +170,10 @@ export function SchemaActivatePage() {
             The new version becomes active at once for validating new observations. If the API finds
             a problem, nothing changes and the problems are listed here.
           </p>
+          <p className="caption">
+            Asset records are recomputed under it as each asset next reports, and within about an
+            hour for assets that have stopped reporting.
+          </p>
           <FormError error={error} />
           {activated !== undefined ? (
             <p role="status" className="success">

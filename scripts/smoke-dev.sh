@@ -34,6 +34,8 @@
 #   - With the worker deployed (processing.enabled): two new assets per run, an open review item
 #     for the deliberately ambiguous observation, and the decisions that justify them. They are
 #     evidence and projections of synthetic data; a rebuild or a fresh deployment clears them.
+#     The run also invokes the re-merge pass once, which merges any asset computed under older
+#     rules (ADR-0017 section 7), as its hourly schedule would.
 # The run's collector is deleted on success, failure, and Ctrl-C. If cleanup cannot finish, the
 # run fails and says what to delete by hand.
 #
@@ -342,6 +344,28 @@ index_entry() { # index_entry PK SK: "found" when the field-index entry exists, 
   aws dynamodb get-item --region "$REGION" --table-name "$INVENTORY_TABLE" --consistent-read \
     --key "$(jq -cn --arg p "$1" --arg s "$2" '{pk: {S: $p}, sk: {S: $s}}')" --output json 2>/dev/null |
     jq -e --arg a "$ASSET_A" '.Item.assetId.S == $a' >/dev/null && echo found || echo missing
+}
+remerge_run() { # remerge_run: one run of the re-merge pass, waiting out a scheduled one; prints its report
+  local deadline=$((SECONDS + 900))
+  while :; do
+    if aws lambda invoke --region "$REGION" --function-name "$REMERGE" --cli-read-timeout 960 \
+      --cli-binary-format raw-in-base64-out --payload '{"kind":"smoke"}' --output json \
+      "$TMP/remerge.json" >"$TMP/remerge.meta" 2>"$TMP/remerge.err"; then
+      jq -e '.FunctionError | not' "$TMP/remerge.meta" >/dev/null || return 1
+      cat "$TMP/remerge.json"
+      return 0
+    fi
+    grep -q TooManyRequestsException "$TMP/remerge.err" && ((SECONDS < deadline)) || return 1
+    sleep 15
+  done
+}
+head_indexed() { # head_indexed ASSET-ID: "found" when the asset's head is in the byHead index
+  local shard
+  shard=$(printf 'H%02d' $((16#$(printf '"%s"' "$1" | sha256sum | cut -c1-2) % 16)))
+  aws dynamodb query --region "$REGION" --table-name "$INVENTORY_TABLE" --index-name byHead \
+    --key-condition-expression 'headShard = :s AND assetId = :a' \
+    --expression-attribute-values "$(jq -cn --arg s "$shard" --arg a "$1" '{":s": {S: $s}, ":a": {S: $a}}')" \
+    --output json 2>/dev/null | jq -e '.Count == 1' >/dev/null && echo found || echo missing
 }
 asset_where() { # asset_where ASSET-ID JQ-TEST: wait until the asset read satisfies the test; prints the code
   local deadline=$((SECONDS + ${SMOKE_PROCESS_SECONDS:-90})) code
@@ -774,6 +798,23 @@ else
     SHARD=$((16#$(printf '%s' "$ASSET_A" | sha256sum | cut -c1-2) % 8))
     settle "its environment is in the field index, shard $SHARD" found "" -- \
       index_entry "IDX#virtual-system#environment#$SHARD" "=test#ASSET#$ASSET_A"
+  fi
+
+  # The re-merge pass (ADR-0017 section 7): the smoke asset's head is in the index it pages, and a
+  # run on demand finishes a full pass with no failures. A run cut short by its time budget (the
+  # first after a rules change, on a large inventory) is run again.
+  REMERGE=$(output processing RemergeFunctionName 2>/dev/null || true)
+  if [[ -n "$REMERGE" && "$REMERGE" != None && -n "$ASSET_A" ]]; then
+    settle "the smoke asset's head is in the byHead index" found "" -- head_indexed "$ASSET_A"
+    R=""
+    for _ in 1 2 3; do
+      R=$(remerge_run) || { R=""; break; }
+      [[ $(jq -r .passes <<<"$R") != 0 ]] && break
+    done
+    jq -e '.passes >= 1 and .failed == 0' <<<"${R:-null}" >/dev/null 2>&1
+    expect "the re-merge pass finishes a full pass with no failures" \
+      "${R:0:300}$(head -c 300 "$TMP/remerge.err" 2>/dev/null)"
+    [[ -n "$R" ]] && echo "     re-merge: $(jq -c '{passes, clean, scanned, merged, blocked, failed}' <<<"$R")"
   fi
 
   # CSV export (requirements 11.1): the gateway passes the compressed file through unchanged,

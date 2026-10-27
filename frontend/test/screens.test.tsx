@@ -690,6 +690,8 @@ describe('sources', () => {
     const t = await start(['muster-administrator'], '#/sources/example-cmdb', b);
     fireEvent.click(await screen.findByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(t.requests.some((r) => r.method === 'PUT')).toBe(true));
+    // A source change re-merges every asset (ADR-0017 section 7): the screen says when.
+    expect(await screen.findByText(/within about an hour for the rest/)).toBeTruthy();
   });
 
   it('will not submit an invalid source id', async () => {
@@ -892,6 +894,10 @@ describe('schema', () => {
     expect(await screen.findByText('Asset type container')).toBeTruthy();
     expect(screen.getByText('Field hostname')).toBeTruthy();
     const activate = await screen.findByRole('button', { name: 'Validate and activate version 4' });
+    // It says when records follow: on each asset's next report, and within the hour for the rest.
+    expect(
+      screen.getByText(/within about an\s+hour for assets that have stopped reporting/),
+    ).toBeTruthy();
     fireEvent.click(activate);
     expect(await screen.findByText(/Version 4 is active/)).toBeTruthy();
     const put = t.requests.find((r) => r.method === 'PUT' && r.path === '/v1/schema')!;

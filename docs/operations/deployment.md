@@ -28,8 +28,8 @@ already taken in your region. The `web` and `adminApi` settings are described un
 
 ## What it costs
 
-Muster has no servers. With nothing reporting it costs about $3 a month (CloudWatch metrics and
-alarms, and the hourly archive sweep), plus $0.02 for each person who signs in that month. The
+Muster has no servers. With nothing reporting it costs about $4 a month (CloudWatch metrics and
+alarms, and the hourly archive sweep and re-merge pass), plus $0.02 for each person who signs in that month. The
 rest scales with **how many reports arrive**, because every report is stored and processed in
 full, even when nothing in it changed. Estimates at us-east-1 list prices, for a deployment 400
 days old (ADR-0019 section 2):
@@ -328,10 +328,25 @@ confidential or restricted are masked for everyone until ADR-0012 is decided.
 
 With each record, the worker also keeps the **field index**: a sorted entry for every
 searchable or sortable field (data-model 6.5), which search and sort will read. A record built
-before the index existed (merge engine `merge-1`) gets its entries on its next merge, that is,
-when its asset next reports. An asset that has stopped reporting gets them from the re-merge pass
-(not built yet) or a repair rebuild with a generation switch (below). Upgrading needs nothing
-else; the deploy that brings the index is ordinary.
+before the index existed (merge engine `merge-1`) gets its entries on its next merge: when its
+asset next reports, or from the re-merge pass within the hour. Upgrading needs nothing else; the
+deploy that brings the index is ordinary.
+
+**The re-merge pass** (ADR-0017 section 7) keeps every record under the active rules, including
+records of assets that have stopped reporting. Activating a schema, editing a source, or a
+deploy that changes the merge code changes the rules. An asset that reports picks the change up
+on its next report; once an hour, the pass rebuilds the record of every other asset still
+computed under older rules. It runs as its own function, `<prefix>-<env>-remerge`, one run at a
+time, and checkpoints, so a large catch-up continues on the next run. To run it now rather than
+wait for the hour:
+
+```bash
+scripts/remerge-now.sh               # uses infrastructure/config/dev.json; waits up to 15 minutes
+```
+
+It prints the run's report and says whether every asset is now current. Each schema activation
+or source edit therefore recomputes every asset once: about $0.04 at 2,000 assets and $0.20 at
+10,000.
 
 A report the worker could not match to one asset is held back, not merged, and waits in the
 review queue (`GET /v1/review`, and the Review queue screen for administrators, stewards and
@@ -347,6 +362,8 @@ Alarms (`<prefix>-<env>-processing-*`), each meaning a person should look:
 | `validation-failures` | A stored observation or decision failed validation; work on it stopped. |
 | `archive-mismatches` | A decision's S3 copy differs from it; the decision will not expire. |
 | `failures` | Processing failed and waits for a retry. Before the decision commits, the stream retries it, then the to-do sweep (when built). After it commits, a failed archive or projection is retried by the stream, then by the decision-archive and projection sweeps (when built). |
+| `remerge-heartbeat` | The re-merge pass has not completed a run in three hours: its schedule stopped, the pipeline is paused, or it is failing (see the log group `/muster/<env>/remerge`). |
+| `remerge-incomplete` | No re-merge pass has found every asset current for over a day: an asset keeps failing to merge. Its log names the asset and the error. |
 
 Not built yet, so expect these gaps in dev:
 
@@ -355,13 +372,14 @@ Not built yet, so expect these gaps in dev:
 - **Decided but unfinished work:** if archiving a decision or projecting its asset fails after the
   decision committed, the stream retries it; once those retries run out, it waits for the
   decision-archive sweep and the projection sweep. Until they ship, the next observation of the
-  same asset projects it again, but an unarchived decision stays in DynamoDB.
+  same asset projects it again (or, for an asset never merged at all, the re-merge pass), but an
+  unarchived decision stays in DynamoDB.
 - No change history on assets.
-- Field-index entries for assets that have stopped reporting, until the re-merge pass.
 
 **Pausing it.** `"processing": {"enabled": true, "paused": true}` keeps the pipeline deployed but
-quiet: the worker's stream mapping is disabled and its reserved concurrency set to zero.
-Ingestion and the archiver keep running, and to-dos wait. Stream records are kept for 24 hours;
+quiet: the worker's stream mapping is disabled and its reserved concurrency set to zero, and so
+are the re-merge pass's schedule and concurrency (its heartbeat alarm fires after three hours
+paused). Ingestion and the archiver keep running, and to-dos wait. Stream records are kept for 24 hours;
 a to-do paused longer than that waits for the to-do sweep (not built yet), so keep pauses short.
 
 **Turning it off.** Setting `processing.enabled` to false stops deploying the processing stack,

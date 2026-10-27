@@ -144,6 +144,16 @@ export class StorageStack extends Stack {
       const t = table(`InventoryG${generation}`, inventoryTableName(config, generation));
       gsi(t, 'byFreshness', 'freshnessStatus', 'lastObservedAt');
       gsi(t, 'byCuration', 'curationState', 'updatedAt');
+      // Sparse: only asset heads carry `headShard`. The re-merge pass pages it to find every
+      // asset merged under older rules (ADR-0017 section 7). Keys plus the two merge states, so
+      // a fold, which changes neither, writes nothing to the index.
+      t.addGlobalSecondaryIndex({
+        indexName: 'byHead',
+        partitionKey: { name: 'headShard', type: dynamodb.AttributeType.STRING },
+        sortKey: { name: 'assetId', type: dynamodb.AttributeType.STRING },
+        projectionType: dynamodb.ProjectionType.INCLUDE,
+        nonKeyAttributes: ['mergedState', 'mergeBlocked'],
+      });
       return t;
     };
     this.inventoryTable = inventory(config.inventory.tableGeneration);

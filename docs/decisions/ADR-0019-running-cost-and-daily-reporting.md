@@ -118,6 +118,13 @@ for each changed searchable or sortable value, nothing for a report that changes
 in ten reports, that is about $0.10 a month at 2,000 assets and $0.50 at 10,000, inside the
 rounding of the table below.
 
+**Since 2026-10-27 the re-merge pass** (ADR-0017 section 7) runs hourly. Each merge also writes
+the asset's `byHead` index entry (about 2 write units, counted as if doubled inside the merge's
+transaction). Each run reads the whole index (about 50 read units at 2,000 assets) and runs about
+two seconds. With its two alarms and two metric series, about $0.90 a month at 2,000 assets and
+$1.25 at 10,000, mostly the alarms and metrics. Each schema activation or source edit then
+recomputes every asset once: about $0.04 at 2,000 assets and $0.20 at 10,000.
+
 Adding two S3 PUTs per observation (occurrence and decision), one raw-body PUT per request, one
 archive GET, Lambda (about one 512 MB second per observation, a planning allowance), the HTTP API,
 and log ingestion gives **about $80 per million observations** in batches of 100, and about $88
@@ -149,7 +156,8 @@ tables, no customer-managed key, and ten people signing in:
 | 10,000 assets, 3 sources each | **daily** | $73 | $54 | **about $130** |
 
 - **The floor**, with nothing reporting, is about $3 a month: CloudWatch metrics and alarms, and
-  the hourly archive sweep. Cognito Plus adds $0.02 for each person who signs in that month.
+  the hourly archive sweep. The re-merge pass (2026-10-27) adds about $0.80, for its alarms and
+  metrics. Cognito Plus adds $0.02 for each person who signs in that month.
 - **Collector tokens** are billed separately, at about $0.00225 for each token a collector
   requests (Cognito's client-credentials pricing): collectors × runs a day × tokens per run × 30
   × $0.00225 a month. A token lasts fifteen minutes; the collector guide says to reuse it until

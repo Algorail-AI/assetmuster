@@ -21,6 +21,12 @@ export function shardOf(letter: string, identity: unknown): string {
   return `${letter}${String(b % 16).padStart(2, '0')}`;
 }
 
+/** The head shards, `H00` to `H15`: the `byHead` index's partitions (ADR-0017 section 7). */
+export const HEAD_SHARDS: readonly string[] = Array.from(
+  { length: 16 },
+  (_, i) => `H${String(i).padStart(2, '0')}`,
+);
+
 export interface OccurrenceId {
   sourceId: string;
   observationId: string;

@@ -1,7 +1,7 @@
 /**
  * Processing metrics as CloudWatch embedded metric format (ADR-0017 section 12): a log line that
- * CloudWatch turns into metrics, one total per deployment per name. This batch emits the series
- * its worker produces; the sweeps' series arrive with the sweeps.
+ * CloudWatch turns into metrics, one total per deployment per name. The worker and the re-merge
+ * pass emit these; the other sweeps' series arrive with the sweeps.
  */
 export const PROCESSING_METRIC_NAMESPACE = 'Muster/Processing';
 
@@ -17,6 +17,10 @@ export const ProcessingMetric = {
   missingMarkers: 'MissingMarkers',
   corruption: 'Corruption',
   blockedMerges: 'BlockedMerges',
+  /** One per completed re-merge run: the pass's heartbeat (ADR-0017 section 7). */
+  remergeRuns: 'RemergeRuns',
+  /** Seconds since a full re-merge pass last found every asset current under its rules. */
+  remergeBacklogAgeSeconds: 'RemergeBacklogAgeSeconds',
 } as const;
 
 export type ProcessingMetricName = (typeof ProcessingMetric)[keyof typeof ProcessingMetric];
@@ -44,7 +48,10 @@ export function processingEmfWriter(
             {
               Namespace: PROCESSING_METRIC_NAMESPACE,
               Dimensions: [['Environment']],
-              Metrics: names.map((Name) => ({ Name, Unit: 'Count' })),
+              Metrics: names.map((Name) => ({
+                Name,
+                Unit: Name.endsWith('Seconds') ? 'Seconds' : 'Count',
+              })),
             },
           ],
         },
