@@ -332,6 +332,86 @@ describe('searchAssets', () => {
     expect(reads.length).toBeLessThanOrEqual(1);
   });
 
+  it('starts no index query or record read after its time budget, and loses nothing', async () => {
+    const many = Array.from({ length: 300 }, (_, i) =>
+      record(i + 1, { hostname: `h${String(i).padStart(3, '0')}`, site: 'bldg-1' }),
+    );
+    for (const n of [250, 255, 260]) many[n - 1] = record(n, { hostname: `h${n - 1}`, site: 'x' });
+    const { store, reads } = fakeStore(many);
+    // Each index query takes two seconds and returns at most ten entries, as DynamoDB may when a
+    // page hits its size limit, so one batch of records needs several; record reads note when
+    // they start.
+    let now = 0;
+    const startedAt: number[] = [];
+    const slow: SearchStore = {
+      ...store,
+      queryIndex: async (partition, prefix, after, descending, limit) => {
+        if (now >= SEARCH_TIME_BUDGET_MS) throw new Error('an index query started late');
+        now += 2000;
+        return store.queryIndex(partition, prefix, after, descending, Math.min(limit, 10));
+      },
+      getCurrent: async (ids) => {
+        startedAt.push(now);
+        return store.getCurrent(ids);
+      },
+    };
+    const first = await search(slow, { where: ['site:equals:x'], sort: 'hostname' }, () => now);
+    const body = first.body as { assets: unknown[]; partial?: boolean; nextCursor?: string };
+    expect(body).toMatchObject({ assets: [], partial: true });
+    expect(Math.max(...startedAt)).toBeLessThan(SEARCH_TIME_BUDGET_MS);
+    expect(reads.flat().length).toBeLessThan(250);
+    // Whatever the stopped request fetched and did not read is read by the next one.
+    expect(
+      await allPages(store, {
+        where: ['site:equals:x'],
+        sort: 'hostname',
+        cursor: body.nextCursor!,
+      }),
+    ).toEqual([id(250), id(255), id(260)]);
+  });
+
+  it('compares whole values, not the 256 bytes an index entry holds', async () => {
+    const a256 = 'a'.repeat(256);
+    // Stored before the field was searchable, so longer than an index entry's value.
+    const long = record(1, { hostname: `${a256}b` });
+    const exact = record(2, { hostname: a256 });
+    // Valid when stored, but longer than 256 bytes once folded to lower case.
+    const dotted = 'İ'.repeat(86);
+    const foldA = record(3, { hostname: `${dotted}a` });
+    const foldB = record(4, { hostname: `${dotted}b` });
+    const { store } = fakeStore([long, exact, foldA, foldB]);
+    expect(await allPages(store, { where: [`hostname:equals:${a256}`] })).toEqual([id(2)]);
+    expect(await allPages(store, { where: [`hostname:equals:${dotted}b`] })).toEqual([id(4)]);
+    expect(await allPages(store, { where: [`hostname:startsWith:${a256}`] })).toEqual([
+      id(1),
+      id(2),
+    ]);
+    // Every asset still sorts, once each.
+    expect((await allPages(store, { sort: 'hostname', limit: '1' })).sort()).toEqual(
+      [id(1), id(2), id(3), id(4)].sort(),
+    );
+  });
+
+  it('refuses a startsWith longer than an index entry holds, rather than shorten it', async () => {
+    const { store, queries } = fakeStore(fleet());
+    for (const text of [`${'a'.repeat(256)}b`, `${'é'.repeat(128)}x`]) {
+      const r = await search(store, { where: [`hostname:startsWith:${text}`] });
+      expect(r.statusCode).toBe(400);
+      expect(JSON.stringify(r.body)).toContain('limited to 256 bytes');
+    }
+    expect(queries).toEqual([]);
+    expect(
+      (await search(store, { where: [`hostname:startsWith:${'é'.repeat(128)}`] })).statusCode,
+    ).toBe(200);
+  });
+
+  it('matches a pick-list value in any capitals, and still refuses one not on the list', async () => {
+    const { store } = fakeStore(fleet());
+    const prod = await allPages(store, { where: ['env:equals:PROD'] });
+    expect(prod.sort()).toEqual([id(1), id(3), id(4), id(6)]);
+    expect((await search(store, { where: ['env:equals:Staging'] })).statusCode).toBe(400);
+  });
+
   it('pages a long walk in index pages, never more than one partition per field', async () => {
     const many = Array.from({ length: 250 }, (_, i) =>
       record(i + 1, { hostname: `h${String(i).padStart(3, '0')}` }),

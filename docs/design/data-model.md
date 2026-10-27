@@ -464,8 +464,9 @@ Two limits and how they are handled:
    otherwise the filter likely to be narrowest, by rule while `IDXSTAT` is deferred (an `equals`
    on an ordinary field, then a `startsWith` on one, then a `lowCardinality` field's). It reads
    each candidate's current record in batches and keeps it only if the entry is still the
-   record's own and every predicate matches the record's value. Each request reads at most 500
-   records and starts no batch after 10 seconds; a page not full by then is returned as
+   record's own and every predicate matches the record's whole value (an entry holds only its
+   first 256 bytes). Each request reads at most 500 records and, after 10 seconds, starts no
+   further index query or batch of records; a page not full by then is returned as
    `partial`, with a cursor to continue, rather than refused, so a narrow filter under a sort on
    another field still works, a page at a time. If an inventory outgrows this, a search
    projection (OpenSearch or Athena over S3 exports) is the documented next step and does not

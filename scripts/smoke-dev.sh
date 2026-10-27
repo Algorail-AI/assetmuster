@@ -821,6 +821,20 @@ else
       "$(admin GET '/v1/assets?type=virtual-system&where=environment:equals:test&where=deviceName:startsWith:smoke-')" "$(body)"
     found_a
     expect $? "it finds the smoke asset, every filter applied" "$(head -c 300 "$TMP/body")"
+    # A sharded field alone walks all eight of its partitions; follow the pages until the smoke
+    # asset turns up (dev holds a few thousand assets, so this ends well inside the bound).
+    query='/v1/assets?type=virtual-system&where=environment:equals:test&limit=100'
+    code=$(admin GET "$query")
+    pages=1
+    while [[ "$code" == 200 ]] && ! found_a && ((pages < 40)); do
+      next=$(jq -r '.nextCursor // empty' "$TMP/body")
+      [[ -n "$next" ]] || break
+      code=$(admin GET "$query&cursor=$(jq -rn --arg c "$next" '$c | @uri')")
+      pages=$((pages + 1))
+    done
+    check "a search on a sharded field alone answers, page by page" 200 "$code" "$(body)"
+    found_a
+    expect $? "it finds the smoke asset across the shards ($pages page(s))" "$(head -c 300 "$TMP/body")"
     for order in asc desc; do
       check "the list sorted by deviceName ($order) answers" 200 \
         "$(admin GET "/v1/assets?type=virtual-system&sort=deviceName&order=$order&limit=50")" "$(body)"

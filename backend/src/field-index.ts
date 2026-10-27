@@ -124,6 +124,19 @@ export function indexValue(
   value: unknown,
   normalization: Normalization = 'exact',
 ): string | undefined {
+  const v = foldedValue(type, value, normalization);
+  return v === undefined ? undefined : cut(v, MAX_INDEXED_VALUE_BYTES);
+}
+
+/**
+ * `indexValue` before the 256-byte cut: what a search compares. Two values that differ only past
+ * the cut share an index entry's value, so a reader matches on this, not on the entry.
+ */
+export function foldedValue(
+  type: FieldType,
+  value: unknown,
+  normalization: Normalization = 'exact',
+): string | undefined {
   if (!INDEXED_TYPES.has(type)) return undefined;
   // By the declared type: a value of another kind (never stored; validated at ingestion) has none.
   if (type === 'number' || type === 'integer')
@@ -132,8 +145,11 @@ export function indexValue(
   if (typeof value !== 'string') return undefined;
   const stored = normalizeScalar(type, normalization, value);
   if (typeof stored !== 'string') return undefined;
-  return cut(FOLDED_TYPES.has(type) ? stored.toLowerCase() : stored, MAX_INDEXED_VALUE_BYTES);
+  return FOLDED_TYPES.has(type) ? stored.toLowerCase() : stored;
 }
+
+/** A folded value cut to what an index entry holds. */
+export const cutIndexValue = (v: string) => cut(v, MAX_INDEXED_VALUE_BYTES);
 
 /** Field types a "starts with" search applies to: those indexed as text. */
 export const PREFIX_TYPES: ReadonlySet<FieldType> = new Set([
@@ -144,17 +160,15 @@ export const PREFIX_TYPES: ReadonlySet<FieldType> = new Set([
 ]);
 
 /**
- * The indexed form of the start of a value, for a "starts with" search, or undefined for a type
+ * The folded form of the start of a value, for a "starts with" search, or undefined for a type
  * that is not indexed as text. Only folded: a field's normalization is for whole values, and can
  * change a partial one (a trailing dot or space is dropped). IP addresses are folded too, which
- * is safe: their stored form is already lower case.
+ * is safe: their stored form is already lower case. Never cut: a caller refuses one longer than
+ * an index entry's value, rather than search for something shorter than was asked.
  */
-export function indexPrefix(type: FieldType, text: string): string | undefined {
+export function foldedPrefix(type: FieldType, text: string): string | undefined {
   if (!PREFIX_TYPES.has(type)) return undefined;
-  return cut(
-    FOLDED_TYPES.has(type) || type === 'ipAddress' ? text.toLowerCase() : text,
-    MAX_INDEXED_VALUE_BYTES,
-  );
+  return FOLDED_TYPES.has(type) || type === 'ipAddress' ? text.toLowerCase() : text;
 }
 
 /**

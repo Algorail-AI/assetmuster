@@ -306,9 +306,11 @@ paths:
         With them, a search over the field index (data-model 6.5): only assets matching every
         filter, in the sort field's order (ascending by default, assets with no value last
         either way), or the walked filter's order when there is no sort. Matching ignores case
-        for text. Each result is checked against the asset's current record. A request reads at
-        most 500 records and starts no new batch after 10 seconds; a page not full by then comes
-        back with `partial: true` and a `nextCursor`, so more may match. An asset whose index
+        for text and pick-list values. Each result is checked against the asset's current record,
+        on its whole value. A request reads at most 500 records and, after 10 seconds, starts no
+        further index query or batch of records; a page not full by then comes back with
+        `partial: true` and a `nextCursor`, so more may match. Sorting orders values by their
+        first 256 bytes. An asset whose index
         entries are not written yet (a field made searchable since it last merged) is found
         within about an hour, after the re-merge pass.
       security: [{ peopleToken: [] }]
@@ -321,8 +323,8 @@ paths:
           description: >-
             A filter, `field:equals:value` or `field:startsWith:text`, on a field the schema marks
             searchable; repeat it, up to 4 times, and every filter must match. `startsWith`
-            applies to text, address, date and datetime fields. A value is checked and normalized
-            as ingestion would check it.
+            applies to text, address, date and datetime fields, with at most 256 bytes of text.
+            A value is checked and normalized as ingestion would check it.
           schema: { type: array, maxItems: 4, items: { type: string, maxLength: 1024 } }
           style: form
           explode: true

@@ -9,11 +9,12 @@
  * index entry is a candidate only: its asset's current record is read, and the entry must still
  * be the record's own (the partition and sort key the record's value gives) and every filter must
  * match the record's value. A stale entry costs a read, never a wrong answer, and since a record
- * has one entry per field, an asset never appears twice.
+ * has one entry per field, an asset never appears twice. Filters compare whole folded values: an
+ * entry holds at most 256 bytes, so two values that differ only past that share an entry's value.
  *
- * Bounded: a request reads at most MAX_CANDIDATES records and starts no new batch after
- * SEARCH_TIME_BUDGET_MS. A page that is not full by then is returned as it is, marked `partial`,
- * with a cursor to continue.
+ * Bounded: a request reads at most MAX_CANDIDATES records, and after SEARCH_TIME_BUDGET_MS it
+ * starts no further index query or batch of records. A page that is not full by then is returned
+ * as it is, marked `partial`, with a cursor to continue.
  *
  * Guards (search part 1's security review): a filter or sort on a masked field (service.ts) is
  * refused with 403, and every other problem with 400, all before the index is read. Filter values
@@ -23,12 +24,14 @@
 import { createHash } from 'node:crypto';
 import { storedValue, type CompiledSchema, type FieldDefinition } from '@muster/shared';
 import {
+  cutIndexValue,
   encodeIndexValue,
+  foldedPrefix,
+  foldedValue,
   indexedFields,
-  indexPartitions,
   indexPartition,
-  indexPrefix,
-  indexValue,
+  indexPartitions,
+  MAX_INDEXED_VALUE_BYTES,
   missingSortKey,
   parseSortKey,
   shardOf,
@@ -94,8 +97,10 @@ type Operator = 'equals' | 'startsWith';
 interface Filter {
   field: FieldDefinition;
   op: Operator;
-  /** The indexed form: a whole value for `equals`, its start for `startsWith`. */
+  /** Folded, never cut: a whole value for `equals`, its start for `startsWith`. */
   value: string;
+  /** What an index entry holds of it, for the range walked. */
+  key: string;
 }
 
 interface Plan {
@@ -187,7 +192,7 @@ function planSearch(
     const op = m[2] as Operator;
     const value = op === 'equals' ? equalsValue(f, m[3]!) : prefixValue(f, m[3]!);
     if (typeof value !== 'string') return bad(path, value.problem);
-    filters.push({ field: f, op, value });
+    filters.push({ field: f, op, value, key: cutIndexValue(value) });
   }
 
   let sort: FieldDefinition | undefined;
@@ -238,7 +243,7 @@ function planSearch(
 
 /** The sort-key prefix of a filter's entries: a whole value ends at its `#`. */
 function rangeOf(f: Filter): string {
-  return `=${encodeIndexValue(f.value)}${f.op === 'equals' ? '#' : ''}`;
+  return `=${encodeIndexValue(f.key)}${f.op === 'equals' ? '#' : ''}`;
 }
 
 /** A filter's value as the index holds it: parsed by type, then stored and indexed as ingestion would. */
@@ -250,17 +255,28 @@ function equalsValue(f: FieldDefinition, text: string): string | { problem: stri
   } else if (f.type === 'boolean') {
     if (text !== 'true' && text !== 'false') return { problem: 'expected true or false' };
     raw = text === 'true';
+  } else if (f.type === 'enum') {
+    // Matching ignores case, so an allowed value in other capitals is that value.
+    const folded = foldedValue('enum', text, f.normalization);
+    const allowed = (f.allowedValues ?? []).find(
+      (a) => foldedValue('enum', a, f.normalization) === folded,
+    );
+    if (allowed !== undefined) raw = allowed;
   }
   const stored = storedValue(f, raw);
   if (stored.problem !== undefined) return { problem: stored.problem };
-  const v = indexValue(f.type, stored.stored, f.normalization);
+  const v = foldedValue(f.type, stored.stored, f.normalization);
   return v === undefined ? { problem: `'${f.name}' cannot be searched by value` } : v;
 }
 
 function prefixValue(f: FieldDefinition, text: string): string | { problem: string } {
   if (text === '') return { problem: 'startsWith needs some text' };
-  const v = indexPrefix(f.type, text);
-  return v === undefined ? { problem: `'${f.name}' is a ${f.type}; use equals` } : v;
+  const v = foldedPrefix(f.type, text);
+  if (v === undefined) return { problem: `'${f.name}' is a ${f.type}; use equals` };
+  // Longer than any entry's value: refused, never shortened into a different search.
+  if (Buffer.byteLength(v, 'utf8') > MAX_INDEXED_VALUE_BYTES)
+    return { problem: `startsWith text is limited to ${MAX_INDEXED_VALUE_BYTES} bytes` };
+  return v;
 }
 
 interface Cursor {
@@ -402,10 +418,14 @@ async function runSearch(
   await Promise.all(walks.map(fill));
   const columns = displayColumns(schema, plan.assetType);
   const found: unknown[] = [];
+  const late = () => clock() - started >= SEARCH_TIME_BUDGET_MS;
+  const putBack = (batch: { walk: Walk; entry: Walk['buffer'][number] }[], from: number) => {
+    for (let j = batch.length - 1; j >= from; j--) batch[j]!.walk.buffer.unshift(batch[j]!.entry);
+  };
   let read = 0;
   let partial = false;
   while (found.length < limit) {
-    if (read >= MAX_CANDIDATES || clock() - started >= SEARCH_TIME_BUDGET_MS) {
+    if (read >= MAX_CANDIDATES || late()) {
       partial = true;
       break;
     }
@@ -416,9 +436,18 @@ async function runSearch(
       const w = next();
       if (!w) break;
       batch.push({ walk: w, entry: w.buffer.shift()! });
-      await fill(w);
+      // An emptied walk must be refilled before the order can go on; past the budget, stop here.
+      if (w.buffer.length === 0 && !w.done) {
+        if (late()) break;
+        await fill(w);
+      }
     }
     if (batch.length === 0) break;
+    if (late()) {
+      putBack(batch, 0);
+      partial = true;
+      break;
+    }
     const records = await store.getCurrent([...new Set(batch.map((b) => b.entry.assetId))]);
     read += batch.length;
     let i = 0;
@@ -433,7 +462,7 @@ async function runSearch(
         assetType: plan.assetType,
       });
     }
-    for (let j = batch.length - 1; j >= i; j--) batch[j]!.walk.buffer.unshift(batch[j]!.entry);
+    putBack(batch, i);
   }
 
   for (const w of walks) if (w.buffer.length === 0 && w.done) w.taken = 'done';
@@ -467,12 +496,13 @@ function matches(
   const at = parseSortKey(sk);
   if (!at || at.assetId !== record.assetId) return false;
   const walk = plan.walk;
-  const own = walk.lowCardinality ? shardOf(at.assetId) : undefined;
-  if (partition !== indexPartition(plan.assetType, walk.name, own)) return false;
+  const shard = walk.lowCardinality ? shardOf(at.assetId) : undefined;
+  if (partition !== indexPartition(plan.assetType, walk.name, shard)) return false;
   const attributes = (record.attributes ?? {}) as Record<string, { value?: unknown } | undefined>;
   const valueOf = (f: FieldDefinition) =>
-    indexValue(f.type, attributes[f.name]?.value, f.normalization);
-  if (valueOf(walk) !== at.value) return false;
+    foldedValue(f.type, attributes[f.name]?.value, f.normalization);
+  const own = valueOf(walk);
+  if ((own === undefined ? undefined : cutIndexValue(own)) !== at.value) return false;
   return plan.filters.every((f) => {
     const v = valueOf(f.field);
     if (v === undefined) return false;
