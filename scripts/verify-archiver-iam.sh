@@ -9,8 +9,9 @@
 #   scripts/verify-archiver-iam.sh path/to/config.json
 #
 # How: a Lambda execution role cannot be assumed from a shell, so this copies each deployed
-# role's own policies, unchanged, onto a temporary role your credentials can assume, then runs
-# each probe as that role.
+# role's own policies, unchanged, onto a temporary role of its own that your credentials can
+# assume, then runs each probe as that role. A fresh role per probed role means no answer can come
+# from the policies of a role probed before it.
 # Archiver:
 #   allowed: the housekeeping update on an observation item; a write-once archive write; a query
 #            of an observation (P) shard of the pending index.
@@ -47,6 +48,14 @@
 #            decisions/auto/ or without If-None-Match; listing the bucket outside observations/;
 #            reading raw requests.
 #   and:     listing observations/ is allowed, so a missing occurrence archive reads as 404.
+# Re-merge pass (ADR-0017 section 7), when the processing stack is deployed:
+#   allowed: a query of a head shard of the byHead index; transactional head, field-index and
+#            pending-marker writes; reads of observations, decisions and the schema; its own
+#            checkpoint (SWEEP#process-remerge); listing decisions/ and observations/.
+#   denied:  other indexes; standalone writes; pending-marker puts; claims, type listings,
+#            manual values, reviews, schema writes and other checkpoints; reads of claims and
+#            assignments; any write to the observations table or the bucket.
+#   and:     a read of a missing decision or occurrence archive returns 404, not 403.
 # Rebuild runner (ADR-0017 section 13), while rebuild.enabled has it deployed:
 #   trust:   its role trusts only the Lambda service for this one function; your own credentials
 #            cannot assume it; the function has no resource policy, so nothing else may invoke it.
@@ -71,14 +80,11 @@
 # In the restore's inventory stage the runner holds the rebuild grants, probed as above.
 # The allowed update runs first and must succeed before any denial counts, and every denial is
 # asked twice, because IAM endpoints can disagree for a while after a policy is attached (probe).
-# Known limit: one temporary role takes each probed role's policies in turn, so for a while an
-# endpoint can still answer with the previous role's; a retried probe wanting an allow could pass
-# on that. Such a pass says it waited.
 #
 # Safety: dev or test only, unless VERIFY_CONFIRM names the environment. Refuses a different
-# account than the configuration's. The temporary role trusts only the identity running this
-# script. Your own credentials are never replaced: probes pass the role's keys per command. Its synthetic items, S3 objects, and the temporary role are
-# removed on success, failure, and Ctrl-C. The seeded observation item is already marked archived,
+# account than the configuration's. The temporary roles trust only the identity running this
+# script. Your own credentials are never replaced: probes pass the role's keys per command. Its
+# synthetic items, S3 objects, and the temporary roles are removed on success, failure, and Ctrl-C. The seeded observation item is already marked archived,
 # so the deployed archiver leaves it alone.
 #
 # Exit codes: 0 every probe as expected, 1 a probe or cleanup failed, 2 usage or setup.
@@ -151,7 +157,9 @@ BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketNa
   die "the ingestion stack has no IngestRoleName or AdminRoleName output"
 
 RUN="iam-check-$(date -u +%Y%m%d%H%M%S)-$(printf '%04x' $((RANDOM % 65536)))"
-TEMP_ROLE="$PREFIX-$ENVIRONMENT-archiver-iam-check"
+# One temporary role per probed role, named for it; every name this run may use is checked first.
+TEMP_BASE="$PREFIX-$ENVIRONMENT-iam-check"
+TEMP_LABELS=(archiver ingest admin worker remerge read export restore rebuild)
 TMP=$(mktemp -d)
 key() { printf '{"pk":{"S":"%s"},"sk":{"S":"%s"}}' "$1" "$2"; }
 OBS_KEY=$(key "SRC#$RUN" "OBS#probe")
@@ -180,6 +188,12 @@ READ_ROLE=$(output ingestion ReadRoleName 2>/dev/null) || READ_ROLE=""
 EXPORT_ROLE=$(output ingestion ExportRoleName 2>/dev/null) || EXPORT_ROLE=""
 [[ "$EXPORT_ROLE" == None ]] && EXPORT_ROLE=""
 WORKER_STRAY_CTL=("$(key "SWEEP#$RUN" worker)" "$(key "REVIEW#IAMPROBE-$RUN" "standalone")")
+REMERGE_ROLE=$(output processing RemergeRoleName 2>/dev/null) || REMERGE_ROLE=""
+[[ "$REMERGE_ROLE" == None ]] && REMERGE_ROLE=""
+# The re-merge probes write, or must never write, these; its inventory keys are the worker's.
+REMERGE_CTL_KEYS=("$(key "SWEEP#process-remerge" "IAMPROBE-$RUN")" "$(key "SWEEP#$RUN" remerge)"
+  "$(key "REVIEW#IAMPROBE-$RUN" remerge)" "$(key SCHEMA "PROBE-$RUN")")
+REMERGE_STRAY_OBS=("$(key "DECAUTO#$RUN#remerge" "$INSTANCE")")
 REBUILD_ROLE=$(output processing RebuildRoleName 2>/dev/null) || REBUILD_ROLE=""
 [[ "$REBUILD_ROLE" == None ]] && REBUILD_ROLE=""
 REBUILD_FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || REBUILD_FUNCTION=""
@@ -204,7 +218,7 @@ RESTORE_CTL_KEYS=("$(key "REVIEW#IAMPROBE-$RUN" restore)" "$(key "REVIEW#IAMPROB
 # them collides with a real item (MERGEENGINE's real sort key is ACTIVE).
 ADMIN_DENIED_KEYS=("$(key MERGEENGINE "PROBE-$RUN")" "$(key "SWEEP#$RUN" probe)" "$(key "REBUILD#$RUN" probe)")
 S3_KEY="observations/$RUN/probe.json"
-ROLE_CREATED=0 # cleanup removes only what this run created
+CREATED_ROLES=() # cleanup removes only what this run created
 SEEDED=0
 T_AK="" T_SK="" T_ST="" # the temporary role's keys, passed per command, never exported
 
@@ -215,10 +229,11 @@ cleanup() {
       "$INGEST_OBS_KEY" "$INGEST_TODO_KEY" "$INGEST_BATCH_KEY" "${STRAY_KEYS[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
     done
-    for k in "$ADMIN_OK_KEY" "${ADMIN_DENIED_KEYS[@]}" "$WORKER_REVIEW_KEY" "${WORKER_STRAY_CTL[@]}"; do
+    for k in "$ADMIN_OK_KEY" "${ADMIN_DENIED_KEYS[@]}" "$WORKER_REVIEW_KEY" "${WORKER_STRAY_CTL[@]}" \
+      "${REMERGE_CTL_KEYS[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$CONTROL" --key "$k" || ok=1
     done
-    for k in "$WORKER_DEC_KEY" "${WORKER_STRAY_OBS[@]}"; do
+    for k in "$WORKER_DEC_KEY" "${WORKER_STRAY_OBS[@]}" "${REMERGE_STRAY_OBS[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
     done
     if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
@@ -258,15 +273,21 @@ cleanup() {
       done < <(jq -r '((.Versions // []) + (.DeleteMarkers // []))[] | [.Key, .VersionId] | @tsv' <<<"$listing")
     done
   fi
-  if [[ $ROLE_CREATED -eq 1 ]]; then
-    for p in $(aws iam list-role-policies --role-name "$TEMP_ROLE" --query PolicyNames --output text); do
-      aws iam delete-role-policy --role-name "$TEMP_ROLE" --policy-name "$p" || ok=1
+  local r p policies
+  for r in ${CREATED_ROLES[@]+"${CREATED_ROLES[@]}"}; do
+    if ! policies=$(aws iam list-role-policies --role-name "$r" --query PolicyNames --output text 2>&1); then
+      # Interrupted while it was being created: it never existed.
+      [[ "$policies" == *NoSuchEntity* ]] || ok=1
+      continue
+    fi
+    for p in $policies; do
+      aws iam delete-role-policy --role-name "$r" --policy-name "$p" || ok=1
     done
-    aws iam delete-role --role-name "$TEMP_ROLE" || ok=1
-  fi
+    aws iam delete-role --role-name "$r" || ok=1
+  done
   rm -rf "$TMP"
   if [[ $ok -ne 0 ]]; then
-    echo "verify-archiver-iam: cleanup incomplete; delete role $TEMP_ROLE and items/objects under $RUN by hand" >&2
+    echo "verify-archiver-iam: cleanup incomplete; delete roles ${CREATED_ROLES[*]-} and items/objects under $RUN by hand" >&2
     return 1
   fi
 }
@@ -279,41 +300,44 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
-aws iam get-role --role-name "$TEMP_ROLE" >/dev/null 2>&1 &&
-  die "$TEMP_ROLE already exists (another run, or a failed cleanup); delete it first"
+for l in "${TEMP_LABELS[@]}"; do
+  aws iam get-role --role-name "$TEMP_BASE-$l" >/dev/null 2>&1 &&
+    die "$TEMP_BASE-$l already exists (another run, or a failed cleanup); delete it first"
+done
 
 jq -n --arg p "$TRUSTED" \
   '{Version: "2012-10-17", Statement: [{Effect: "Allow", Principal: {AWS: $p}, Action: "sts:AssumeRole"}]}' \
   > "$TMP/trust.json"
-aws iam create-role --role-name "$TEMP_ROLE" --assume-role-policy-document "file://$TMP/trust.json" \
-  --max-session-duration 3600 --description "TEMPORARY: scripts/verify-archiver-iam.sh; safe to delete" >/dev/null ||
-  die "cannot create $TEMP_ROLE"
-ROLE_CREATED=1
 
-# use_policies ROLE LABEL: give the temporary role exactly ROLE's inline policies, then assume it.
-# LABEL names the role in a timeout (see wait_until).
+# use_policies ROLE LABEL: create a temporary role with exactly ROLE's inline policies, then
+# assume it. LABEL names the temporary role, and the role in a timeout (see wait_until).
 use_policies() {
-  local source=$1 p creds=""
+  local source=$1 p creds="" temp
   LABEL=$2
+  temp="$TEMP_BASE-$LABEL"
   UNSETTLED=""
   [[ -z "$(aws iam list-attached-role-policies --role-name "$source" --query 'AttachedPolicies[].PolicyArn' --output text)" ]] ||
     die "$source has managed policies attached; this script copies inline policies only"
-  for p in $(aws iam list-role-policies --role-name "$TEMP_ROLE" --query PolicyNames --output text); do
-    aws iam delete-role-policy --role-name "$TEMP_ROLE" --policy-name "$p" || die "cannot reset $TEMP_ROLE"
-  done
+  # Listed before it is created, so a Ctrl-C during the call still cleans it up.
+  CREATED_ROLES+=("$temp")
+  if ! aws iam create-role --role-name "$temp" --assume-role-policy-document "file://$TMP/trust.json" \
+    --max-session-duration 3600 --description "TEMPORARY: scripts/verify-archiver-iam.sh; safe to delete" >/dev/null; then
+    unset 'CREATED_ROLES[-1]' # not ours: it may be another run's
+    die "cannot create $temp"
+  fi
   for p in $(aws iam list-role-policies --role-name "$source" --query PolicyNames --output text); do
     aws iam get-role-policy --role-name "$source" --policy-name "$p" --query PolicyDocument --output json > "$TMP/p.json"
-    aws iam put-role-policy --role-name "$TEMP_ROLE" --policy-name "$p" --policy-document "file://$TMP/p.json" ||
+    aws iam put-role-policy --role-name "$temp" --policy-name "$p" --policy-document "file://$TMP/p.json" ||
       die "cannot copy policy $p"
   done
   echo "verify-archiver-iam: probing the policies of $source"
   # A new role can take several seconds to become assumable.
   for _ in $(seq 1 20); do
-    creds=$(aws sts assume-role --role-arn "arn:$PARTITION:iam::$ACCOUNT:role/$TEMP_ROLE" \
+    creds=$(aws sts assume-role --role-arn "arn:$PARTITION:iam::$ACCOUNT:role/$temp" \
       --role-session-name "$RUN" --query Credentials --output json 2>/dev/null) && break
     sleep 3
   done
-  [[ -n "$creds" ]] || die "could not assume $TEMP_ROLE"
+  [[ -n "$creds" ]] || die "could not assume $temp"
   T_AK=$(jq -r .AccessKeyId <<<"$creds")
   T_SK=$(jq -r .SecretAccessKey <<<"$creds")
   T_ST=$(jq -r .SessionToken <<<"$creds")
@@ -406,18 +430,6 @@ wait_until() {
     waited=$((waited + 3))
   done
 }
-# wait_until_denied COMMAND...: retry an action the previous role's policies allowed and this
-# role's must refuse, until it is refused. IAM takes seconds to drop the last copy's policies as
-# well as to apply the new ones, and wait_until cannot see that when both roles allow its action.
-# Still allowed after IAM_WAIT seconds: go on, and the probes report the allow as a finding.
-wait_until_denied() {
-  local waited=0
-  while "$@" >/dev/null 2>&1; do
-    ((waited >= IAM_WAIT)) && return 0
-    sleep 3
-    waited=$((waited + 3))
-  done
-}
 # skipped NAME: true, after printing a skip, while the current role is unsettled.
 skipped() {
   [[ -n "$UNSETTLED" ]] || return 1
@@ -474,6 +486,9 @@ probe "query of a decision shard (D00) of the pending index" denied query_shard 
 # ---- The ingest role (ADR-0017 section 11).
 use_policies "$INGEST_ROLE" ingest
 transact() { as_role dynamodb transact-write-items --region "$REGION" --transact-items "$1" "${@:2}"; }
+put_tx() { # put_tx TABLE ITEM: a one-item transaction
+  transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$1" "$2")"
+}
 item() { # item PK SK: a minimal observation-shaped item for TransactItems
   printf '{"pk":{"S":"%s"},"sk":{"S":"%s"},"note":{"S":"synthetic IAM probe"}}' "$1" "$2"
 }
@@ -547,9 +562,6 @@ probe "admin: a transaction mixing an allowed key with SWEEP#" denied \
 # ---- The processing worker (ADR-0017 section 11), while it is deployed.
 if [[ -n "$WORKER_ROLE" ]]; then
   use_policies "$WORKER_ROLE" worker
-  put_tx() { # put_tx TABLE ITEM: a one-item transaction
-    transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$1" "$2")"
-  }
   DECISION_TX=$(printf '[{"Put":{"TableName":"%s","Item":%s}},{"Delete":{"TableName":"%s","Key":%s}}]' \
     "$TABLE" "$(item "DECAUTO#$RUN#probe" "$INSTANCE")" "$TABLE" "$(key "TODO#$RUN#probe" "$INSTANCE")")
   if wait_until transact "$DECISION_TX"; then
@@ -621,6 +633,53 @@ if [[ -n "$WORKER_ROLE" ]]; then
     as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "raw/$RUN/missing.json" "$TMP/out"
 else
   echo "verify-archiver-iam: processing stack not deployed; worker probes skipped"
+fi
+
+# ---- The re-merge pass (ADR-0017 section 7): fold and merge, the byHead index, its checkpoint.
+if [[ -n "$REMERGE_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
+  use_policies "$REMERGE_ROLE" remerge
+  index_query() { # index_query INDEX KEY-ATTRIBUTE VALUE
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --index-name "$1" \
+      --key-condition-expression '#k = :v' --expression-attribute-names "{\"#k\":\"$2\"}" \
+      --expression-attribute-values "{\":v\":{\"S\":\"$3\"}}" --max-items 1
+  }
+  tx_delete() { transact "$(printf '[{"Delete":{"TableName":"%s","Key":%s}}]' "$1" "$2")"; }
+  standalone() { as_role dynamodb put-item --region "$REGION" --table-name "$1" --item "$2"; }
+  wait_until index_query byHead headShard H00
+  probe "remerge: a head shard of the byHead index" allowed index_query byHead headShard H00
+  probe "remerge: another index (byFreshness)" denied index_query byFreshness freshnessStatus fresh
+  probe "remerge: transactional head put" allowed put_tx "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
+  probe "remerge: standalone head put" denied standalone "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
+  probe "remerge: transactional IDX# put" allowed put_tx "$INVENTORY" "$(item "IDX#IAMPROBE-$RUN" "ASSET#probe")"
+  probe "remerge: transactional IDX# delete" allowed tx_delete "$INVENTORY" "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")"
+  probe "remerge: transactional pending-marker delete" allowed \
+    tx_delete "$INVENTORY" "$(key "PENDING#IAMPROBE-$RUN" 000000000001)"
+  probe "remerge: a pending-marker put" denied put_tx "$INVENTORY" "$(item "PENDING#IAMPROBE-$RUN" 000000000001)"
+  probe "remerge: a claim (ID#)" denied put_tx "$INVENTORY" "$(item "ID#IAMPROBE-$RUN" CLAIM)"
+  probe "remerge: a type listing (TYPE#)" denied put_tx "$INVENTORY" "$(item "TYPE#IAMPROBE-$RUN" "ASSET#probe")"
+  probe "remerge: a manual value (MANUAL#)" denied put_tx "$INVENTORY" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
+  probe "remerge: read of a claim (ID#)" denied get --table-name "$INVENTORY" --key "$(key "ID#IAMPROBE-$RUN" CLAIM)"
+  probe "remerge: read of an observation" allowed get --table-name "$TABLE" --key "$OBS_KEY"
+  probe "remerge: read of a decision" allowed get --table-name "$TABLE" --key "$WORKER_DEC_KEY"
+  probe "remerge: read of an assignment (OBS# partition)" denied get --table-name "$TABLE" --key "$ASSIGN_KEY"
+  probe "remerge: any write to the observations table" denied \
+    put_tx "$TABLE" "$(item "DECAUTO#$RUN#remerge" "$INSTANCE")"
+  probe "remerge: its own checkpoint (SWEEP#process-remerge)" allowed \
+    standalone "$CONTROL" "$(item "SWEEP#process-remerge" "IAMPROBE-$RUN")"
+  probe "remerge: another sweep's checkpoint" denied standalone "$CONTROL" "$(item "SWEEP#$RUN" remerge)"
+  probe "remerge: a review put" denied put_tx "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" remerge)"
+  probe "remerge: read of the active schema" allowed \
+    get --table-name "$CONTROL" --key '{"pk":{"S":"SCHEMA"},"sk":{"S":"ACTIVE"}}'
+  probe "remerge: a schema write" denied standalone "$CONTROL" "$(item SCHEMA "PROBE-$RUN")"
+  probe "remerge: S3 read of a missing decision archive is not-found" NoSuchKey \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "decisions/auto/$RUN/missing.json" "$TMP/out"
+  probe "remerge: S3 read of a missing occurrence archive is not-found" NoSuchKey \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
+  probe "remerge: S3 write" denied put --key "decisions/auto/$RUN/remerge.json" --if-none-match '*'
+  probe "remerge: listing raw/" denied \
+    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix raw/ --max-items 1
+else
+  echo "verify-archiver-iam: re-merge pass not deployed; its probes skipped"
 fi
 
 # Reads as the role being probed, for the read and export roles below.
@@ -723,8 +782,6 @@ if [[ -n "$EXPORT_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   use_policies "$EXPORT_ROLE" export
   CUR_KEY=$(key "ASSET#IAMPROBE-$RUN" CURRENT)
   wait_until batch "$CUR_KEY" 'pk, sk, assetId, attributes'
-  # The read role, probed just before, may read reports; wait until its policies are gone too.
-  wait_until_denied rget "$TABLE" "$OBS_KEY" 'pk, sk, instance, receivedAt, observation'
   probe "export: a current record's own attributes" allowed batch "$CUR_KEY" 'pk, sk, assetId, attributes'
   probe "export: a request without a projection (everything)" denied batch "$CUR_KEY"
   probe "export: a source view's unmasked values" denied \

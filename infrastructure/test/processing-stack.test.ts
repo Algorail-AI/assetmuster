@@ -173,6 +173,114 @@ describe('processing stack', () => {
         AlarmName: `muster-dev-processing-${name}`,
       });
   });
+
+  describe('the re-merge pass (ADR-0017 section 7)', () => {
+    let remerge: Statement[];
+    const rsid = (id: string) => remerge.find((s) => s.Sid === id)!;
+    beforeAll(() => {
+      const policy = Object.values(template.findResources('AWS::IAM::Policy')).find((p) =>
+        String(p.Properties.PolicyName).startsWith('RemergeRoleDefaultPolicy'),
+      )!;
+      remerge = policy.Properties.PolicyDocument.Statement as Statement[];
+    });
+
+    it("holds exactly section 11's projection grants, writing only inside transactions", () => {
+      const tx = {
+        StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
+        StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+      };
+      const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
+      const keys = (p: string[]) => ({
+        'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': p },
+        Null: { 'dynamodb:LeadingKeys': 'false' },
+      });
+      const expected: Record<string, [string[], Record<string, unknown>]> = {
+        ObsReads: [['dynamodb:GetItem'], keys(['SRC#*', 'DECAUTO#*', 'TODO#*'])],
+        InvReads: [['dynamodb:GetItem', 'dynamodb:Query'], keys(['ASSET#*', 'PENDING#*'])],
+        InvHeadIndex: [['dynamodb:Query'], keys(['H*'])],
+        InvProjectionWrites: [
+          ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
+          { ...keys(['ASSET#*']), ...tx },
+        ],
+        InvPendingDelete: [['dynamodb:DeleteItem'], { ...keys(['PENDING#*']), ...tx }],
+        InvFieldIndex: [['dynamodb:DeleteItem', 'dynamodb:PutItem'], { ...keys(['IDX#*']), ...tx }],
+        InvChecks: [['dynamodb:ConditionCheckItem'], { ...keys(['ASSET#*']), ...noReturn }],
+        CtlReads: [['dynamodb:GetItem'], keys(['SCHEMA', 'SOURCEREGISTRY'])],
+        CtlRegistrations: [['dynamodb:GetItem', 'dynamodb:Query'], keys(['SOURCE#*'])],
+        CtlChecks: [
+          ['dynamodb:ConditionCheckItem'],
+          { ...keys(['SCHEMA', 'SOURCEREGISTRY']), ...noReturn },
+        ],
+        CtlCheckpoint: [
+          ['dynamodb:GetItem', 'dynamodb:PutItem'],
+          { ...keys(['SWEEP#process-remerge']), ...noReturn },
+        ],
+      };
+      const dynamo = remerge.filter((s) => acts(s).some((a) => a.startsWith('dynamodb:')));
+      expect(dynamo.map((s) => s.Sid).sort()).toEqual(Object.keys(expected).sort());
+      for (const [id, [actions, condition]] of Object.entries(expected)) {
+        expect([...acts(rsid(id))].sort(), id).toEqual([...actions].sort());
+        expect(rsid(id).Condition, id).toEqual(condition);
+      }
+      expect(JSON.stringify(rsid('InvHeadIndex').Resource)).toMatch(/\/index\/byHead"/);
+    });
+
+    it('cannot decide, park, claim, list types, write evidence or read the stream', () => {
+      const json = JSON.stringify(remerge);
+      for (const forbidden of ['ID#', 'TYPE#', 'REVIEW#', 'MANUAL#', 'DECSTEWARD#', 'MERGEENGINE'])
+        expect(json, forbidden).not.toContain(forbidden);
+      for (const s of remerge) {
+        expect(
+          acts(s).filter((a) => /^s3:(Put|Delete)|dynamodb:(Scan|.*Stream)/.test(a)),
+          s.Sid,
+        ).toEqual([]);
+        // Every write is transactional: the merge and fold commits are its only writes.
+        if (
+          acts(s).some((a) => /dynamodb:(Put|Update|Delete)Item/.test(a)) &&
+          s.Sid !== 'CtlCheckpoint'
+        )
+          expect(s.Condition!.StringEquals, s.Sid).toEqual({
+            'dynamodb:EnclosingOperation': 'TransactWriteItems',
+          });
+      }
+      template.resourceCountIs('AWS::Lambda::EventSourceMapping', 1); // the worker's only
+    });
+
+    it('runs hourly, one run at a time, with retries left to the next run', () => {
+      template.hasResourceProperties('AWS::Lambda::Function', {
+        FunctionName: 'muster-dev-remerge',
+        ReservedConcurrentExecutions: 1,
+        Timeout: 900,
+      });
+      template.hasResourceProperties('AWS::Events::Rule', {
+        Name: 'muster-dev-remerge',
+        ScheduleExpression: 'rate(1 hour)',
+        State: 'ENABLED',
+      });
+      template.hasResourceProperties('AWS::Lambda::EventInvokeConfig', {
+        MaximumRetryAttempts: 0,
+      });
+      template.hasOutput('RemergeFunctionName', {});
+      template.hasOutput('RemergeRoleName', {});
+    });
+
+    it('alarms when no run completes for three hours, and when a pass stays incomplete a day', () => {
+      template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        AlarmName: 'muster-dev-processing-remerge-heartbeat',
+        MetricName: 'RemergeRuns',
+        Statistic: 'SampleCount',
+        EvaluationPeriods: 3,
+        DatapointsToAlarm: 3,
+        TreatMissingData: 'breaching',
+      });
+      template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        AlarmName: 'muster-dev-processing-remerge-incomplete',
+        MetricName: 'RemergeBacklogAgeSeconds',
+        Threshold: 86400,
+        ComparisonOperator: 'GreaterThanThreshold',
+      });
+    });
+  });
 });
 
 describe('processing gate', () => {
@@ -225,6 +333,17 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
       ReservedConcurrentExecutions: 0,
     });
     template.hasOutput('Paused', { Value: 'true' });
+  });
+
+  it('quiesces the re-merge pass too: schedule disabled, reserved concurrency zero', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'muster-dev-remerge',
+      ReservedConcurrentExecutions: 0,
+    });
+    template.hasResourceProperties('AWS::Events::Rule', {
+      Name: 'muster-dev-remerge',
+      State: 'DISABLED',
+    });
   });
 
   it('runs one invocation per shard at a time, for up to 15 minutes, into the target generation', () => {
@@ -352,7 +471,11 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
           /Rebuild/,
         );
     }
-    expect(Object.keys(template.findResources('AWS::Lambda::Permission'))).toEqual([]);
+    // The processing stack's only invoke permission: the re-merge pass's schedule.
+    const perms = Object.values(template.findResources('AWS::Lambda::Permission'));
+    expect(perms).toHaveLength(1);
+    expect(perms[0]!.Properties.Principal).toBe('events.amazonaws.com');
+    expect(JSON.stringify(perms[0]!.Properties.FunctionName)).toMatch(/Remerge/);
   });
 
   it('exists only while rebuild.enabled is set', () => {

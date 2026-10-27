@@ -106,9 +106,29 @@ describe('storage stack (AWS-managed keys)', () => {
       'byAsset',
       'byCuration',
       'byFreshness',
+      'byHead',
       'bySourceTime',
       'byStatus',
     ]);
+  });
+
+  it('keeps a sparse byHead index of asset heads for the re-merge pass (ADR-0017 section 7)', () => {
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'muster-test-inventory-g1',
+      GlobalSecondaryIndexes: Match.arrayWith([
+        {
+          IndexName: 'byHead',
+          KeySchema: [
+            { AttributeName: 'headShard', KeyType: 'HASH' },
+            { AttributeName: 'assetId', KeyType: 'RANGE' },
+          ],
+          Projection: {
+            ProjectionType: 'INCLUDE',
+            NonKeyAttributes: ['mergedState', 'mergeBlocked'],
+          },
+        },
+      ]),
+    });
   });
 
   it('locks down the evidence bucket', () => {

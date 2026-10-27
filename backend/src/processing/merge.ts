@@ -64,6 +64,16 @@ export function targetKeyOf(schemaRevision: string, registryVersion: string): st
   return `${schemaRevision}|${registryVersion}|${MERGE_ENGINE_VERSION}`;
 }
 
+/** The merge engine number a target key names (`…|merge-2` is 2), or undefined. */
+export function engineOf(targetKey: string | undefined): number | undefined {
+  const m = /\|merge-(\d+)$/.exec(targetKey ?? '');
+  return m ? Number(m[1]) : undefined;
+}
+
+/** Whether a target key names a newer merge engine than this code's. */
+export const newerEngine = (targetKey: string | undefined): boolean =>
+  (engineOf(targetKey) ?? 0) > engineOf(`|${MERGE_ENGINE_VERSION}`)!;
+
 function strategyOf(schema: CompiledSchema, field: FieldDefinition) {
   return field.merge?.strategy ?? schema.document.defaults.mergeStrategy;
 }

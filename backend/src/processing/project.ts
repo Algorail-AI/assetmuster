@@ -15,18 +15,32 @@ import {
   MAX_INDEX_CHANGES,
   type SourceView,
 } from './model.js';
-import { blockedEnvelope, mergeRecord, targetKeyOf } from './merge.js';
+import { blockedEnvelope, mergeRecord, newerEngine, targetKeyOf } from './merge.js';
 import type { ProcessingStore } from './ports.js';
 import { evidenceDigestOf, loadOccurrence, recordedDecision } from './load.js';
 import { ValidationFailure } from './validate.js';
 import { applyOccurrence } from './views.js';
 
 export class ProjectionError extends Error {}
+/** A projection stopped between fold chunks at its caller's deadline; its progress is kept. */
+export class ProjectionDeadline extends Error {}
 
 export interface ProjectDeps {
   store: ProcessingStore;
   log: Logger;
   metrics: ProcessingMetrics;
+  /**
+   * Stop once `now()` reaches `at`: before each occurrence a fold loads and before a merge (the
+   * re-merge pass, inside Lambda's time limit).
+   */
+  deadline?: { at: number; now: () => number };
+  /** Wait before retrying a lost compare-and-swap; `attempt` counts from 0. */
+  backoff?: (attempt: number) => Promise<void>;
+  /**
+   * Leave a record a newer merge engine published (the re-merge pass): during a deploy, a run of
+   * the old code must not merge it back under the old engine.
+   */
+  keepNewerEngine?: true;
 }
 
 /** How many times one projection retries after losing a compare-and-swap. */
@@ -35,14 +49,22 @@ const MAX_ATTEMPTS = 8;
 export async function project(
   deps: ProjectDeps,
   assetId: string,
-): Promise<'merged' | 'blocked' | 'current'> {
+): Promise<'merged' | 'blocked' | 'current' | 'newer'> {
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     await fold(deps, assetId);
+    stopAtDeadline(deps, `merge of ${assetId}`);
     const outcome = await merge(deps, assetId);
     if (outcome !== 'retry') return outcome;
     count(deps.metrics, ProcessingMetric.retries);
+    await deps.backoff?.(attempt);
   }
   throw new ProjectionError(`projection of ${assetId} kept losing races`);
+}
+
+/** Throw ProjectionDeadline when the caller's deadline has passed. Nothing is half-written then. */
+function stopAtDeadline(deps: ProjectDeps, what: string): void {
+  if (deps.deadline && deps.deadline.now() >= deps.deadline.at)
+    throw new ProjectionDeadline(`${what} stopped at its deadline`);
 }
 
 /** Fold until `foldedGen` reaches `assignGen`, in chunks of at most 100 generations. */
@@ -75,6 +97,9 @@ export async function fold(deps: ProjectDeps, assetId: string): Promise<void> {
         views.set(m.sourceId, view);
         changed.set(m.sourceId, new Set());
       }
+      // A chunk writes only after it has loaded every occurrence, and each chunk commits on its
+      // own, so stopping here loses nothing: the next call continues from the head.
+      stopAtDeadline(deps, `fold of ${assetId} at generation ${m.gen}`);
       // A validation failure propagates to the caller, which counts and alarms it once. What is
       // folded must be what was decided: assigned here, from exactly this evidence, hot or archived.
       const occ = await loadOccurrence(store, m.occurrence, m.occurrence.receivedAt);
@@ -113,7 +138,7 @@ export async function fold(deps: ProjectDeps, assetId: string): Promise<void> {
 async function merge(
   deps: ProjectDeps,
   assetId: string,
-): Promise<'merged' | 'blocked' | 'current' | 'retry'> {
+): Promise<'merged' | 'blocked' | 'current' | 'newer' | 'retry'> {
   const { store } = deps;
   const head = await store.getHead(assetId);
   if (!head) throw new ProjectionError(`asset ${assetId} has no head`);
@@ -129,17 +154,23 @@ async function merge(
     s.targetKey === target;
   // Already merged (or already blocked) for exactly these inputs: nothing to do.
   if (same(head.mergedState) && !head.mergeBlocked) return 'current';
+  if (deps.keepNewerEngine && newerEngine((head.mergeBlocked ?? head.mergedState)?.targetKey))
+    return 'newer';
   if (same(head.mergeBlocked)) return 'blocked';
 
   // The published record's index entries, to be replaced. Read after the head: a merge that
   // commits in between changes `mergeGen`, which cancels this one.
   const before = await publishedIndex(deps, await store.getCurrent(assetId));
-  const views = await store.getAllViews(assetId);
+  // A deadline is checked before each further read, so nothing starts after it.
+  const stop = () => stopAtDeadline(deps, `merge of ${assetId}`);
+  const views = await store.getAllViews(assetId, stop);
+  stop();
   const schema = await store.getSchemaRevision(pointers.schemaRevision);
   if (!schema)
     throw new ProjectionError(`active schema revision ${pointers.schemaRevision} is missing`);
   const registrations = new Map();
   for (const v of views) {
+    stop();
     const r = await store.getRegistration(v.sourceId, pointers.registryVersion);
     // A missing expected item is a retryable failure, never "use the previous one".
     if (!r)
@@ -170,6 +201,8 @@ async function merge(
     throw new ProjectionError(
       `merge of ${assetId} would change ${index.put.length + index.delete.length} index entries`,
     );
+  // The last point to stop at a deadline: nothing of this merge is written before it.
+  stop();
   const result = await store.commitMerge({
     assetId,
     read: { mergeGen: head.mergeGen, viewsVersion: head.viewsVersion, assignGen: head.assignGen },

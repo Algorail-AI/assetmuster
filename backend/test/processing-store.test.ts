@@ -3,6 +3,7 @@ import type { S3Client } from '@aws-sdk/client-s3';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { describe, expect, it } from 'vitest';
 import type { DecisionCommit } from '../src/processing/ports.js';
+import { DynamoRemergeStore } from '../src/processing/remerge-store.js';
 import { DynamoProcessingStore } from '../src/processing/store.js';
 import { emptyView } from '../src/processing/views.js';
 
@@ -637,5 +638,117 @@ describe('DynamoProcessingStore: reads and recovery paths', () => {
         },
       }),
     ).rejects.toThrow(/bytes/);
+  });
+});
+
+describe("an asset's source views, page by page", () => {
+  it('asks before each page after the first, and stops when told to', async () => {
+    // Two pages: the first says there is more.
+    const { store, sent } = stub((_, n) =>
+      n === 0
+        ? {
+            Items: [{ pk: 'ASSET#a', sk: 'SRC#cmdb#VALUES', sourceId: 'cmdb', version: 1 }],
+            LastEvaluatedKey: { pk: 'ASSET#a', sk: 'SRC#cmdb#VALUES' },
+          }
+        : { Items: [] },
+    );
+    let asked = 0;
+    await expect(
+      store.getAllViews('a', () => {
+        asked++;
+        throw new Error('deadline');
+      }),
+    ).rejects.toThrow('deadline');
+    expect(asked).toBe(1);
+    expect(sent).toHaveLength(1);
+  });
+});
+
+describe('the re-merge store (ADR-0017 section 7)', () => {
+  function remergeStub(answer: (cmd: Sent) => unknown = () => ({})) {
+    const sent: Sent[] = [];
+    const doc = {
+      async send(cmd: Sent) {
+        sent.push(cmd);
+        return answer(cmd);
+      },
+    };
+    const store = new DynamoRemergeStore(doc as unknown as DynamoDBDocumentClient, {
+      inventory: 'inv',
+      control: 'ctl',
+    });
+    return { store, sent };
+  }
+
+  it('pages one shard of the byHead index, keeping only heads and their targets', async () => {
+    const cursor = { pk: 'ASSET#a', sk: 'HEAD', headShard: 'H03', assetId: 'a' };
+    const { store, sent } = remergeStub(() => ({
+      Items: [
+        { pk: 'ASSET#a', sk: 'HEAD', assetId: 'a', mergedState: { targetKey: 'T', foldedGen: 1 } },
+        { pk: 'ASSET#b', sk: 'HEAD', assetId: 'b', mergeBlocked: { targetKey: 'T' } },
+        { pk: 'ASSET#c', sk: 'HEAD', assetId: 'c' },
+        { pk: 'ASSET#d', sk: 'CURRENT', assetId: 'd' },
+      ],
+      LastEvaluatedKey: { pk: 'ASSET#c', sk: 'HEAD', headShard: 'H03', assetId: 'c' },
+    }));
+    const page = await store.listHeads('H03', 100, cursor);
+    expect(sent[0]!.constructor.name).toBe('QueryCommand');
+    expect(sent[0]!.input).toEqual({
+      TableName: 'inv',
+      IndexName: 'byHead',
+      KeyConditionExpression: 'headShard = :s',
+      ExpressionAttributeValues: { ':s': 'H03' },
+      Limit: 100,
+      ExclusiveStartKey: cursor,
+    });
+    expect(page).toEqual({
+      entries: [
+        { assetId: 'a', mergedTarget: 'T' },
+        { assetId: 'b', blockedTarget: 'T' },
+        { assetId: 'c' },
+      ],
+      next: { pk: 'ASSET#c', sk: 'HEAD', headShard: 'H03', assetId: 'c' },
+    });
+    expect(store.resumeAfter('H03', { assetId: 'b' })).toEqual({
+      pk: 'ASSET#b',
+      sk: 'HEAD',
+      headShard: 'H03',
+      assetId: 'b',
+    });
+  });
+
+  it('keeps its checkpoint at exactly its own key, and tells a malformed one from none', async () => {
+    const checkpoint = {
+      target: 'T',
+      done: ['H00'],
+      cursors: {},
+      changed: 0,
+      failed: 0,
+      newer: 0,
+      passStartedAt: '2026-10-27T12:00:00.000Z',
+      lastCleanAt: '2026-10-27T12:00:00.000Z',
+    };
+    let stored: unknown = { pk: 'SWEEP#process-remerge', sk: 'CHECKPOINT', checkpoint };
+    const { store, sent } = remergeStub((cmd) =>
+      cmd.constructor.name === 'GetCommand' ? { Item: stored } : {},
+    );
+    expect(await store.getCheckpoint()).toEqual(checkpoint);
+    expect(sent[0]!.input).toEqual({
+      TableName: 'ctl',
+      Key: { pk: 'SWEEP#process-remerge', sk: 'CHECKPOINT' },
+      ConsistentRead: true,
+    });
+    await store.putCheckpoint(checkpoint);
+    expect(sent[1]!.input).toEqual({
+      TableName: 'ctl',
+      Item: { pk: 'SWEEP#process-remerge', sk: 'CHECKPOINT', checkpoint },
+      ReturnValues: 'NONE',
+    });
+    stored = { checkpoint: { ...checkpoint, done: 'H00' } };
+    expect(await store.getCheckpoint()).toBe('malformed');
+    stored = { pk: 'SWEEP#process-remerge', sk: 'CHECKPOINT' };
+    expect(await store.getCheckpoint()).toBe('malformed');
+    stored = undefined;
+    expect(await store.getCheckpoint()).toBeUndefined();
   });
 });

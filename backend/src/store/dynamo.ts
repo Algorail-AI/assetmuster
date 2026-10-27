@@ -56,11 +56,36 @@ export function documentClient(client = new DynamoDBClient({})): DynamoDBDocumen
   return DynamoDBDocumentClient.from(client, { marshallOptions: { removeUndefinedValues: true } });
 }
 
+/**
+ * Whether a cancelled transaction lost only to another transaction on the same item. Every merge
+ * condition-checks the schema and registry pointers, so during a re-merge catch-up the pointers'
+ * own writes meet this often; waiting a moment and retrying is the remedy.
+ */
+const conflictOnly = (err: unknown) => {
+  const e = err as { name?: string; CancellationReasons?: { Code?: string }[] };
+  const codes = (e.CancellationReasons ?? []).map((r) => r.Code);
+  return (
+    e.name === 'TransactionCanceledException' &&
+    codes.includes('TransactionConflict') &&
+    !codes.includes('ConditionalCheckFailed')
+  );
+};
+
+/** Attempts of a pointer write that keeps meeting conflicts or newer versions. */
+const POINTER_WRITE_ATTEMPTS = 8;
+
 export class DynamoControlStore implements ControlStore {
   constructor(
     private readonly doc: DynamoDBDocumentClient,
     private readonly table: string,
+    private readonly sleep: (ms: number) => Promise<void> = (ms) =>
+      new Promise((resolve) => setTimeout(resolve, ms)),
   ) {}
+
+  /** Full jitter: a random wait up to 50 ms, doubling to at most 1 s (about 4 s in all). */
+  private backoff(attempt: number) {
+    return this.sleep(Math.floor(Math.random() * Math.min(1000, 50 * 2 ** attempt)));
+  }
 
   private async get<T>(key: { pk: string; sk: string }): Promise<T | undefined> {
     const r = await this.doc.send(new GetCommand({ TableName: this.table, Key: key }));
@@ -106,15 +131,16 @@ export class DynamoControlStore implements ControlStore {
   /**
    * Run a registry write as one transaction: the caller's items plus the CURRENT pointer,
    * which only moves forward. A fresh version is allocated per attempt; if a newer version
-   * was committed meanwhile, the pointer condition fails and the write retries. Any other
-   * cancelled condition (a caller item) is reported to the caller as `conflict`.
+   * was committed meanwhile, the pointer condition fails and the write retries, and so does one
+   * that only met another transaction on the same item, after a moment. Any other cancelled
+   * condition (a caller item) is reported to the caller as `conflict`.
    */
   private async commitVersioned(
     items: (version: string) => TransactItem[],
     onConflict: () => Error = () => new Error('registry write conflicted'),
   ): Promise<string> {
     let floor: string | undefined;
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < POINTER_WRITE_ATTEMPTS; attempt++) {
       const v = floor ? newRecordIdAfter(floor) : newRecordId();
       const callerItems = items(v);
       try {
@@ -137,6 +163,10 @@ export class DynamoControlStore implements ControlStore {
       } catch (err) {
         const e = err as { name?: string; CancellationReasons?: { Code?: string }[] };
         if (e.name !== 'TransactionCanceledException') throw err;
+        if (conflictOnly(err)) {
+          if (attempt < POINTER_WRITE_ATTEMPTS - 1) await this.backoff(attempt);
+          continue;
+        }
         const reasons = e.CancellationReasons ?? [];
         const pointerLost = reasons[callerItems.length]?.Code === 'ConditionalCheckFailed';
         const callerFailed = reasons
@@ -331,7 +361,7 @@ export class DynamoControlStore implements ControlStore {
   async putSchema(document: unknown, activatedAt: string): Promise<number> {
     // Version item and ACTIVE pointer in one transaction, guarded on the pointer's current
     // value, so a concurrent or interrupted activation can neither skip nor wedge a version.
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < POINTER_WRITE_ATTEMPTS; attempt++) {
       const active = await this.get<{ version: number }>(controlKeys.schemaActive());
       const version = (active?.version ?? 0) + 1;
       try {
@@ -363,6 +393,8 @@ export class DynamoControlStore implements ControlStore {
         return version;
       } catch (err) {
         if ((err as { name?: string }).name !== 'TransactionCanceledException') throw err;
+        // Another activation won (re-read and retry at once), or merges hold the pointer.
+        if (conflictOnly(err) && attempt < POINTER_WRITE_ATTEMPTS - 1) await this.backoff(attempt);
       }
     }
     throw new Error('schema activation conflicted repeatedly; retry');

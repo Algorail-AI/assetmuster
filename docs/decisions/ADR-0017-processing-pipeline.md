@@ -558,7 +558,8 @@ own bounded protocol.
 transaction that publishes the current record, from `backend/src/field-index.ts`; the merge reads
 the published record to work out which entries to replace, and the merge engine version moved to
 `merge-2`. The repair rebuild and the evidence restore write the same entries on publish. Until
-the re-merge pass exists, an asset gets its entries on its next merge. `IDXSTAT` statistics and
+the re-merge pass existed (2026-10-27), an asset got its entries on its next merge; since then the
+pass gives every other asset its entries within the hour. `IDXSTAT` statistics and
 the query planner arrive with the search read API. The identifiers summary in the current record
 is still deferred. Identifier queries use claims and lookups.
 
@@ -615,6 +616,70 @@ force.
 **The window.** Until the pass completes, assets differ in which rules merged them, and each
 current record's provenance says which. The merge's checks guarantee that nothing publishes under
 rules or code that were replaced while it ran.
+
+**As built (2026-10-27): the re-merge pass** is `backend/src/processing/remerge.ts`, its own
+function (`<prefix>-<env>-remerge`) and role, run hourly by an EventBridge schedule, one run at a
+time (reserved concurrency 1; 0 and the schedule disabled while `processing.paused`). The `byHead`
+index projects `mergedState` and `mergeBlocked`, so a fold or a decision, which change neither,
+writes nothing to it. It differs from this section as follows:
+- **Hourly only.** Nothing runs it "immediately after a target change": starting it from the
+  admin API would give the admin role the right to invoke a function. `scripts/remerge-now.sh`
+  runs it on demand, and the schema-activation and source screens say records follow within
+  about an hour.
+- **The merge engine version is the code's constant; `MERGEENGINE` / `ACTIVE` and its activation
+  role are not built.** Without the marker, a worker still running the previous code during a
+  deploy can publish a merge under the old engine. Its head then carries the old target key, so
+  the next pass merges it again (and the pass itself never downgrades, below). The guarantee "every published merge was computed by the active
+  engine" becomes "within an hour of a deploy". The marker returns when a merge engine change
+  needs the stronger guarantee.
+- **One checkpoint item** (`SWEEP#process-remerge` / `CHECKPOINT`) holds the target, the shards
+  this pass finished, a cursor for each shard part-way, and when a pass was last clean. It is
+  saved after every page, so a run that dies loses one page per shard at most. No projection
+  starts after 10 minutes. At 13, a projection still running stops before its next occurrence
+  load, before its merge reads the source registrations, or just before the merge's transaction
+  (a fold chunk writes only after loading all of its occurrences, each chunk commits on its own,
+  and a merge writes only in that one transaction) and is left for the next run. Only a request
+  already in flight can outlast the stop, so a run ends inside Lambda's 15.
+- **Four merges at once, with backoff.** Every merge transaction condition-checks the schema and
+  registry pointers, and DynamoDB cancels concurrent transactions that include the same item. At
+  16 at once, a dev catch-up of 2,600 assets met about 3,000 cancellations and a few assets lost
+  all eight attempts. A lost race now waits a random time (up to 50 ms, doubling, at most 2 s)
+  before retrying. The worker's own merges meet the same contention during a catch-up, and the
+  stream retries them. The pointers' own writes (a source edit, a schema activation) meet the same
+  conflicts during a catch-up: in dev a source save failed with a 500. They now wait a random
+  time (up to 50 ms, doubling, at most 1 s) and retry, up to eight attempts.
+- **A checkpoint that does not parse**, or claims a time to come, is corruption: only the pass
+  writes it. The run counts `Corruption`, starts a new pass, and dates the last clean pass at the
+  epoch, so the backlog alarm fires until a pass is clean.
+- **Never a downgrade.** A run of the previous code still going during a deploy would see every
+  record the new engine merged as stale. The pass leaves a head merged, or blocked, under a newer
+  engine than its own, both when it picks assets and again inside the merge (`keepNewerEngine`).
+  The worker has no such guard; an old-engine merge it publishes is caught by the next pass.
+  Such heads are counted (`newerEngine` in the run's report), whether the index or only the live
+  head shows the newer engine, and keep the pass unclean, because
+  after a **rollback** of a merge engine they stay as the newer engine left them: rolling back
+  a merge engine needs a repair rebuild, and the backlog alarm fires until one runs.
+- **Quiesce.** `scripts/rebuild.sh` also requires the pass's reserved concurrency to be zero and
+  its `ConcurrentExecutions` metric idle; `scripts/restore.sh` waits after the freeze until that
+  metric shows no run for five minutes (at most 20).
+- **Its index is built after the deploy.** CloudFormation reports a deploy finished while
+  DynamoDB is still building a new index; until it is built, each run fails every shard and
+  tries again the next hour.
+- **Clean, as indexed:** a full pass that merged, blocked and failed nothing. An entry the index
+  still shows as stale but whose head is current is a no-op, not a merge. A pass that merged
+  something and failed nothing is followed at once by one more pass, to confirm it left nothing
+  behind. The backlog age, alarmed past 24 hours, is the time since the last clean pass.
+- **An asset whose first merge never happened** (decided, then the worker stopped) has no
+  `mergedState`, so the pass merges it. An asset with unfolded generations but a current target
+  is left to the projection sweep, as designed.
+- **Its role** (section 11, projection roles) also reads decisions (`DECAUTO#`) and to-dos
+  (`TODO#`): fold reads an occurrence's decision together with its to-do in one consistent read.
+  It reads and lists `decisions/auto/` as well as `observations/`, for decisions no longer hot.
+  It has no grant on `MERGEENGINE`. `scripts/verify-archiver-iam.sh` probes it.
+- **Monitoring** is two series in `Muster/Processing`, `RemergeRuns` and
+  `RemergeBacklogAgeSeconds`, and two alarms, `processing-remerge-heartbeat` (no completed run in
+  three hours) and `processing-remerge-incomplete`. The worker's own series (`MissingMarkers`,
+  `ValidationFailures`, `BlockedMerges`) count the pass's projections too.
 
 ### 8. The change log is belief history
 
@@ -1151,7 +1216,8 @@ simpler equivalent. Each is to be revisited when its dependency lands.
 > **Corrected by ADR-0019 (2026-10-24).** This section's example reports every asset **hourly**,
 > which is not the planning basis: Muster plans for daily reporting, the requirements' default.
 > ADR-0019 section 2 has the per-observation model as the code runs today (about 89 write units,
-> not 104: `byFreshness`, `byHead`, `byProjectPending` and findings writes are not built yet),
+> not 104: `byFreshness`, `byProjectPending` and findings writes are not built yet; `byHead` is,
+> since 2026-10-27, at about one write unit per merge),
 > measured dev figures, and monthly costs at daily and hourly reporting. The arithmetic below is
 > kept as the record of what was priced when this ADR was accepted.
 

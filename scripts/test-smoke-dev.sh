@@ -91,10 +91,12 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
 (
   lib
   check a 200 200 >/dev/null; check b "200 201" 201 >/dev/null; check c 200 500 body >/dev/null
-  true; expect d >/dev/null
-  false; expect e >/dev/null
-  [[ $PASS -eq 3 && $FAIL -eq 2 ]]
-) && ok "check/expect count passes and failures" || bad "check/expect bookkeeping"
+  true; expect $? d >/dev/null
+  false; expect $? e >/dev/null
+  # A detail computed by a command must not turn a failure into a pass.
+  false; expect $? f "$(true)" >/dev/null
+  [[ $PASS -eq 3 && $FAIL -eq 3 ]]
+) && ok "check/expect count passes and failures, whatever the detail" || bad "check/expect bookkeeping"
 (
   lib
   out=$(check status 204 500 '{"error":"boom"}')

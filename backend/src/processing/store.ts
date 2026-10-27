@@ -732,10 +732,11 @@ export class DynamoProcessingStore implements ProcessingStore {
 
   // ----- Merge (section 6)
 
-  async getAllViews(assetId: string): Promise<SourceView[]> {
+  async getAllViews(assetId: string, beforeNextPage?: () => void): Promise<SourceView[]> {
     const bySource = new Map<string, Record<string, unknown>[]>();
     let cursor: Record<string, unknown> | undefined;
     do {
+      if (cursor) beforeNextPage?.();
       const r = await this.doc.send(
         new QueryCommand({
           TableName: this.t.inventory,

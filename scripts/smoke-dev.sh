@@ -34,6 +34,8 @@
 #   - With the worker deployed (processing.enabled): two new assets per run, an open review item
 #     for the deliberately ambiguous observation, and the decisions that justify them. They are
 #     evidence and projections of synthetic data; a rebuild or a fresh deployment clears them.
+#     The run also invokes the re-merge pass once, which merges any asset computed under older
+#     rules (ADR-0017 section 7), as its hourly schedule would.
 # The run's collector is deleted on success, failure, and Ctrl-C. If cleanup cannot finish, the
 # run fails and says what to delete by hand.
 #
@@ -99,10 +101,11 @@ check() {
   return 1
 }
 
-# expect NAME [DETAIL]: record the exit status of the previous command as a pass or fail.
+# expect STATUS NAME [DETAIL]: record STATUS, the check's exit status (pass $?), as a pass or
+# fail. It is an argument because a $(...) in DETAIL would overwrite $? before the call.
 expect() {
-  local status=$? name=$1
-  if [[ $status -eq 0 ]]; then check "$name" ok ok; else check "$name" ok failed "${2:-}"; fi
+  local status=$1 name=$2
+  if [[ $status -eq 0 ]]; then check "$name" ok ok; else check "$name" ok failed "${3:-}"; fi
 }
 
 # redact: print a response body as one line of JSON with secret-looking values replaced
@@ -343,6 +346,33 @@ index_entry() { # index_entry PK SK: "found" when the field-index entry exists, 
     --key "$(jq -cn --arg p "$1" --arg s "$2" '{pk: {S: $p}, sk: {S: $s}}')" --output json 2>/dev/null |
     jq -e --arg a "$ASSET_A" '.Item.assetId.S == $a' >/dev/null && echo found || echo missing
 }
+remerge_run() { # remerge_run: one run of the re-merge pass, waiting out a scheduled one; prints its report
+  local deadline=$((SECONDS + 900))
+  while :; do
+    if aws lambda invoke --region "$REGION" --function-name "$REMERGE" --cli-read-timeout 960 \
+      --cli-binary-format raw-in-base64-out --payload '{"kind":"smoke"}' --output json \
+      "$TMP/remerge.json" >"$TMP/remerge.meta" 2>"$TMP/remerge.err"; then
+      jq -e '.FunctionError | not' "$TMP/remerge.meta" >/dev/null || return 1
+      cat "$TMP/remerge.json"
+      return 0
+    fi
+    grep -q TooManyRequestsException "$TMP/remerge.err" && ((SECONDS < deadline)) || return 1
+    sleep 15
+  done
+}
+index_status() { # index_status: the byHead index's status, ACTIVE once built
+  aws dynamodb describe-table --region "$REGION" --table-name "$INVENTORY_TABLE" \
+    --query "Table.GlobalSecondaryIndexes[?IndexName=='byHead'].IndexStatus | [0]" --output text 2>/dev/null ||
+    echo unknown
+}
+head_indexed() { # head_indexed ASSET-ID: "found" when the asset's head is in the byHead index
+  local shard
+  shard=$(printf 'H%02d' $((16#$(printf '"%s"' "$1" | sha256sum | cut -c1-2) % 16)))
+  aws dynamodb query --region "$REGION" --table-name "$INVENTORY_TABLE" --index-name byHead \
+    --key-condition-expression 'headShard = :s AND assetId = :a' \
+    --expression-attribute-values "$(jq -cn --arg s "$shard" --arg a "$1" '{":s": {S: $s}, ":a": {S: $a}}')" \
+    --output json 2>/dev/null | jq -e '.Count == 1' >/dev/null && echo found || echo missing
+}
 asset_where() { # asset_where ASSET-ID JQ-TEST: wait until the asset read satisfies the test; prints the code
   local deadline=$((SECONDS + ${SMOKE_PROCESS_SECONDS:-90})) code
   while :; do
@@ -550,12 +580,12 @@ validate "$TMP/pre-bad.json" > "$TMP/pre-bad.out"
 bad_rc=$?
 [[ $good_rc -eq 0 && $bad_rc -eq 1 ]] && grep -q 'attributes.cpuCount' "$TMP/pre-bad.out" &&
   grep -q 'attributes.environment' "$TMP/pre-bad.out"
-expect "active schema accepts and rejects the test's observations as expected" "$(grep -E 'INVALID|valid|attributes|identifiers' "$TMP/pre-good.out" "$TMP/pre-bad.out" | head -6 | tr '\n' ' ')" || exit 1
+expect $? "active schema accepts and rejects the test's observations as expected" "$(grep -E 'INVALID|valid|attributes|identifiers' "$TMP/pre-good.out" "$TMP/pre-bad.out" | head -6 | tr '\n' ' ')" || exit 1
 for src in "$SRC_A" "$SRC_B"; do
   code=$(admin GET "/v1/sources/$src")
   if [[ "$code" == 200 ]]; then
     jq -e --arg m "$MARKER" '(.source // .).description == $m' "$TMP/body" >/dev/null
-    expect "existing source $src belongs to the smoke test" || exit 1
+    expect $? "existing source $src belongs to the smoke test" || exit 1
   else
     check "source $src is absent or ours" 404 "$code" "$(body)" || exit 1
   fi
@@ -576,12 +606,12 @@ CLIENT_SECRET=$(jq -r '.credentials.clientSecret // empty' "$TMP/body" 2>/dev/nu
 rm -f "$TMP/body" # the only file that ever held the secret
 check "register collector $COLLECTOR" 201 "$code"
 [[ -n "$CLIENT_ID" && -n "$CLIENT_SECRET" ]]
-expect "registration returned credentials" || exit 1
+expect $? "registration returned credentials" || exit 1
 check "register the same collector again is 409" 409 \
   "$(admin POST /v1/collectors "{\"collectorId\":\"$COLLECTOR\",\"displayName\":\"x\",\"sourceIds\":[\"$SRC_A\"]}")" "$(body)"
 settle "collector list includes $COLLECTOR" 200 "" -- listed
 ! grep -qi secret "$TMP/body"
-expect "collector list carries no secrets"
+expect $? "collector list carries no secrets"
 
 echo "--- people sign-in and roles"
 if [[ -z "$TEST_CLIENT" ]]; then
@@ -634,7 +664,7 @@ for attempt in 1 2 3 4 5 6; do
   sleep 5 # a brand-new app client can take a few seconds to become usable
 done
 [[ -n "$TOKEN" ]]
-expect "token issued for $COLLECTOR" || exit 1
+expect $? "token issued for $COLLECTOR" || exit 1
 check "a collector token cannot use the administration routes" 401 "$(person GET /v1/schema "$TOKEN")" "$(body)"
 
 echo "--- ingestion"
@@ -646,7 +676,7 @@ check "observation with a tampered-signature token is 403" 403 \
 
 check "valid observation is accepted (202)" 202 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
 jq -e '.accepted == 1 and .results[0].status == "accepted"' "$TMP/body" >/dev/null
-expect "response reports accepted"
+expect $? "response reports accepted"
 REQUEST_ID=$(jq -r .requestId "$TMP/body")
 RECEIVED_AT=$(jq -r .receivedAt "$TMP/body")
 
@@ -654,7 +684,7 @@ RECEIVED_AT=$(jq -r .receivedAt "$TMP/body")
 aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
   --key "{\"pk\":{\"S\":\"SRC#$SRC_A\"},\"sk\":{\"S\":\"OBS#$OID\"}}" --query 'Item.sk.S' --output text 2>/dev/null |
   grep -qx "OBS#$OID"
-expect "observation item is in DynamoDB"
+expect $? "observation item is in DynamoDB"
 # ADR-0017: the item carries its occurrence (instance) and the hot window frozen at ingestion,
 # and a to-do for processing was written in the same transaction, under a T shard.
 aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
@@ -663,7 +693,7 @@ aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-
 INSTANCE=$(jq -r '.Item.instance.S // empty' "$TMP/item.json")
 HOT_UNTIL=$(jq -r '.Item.hotUntil.N // empty' "$TMP/item.json")
 [[ -n "$INSTANCE" && -n "$HOT_UNTIL" ]]
-expect "observation carries instance and hotUntil" "$(jq -c .Item "$TMP/item.json" 2>/dev/null)"
+expect $? "observation carries instance and hotUntil" "$(jq -c .Item "$TMP/item.json" 2>/dev/null)"
 # With the worker deployed it may already have decided and deleted the to-do; then the decision,
 # which only the to-do's transaction can produce, is the proof.
 todo_or_decision() {
@@ -675,18 +705,18 @@ todo_or_decision() {
     --output json 2>/dev/null | jq -e '.Item.decision' >/dev/null
 }
 todo_or_decision
-expect "a processing to-do was written with the observation (T shard), or already decided"
+expect $? "a processing to-do was written with the observation (T shard), or already decided"
 DAY_PATH=${RECEIVED_AT:0:10}
 DAY_PATH=${DAY_PATH//-//}
 aws s3api head-object --region "$REGION" --bucket "$BUCKET" \
   --key "raw/$SRC_A/$DAY_PATH/$REQUEST_ID.json" >/dev/null 2>&1
-expect "raw request bytes are in S3"
+expect $? "raw request bytes are in S3"
 aws s3api get-object --region "$REGION" --bucket "$BUCKET" \
   --key "observations/${RECEIVED_AT:0:10}/$SRC_A/$OID/$INSTANCE.json" "$TMP/archive.json" >/dev/null 2>&1 &&
   jq -e --arg i "$INSTANCE" --argjson h "${HOT_UNTIL:-0}" --arg o "$OID" \
     '.format == 2 and .instance == $i and .hotUntil == $h and .observation.observationId == $o' \
     "$TMP/archive.json" >/dev/null
-expect "version-2 occurrence archive is in S3 (written by the first request)"
+expect $? "version-2 occurrence archive is in S3 (written by the first request)"
 
 # The archiver (ADR-0011) confirms the S3 copy from the table's stream, then sets the expiry,
 # counted from receipt. Normally seconds; the stream path batches for up to 5 seconds.
@@ -706,13 +736,13 @@ while :; do
   sleep 3
 done
 [[ -n "$GOT_TTL" ]]
-expect "archiver confirmed the observation ($((SECONDS - ARCHIVE_START))s): archivedAt set, no longer pending"
+expect $? "archiver confirmed the observation ($((SECONDS - ARCHIVE_START))s): archivedAt set, no longer pending"
 [[ "$GOT_TTL" == "$WANT_TTL" && "$GOT_TTL" == "$HOT_UNTIL" ]]
-expect "expiry is the hotUntil frozen at ingestion ($HOT_DAYS days)" "ttl $GOT_TTL, hotUntil $HOT_UNTIL, want $WANT_TTL"
+expect $? "expiry is the hotUntil frozen at ingestion ($HOT_DAYS days)" "ttl $GOT_TTL, hotUntil $HOT_UNTIL, want $WANT_TTL"
 
 check "same observation again is a duplicate (202)" 202 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
 jq -e '.duplicate == 1 and .accepted == 0' "$TMP/body" >/dev/null
-expect "response reports duplicate"
+expect $? "response reports duplicate"
 
 PROCESSING=$(output processing WorkerFunctionName 2>/dev/null || true)
 if [[ -z "$PROCESSING" || "$PROCESSING" == None ]]; then
@@ -722,34 +752,34 @@ else
   D=$(decision_of "$SRC_A" "$OID" "$INSTANCE") || D=""
   ASSET_A=$(jq -r 'select(.kind == "assigned") | .assetId' <<<"${D:-null}" 2>/dev/null)
   [[ -n "$ASSET_A" ]]
-  expect "the worker assigned the observation to an asset" "${D:0:300}"
+  expect $? "the worker assigned the observation to an asset" "${D:0:300}"
   check "the asset reads back with this run's observation as provenance" ok \
     "$(asset_where "$ASSET_A" "[.asset.attributes[] | .provenance.observationId? // empty] | index(\"$OID\") != null")" "$(body)"
   jq -e '.asset.attributes.deviceName.provenance | (.sourceId and .instance and .rule and .registryVersion and .mergeEngineVersion)' "$TMP/body" >/dev/null
-  expect "provenance names the source, occurrence, rule and versions"
+  expect $? "provenance names the source, occurrence, rule and versions"
 
   I=$(submit "smoke-$RUN-new" ".identifiers[\"vm-id\"] = \"vm-smoke-$RUN\"") && D=$(decision_of "$SRC_A" "smoke-$RUN-new" "$I") || D=""
   jq -e --arg a "$ASSET_A" '.kind == "assigned" and .created == true and .assetId != $a' <<<"${D:-null}" >/dev/null 2>&1
-  expect "a new vm-id creates a new asset" "${D:0:300}"
+  expect $? "a new vm-id creates a new asset" "${D:0:300}"
 
   I=$(submit "smoke-$RUN-b" ".identifiers = {\"vm-id\": \"vm-smoke-$RUN-b\", \"source-native-id\": \"nat-$RUN\"}") &&
     D=$(decision_of "$SRC_A" "smoke-$RUN-b" "$I") || D=""
   ASSET_B=$(jq -r 'select(.kind == "assigned") | .assetId' <<<"${D:-null}" 2>/dev/null)
   [[ -n "$ASSET_B" && "$ASSET_B" != "$ASSET_A" ]]
-  expect "a second new asset holds a source-native id" "${D:0:300}"
+  expect $? "a second new asset holds a source-native id" "${D:0:300}"
 
   # Strong identifiers of two different assets on one observation: parked for a person, never merged.
   I=$(submit "smoke-$RUN-park" ".identifiers = {\"vm-id\": \"vm-smoke-0001\", \"source-native-id\": \"nat-$RUN\"}") &&
     D=$(decision_of "$SRC_A" "smoke-$RUN-park" "$I") || D=""
   jq -e '.kind == "parked"' <<<"${D:-null}" >/dev/null 2>&1
-  expect "an observation naming two assets is parked, not merged" "${D:0:300}"
+  expect $? "an observation naming two assets is parked, not merged" "${D:0:300}"
   if [[ -n "$D" ]]; then
     RECEIVED=$(jq -r .receivedAt <<<"$D")
     REVIEW_ID="R$(printf '["%s","%s","%s"]' "$SRC_A" "smoke-$RUN-park" "$I" | sha256sum | cut -c1-32)"
     aws dynamodb get-item --region "$REGION" --table-name "$CONTROL_TABLE" --consistent-read \
       --key "{\"pk\":{\"S\":\"REVIEW#${RECEIVED:0:7}\"},\"sk\":{\"S\":\"$RECEIVED#$REVIEW_ID\"}}" \
       --output json 2>/dev/null | jq -e '.Item.status.S == "open"' >/dev/null
-    expect "the parked observation has an open review item"
+    expect $? "the parked observation has an open review item"
     # The review queue's read routes (read-only, web-ui.md section 2). The list is read without
     # strong consistency, so give it a moment to show the item.
     settle "the review queue lists the parked observation first" 200 "" -- review_listed "$RECEIVED~$REVIEW_ID"
@@ -759,12 +789,12 @@ else
       .item.reason == "ambiguous" and .item.status == "open" and .item.candidateCount == 2
       and ([.candidates[].assetId] | sort) == ([$a, $b] | sort)
       and ([.report.identifiers[].type] | sort) == ["source-native-id", "vm-id"]' "$TMP/body" >/dev/null
-    expect "it names both candidate assets and shows the report's identifiers" "$(head -c 400 "$TMP/body")"
+    expect $? "it names both candidate assets and shows the report's identifiers" "$(head -c 400 "$TMP/body")"
   fi
 
   check "the inventory list for virtual-system answers" 200 "$(admin GET '/v1/assets?type=virtual-system')" "$(body)"
   jq -e '.assets | length > 0' "$TMP/body" >/dev/null
-  expect "the list holds assets"
+  expect $? "the list holds assets"
 
   # The field index (data-model 6.5): the merge that published the smoke asset wrote its entries,
   # a low-variety field's in the shard its asset id picks.
@@ -776,6 +806,40 @@ else
       index_entry "IDX#virtual-system#environment#$SHARD" "=test#ASSET#$ASSET_A"
   fi
 
+  # The re-merge pass (ADR-0017 section 7). The deploy that adds its index leaves DynamoDB
+  # building it; wait for that once. Then re-saving a source changes the rules without a new
+  # report, and one run on demand must merge the smoke asset under the new registry version.
+  REMERGE=$(output processing RemergeFunctionName 2>/dev/null || true)
+  if [[ -n "$REMERGE" && "$REMERGE" != None && -n "$ASSET_A" ]]; then
+    status=$(index_status)
+    deadline=$((SECONDS + ${SMOKE_INDEX_SECONDS:-1800}))
+    [[ "$status" != ACTIVE ]] && echo "     waiting for the byHead index to finish building ($status)"
+    while [[ "$status" != ACTIVE ]] && ((SECONDS < deadline)); do
+      sleep 15
+      status=$(index_status)
+    done
+    check "the byHead index is built" ACTIVE "$status"
+    settle "the smoke asset's head is in the byHead index" found "" -- head_indexed "$ASSET_A"
+    check "re-save source $SRC_A: new rules, and no new report" 200 \
+      "$(admin PUT "/v1/sources/$SRC_A" "$(source_json "$SRC_A" true)")" "$(body)"
+    REGISTRY=$(jq -r '.registryVersion // empty' "$TMP/body")
+    # A run cut short by its budget is continued; the merges are counted across the runs.
+    R=""
+    MERGED=0
+    for _ in 1 2 3; do
+      R=$(remerge_run) || { R=""; break; }
+      n=$(jq -r '.merged' <<<"$R" 2>/dev/null)
+      [[ "$n" =~ ^[0-9]+$ ]] && MERGED=$((MERGED + n))
+      [[ $(jq -r .passes <<<"$R") != 0 ]] && break
+    done
+    jq -e --argjson m "$MERGED" '.passes >= 1 and .failed == 0 and $m >= 1' <<<"${R:-null}" >/dev/null 2>&1
+    expect $? "the re-merge pass merges the stale records, with no failures" \
+      "${R:0:300}$(head -c 300 "$TMP/remerge.err" 2>/dev/null)"
+    [[ -n "$R" ]] && echo "     re-merge: $(jq -c '{passes, clean, scanned, merged, blocked, failed}' <<<"$R")"
+    check "the smoke asset is merged under the new registry version" ok \
+      "$(asset_where "$ASSET_A" ".asset.attributes.deviceName.provenance.registryVersion == \"$REGISTRY\"")" "$(body)"
+  fi
+
   # CSV export (requirements 11.1): the gateway passes the compressed file through unchanged,
   # the file holds the smoke asset's row, and a masked field cannot be asked for.
   if [[ -n "$ASSET_A" ]]; then
@@ -784,11 +848,11 @@ else
       "$(export_csv 'type=virtual-system&columns=deviceName,cpuCount&header=name')" "$(redact < "$TMP/export.csv")"
     grep -qi '^content-encoding: gzip' "$TMP/export.h" && grep -qi '^content-type: text/csv' "$TMP/export.h" &&
       grep -qi '^content-disposition: attachment; filename="muster-virtual-system-' "$TMP/export.h"
-    expect "it arrives as a compressed CSV attachment" "$(tr -d '\r' < "$TMP/export.h" | grep -i '^content-' | tr '\n' ' ')"
+    expect $? "it arrives as a compressed CSV attachment" "$(tr -d '\r' < "$TMP/export.h" | grep -i '^content-' | tr '\n' ' ')"
     [[ "$(head -1 "$TMP/export.csv" | tr -d '\r')" == $'\xef\xbb\xbf"assetId","assetType","deviceName","cpuCount"' ]]
-    expect "it starts with a byte-order mark and the chosen columns" "$(head -1 "$TMP/export.csv" | od -c | head -2)"
+    expect $? "it starts with a byte-order mark and the chosen columns" "$(head -1 "$TMP/export.csv" | od -c | head -2)"
     grep -qF "\"$ASSET_A\",\"virtual-system\",\"smoke-vm01\",\"2\"" "$TMP/export.csv"
-    expect "it holds the smoke asset's row" "$(grep -F "$ASSET_A" "$TMP/export.csv" | head -1 | tr -d '\000-\011\013-\037\177')"
+    expect $? "it holds the smoke asset's row" "$(grep -F "$ASSET_A" "$TMP/export.csv" | head -1 | tr -d '\000-\011\013-\037\177')"
     MASKED_FIELD=$(jq -r '[.fields[] | select(.sensitivity == "confidential" or .sensitivity == "restricted")
       | select((.appliesTo // ["virtual-system"]) | index("virtual-system"))][0].name // empty' "$TMP/schema.json")
     if [[ -n "$MASKED_FIELD" ]]; then
@@ -805,19 +869,19 @@ observation "$SRC_A" "smoke-$RUN-bad" '.attributes.cpuCount = 0 | .attributes.en
 check "invalid observation is rejected (400)" 400 "$(ingest /v1/observations "$TMP/bad.json" "$TOKEN")" "$(body)"
 jq -e '[.results[0].problems[].path] | (index("attributes.cpuCount") != null and index("attributes.environment") != null)' \
   "$TMP/body" >/dev/null
-expect "rejection names both bad fields"
+expect $? "rejection names both bad fields"
 
 observation "$SRC_A" "smoke-$RUN-many" \
   '.identifiers = ([range(25)] | map({key: "smoke-ident-\(.)", value: "v"}) | from_entries)' > "$TMP/many.json"
 check "observation with 25 identifiers is rejected (400)" 400 "$(ingest /v1/observations "$TMP/many.json" "$TOKEN")" "$(body)"
 jq -e '[.results[0].problems[] | select(.path == "identifiers" and (.message | test("at most 24")))] | length == 1' \
   "$TMP/body" >/dev/null
-expect "rejection says at most 24 identifiers"
+expect $? "rejection says at most 24 identifiers"
 
 jq -cs . <(observation "$SRC_A" "smoke-$RUN-b1") <(observation "$SRC_A" "smoke-$RUN-b2" '.attributes.cpuCount = 0') > "$TMP/batch.json"
 check "mixed batch is partly accepted (200)" 200 "$(ingest /v1/observations/batch "$TMP/batch.json" "$TOKEN")" "$(body)"
 jq -e '.accepted == 1 and .rejected == 1' "$TMP/body" >/dev/null
-expect "batch reports 1 accepted, 1 rejected"
+expect $? "batch reports 1 accepted, 1 rejected"
 
 jq -cn --arg s "$SRC_A" '[range(501) | {sourceId: $s}]' > "$TMP/big.json"
 check "batch of 501 is too large (413)" 413 "$(ingest /v1/observations/batch "$TMP/big.json" "$TOKEN")" "$(body)"
@@ -858,27 +922,27 @@ else
   code=$(curl -sS -o "$TMP/index.html" -D "$TMP/web-headers" -w '%{http_code}' "$WEB/")
   check "GET $WEB/ serves the interface" 200 "$code"
   grep -q '<div id="root">' "$TMP/index.html"
-  expect "index.html is the Muster page"
+  expect $? "index.html is the Muster page"
   hdr() { tr -d '\r' < "$TMP/web-headers" | awk -v h="$1" 'index(tolower($0), tolower(h) ":") == 1 {sub(/^[^:]*: */, ""); print}'; }
   [[ "$(hdr content-security-policy)" == *"default-src 'none'"* && "$(hdr content-security-policy)" == *"script-src 'self'"* ]]
-  expect "content security policy is strict" "$(hdr content-security-policy)"
+  expect $? "content security policy is strict" "$(hdr content-security-policy)"
   [[ "$(hdr content-security-policy)" != *unsafe-* ]]
-  expect "content security policy allows no unsafe-inline or unsafe-eval"
+  expect $? "content security policy allows no unsafe-inline or unsafe-eval"
   [[ "$(hdr strict-transport-security)" == *max-age=63072000* ]]
-  expect "HSTS is two years" "$(hdr strict-transport-security)"
+  expect $? "HSTS is two years" "$(hdr strict-transport-security)"
   [[ "$(hdr x-frame-options)" == DENY && "$(hdr x-content-type-options)" == nosniff ]]
-  expect "the page cannot be framed or sniffed"
+  expect $? "the page cannot be framed or sniffed"
   [[ "$(hdr cache-control)" == no-cache ]]
-  expect "browsers revalidate index.html on every load" "$(hdr cache-control)"
+  expect $? "browsers revalidate index.html on every load" "$(hdr cache-control)"
   check "plain http redirects to https" "301" \
     "$(curl -sS -o /dev/null -w '%{http_code}' "http://${WEB#https://}/")"
   code=$(curl -sS -o "$TMP/web-config.json" -w '%{http_code}' "$WEB/config.json")
   check "GET config.json" 200 "$code"
   jq -e --arg api "${API%/}" --arg c "$WEB_CLIENT" --arg s "$SIGNIN" \
     '.apiUrl == $api and .clientId == $c and .signInUrl == $s' "$TMP/web-config.json" >/dev/null
-  expect "config.json names this API, sign-in domain and web client" "$(jq -c . "$TMP/web-config.json" 2>/dev/null)"
+  expect $? "config.json names this API, sign-in domain and web client" "$(jq -c . "$TMP/web-config.json" 2>/dev/null)"
   ! jq -e 'tostring | test("(?i)secret")' "$TMP/web-config.json" >/dev/null
-  expect "config.json holds no secret"
+  expect $? "config.json holds no secret"
   check "the site bucket refuses direct reads" 403 \
     "$(curl -sS -o /dev/null -w '%{http_code}' "https://$WEB_BUCKET.s3.$REGION.amazonaws.com/index.html")"
   # Sign-in and the API accept a browser only from configured addresses (ADR-0016). These two
@@ -889,7 +953,7 @@ else
   check "the API accepts browser calls from the interface (CORS)" "$WEB" "${allow:-none}"
   loc=$(curl -sS -o /dev/null -w '%{redirect_url}' "$SIGNIN/oauth2/authorize?response_type=code&client_id=$WEB_CLIENT&redirect_uri=$WEB/&scope=openid&state=smoke&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256")
   [[ -n "$loc" && "$loc" != *error=* ]]
-  expect "managed login accepts the interface's return address" "${loc:0:200}"
+  expect $? "managed login accepts the interface's return address" "${loc:0:200}"
 fi
 
 echo

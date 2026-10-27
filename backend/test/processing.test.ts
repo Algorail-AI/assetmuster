@@ -15,9 +15,22 @@ import {
   type DecideDeps,
 } from '../src/processing/decide.js';
 import { indexItems } from '../src/field-index.js';
-import { decisionObjectKey, identifierPk, reviewKey } from '../src/processing/keys.js';
+import { decisionObjectKey, HEAD_SHARDS, identifierPk, reviewKey } from '../src/processing/keys.js';
+import { targetKeyOf } from '../src/processing/merge.js';
+import type { ProcessingMetrics } from '../src/processing/metrics.js';
 import type { Decision, Occurrence } from '../src/processing/model.js';
 import type { MergeCommit } from '../src/processing/ports.js';
+import {
+  DEFAULT_REMERGE_BUDGET,
+  needsRemerge,
+  parseCheckpoint,
+  parseCursor,
+  runRemerge,
+  type HeadCursor,
+  type RemergeCheckpoint,
+  type RemergeDeps,
+  type RemergeStore,
+} from '../src/processing/remerge.js';
 import { mergeRaws } from '../src/processing/resolve.js';
 import type { SourceRecord } from '../src/store/types.js';
 import { silentLog } from './fakes.js';
@@ -81,17 +94,20 @@ function observe(
   reg: Partial<SourceRecord> = {},
 ): NormalizedObservation {
   seq++;
+  // A minute per observation, from the given hour on.
+  const at = (hour: number) =>
+    `2026-10-17T${String(hour + Math.floor(seq / 60)).padStart(2, '0')}:${String(seq % 60).padStart(2, '0')}:00Z`;
   const env = {
     sourceId,
     observationId: `obs-${seq}`,
-    observedAt: `2026-10-17T10:${String(seq).padStart(2, '0')}:00Z`,
+    observedAt: at(10),
     assetType: 'virtual-system',
     identifiers: { 'vm-id': 'vm-0001' },
     attributes: { deviceName: 'web-01', hypervisor: 'hv-a', cpuCount: 2, environment: 'test' },
     ...over,
   };
   const v = validateObservation(compiled, source(sourceId, reg), env, {
-    receivedAt: `2026-10-17T11:${String(seq).padStart(2, '0')}:00Z`,
+    receivedAt: at(11),
     schemaRevision: '1',
   });
   if (!v.ok) throw new Error(JSON.stringify(v.problems));
@@ -799,5 +815,497 @@ describe('review regressions (Codex round 1, security review)', () => {
     const cleared = ingest(observe('cmdb', { observationMode: 'patch', artifacts: [] }));
     await processTodo(deps, cleared);
     expect(store.current.get(assetId)!.artifacts).toHaveLength(0);
+  });
+});
+
+/** The `byHead` index over the fake store's heads, in shard and asset-id order, and a checkpoint. */
+class FakeRemergeStore implements RemergeStore {
+  checkpoint?: RemergeCheckpoint;
+  pages: string[] = [];
+  /** Each page asked for: the shard, and the asset id its cursor resumes after. */
+  starts: [string, string | undefined][] = [];
+  constructor(private readonly p: FakeProcessingStore) {}
+  async listHeads(shard: string, limit: number, cursor?: HeadCursor) {
+    this.pages.push(shard);
+    this.starts.push([shard, cursor?.assetId]);
+    const ids = [...this.p.heads.values()]
+      .filter((h) => h.headShard === shard)
+      .map((h) => h.assetId)
+      .sort();
+    const from = cursor ? ids.filter((id) => id <= cursor.assetId).length : 0;
+    const entries = ids.slice(from, from + limit).map((assetId) => {
+      const h = this.p.heads.get(assetId)!;
+      return {
+        assetId,
+        ...(h.mergedState ? { mergedTarget: h.mergedState.targetKey } : {}),
+        ...(h.mergeBlocked ? { blockedTarget: h.mergeBlocked.targetKey } : {}),
+      };
+    });
+    const last = entries.at(-1);
+    return from + limit < ids.length && last
+      ? { entries, next: this.resumeAfter(shard, last) }
+      : { entries };
+  }
+  resumeAfter(shard: string, entry: { assetId: string }): HeadCursor {
+    return { pk: `ASSET#${entry.assetId}`, sk: 'HEAD', headShard: shard, assetId: entry.assetId };
+  }
+  /** Stored as-is, in place of `checkpoint`: what a corrupted item would hold. */
+  raw?: unknown;
+  async getCheckpoint() {
+    const stored = this.raw ?? this.checkpoint;
+    if (stored === undefined) return undefined;
+    return parseCheckpoint(structuredClone(stored)) ?? ('malformed' as const);
+  }
+  saves: RemergeCheckpoint[] = [];
+  async putCheckpoint(c: RemergeCheckpoint) {
+    this.checkpoint = structuredClone(c);
+    this.saves.push(structuredClone(c));
+  }
+}
+
+describe('the re-merge pass (ADR-0017 section 7)', () => {
+  let remerge: FakeRemergeStore;
+  let emitted: ProcessingMetrics[];
+  let clock: number;
+  const T0 = Date.parse('2026-10-27T12:00:00.000Z');
+  const remergeDeps = (over: Partial<RemergeDeps> = {}): RemergeDeps => ({
+    store: remerge,
+    processing: store,
+    metrics: (m) => emitted.push(m),
+    log: silentLog,
+    now: () => new Date(T0 + clock),
+    sleep: async (ms) => {
+      slept.push(ms);
+    },
+    budget: { ...DEFAULT_REMERGE_BUDGET, pageSize: 2 },
+    ...over,
+  });
+  let slept: number[];
+  const target = () => targetKeyOf(store.pointers!.schemaRevision, store.pointers!.registryVersion);
+
+  /** `n` assets, reported once each by cmdb. */
+  async function assets(n: number) {
+    const out: string[] = [];
+    for (let i = 1; i <= n; i++) {
+      const occ = ingest(
+        observe('cmdb', {
+          identifiers: { 'vm-id': `vm-${i}` },
+          attributes: { deviceName: `web-${i}`, hypervisor: 'hv-a', cpuCount: 2 },
+        }),
+      );
+      expect(await processTodo(deps, occ)).toBe('done');
+      out.push((decisionOf(occ) as { assetId: string }).assetId);
+    }
+    return out;
+  }
+  /** Activate schema revision 2: environment becomes searchable, so every record changes. */
+  function newSchema() {
+    const doc = structuredClone(SCHEMA) as { fields: Record<string, unknown>[] };
+    const device = doc.fields.find((f) => f.name === 'deviceName')!;
+    device.searchable = false;
+    device.sortable = false;
+    const second = store.addSchema(2, doc as InventorySchemaInput);
+    store.pointers = { ...store.pointers!, schemaRevision: '2' };
+    return second;
+  }
+  const indexed = (assetId: string) =>
+    [...store.fieldIndex.values()]
+      .filter((i) => i.assetId === assetId)
+      .map((i) => `${i.pk} ${i.sk}`);
+
+  beforeEach(() => {
+    remerge = new FakeRemergeStore(store);
+    emitted = [];
+    clock = 0;
+    slept = [];
+  });
+
+  it('leaves current assets alone, and records a clean pass', async () => {
+    await assets(3);
+    const merges = store.merges;
+    const r = await runRemerge(remergeDeps());
+    expect(r).toMatchObject({ passes: 1, clean: true, scanned: 3, merged: 0, failed: 0 });
+    expect(store.merges).toBe(merges);
+    expect(r.backlogAgeSeconds).toBe(0);
+    expect(emitted).toEqual([{ RemergeRuns: 1, RemergeBacklogAgeSeconds: 0 }]);
+    // A finished pass is never stored, so a failed last save cannot leave one behind.
+    expect(remerge.saves.every((c) => c.done.length < HEAD_SHARDS.length)).toBe(true);
+    // Every shard was paged, and the next run starts a new pass.
+    expect(new Set(remerge.pages)).toEqual(new Set(HEAD_SHARDS));
+    expect(remerge.checkpoint).toMatchObject({ target: target(), done: [], changed: 0 });
+  });
+
+  it('merges assets that stopped reporting under the new rules, then confirms with a clean pass', async () => {
+    const ids = await assets(3);
+    const second = newSchema();
+    const r = await runRemerge(remergeDeps());
+    expect(r).toMatchObject({ passes: 2, clean: true, merged: 3, failed: 0, backlogAgeSeconds: 0 });
+    for (const id of ids) {
+      expect(store.heads.get(id)!.mergedState!.targetKey).toBe(target());
+      expect(store.current.get(id)!.schemaRevision).toBe('2');
+      // The index follows the record: the field revision 2 stopped indexing is gone.
+      expect(indexed(id).sort()).toEqual(
+        indexItems(store.current.get(id)!, second)
+          .map((i) => `${i.pk} ${i.sk}`)
+          .sort(),
+      );
+      expect(indexed(id).some((e) => e.includes('#deviceName '))).toBe(false);
+    }
+  });
+
+  it('backfills the index of a record merged before the index existed', async () => {
+    const [id] = await assets(1);
+    // As the field index's deployment left it: a merge-1 record and head, and no entries.
+    const head = store.heads.get(id!)!;
+    head.mergedState = { ...head.mergedState!, targetKey: target().replace('merge-2', 'merge-1') };
+    store.current.get(id!)!.mergeEngineVersion = 'merge-1';
+    store.fieldIndex.clear();
+    expect(await runRemerge(remergeDeps())).toMatchObject({ merged: 1, clean: true });
+    expect(indexed(id!)).toContain(`IDX#virtual-system#deviceName =web-1#ASSET#${id}`);
+    expect(store.current.get(id!)!.mergeEngineVersion).toBe('merge-2');
+  });
+
+  it('skips an asset blocked under the active rules, and retries one blocked under older ones', () => {
+    const t = 'R|V|merge-2';
+    expect(needsRemerge({ assetId: 'a', mergedTarget: t }, t)).toBe(false);
+    expect(needsRemerge({ assetId: 'a', mergedTarget: t, blockedTarget: t }, t)).toBe(false);
+    expect(needsRemerge({ assetId: 'a', mergedTarget: t, blockedTarget: 'old' }, t)).toBe(true);
+    expect(needsRemerge({ assetId: 'a', mergedTarget: 'old' }, t)).toBe(true);
+    // Decided but never merged (a worker stopped between the two): merged now.
+    expect(needsRemerge({ assetId: 'a' }, t)).toBe(true);
+  });
+
+  it('leaves a failing asset for the next pass, and the pass is not clean', async () => {
+    const ids = await assets(2);
+    newSchema();
+    clock = 3 * 3600_000;
+    // One asset's views cannot be read: its merge fails every time.
+    const getAllViews = store.getAllViews.bind(store);
+    store.getAllViews = async (a) => {
+      if (a === ids[0]) throw new Error('simulated read failure');
+      return getAllViews(a);
+    };
+    const r = await runRemerge(remergeDeps());
+    expect(r).toMatchObject({ passes: 1, clean: false, merged: 1, failed: 1 });
+    // No clean pass since the first run's start: the backlog age counts from there.
+    expect(r.backlogAgeSeconds).toBe(0);
+    clock += 25 * 3600_000;
+    const again = await runRemerge(remergeDeps());
+    expect(again).toMatchObject({ clean: false, failed: 1 });
+    expect(again.backlogAgeSeconds).toBe(25 * 3600);
+    expect(emitted.at(-1)).toMatchObject({ RemergeBacklogAgeSeconds: 25 * 3600 });
+    expect(store.heads.get(ids[1]!)!.mergedState!.targetKey).toBe(target());
+  });
+
+  it('resumes where a run ran out of time, and starts over when the rules change', async () => {
+    const ids = await assets(12);
+    newSchema();
+    // Each merge takes a simulated minute: a 10-minute budget stops the run part-way.
+    const commit = store.commitMerge.bind(store);
+    store.commitMerge = async (m) => {
+      clock += 60_000;
+      return commit(m);
+    };
+    const first = await runRemerge(
+      remergeDeps({
+        budget: {
+          ...DEFAULT_REMERGE_BUDGET,
+          pageSize: 1,
+          shardsInParallel: 1,
+          perShardInFlight: 1,
+        },
+      }),
+    );
+    expect(first.passes).toBe(0);
+    expect(first.merged).toBeGreaterThan(0);
+    expect(first.merged).toBeLessThan(ids.length);
+    const saved = remerge.checkpoint!;
+    expect(saved.target).toBe(target());
+    expect(saved.done.length).toBeLessThan(16);
+    // A second run finishes the pass, paging only the shards not done, then confirms with a full
+    // pass: a done shard is paged once per page it has (two heads a page), the others more.
+    remerge.pages = [];
+    const second = await runRemerge(remergeDeps());
+    expect(second).toMatchObject({ passes: 2, clean: true });
+    const heads = (shard: string) => [...store.heads.values()].filter((h) => h.headShard === shard);
+    const onePass = (shard: string) => Math.max(1, Math.ceil(heads(shard).length / 2));
+    const paged = (shard: string) => remerge.pages.filter((p) => p === shard).length;
+    for (const shard of HEAD_SHARDS)
+      if (saved.done.includes(shard)) expect(paged(shard)).toBe(onePass(shard));
+      else expect(paged(shard)).toBeGreaterThan(onePass(shard));
+    expect(first.merged + second.merged).toBe(ids.length);
+    for (const id of ids) expect(store.heads.get(id)!.mergedState!.targetKey).toBe(target());
+
+    // Part-way through a pass, the rules change: the next run starts over under the new target.
+    store.commitMerge = commit;
+    clock += 3600_000;
+    remerge.checkpoint = { ...remerge.checkpoint!, done: HEAD_SHARDS.slice(0, 8), changed: 4 };
+    store.pointers = { ...store.pointers!, registryVersion: '01J00000000000000000000001' };
+    remerge.pages = [];
+    const third = await runRemerge(remergeDeps());
+    expect(new Set(remerge.pages)).toEqual(new Set(HEAD_SHARDS));
+    expect(third).toMatchObject({ target: target(), merged: ids.length, clean: true });
+  });
+
+  it('resumes a page cut short at the first asset the run did not reach', async () => {
+    const ids = (await assets(12)).sort();
+    newSchema();
+    // Every head in one shard, four to a page, one merge at a time, a minute each: the tenth
+    // merge ends the 10-minute budget part-way through the third page.
+    for (const id of ids) store.heads.get(id)!.headShard = 'H00';
+    const commit = store.commitMerge.bind(store);
+    store.commitMerge = async (m) => {
+      clock += 60_000;
+      return commit(m);
+    };
+    const budget = {
+      ...DEFAULT_REMERGE_BUDGET,
+      pageSize: 4,
+      shardsInParallel: 1,
+      perShardInFlight: 1,
+    };
+    const first = await runRemerge(remergeDeps({ budget }));
+    expect(first).toMatchObject({ passes: 0, merged: 10 });
+    const current = (id: string) => store.heads.get(id)!.mergedState!.targetKey === target();
+    expect(ids.map(current)).toEqual([...Array(10).fill(true), false, false]);
+    expect(remerge.checkpoint!.cursors.H00!.assetId).toBe(ids[9]);
+    // Progress is saved page by page, so a run that died would lose one page at most.
+    expect(remerge.saves.map((c) => c.cursors.H00?.assetId)).toEqual([
+      ids[3],
+      ids[7],
+      ids[9],
+      ids[9],
+    ]);
+    // The next run starts there and merges exactly the two left, in its first pass.
+    remerge.starts = [];
+    store.commitMerge = commit;
+    const second = await runRemerge(remergeDeps({ budget }));
+    expect(remerge.starts[0]).toEqual(['H00', ids[9]]);
+    expect(second).toMatchObject({ passes: 2, clean: true, merged: 2 });
+    expect(ids.every(current)).toBe(true);
+  });
+
+  it("stops a long fold at its hard deadline and keeps its place, inside Lambda's limit", async () => {
+    const [id] = await assets(1);
+    // 250 reports the worker decided but could not project: three fold chunks are waiting.
+    const queryPending = store.queryPending.bind(store);
+    store.queryPending = async () => {
+      throw new Error('simulated outage');
+    };
+    for (let i = 0; i < 250; i++)
+      await processTodo(
+        deps,
+        ingest(
+          observe('cmdb', {
+            identifiers: { 'vm-id': 'vm-1' },
+            attributes: { deviceName: `web-${i}`, hypervisor: 'hv-a', cpuCount: 2 },
+          }),
+        ),
+      );
+    store.queryPending = queryPending;
+    newSchema();
+    expect(store.heads.get(id!)).toMatchObject({ assignGen: 251, foldedGen: 1 });
+    // Each fold chunk takes two simulated minutes; projections stop starting after one minute,
+    // and folding stops at three.
+    const advance = store.advanceFolded.bind(store);
+    store.advanceFolded = async (a, from, to) => {
+      clock += 2 * 60_000;
+      return advance(a, from, to);
+    };
+    const budget = { ...DEFAULT_REMERGE_BUDGET, timeBudgetMs: 60_000, hardStopMs: 3 * 60_000 };
+    const first = await runRemerge(remergeDeps({ budget }));
+    expect(first).toMatchObject({ passes: 0, merged: 0, failed: 0 });
+    expect(store.heads.get(id!)!.foldedGen).toBe(201);
+    expect(clock).toBeLessThan(5 * 60_000);
+    // The next run finishes the fold and merges the asset under the new rules.
+    clock += 3600_000;
+    const second = await runRemerge(remergeDeps({ budget }));
+    expect(second).toMatchObject({ merged: 1, failed: 0 });
+    expect(store.heads.get(id!)).toMatchObject({ assignGen: 251, foldedGen: 251 });
+    expect(store.heads.get(id!)!.mergedState!.targetKey).toBe(target());
+  });
+
+  it('never merges back a record a newer merge engine published', async () => {
+    const [id] = await assets(1);
+    await runRemerge(remergeDeps()); // a clean pass at the start
+    newSchema();
+    // A deploy is moving to merge-3; this run is the old code, still running.
+    const head = store.heads.get(id!)!;
+    head.mergedState = { ...head.mergedState!, targetKey: target().replace('merge-2', 'merge-3') };
+    expect(needsRemerge({ assetId: id!, mergedTarget: head.mergedState.targetKey }, target())).toBe(
+      false,
+    );
+    const merges = store.merges;
+    // Left alone, and counted: if merge-3 was rolled back, those records need a repair rebuild,
+    // so the pass stays unclean and the backlog alarm fires.
+    clock = 3600_000;
+    const r = await runRemerge(remergeDeps());
+    expect(r).toMatchObject({ merged: 0, newerEngine: 1, clean: false, passes: 1 });
+    expect(r.backlogAgeSeconds).toBe(3600);
+    expect(store.merges).toBe(merges);
+    // Even when the index still showed it stale, the merge itself leaves it alone.
+    const listHeads = remerge.listHeads.bind(remerge);
+    remerge.listHeads = async (s, l, c) => {
+      const page = await listHeads(s, l, c);
+      return {
+        ...page,
+        entries: page.entries.map((e) => ({ assetId: e.assetId, mergedTarget: 'old' })),
+      };
+    };
+    // And it is counted: the pass is not clean.
+    expect(await runRemerge(remergeDeps())).toMatchObject({
+      merged: 0,
+      failed: 0,
+      newerEngine: 1,
+      clean: false,
+    });
+    expect(store.merges).toBe(merges);
+  });
+
+  it('stops a merge at its hard deadline before it writes anything', async () => {
+    const [id] = await assets(1);
+    newSchema();
+    // Reading the source registration takes the run past its hard stop.
+    const getRegistration = store.getRegistration.bind(store);
+    store.getRegistration = async (s, v) => {
+      clock += 14 * 60_000;
+      return getRegistration(s, v);
+    };
+    const merges = store.merges;
+    expect(await runRemerge(remergeDeps())).toMatchObject({ merged: 0, failed: 0, passes: 0 });
+    expect(store.merges).toBe(merges);
+    expect(store.heads.get(id!)!.mergedState!.targetKey).not.toBe(target());
+    // The next run, with time to spare, merges it.
+    store.getRegistration = getRegistration;
+    clock += 3600_000;
+    expect(await runRemerge(remergeDeps())).toMatchObject({ merged: 1, failed: 0 });
+  });
+
+  it("starts none of a merge's reads after its hard deadline", async () => {
+    const occ = ingest(observe('cmdb'));
+    await processTodo(deps, occ);
+    await processTodo(deps, ingest(observe('hv')));
+    const id = (decisionOf(occ) as { assetId: string }).assetId;
+    expect(store.heads.get(id)!.sources).toHaveLength(2);
+    newSchema();
+    // The first source's registration read takes the run past its hard stop: the second is
+    // never asked for.
+    const getRegistration = store.getRegistration.bind(store);
+    let reads = 0;
+    store.getRegistration = async (s, v) => {
+      reads++;
+      clock += 14 * 60_000;
+      return getRegistration(s, v);
+    };
+    expect(await runRemerge(remergeDeps())).toMatchObject({ merged: 0, failed: 0 });
+    expect(reads).toBe(1);
+  });
+
+  it('backs off and retries a merge that loses a race, with a random wait that grows', async () => {
+    const [id] = await assets(1);
+    newSchema();
+    // Another transaction on the same item cancels the first three commits.
+    const commit = store.commitMerge.bind(store);
+    let lost = 0;
+    store.commitMerge = async (m) => (lost++ < 3 ? 'conflict' : commit(m));
+    expect(await runRemerge(remergeDeps())).toMatchObject({ merged: 1, failed: 0 });
+    expect(store.heads.get(id!)!.mergedState!.targetKey).toBe(target());
+    expect(slept).toHaveLength(3);
+    slept.forEach((ms, attempt) => expect(ms).toBeLessThan(50 * 2 ** attempt));
+    expect(slept.every((ms) => ms >= 0)).toBe(true);
+  });
+
+  it('stops part-way through a fold chunk at its hard deadline, writing nothing of it', async () => {
+    const [id] = await assets(1);
+    const queryPending = store.queryPending.bind(store);
+    store.queryPending = async () => {
+      throw new Error('simulated outage');
+    };
+    for (let i = 0; i < 150; i++)
+      await processTodo(
+        deps,
+        ingest(
+          observe('cmdb', {
+            identifiers: { 'vm-id': 'vm-1' },
+            attributes: { deviceName: `web-${i}`, hypervisor: 'hv-a', cpuCount: 2 },
+          }),
+        ),
+      );
+    store.queryPending = queryPending;
+    newSchema();
+    // Each occurrence takes a simulated second to load: the first chunk of 100 ends at 100 s,
+    // and the second must stop at the 130-second hard stop, not run on to 150.
+    const getObservationItem = store.getObservationItem.bind(store);
+    store.getObservationItem = async (o) => {
+      clock += 1000;
+      return getObservationItem(o);
+    };
+    const budget = { ...DEFAULT_REMERGE_BUDGET, timeBudgetMs: 60_000, hardStopMs: 130_000 };
+    expect(await runRemerge(remergeDeps({ budget }))).toMatchObject({ merged: 0, failed: 0 });
+    expect(store.heads.get(id!)).toMatchObject({ assignGen: 151, foldedGen: 101 });
+    expect(clock).toBe(130_000);
+  });
+
+  it('treats a malformed or future-dated checkpoint as corruption, and starts over', async () => {
+    await assets(2);
+    await runRemerge(remergeDeps());
+    const valid = remerge.checkpoint!;
+    for (const raw of [{ target: 'x' }, { ...valid, lastCleanAt: '2099-01-01T00:00:00.000Z' }]) {
+      remerge.raw = raw;
+      emitted = [];
+      const r = await runRemerge(remergeDeps());
+      expect(emitted[0]).toMatchObject({ Corruption: 1, RemergeRuns: 1 });
+      // Every asset is current, so the fresh pass is clean at once and the age resets.
+      expect(r).toMatchObject({ passes: 1, clean: true, backlogAgeSeconds: 0 });
+      remerge.raw = undefined;
+    }
+    // A pass left unclean after corruption ages from the epoch, so its alarm fires.
+    newSchema();
+    const getAllViews = store.getAllViews.bind(store);
+    store.getAllViews = async () => {
+      throw new Error('simulated read failure');
+    };
+    remerge.raw = { target: 'x' };
+    const r = await runRemerge(remergeDeps());
+    expect(r.clean).toBe(false);
+    expect(r.backlogAgeSeconds).toBeGreaterThan(50 * 365 * 86400);
+    store.getAllViews = getAllViews;
+  });
+
+  it('reads a malformed checkpoint or cursor as none', () => {
+    const cursor = { pk: 'ASSET#a', sk: 'HEAD', headShard: 'H03', assetId: 'a' };
+    expect(parseCursor('H03', cursor)).toEqual(cursor);
+    expect(parseCursor('H04', cursor)).toBeUndefined();
+    expect(parseCursor('H03', { ...cursor, pk: 'ASSET#b' })).toBeUndefined();
+    expect(parseCursor('H03', { ...cursor, extra: 'x' })).toBeUndefined();
+    expect(parseCursor('H03', { ...cursor, assetId: 1 })).toBeUndefined();
+    const good: RemergeCheckpoint = {
+      target: 't',
+      done: ['H00'],
+      cursors: { H03: cursor },
+      changed: 1,
+      failed: 0,
+      newer: 0,
+      passStartedAt: '2026-10-27T12:00:00.000Z',
+      lastCleanAt: '2026-10-27T11:00:00.000Z',
+    };
+    expect(parseCheckpoint(good)).toEqual(good);
+    // One saved before `newer` was counted reads as none newer.
+    const older: Partial<RemergeCheckpoint> = { ...good };
+    delete older.newer;
+    expect(parseCheckpoint(older)).toEqual(good);
+    for (const bad of [
+      { ...good, done: [...HEAD_SHARDS] },
+      { ...good, done: ['X99'] },
+      { ...good, done: ['H00', 'H00'] },
+      { ...good, cursors: { H04: cursor } },
+      { ...good, changed: -1 },
+      { ...good, newer: 'x' },
+      { ...good, lastCleanAt: 'yesterday' },
+      { ...good, target: 7 },
+      null,
+      [],
+    ])
+      expect(parseCheckpoint(bad)).toBeUndefined();
   });
 });

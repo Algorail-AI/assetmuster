@@ -9,6 +9,8 @@ import {
   Validations,
 } from 'aws-cdk-lib';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as events from 'aws-cdk-lib/aws-events';
+import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
@@ -46,6 +48,8 @@ export const REBUILD_SCAN_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'd
 
 export class ProcessingStack extends Stack {
   readonly workerFunction: NodejsFunction;
+  /** The hourly re-merge pass (ADR-0017 section 7). */
+  readonly remergeFunction: NodejsFunction;
   /** The rebuild runner; present only while rebuild.enabled is set. */
   readonly rebuildFunction?: NodejsFunction;
 
@@ -189,8 +193,8 @@ export class ProcessingStack extends Stack {
       noReturn,
     );
 
-    // ----- Control table. MERGEENGINE is not granted yet: the merge-engine activation marker
-    // and its check arrive with the re-merge pass (ADR-0017 section 7).
+    // ----- Control table. MERGEENGINE is not granted: the merge-engine activation marker is
+    // deferred (ADR-0017 section 7, as built); the re-merge pass catches up old-engine merges.
     grant('CtlReads', ['dynamodb:GetItem'], control.tableArn, [
       'SCHEMA',
       'SOURCEREGISTRY',
@@ -333,6 +337,8 @@ export class ProcessingStack extends Stack {
     new CfnOutput(this, 'WorkerRoleName', { value: fn.role!.roleName });
     new CfnOutput(this, 'Paused', { value: String(paused) });
 
+    this.remergeFunction = this.remergePass(props, tables, evidenceArn);
+
     if (config.rebuild.enabled && config.rebuild.targetGeneration !== undefined)
       this.rebuildFunction = this.rebuildRunner(
         props,
@@ -341,6 +347,207 @@ export class ProcessingStack extends Stack {
         liveInventory,
         evidenceArn,
       );
+  }
+
+  /**
+   * The re-merge pass (ADR-0017 section 7): every hour it merges each asset whose current record
+   * was computed under rules that are no longer active, including assets that have stopped
+   * reporting. Its role is section 11's projection role: what fold and merge use, the `byHead`
+   * index, and its own checkpoint. It cannot decide, park, claim, list, or write an observation.
+   */
+  private remergePass(
+    props: ProcessingStackProps,
+    tables: Record<'observations' | 'control' | 'inventory', TableRef>,
+    evidenceArn: string,
+  ): NodejsFunction {
+    const { config, storage } = props;
+    const { observations, control, inventory } = tables;
+    const paused = config.processing.paused;
+    const name = (suffix: string) => `${config.namePrefix}-${config.environment}-${suffix}`;
+    const fn = musterFunction(
+      this,
+      'Remerge',
+      'processing/remerge-handler.ts',
+      config,
+      {
+        MUSTER_ENVIRONMENT: config.environment,
+        MUSTER_OBSERVATIONS_TABLE: observations.tableName,
+        MUSTER_INVENTORY_TABLE: inventory.tableName,
+        MUSTER_CONTROL_TABLE: control.tableName,
+        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        NODE_OPTIONS: '--enable-source-maps',
+        ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
+      },
+      // One run at a time; it stops projecting after 10 minutes and checkpoints. None at all
+      // while the pipeline is paused (section 13, quiesce).
+      { timeout: Duration.minutes(15), reservedConcurrentExecutions: paused ? 0 : 1 },
+    );
+    const keys = (prefixes: string[]) => ({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': prefixes },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+    });
+    const transactionOnly = {
+      StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
+      StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+    };
+    const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
+    const grant = (
+      sid: string,
+      actions: string[],
+      resource: string,
+      prefixes: string[],
+      extra: Record<string, unknown> = {},
+    ) =>
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid,
+          actions,
+          resources: [resource],
+          conditions: { ...keys(prefixes), ...extra },
+        }),
+      );
+
+    // ----- Observations table: read-only. Fold loads each occurrence and its decision; the
+    // decision is read with its to-do in one consistent read.
+    grant('ObsReads', ['dynamodb:GetItem'], observations.tableArn, [
+      'SRC#*',
+      'DECAUTO#*',
+      'TODO#*',
+    ]);
+
+    // ----- Inventory table: heads, views, current records, pending markers and the field index,
+    // written only inside fold's and merge's transactions; and the byHead index's head shards.
+    grant('InvReads', ['dynamodb:GetItem', 'dynamodb:Query'], inventory.tableArn, [
+      'ASSET#*',
+      'PENDING#*',
+    ]);
+    grant('InvHeadIndex', ['dynamodb:Query'], `${inventory.tableArn}/index/byHead`, ['H*']);
+    grant(
+      'InvProjectionWrites',
+      ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
+      inventory.tableArn,
+      ['ASSET#*'],
+      transactionOnly,
+    );
+    grant(
+      'InvPendingDelete',
+      ['dynamodb:DeleteItem'],
+      inventory.tableArn,
+      ['PENDING#*'],
+      transactionOnly,
+    );
+    grant(
+      'InvFieldIndex',
+      ['dynamodb:PutItem', 'dynamodb:DeleteItem'],
+      inventory.tableArn,
+      ['IDX#*'],
+      transactionOnly,
+    );
+    grant('InvChecks', ['dynamodb:ConditionCheckItem'], inventory.tableArn, ['ASSET#*'], noReturn);
+
+    // ----- Control table: the rules merge reads and checks, and exactly its own checkpoint.
+    grant('CtlReads', ['dynamodb:GetItem'], control.tableArn, ['SCHEMA', 'SOURCEREGISTRY']);
+    grant('CtlRegistrations', ['dynamodb:GetItem', 'dynamodb:Query'], control.tableArn, [
+      'SOURCE#*',
+    ]);
+    grant(
+      'CtlChecks',
+      ['dynamodb:ConditionCheckItem'],
+      control.tableArn,
+      ['SCHEMA', 'SOURCEREGISTRY'],
+      noReturn,
+    );
+    grant(
+      'CtlCheckpoint',
+      ['dynamodb:GetItem', 'dynamodb:PutItem'],
+      control.tableArn,
+      ['SWEEP#process-remerge'],
+      noReturn,
+    );
+
+    // ----- Evidence bucket: read decision and occurrence archives, by exact key. No writes.
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'EvidenceRead',
+        actions: ['s3:GetObject'],
+        resources: [`${evidenceArn}/decisions/auto/*`, `${evidenceArn}/observations/*`],
+      }),
+    );
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'EvidenceList',
+        actions: ['s3:ListBucket'],
+        resources: [evidenceArn],
+        // Listing makes a read of a missing object answer 404 rather than 403.
+        conditions: { StringLike: { 's3:prefix': ['decisions/auto/*', 'observations/*'] } },
+      }),
+    );
+    for (const prefix of ['decisions/auto/*', 'observations/*'])
+      Validations.of(fn.role as unknown as Construct).acknowledge({
+        id: `AwsSolutions-IAM5[Resource::${storage.evidenceBucketArnExportName}/${prefix}]`,
+        reason:
+          'Object reads need an object-level wildcard; the re-merge pass reads decision and occurrence archives, by exact key, and writes nothing to S3.',
+      });
+    if (storage.key) {
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: 'DataKey',
+          actions: ['kms:Encrypt', 'kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey'],
+          resources: [storage.key.keyArn],
+        }),
+      );
+    }
+
+    // The next scheduled run is the retry, not Lambda's own retries of an asynchronous invoke.
+    fn.configureAsyncInvoke({ retryAttempts: 0 });
+    new events.Rule(this, 'RemergeSchedule', {
+      ruleName: name('remerge'),
+      description:
+        'Merges assets computed under rules that are no longer active (ADR-0017 section 7)',
+      schedule: events.Schedule.rate(Duration.hours(1)),
+      enabled: !paused,
+      targets: [
+        new targets.LambdaFunction(fn, {
+          event: events.RuleTargetInput.fromObject({ kind: 'remerge' }),
+          retryAttempts: 0,
+        }),
+      ],
+    });
+
+    // ----- Alarms (section 12): no completed run in three hours, and a backlog older than a day.
+    const metric = (metricName: string, statistic: string) =>
+      new cloudwatch.Metric({
+        namespace: PROCESSING_METRIC_NAMESPACE,
+        metricName,
+        dimensionsMap: { Environment: config.environment },
+        statistic,
+        period: Duration.hours(1),
+      });
+    new cloudwatch.Alarm(this, 'AlarmRemergeHeartbeat', {
+      alarmName: name('processing-remerge-heartbeat'),
+      alarmDescription:
+        'The re-merge pass has not completed a run in three hours (stopped schedule, paused pipeline, permission failure, or crash).',
+      metric: metric('RemergeRuns', 'SampleCount'),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'AlarmRemergeBacklog', {
+      alarmName: name('processing-remerge-incomplete'),
+      alarmDescription:
+        'No re-merge pass has found every asset current for over 24 hours: an asset keeps failing to merge (see the remerge function log).',
+      metric: metric('RemergeBacklogAgeSeconds', 'Maximum'),
+      threshold: 24 * 3600,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING, // the heartbeat covers silence
+    });
+
+    new CfnOutput(this, 'RemergeFunctionName', { value: fn.functionName });
+    new CfnOutput(this, 'RemergeRoleName', { value: fn.role!.roleName });
+    return fn;
   }
 
   /**
