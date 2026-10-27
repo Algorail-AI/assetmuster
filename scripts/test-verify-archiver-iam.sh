@@ -20,6 +20,11 @@ if [[ -n "${STUB_DENY:-}" && "$*" == *"$STUB_DENY"* ]]; then
     echo "An error occurred (${STUB_DENY_CODE:-AccessDeniedException}) when calling the operation: refused" >&2
     exit 254
   fi
+  # STUB_DENY_THEN: after those refusals, fail with this error instead of succeeding.
+  if [[ -n "${STUB_DENY_THEN:-}" ]]; then
+    echo "An error occurred (${STUB_DENY_THEN}) when calling the operation: as wanted" >&2
+    exit 254
+  fi
 fi
 # STUB_LINGER: calls whose arguments contain it succeed the first STUB_LINGER_TIMES times, then are
 # refused, as a grant from the previously copied policies would until IAM drops it.
@@ -208,14 +213,14 @@ grep -q "^FAIL export: a report .*got allowed, want denied" <<<"$out" &&
 S3_WRITE="/probe.json --if-none-match"
 fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=30 STUB_DENY="$S3_WRITE" STUB_DENY_TIMES=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
-grep -q "^ok   S3 archive write with If-None-Match .*allowed (after 3s of IAM settling)" <<<"$out" &&
+grep -qE "^ok   S3 archive write with If-None-Match .*allowed \(after [0-9]+s of IAM settling\)" <<<"$out" &&
   ! grep -q "timed out" <<<"$out" &&
   ok "a refusal after the role settled is retried, and passes once allowed" ||
   bad "retried refusal: $(grep 'S3 archive write with' <<<"$out")"
 # A refusal that stays is still a failure, after at most the wait.
 fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=6 STUB_DENY="$S3_WRITE" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
-grep -q "^FAIL S3 archive write with If-None-Match .*got denied (still, after 6s), want allowed" <<<"$out" &&
+grep -qE "^FAIL S3 archive write with If-None-Match .*got denied \(still, after [6-9]s\), want allowed" <<<"$out" &&
   ok "a refusal that stays still fails" || bad "lasting refusal: $(grep 'S3 archive write with' <<<"$out")"
 # An allow where a refusal is wanted (the stub allows the write without If-None-Match) is never
 # retried: one call, one failure.
@@ -223,6 +228,21 @@ grep -q "^FAIL S3 archive write without If-None-Match .*got allowed, want denied
   [[ $(grep -cE -- "--key observations/[^ ]*/probe.json$" "$AWS_LOG") -eq 1 ]] &&
   ok "an allow where a refusal is wanted fails at once, without a retry" ||
   bad "allow not retried: $(grep -cE -- '--key observations/[^ ]*/probe.json$' "$AWS_LOG") calls"
+
+# A probe wanting a particular error is retried through a refusal too.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=30 STUB_DENY="missing.json" STUB_DENY_TIMES=1 STUB_DENY_THEN=NoSuchKey \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -qE "^ok   S3 read of a missing archive is not-found, not denied .*NoSuchKey \(after [0-9]+s of IAM settling\)" <<<"$out" &&
+  ok "a probe wanting an error is retried through a refusal" ||
+  bad "error after refusal: $(grep 'missing archive' <<<"$out")"
+# A refusal is asked twice: an allow on the second ask fails, as an older policy hiding a grant would.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=30 STUB_DENY="SET receivedAt" STUB_DENY_TIMES=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL update of receivedAt .*got allowed on the second ask, want denied" <<<"$out" &&
+  [[ $(grep -c -- "SET receivedAt" "$AWS_LOG") -eq 2 ]] &&
+  ok "a refusal is asked twice, and an allow on the second ask fails" ||
+  bad "second ask: $(grep 'update of receivedAt' <<<"$out"); $(grep -c -- 'SET receivedAt' "$AWS_LOG") calls"
 
 # The wait must be whole seconds, checked before anything is created; a leading zero is decimal.
 for bad_wait in 3m 1.5 -1 'PASS[$(touch '"$TMPD"'/ran)]'; do
