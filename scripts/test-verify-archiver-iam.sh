@@ -26,15 +26,6 @@ if [[ -n "${STUB_DENY:-}" && "$*" == *"$STUB_DENY"* ]]; then
     exit 254
   fi
 fi
-# STUB_LINGER: calls whose arguments contain it succeed the first STUB_LINGER_TIMES times, then are
-# refused, as a grant from the previously copied policies would until IAM drops it.
-if [[ -n "${STUB_LINGER:-}" && "$*" == *"$STUB_LINGER"* ]]; then
-  n=$(($(cat "$LINGER_COUNT" 2>/dev/null || echo 0) + 1)); echo "$n" > "$LINGER_COUNT"
-  if [[ $n -gt ${STUB_LINGER_TIMES:-0} ]]; then
-    echo "An error occurred (AccessDeniedException) when calling the operation: refused" >&2
-    exit 254
-  fi
-fi
 case "$*" in
   *get-caller-identity*) echo "{\"Account\":\"${STUB_ACCOUNT:-123456789012}\",\"Arn\":\"${STUB_ARN:-arn:aws:sts::123456789012:assumed-role/r/s}\"}" ;;
   *ArchiverRoleName*) echo "${STUB_ROLE-muster-dev-archiverrole}" ;;
@@ -70,7 +61,6 @@ esac
 EOF
 chmod +x "$TMPD/bin/aws"
 export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" TX_COUNT="$TMPD/tx.count" DENY_COUNT="$TMPD/deny.count"
-export LINGER_COUNT="$TMPD/linger.count"
 cfg() { printf '{"namePrefix":"muster","environment":"%s","region":"example-region-1","account":"123456789012"}\n' "$1" > "$TMPD/cfg.json"; }
 
 bash -n "$SCRIPT" && ok "parses" || bad "syntax error"
@@ -140,7 +130,7 @@ out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations S
 # A role whose copied policies never take effect within the wait is one timeout failure, with the
 # error. Its allowed probes are skipped, an action allowed where it should be denied still fails,
 # and the roles after it (here the rebuild runner, and its trust check) are probed as usual.
-fresh() { : > "$AWS_LOG"; rm -f "$TX_COUNT" "$DENY_COUNT" "$LINGER_COUNT"; }
+fresh() { : > "$AWS_LOG"; rm -f "$TX_COUNT" "$DENY_COUNT"; }
 ADMIN_PUT="--table-name muster-dev-control --item"
 fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="$ADMIN_PUT" STUB_REBUILD_ROLE=muster-dev-rebuildrole \
@@ -193,20 +183,23 @@ out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="$ADMIN_PUT" STUB_DENY_CODE=Validation
 grep -q "^note admin: its first allowed action failed .*ValidationException" <<<"$out" && ! grep -q "^skip\|timed out" <<<"$out" &&
   grep -q "^FAIL admin: an ordinary control-table write .*got ValidationException, want allowed" <<<"$out" &&
   ok "an error other than a refusal is reported, not taken for a timeout" || bad "other error: $(grep admin <<<"$out" | head -2)"
-# The export role is probed after the read role on the same temporary role: a report read the read
-# role's policies still allow is retried until refused, and only then is it probed.
-REPORT_READ="pk, sk, instance, receivedAt, observation"
+# Each probed role gets a temporary role of its own, assumed by its own name, and cleanup deletes
+# every one: no answer can come from the policies of a role probed before it.
 fresh
-out=$(MUSTER_IAM_WAIT_SECONDS=30 STUB_EXPORT_ROLE=muster-dev-exportrole STUB_INVENTORY=muster-dev-inventory-g1 STUB_LINGER="$REPORT_READ" STUB_LINGER_TIMES=2 \
-  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
-[[ $(grep -c -- "$REPORT_READ" "$AWS_LOG") -ge 4 ]] && grep -q "^ok   export: a report .*denied" <<<"$out" &&
-  ok "the export probes wait until the previous role's report grant is gone" ||
-  bad "export linger: $(grep -c -- "$REPORT_READ" "$AWS_LOG") calls; $(grep 'export: a report' <<<"$out")"
-# A grant that never goes away is not waited out forever, and is reported.
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_WORKER_ROLE=muster-dev-workerrole STUB_EXPORT_ROLE=muster-dev-exportrole \
+  STUB_INVENTORY=muster-dev-inventory-g1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+want=$(printf 'muster-dev-iam-check-%s\n' admin archiver export ingest worker)
+created=$(grep -oE "iam create-role --role-name [^ ]+" "$AWS_LOG" | awk '{print $4}' | sort)
+assumed=$(grep -oE "sts assume-role --role-arn [^ ]+" "$AWS_LOG" | sed 's|.*:role/||' | sort)
+deleted=$(grep -oE "iam delete-role --role-name [^ ]+" "$AWS_LOG" | awk '{print $4}' | sort)
+[[ "$created" == "$want" && "$assumed" == "$want" && "$deleted" == "$want" ]] &&
+  ok "each probed role gets its own temporary role, and cleanup deletes every one" ||
+  bad "temporary roles: created [$created] assumed [$assumed] deleted [$deleted]"
+# An export grant that should not be there is reported.
 fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_EXPORT_ROLE=muster-dev-exportrole STUB_INVENTORY=muster-dev-inventory-g1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
 grep -q "^FAIL export: a report .*got allowed, want denied" <<<"$out" &&
-  ok "an export grant that stays is reported, not waited on forever" || bad "export allow: $(grep 'export: a report' <<<"$out")"
+  ok "an export grant that should not be there is reported" || bad "export allow: $(grep 'export: a report' <<<"$out")"
 
 # A refusal after the role settled (one IAM endpoint behind another) is retried, and passes once
 # the action is allowed; the pass says it waited.

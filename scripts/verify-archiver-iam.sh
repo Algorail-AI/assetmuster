@@ -9,8 +9,9 @@
 #   scripts/verify-archiver-iam.sh path/to/config.json
 #
 # How: a Lambda execution role cannot be assumed from a shell, so this copies each deployed
-# role's own policies, unchanged, onto a temporary role your credentials can assume, then runs
-# each probe as that role.
+# role's own policies, unchanged, onto a temporary role of its own that your credentials can
+# assume, then runs each probe as that role. A fresh role per probed role means no answer can come
+# from the policies of a role probed before it.
 # Archiver:
 #   allowed: the housekeeping update on an observation item; a write-once archive write; a query
 #            of an observation (P) shard of the pending index.
@@ -71,14 +72,11 @@
 # In the restore's inventory stage the runner holds the rebuild grants, probed as above.
 # The allowed update runs first and must succeed before any denial counts, and every denial is
 # asked twice, because IAM endpoints can disagree for a while after a policy is attached (probe).
-# Known limit: one temporary role takes each probed role's policies in turn, so for a while an
-# endpoint can still answer with the previous role's; a retried probe wanting an allow could pass
-# on that. Such a pass says it waited.
 #
 # Safety: dev or test only, unless VERIFY_CONFIRM names the environment. Refuses a different
-# account than the configuration's. The temporary role trusts only the identity running this
-# script. Your own credentials are never replaced: probes pass the role's keys per command. Its synthetic items, S3 objects, and the temporary role are
-# removed on success, failure, and Ctrl-C. The seeded observation item is already marked archived,
+# account than the configuration's. The temporary roles trust only the identity running this
+# script. Your own credentials are never replaced: probes pass the role's keys per command. Its
+# synthetic items, S3 objects, and the temporary roles are removed on success, failure, and Ctrl-C. The seeded observation item is already marked archived,
 # so the deployed archiver leaves it alone.
 #
 # Exit codes: 0 every probe as expected, 1 a probe or cleanup failed, 2 usage or setup.
@@ -151,7 +149,9 @@ BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketNa
   die "the ingestion stack has no IngestRoleName or AdminRoleName output"
 
 RUN="iam-check-$(date -u +%Y%m%d%H%M%S)-$(printf '%04x' $((RANDOM % 65536)))"
-TEMP_ROLE="$PREFIX-$ENVIRONMENT-archiver-iam-check"
+# One temporary role per probed role, named for it; every name this run may use is checked first.
+TEMP_BASE="$PREFIX-$ENVIRONMENT-iam-check"
+TEMP_LABELS=(archiver ingest admin worker read export restore rebuild)
 TMP=$(mktemp -d)
 key() { printf '{"pk":{"S":"%s"},"sk":{"S":"%s"}}' "$1" "$2"; }
 OBS_KEY=$(key "SRC#$RUN" "OBS#probe")
@@ -204,7 +204,7 @@ RESTORE_CTL_KEYS=("$(key "REVIEW#IAMPROBE-$RUN" restore)" "$(key "REVIEW#IAMPROB
 # them collides with a real item (MERGEENGINE's real sort key is ACTIVE).
 ADMIN_DENIED_KEYS=("$(key MERGEENGINE "PROBE-$RUN")" "$(key "SWEEP#$RUN" probe)" "$(key "REBUILD#$RUN" probe)")
 S3_KEY="observations/$RUN/probe.json"
-ROLE_CREATED=0 # cleanup removes only what this run created
+CREATED_ROLES=() # cleanup removes only what this run created
 SEEDED=0
 T_AK="" T_SK="" T_ST="" # the temporary role's keys, passed per command, never exported
 
@@ -258,15 +258,16 @@ cleanup() {
       done < <(jq -r '((.Versions // []) + (.DeleteMarkers // []))[] | [.Key, .VersionId] | @tsv' <<<"$listing")
     done
   fi
-  if [[ $ROLE_CREATED -eq 1 ]]; then
-    for p in $(aws iam list-role-policies --role-name "$TEMP_ROLE" --query PolicyNames --output text); do
-      aws iam delete-role-policy --role-name "$TEMP_ROLE" --policy-name "$p" || ok=1
+  local r p
+  for r in ${CREATED_ROLES[@]+"${CREATED_ROLES[@]}"}; do
+    for p in $(aws iam list-role-policies --role-name "$r" --query PolicyNames --output text); do
+      aws iam delete-role-policy --role-name "$r" --policy-name "$p" || ok=1
     done
-    aws iam delete-role --role-name "$TEMP_ROLE" || ok=1
-  fi
+    aws iam delete-role --role-name "$r" || ok=1
+  done
   rm -rf "$TMP"
   if [[ $ok -ne 0 ]]; then
-    echo "verify-archiver-iam: cleanup incomplete; delete role $TEMP_ROLE and items/objects under $RUN by hand" >&2
+    echo "verify-archiver-iam: cleanup incomplete; delete roles ${CREATED_ROLES[*]-} and items/objects under $RUN by hand" >&2
     return 1
   fi
 }
@@ -279,41 +280,41 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
-aws iam get-role --role-name "$TEMP_ROLE" >/dev/null 2>&1 &&
-  die "$TEMP_ROLE already exists (another run, or a failed cleanup); delete it first"
+for l in "${TEMP_LABELS[@]}"; do
+  aws iam get-role --role-name "$TEMP_BASE-$l" >/dev/null 2>&1 &&
+    die "$TEMP_BASE-$l already exists (another run, or a failed cleanup); delete it first"
+done
 
 jq -n --arg p "$TRUSTED" \
   '{Version: "2012-10-17", Statement: [{Effect: "Allow", Principal: {AWS: $p}, Action: "sts:AssumeRole"}]}' \
   > "$TMP/trust.json"
-aws iam create-role --role-name "$TEMP_ROLE" --assume-role-policy-document "file://$TMP/trust.json" \
-  --max-session-duration 3600 --description "TEMPORARY: scripts/verify-archiver-iam.sh; safe to delete" >/dev/null ||
-  die "cannot create $TEMP_ROLE"
-ROLE_CREATED=1
 
-# use_policies ROLE LABEL: give the temporary role exactly ROLE's inline policies, then assume it.
-# LABEL names the role in a timeout (see wait_until).
+# use_policies ROLE LABEL: create a temporary role with exactly ROLE's inline policies, then
+# assume it. LABEL names the temporary role, and the role in a timeout (see wait_until).
 use_policies() {
-  local source=$1 p creds=""
+  local source=$1 p creds="" temp
   LABEL=$2
+  temp="$TEMP_BASE-$LABEL"
   UNSETTLED=""
   [[ -z "$(aws iam list-attached-role-policies --role-name "$source" --query 'AttachedPolicies[].PolicyArn' --output text)" ]] ||
     die "$source has managed policies attached; this script copies inline policies only"
-  for p in $(aws iam list-role-policies --role-name "$TEMP_ROLE" --query PolicyNames --output text); do
-    aws iam delete-role-policy --role-name "$TEMP_ROLE" --policy-name "$p" || die "cannot reset $TEMP_ROLE"
-  done
+  aws iam create-role --role-name "$temp" --assume-role-policy-document "file://$TMP/trust.json" \
+    --max-session-duration 3600 --description "TEMPORARY: scripts/verify-archiver-iam.sh; safe to delete" >/dev/null ||
+    die "cannot create $temp"
+  CREATED_ROLES+=("$temp")
   for p in $(aws iam list-role-policies --role-name "$source" --query PolicyNames --output text); do
     aws iam get-role-policy --role-name "$source" --policy-name "$p" --query PolicyDocument --output json > "$TMP/p.json"
-    aws iam put-role-policy --role-name "$TEMP_ROLE" --policy-name "$p" --policy-document "file://$TMP/p.json" ||
+    aws iam put-role-policy --role-name "$temp" --policy-name "$p" --policy-document "file://$TMP/p.json" ||
       die "cannot copy policy $p"
   done
   echo "verify-archiver-iam: probing the policies of $source"
   # A new role can take several seconds to become assumable.
   for _ in $(seq 1 20); do
-    creds=$(aws sts assume-role --role-arn "arn:$PARTITION:iam::$ACCOUNT:role/$TEMP_ROLE" \
+    creds=$(aws sts assume-role --role-arn "arn:$PARTITION:iam::$ACCOUNT:role/$temp" \
       --role-session-name "$RUN" --query Credentials --output json 2>/dev/null) && break
     sleep 3
   done
-  [[ -n "$creds" ]] || die "could not assume $TEMP_ROLE"
+  [[ -n "$creds" ]] || die "could not assume $temp"
   T_AK=$(jq -r .AccessKeyId <<<"$creds")
   T_SK=$(jq -r .SecretAccessKey <<<"$creds")
   T_ST=$(jq -r .SessionToken <<<"$creds")
@@ -402,18 +403,6 @@ wait_until() {
       fi
       return 1
     fi
-    sleep 3
-    waited=$((waited + 3))
-  done
-}
-# wait_until_denied COMMAND...: retry an action the previous role's policies allowed and this
-# role's must refuse, until it is refused. IAM takes seconds to drop the last copy's policies as
-# well as to apply the new ones, and wait_until cannot see that when both roles allow its action.
-# Still allowed after IAM_WAIT seconds: go on, and the probes report the allow as a finding.
-wait_until_denied() {
-  local waited=0
-  while "$@" >/dev/null 2>&1; do
-    ((waited >= IAM_WAIT)) && return 0
     sleep 3
     waited=$((waited + 3))
   done
@@ -723,8 +712,6 @@ if [[ -n "$EXPORT_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   use_policies "$EXPORT_ROLE" export
   CUR_KEY=$(key "ASSET#IAMPROBE-$RUN" CURRENT)
   wait_until batch "$CUR_KEY" 'pk, sk, assetId, attributes'
-  # The read role, probed just before, may read reports; wait until its policies are gone too.
-  wait_until_denied rget "$TABLE" "$OBS_KEY" 'pk, sk, instance, receivedAt, observation'
   probe "export: a current record's own attributes" allowed batch "$CUR_KEY" 'pk, sk, assetId, attributes'
   probe "export: a request without a projection (everything)" denied batch "$CUR_KEY"
   probe "export: a source view's unmasked values" denied \
