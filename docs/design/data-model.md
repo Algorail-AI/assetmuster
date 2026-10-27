@@ -466,7 +466,8 @@ Two limits and how they are handled:
    each candidate's current record in batches and keeps it only if the entry is still the
    record's own and every predicate matches the record's whole value (an entry holds only its
    first 256 bytes). Each request reads at most 500 records and, after 10 seconds, starts no
-   further index query or batch of records; a page not full by then is returned as
+   further index query or batch of records beyond its first, so every request makes progress; a
+   page not full by then is returned as
    `partial`, with a cursor to continue, rather than refused, so a narrow filter under a sort on
    another field still works, a page at a time. If an inventory outgrows this, a search
    projection (OpenSearch or Athena over S3 exports) is the documented next step and does not

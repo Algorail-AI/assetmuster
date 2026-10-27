@@ -13,8 +13,10 @@
  * entry holds at most 256 bytes, so two values that differ only past that share an entry's value.
  *
  * Bounded: a request reads at most MAX_CANDIDATES records, and after SEARCH_TIME_BUDGET_MS it
- * starts no further index query or batch of records. A page that is not full by then is returned
- * as it is, marked `partial`, with a cursor to continue.
+ * starts no further index query or batch of records, except that it always reads its first batch
+ * (cut short at the first query it would need), so every request makes progress however slow the
+ * index is. A page that is not full by then is returned as it is, marked `partial`, with a cursor
+ * to continue.
  *
  * Guards (search part 1's security review): a filter or sort on a masked field (service.ts) is
  * refused with 403, and every other problem with 400, all before the index is read. Filter values
@@ -256,10 +258,13 @@ function equalsValue(f: FieldDefinition, text: string): string | { problem: stri
     if (text !== 'true' && text !== 'false') return { problem: 'expected true or false' };
     raw = text === 'true';
   } else if (f.type === 'enum') {
-    // Matching ignores case, so an allowed value in other capitals is that value.
+    // Matching ignores case, so an allowed value in other capitals is that value: any allowed
+    // value that folds the same and is itself valid, since all of them search alike.
     const folded = foldedValue('enum', text, f.normalization);
     const allowed = (f.allowedValues ?? []).find(
-      (a) => foldedValue('enum', a, f.normalization) === folded,
+      (a) =>
+        foldedValue('enum', a, f.normalization) === folded &&
+        storedValue(f, a).problem === undefined,
     );
     if (allowed !== undefined) raw = allowed;
   }
@@ -424,8 +429,10 @@ async function runSearch(
   };
   let read = 0;
   let partial = false;
+  // The first batch is always read: a request that only queried would hand back its own cursor.
+  const stop = () => read > 0 && late();
   while (found.length < limit) {
-    if (read >= MAX_CANDIDATES || late()) {
+    if (read >= MAX_CANDIDATES || stop()) {
       partial = true;
       break;
     }
@@ -443,7 +450,7 @@ async function runSearch(
       }
     }
     if (batch.length === 0) break;
-    if (late()) {
+    if (stop()) {
       putBack(batch, 0);
       partial = true;
       break;

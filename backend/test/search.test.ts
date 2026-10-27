@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- these tests assert on response and SDK command shapes */
-import { compileSchema } from '@muster/shared';
+import { compileSchema, type CompiledSchema } from '@muster/shared';
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { describe, expect, it } from 'vitest';
 import { indexItems, shardOf, type IndexItem } from '../src/field-index.js';
@@ -74,9 +74,13 @@ const noReviews: ReviewStore = {
 };
 
 /** An in-memory inventory: records, and their index entries as the merge writes them. */
-function fakeStore(records: Record<string, unknown>[], extra: IndexItem[] = []) {
+function fakeStore(
+  records: Record<string, unknown>[],
+  extra: IndexItem[] = [],
+  active: CompiledSchema = schema,
+) {
   const byId = new Map(records.map((r) => [String(r.assetId), r]));
-  const index = [...records.flatMap((r) => indexItems(r, schema)), ...extra];
+  const index = [...records.flatMap((r) => indexItems(r, active)), ...extra];
   const queries: { partition: string; prefix: string; after?: string; descending: boolean }[] = [];
   const reads: string[][] = [];
   const store: SearchStore & ReviewStore = {
@@ -106,7 +110,7 @@ function fakeStore(records: Record<string, unknown>[], extra: IndexItem[] = []) 
       );
     },
     async getActiveSchema() {
-      return schema;
+      return active;
     },
   };
   return { store, queries, reads, index };
@@ -392,9 +396,63 @@ describe('searchAssets', () => {
     );
   });
 
+  it('always reads its first batch, so a slow index never stops a search making progress', async () => {
+    // Codex's case: the asset is fetched, then the query for assets with no value uses up the
+    // budget. The asset must still come back.
+    const slowly = (store: SearchStore, ms: number, cap: number) => {
+      let now = 0;
+      const reads: number[] = [];
+      return {
+        clock: () => now,
+        reset: () => {
+          now = 0;
+          reads.push(0);
+        },
+        reads,
+        store: {
+          ...store,
+          queryIndex: async (partition, prefix, after, descending, limit) => {
+            now += ms;
+            return store.queryIndex(partition, prefix, after, descending, Math.min(limit, cap));
+          },
+          getCurrent: async (ids) => {
+            reads[reads.length - 1]! += ids.length;
+            return store.getCurrent(ids);
+          },
+        } as SearchStore,
+      };
+    };
+    const one = slowly(fakeStore([record(1, { hostname: 'a' })]).store, 6000, 100);
+    one.reset();
+    const r = await search(one.store, { sort: 'hostname' }, one.clock);
+    expect((r.body as { assets: { assetId: string }[] }).assets.map((a) => a.assetId)).toEqual([
+      id(1),
+    ]);
+    // Twelve assets, one entry per six-second query: every request still moves on, and the
+    // pages together hold every asset once, in order.
+    const many = Array.from({ length: 12 }, (_, i) => record(i + 1, { hostname: `h${i + 10}` }));
+    const slow = slowly(fakeStore(many).store, 6000, 1);
+    const ids: string[] = [];
+    let cursor: string | undefined;
+    for (let pages = 0; pages < 40; pages++) {
+      slow.reset();
+      const page = (
+        await search(slow.store, { sort: 'hostname', ...(cursor ? { cursor } : {}) }, slow.clock)
+      ).body as { assets: { assetId: string }[]; nextCursor?: string };
+      ids.push(...page.assets.map((a) => a.assetId));
+      if (!page.nextCursor) break;
+      expect(page.nextCursor).not.toBe(cursor);
+      cursor = page.nextCursor;
+    }
+    expect(ids).toEqual(many.map((m) => m.assetId));
+    // Every page that hands back a cursor read something; only the last may find nothing more.
+    expect(slow.reads.slice(0, -1).every((n) => n > 0)).toBe(true);
+  });
+
   it('refuses a startsWith longer than an index entry holds, rather than shorten it', async () => {
     const { store, queries } = fakeStore(fleet());
-    for (const text of [`${'a'.repeat(256)}b`, `${'é'.repeat(128)}x`]) {
+    // The last: 172 bytes as typed, 258 once lower-cased.
+    for (const text of [`${'a'.repeat(256)}b`, `${'é'.repeat(128)}x`, 'İ'.repeat(86)]) {
       const r = await search(store, { where: [`hostname:startsWith:${text}`] });
       expect(r.statusCode).toBe(400);
       expect(JSON.stringify(r.body)).toContain('limited to 256 bytes');
@@ -410,6 +468,31 @@ describe('searchAssets', () => {
     const prod = await allPages(store, { where: ['env:equals:PROD'] });
     expect(prod.sort()).toEqual([id(1), id(3), id(4), id(6)]);
     expect((await search(store, { where: ['env:equals:Staging'] })).statusCode).toBe(400);
+  });
+
+  it('keeps a valid pick-list spelling, or takes a valid one that folds the same', async () => {
+    // Two spellings that are the same once lower-cased; only the shorter fits an index entry.
+    const dotted = 'İ'.repeat(86);
+    const combining = 'i\u0307'.repeat(86);
+    const picky = compileSchema({
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 'server', label: 'Server' }],
+      identifierTypes: [
+        { name: 'k', label: 'k', strength: 'strong', namespace: { kind: 'global' } },
+      ],
+      fields: [
+        {
+          name: 'tag',
+          label: 'Tag',
+          type: 'enum',
+          allowedValues: [combining, dotted],
+          searchable: true,
+        },
+      ],
+    });
+    const { store } = fakeStore([record(1, { tag: dotted })], [], picky);
+    for (const text of [dotted, combining, combining.toUpperCase()])
+      expect(await allPages(store, { where: [`tag:equals:${text}`] }), text).toEqual([id(1)]);
   });
 
   it('pages a long walk in index pages, never more than one partition per field', async () => {
