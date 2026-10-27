@@ -329,7 +329,7 @@ echo '{"synthetic":"IAM probe"}' > "$TMP/body.json"
 
 # probe NAME WANT COMMAND...: WANT is allowed, denied, or an error name (e.g. PreconditionFailed).
 probe() {
-  local name=$1 want=$2 out got
+  local name=$1 want=$2 out got waited=0 retry
   shift 2
   # An unsettled role: only an allow where a denial is wanted still counts (it fails closed). A
   # probe wanting success or a particular error can depend on an earlier step that was skipped.
@@ -337,20 +337,32 @@ probe() {
     skipped "$name"
     return 0
   fi
-  if out=$("$@" 2>&1); then got=allowed; else
-    got=$(grep -oE '\((AccessDenied[A-Za-z]*|[A-Za-z]+)\)' <<<"$out" | head -1 | tr -d '()')
-    [[ "$got" == AccessDenied* ]] && got=denied
-    [[ -z "$got" ]] && got="error: ${out:0:200}"
-  fi
+  # IAM answers from many endpoints, and for a while after a policy is attached one can refuse
+  # what another already allows, even after wait_until saw it allowed. So a refusal where
+  # anything else is wanted is retried for up to a minute: a refused call changed nothing. An
+  # allow where a refusal is wanted is never retried; it fails at once.
+  retry=$((IAM_WAIT < 60 ? IAM_WAIT : 60))
+  while :; do
+    if out=$("$@" 2>&1); then got=allowed; else
+      got=$(grep -oE '\((AccessDenied[A-Za-z]*|[A-Za-z]+)\)' <<<"$out" | head -1 | tr -d '()')
+      [[ "$got" == AccessDenied* ]] && got=denied
+      [[ -z "$got" ]] && got="error: ${out:0:200}"
+    fi
+    [[ "$got" == denied && "$want" != denied ]] && ((waited < retry)) || break
+    sleep 3
+    waited=$((waited + 3))
+  done
   if [[ -n "$UNSETTLED" && "$got" != allowed ]]; then
     skipped "$name"
     return 0
   fi
   if [[ "$got" == "$want" ]]; then
     PASS=$((PASS + 1))
+    if ((waited > 0)); then got="$got (after ${waited}s of IAM settling)"; fi
     printf 'ok   %-62s %s\n' "$name" "$got"
   else
     FAIL=$((FAIL + 1))
+    if ((waited > 0)); then got="$got (still, after ${waited}s)"; fi
     printf 'FAIL %-62s got %s, want %s\n' "$name" "$got" "$want"
   fi
 }

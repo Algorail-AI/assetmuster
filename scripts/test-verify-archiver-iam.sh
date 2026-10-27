@@ -203,6 +203,27 @@ out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_EXPORT_ROLE=muster-dev-exportrole STUB_INVE
 grep -q "^FAIL export: a report .*got allowed, want denied" <<<"$out" &&
   ok "an export grant that stays is reported, not waited on forever" || bad "export allow: $(grep 'export: a report' <<<"$out")"
 
+# A refusal after the role settled (one IAM endpoint behind another) is retried, and passes once
+# the action is allowed; the pass says it waited.
+S3_WRITE="/probe.json --if-none-match"
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=30 STUB_DENY="$S3_WRITE" STUB_DENY_TIMES=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^ok   S3 archive write with If-None-Match .*allowed (after 3s of IAM settling)" <<<"$out" &&
+  ! grep -q "timed out" <<<"$out" &&
+  ok "a refusal after the role settled is retried, and passes once allowed" ||
+  bad "retried refusal: $(grep 'S3 archive write with' <<<"$out")"
+# A refusal that stays is still a failure, after at most the wait.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=6 STUB_DENY="$S3_WRITE" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL S3 archive write with If-None-Match .*got denied (still, after 6s), want allowed" <<<"$out" &&
+  ok "a refusal that stays still fails" || bad "lasting refusal: $(grep 'S3 archive write with' <<<"$out")"
+# An allow where a refusal is wanted (the stub allows the write without If-None-Match) is never
+# retried: one call, one failure.
+grep -q "^FAIL S3 archive write without If-None-Match .*got allowed, want denied" <<<"$out" &&
+  [[ $(grep -cE -- "--key observations/[^ ]*/probe.json$" "$AWS_LOG") -eq 1 ]] &&
+  ok "an allow where a refusal is wanted fails at once, without a retry" ||
+  bad "allow not retried: $(grep -cE -- '--key observations/[^ ]*/probe.json$' "$AWS_LOG") calls"
+
 # The wait must be whole seconds, checked before anything is created; a leading zero is decimal.
 for bad_wait in 3m 1.5 -1 'PASS[$(touch '"$TMPD"'/ran)]'; do
   fresh
