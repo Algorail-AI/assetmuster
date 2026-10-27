@@ -91,6 +91,8 @@ FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || FUNCTION=""
 [[ -n "$FUNCTION" && "$FUNCTION" != None ]] ||
   die "the rebuild runner is not deployed; deploy $CONFIG (rebuild.enabled) first"
 WORKER=$(output processing WorkerFunctionName) || die "cannot read WorkerFunctionName"
+REMERGE=$(output processing RemergeFunctionName 2>/dev/null) || REMERGE=""
+[[ "$REMERGE" == None ]] && REMERGE=""
 TARGET=$(output processing RebuildTargetTable) || die "cannot read RebuildTargetTable"
 # The runner checks every invocation against its deployed shard count; invoking another number
 # would leave shards waiting for ever, so the two must agree before anything starts.
@@ -140,6 +142,19 @@ busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/L
   --period 60 --statistics Maximum --query 'max(Datapoints[].Maximum) || `0`' --output text) ||
   die "cannot read the worker's concurrency metric"
 [[ "${busy%.*}" == 0 ]] || die "a worker ran in the last $((IDLE_SECONDS / 60)) minutes; the pipeline is not quiet"
+# The re-merge pass writes the live tables too. It is paused with the worker, and a run started
+# before the pause has hit its 15-minute timeout by the end of the wait above.
+if [[ -n "$REMERGE" ]]; then
+  reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$REMERGE" \
+    --query ReservedConcurrentExecutions --output text) || die "cannot read the re-merge pass's concurrency"
+  [[ "$reserved" == 0 ]] || die "the re-merge pass's reserved concurrency is $reserved, not 0; deploy with processing.paused"
+  busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/Lambda \
+    --metric-name ConcurrentExecutions --dimensions "Name=FunctionName,Value=$REMERGE" \
+    --start-time "$(date -u -d "-$IDLE_SECONDS seconds" +%Y-%m-%dT%H:%M:%SZ)" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --period 60 --statistics Maximum --query 'max(Datapoints[].Maximum) || `0`' --output text) ||
+    die "cannot read the re-merge pass's concurrency metric"
+  [[ "${busy%.*}" == 0 ]] || die "the re-merge pass ran in the last $((IDLE_SECONDS / 60)) minutes; the pipeline is not quiet"
+fi
 echo "rebuild: the pipeline is quiesced"
 
 # ---- 2. A fresh target, unless this run is being resumed.

@@ -27,9 +27,12 @@ case "$*" in
   *ControlTableName*) echo "muster-dev-control" ;;
   *"OutputKey=='Paused'"*) echo "${STUB_PAUSED:-true}" ;;
   *list-event-source-mappings*) printf '%s\t%s\n' "${STUB_STATE:-Disabled}" "${STUB_MODIFIED:-2020-01-01T00:00:00.000+00:00}" ;;
+  *RemergeFunctionName*) echo "${STUB_REMERGE:-muster-dev-remerge}" ;;
+  *get-function-concurrency*remerge*) echo "${STUB_REMERGE_RESERVED:-0}" ;;
   *get-function-concurrency*) echo "${STUB_RESERVED:-0}" ;;
   *NumberOfObjects*) echo "${STUB_OBJECTS:-10.0}" ;;
   *"s3api list-objects-v2"*) printf '%b\n' "${STUB_LISTED:-7}" ;;
+  *get-metric-statistics*remerge*) echo "${STUB_REMERGE_BUSY:-0.0}" ;;
   *get-metric-statistics*) echo "${STUB_BUSY:-0.0}" ;;
   *"dynamodb get-item"*) [[ -n "${STUB_RUN_EXISTS:-}" ]] && echo "{\"Item\":{\"phase\":{\"S\":\"views\"},\"shards\":{\"N\":\"${STUB_RUN_SHARDS:-1}\"}}}" || echo '{}' ;;
   *"dynamodb scan"*) echo "${STUB_TARGET_COUNT:-0}" ;;
@@ -88,6 +91,10 @@ STUB_PAUSED=false run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"not paused"*
 STUB_STATE=Enabled run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"is Enabled, not Disabled"* ]] && ok "an enabled stream mapping is refused" || bad "mapping ($rc)"
 STUB_RESERVED=2 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"reserved concurrency is 2"* ]] && ok "a worker that may still run is refused" || bad "reserved ($rc)"
 STUB_BUSY=1.0 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"not quiet"* ]] && ok "a recently busy worker is refused" || bad "busy ($rc)"
+STUB_REMERGE_RESERVED=1 run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"re-merge pass's reserved concurrency is 1"* ]] && ok "a re-merge pass that may still run is refused" || bad "remerge reserved ($rc)"
+STUB_REMERGE_BUSY=1.0 run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"re-merge pass ran in the last"* ]] && ok "a recently busy re-merge pass is refused" || bad "remerge busy ($rc)"
 STUB_MODIFIED=$(date -u +%s) run "$TMPD/cfg.json"
 [[ "$out" == *"waiting 15 minutes"* ]] && ok "waits out 15 minutes after a fresh pause (epoch time)" || bad "quiesce wait: $out"
 STUB_TARGET_COUNT=1 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"is not empty"* && ! -f "$INVOKES" ]] && ok "a non-empty target is refused for a new run" || bad "target ($rc)"

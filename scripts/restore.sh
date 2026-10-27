@@ -70,6 +70,9 @@ DRAIN_SECONDS=${MUSTER_RESTORE_DRAIN_SECONDS:-1800}
 # The worker's timeout (2 minutes) and a margin: after this, no request or worker that started
 # before the freeze can still be writing.
 QUIET_SECONDS=150
+# The re-merge pass runs for up to 15 minutes; after the freeze it is waited for by its own
+# concurrency metric, for at most this long.
+REMERGE_WAIT_SECONDS=1200
 
 die() {
   echo "restore: $*" >&2
@@ -196,6 +199,17 @@ output() {
   aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-$1" \
     --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
 }
+REMERGE=$(output processing RemergeFunctionName 2>/dev/null) || REMERGE=""
+[[ "$REMERGE" == None ]] && REMERGE=""
+remerge_idle() { # 0 when the re-merge pass is not deployed, or has not run for five minutes
+  [[ -z "$REMERGE" ]] && return 0
+  local busy
+  busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/Lambda \
+    --metric-name ConcurrentExecutions --dimensions "Name=FunctionName,Value=$REMERGE" \
+    --start-time "$(date -u -d '-300 seconds' +%Y-%m-%dT%H:%M:%SZ)" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --period 60 --statistics Maximum --query 'max(Datapoints[].Maximum) || `0`' --output text) || return 1
+  [[ "${busy%.*}" == 0 ]]
+}
 ask() { # ask QUESTION: 0 for yes
   [[ $YES -eq 1 ]] && return 0
   { : < /dev/tty; } 2>/dev/null || die "no terminal to ask on; pass --yes to proceed without asking"
@@ -262,6 +276,16 @@ if ! done_step freeze; then
   # Requests and workers that started before the freeze finish within their timeouts. Only then
   # is the recovery boundary set: every change made before it is in the copy.
   sleep "$QUIET_SECONDS"
+  # The re-merge pass is paused by the freeze too, but a run started before it may still be
+  # writing for up to 15 minutes.
+  waited=0
+  until remerge_idle; do
+    ((waited >= REMERGE_WAIT_SECONDS)) &&
+      die "the re-merge pass is still running $((REMERGE_WAIT_SECONDS / 60)) minutes after the freeze; run this again to continue"
+    echo "restore: waiting for a re-merge run that started before the freeze to finish"
+    sleep 60
+    waited=$((waited + 60))
+  done
   date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/frozen-at"
   mark freeze
 fi

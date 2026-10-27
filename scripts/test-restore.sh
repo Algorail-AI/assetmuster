@@ -30,6 +30,8 @@ case "$*" in
   *RebuildFunctionName*) [[ -n "${STUB_RUNNER_GONE:-}" ]] && echo None || echo "muster-dev-rebuild" ;;
   *RestoreStage*) echo "${STUB_DEPLOYED_STAGE:-None}" ;;
   *InventoryTableName*) echo "${STUB_LIVE_INVENTORY:-muster-dev-inventory-g1}" ;;
+  *RemergeFunctionName*) echo "${STUB_REMERGE:-None}" ;;
+  *get-metric-statistics*remerge*) [[ $(count remerge) -le ${STUB_REMERGE_BUSY_ROUNDS:-0} ]] && echo 1.0 || echo 0.0 ;;
   *"describe-table"*"control-pitr"*)
     if [[ $(count scratch) -le 1 ]]; then echo "An error occurred (ResourceNotFoundException)" >&2; exit 254; fi
     echo ACTIVE ;;
@@ -268,6 +270,19 @@ if [[ -x "${REAL_AWS:-}" ]]; then
   printf 'aws dynamodb restore-table-to-point-in-time --target-table-name x \\\n  --tags "Key=a,Value=b"\n' > "$TMPD/bad.sh"
   [[ "$(check_options "$TMPD/bad.sh")" == *"--tags"* ]] && ok "the option check catches an option on a continuation line" || bad "option check is blind"
 fi
+
+# A re-merge run that started before the freeze is waited for, by its concurrency metric, before
+# the recovery boundary is set; one that never stops is a refusal, not a boundary.
+fresh_state
+STUB_REMERGE=muster-dev-remerge STUB_REMERGE_BUSY_ROUNDS=2 run "$TMPD/cfg.json" --run-id rq --yes
+[[ $rc -eq 0 && $(grep -c 'get-metric-statistics .*Value=muster-dev-remerge' "$AWS_LOG") -eq 3 ]] &&
+  awk '/Value=muster-dev-remerge/ { m = NR } /^SLEEP 60$/ && m { s = NR } END { exit !(m && s) }' "$AWS_LOG" &&
+  [[ -f "$(state rq)/frozen-at" ]] && ok "waits for a re-merge run started before the freeze" ||
+  bad "re-merge wait ($rc): $(grep -c 'Value=muster-dev-remerge' "$AWS_LOG") checks"
+fresh_state
+STUB_REMERGE=muster-dev-remerge STUB_REMERGE_BUSY_ROUNDS=99 run "$TMPD/cfg.json" --run-id rr --yes
+[[ $rc -eq 2 && "$out" == *"re-merge pass is still running 20 minutes after the freeze"* && ! -f "$(state rr)/frozen-at" ]] &&
+  ok "a re-merge pass that never goes quiet stops the restore before the boundary" || bad "re-merge never quiet ($rc)"
 
 # ---- smoke-restore.sh: refusals happen before any deploy.
 srun() { : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }

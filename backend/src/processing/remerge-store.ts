@@ -62,7 +62,7 @@ export class DynamoRemergeStore implements RemergeStore {
     return { pk: `ASSET#${entry.assetId}`, sk: 'HEAD', headShard: shard, assetId: entry.assetId };
   }
 
-  async getCheckpoint(): Promise<RemergeCheckpoint | undefined> {
+  async getCheckpoint(): Promise<RemergeCheckpoint | 'malformed' | undefined> {
     const r = await this.doc.send(
       new GetCommand({
         TableName: this.t.control,
@@ -70,7 +70,8 @@ export class DynamoRemergeStore implements RemergeStore {
         ConsistentRead: true,
       }),
     );
-    return parseCheckpoint((r.Item as { checkpoint?: unknown } | undefined)?.checkpoint);
+    if (!r.Item) return undefined;
+    return parseCheckpoint((r.Item as { checkpoint?: unknown }).checkpoint) ?? 'malformed';
   }
 
   async putCheckpoint(checkpoint: RemergeCheckpoint): Promise<void> {

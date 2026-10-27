@@ -694,7 +694,7 @@ describe('the re-merge store (ADR-0017 section 7)', () => {
     });
   });
 
-  it('keeps its checkpoint at exactly its own key, and reads a malformed one as none', async () => {
+  it('keeps its checkpoint at exactly its own key, and tells a malformed one from none', async () => {
     const checkpoint = {
       target: 'T',
       done: ['H00'],
@@ -721,7 +721,9 @@ describe('the re-merge store (ADR-0017 section 7)', () => {
       ReturnValues: 'NONE',
     });
     stored = { checkpoint: { ...checkpoint, done: 'H00' } };
-    expect(await store.getCheckpoint()).toBeUndefined();
+    expect(await store.getCheckpoint()).toBe('malformed');
+    stored = { pk: 'SWEEP#process-remerge', sk: 'CHECKPOINT' };
+    expect(await store.getCheckpoint()).toBe('malformed');
     stored = undefined;
     expect(await store.getCheckpoint()).toBeUndefined();
   });

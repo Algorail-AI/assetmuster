@@ -344,9 +344,16 @@ wait for the hour:
 scripts/remerge-now.sh               # uses infrastructure/config/dev.json; waits up to 15 minutes
 ```
 
-It prints the run's report and says whether every asset is now current. Each schema activation
-or source edit therefore recomputes every asset once: about $0.04 at 2,000 assets and $0.20 at
-10,000.
+It prints the run's report and says whether the run found every asset current. It refuses
+credentials for another account than the configuration's. Each schema activation or source edit
+recomputes every asset once: about $0.04 at 2,000 assets and $0.20 at 10,000.
+
+**Upgrading to the re-merge pass.** The deploy that brings it adds the `byHead` index to the
+inventory table, and DynamoDB builds it in the background after CloudFormation reports the
+deploy finished: under 15 minutes for 57,000 items in dev. Until it is built, each run logs
+`Cannot read from backfilling global secondary index` for every shard and tries again the next
+hour. `make smoke` waits for it. Check with `aws dynamodb describe-table --table-name
+<prefix>-<env>-inventory-g<N> --query "Table.GlobalSecondaryIndexes[?IndexName=='byHead'].IndexStatus"`.
 
 A report the worker could not match to one asset is held back, not merged, and waits in the
 review queue (`GET /v1/review`, and the Review queue screen for administrators, stewards and
@@ -482,7 +489,7 @@ deployed runner's (and, when resuming, the run's).
    ```
 2. **Run it.** `scripts/rebuild.sh config/dev.json --run-id my-run`. It checks the pipeline is
    quiet, waits until 15 minutes have passed since the pause (the Lambda maximum, so no worker
-   started before it can still be running), checks the target is empty, and prints a cost
+   or re-merge run started before it can still be running), checks the target is empty, and prints a cost
    estimate (about $3.50 per million decisions; above `rebuild.confirmAboveUsd`, default $100, it
    needs `--confirm`). It then starts the run and invokes every shard at once, round after round,
    until the run is done; each round's line shows the phase and how many shards have finished
@@ -545,8 +552,9 @@ anything it checks every stage's configuration with the deployment's own validat
 control table has point-in-time recovery. Before each deploy it shows the change preview and asks. Its steps, each skipped once done, so re-running with
 the same `--run-id` resumes:
 
-1. **Freeze.** Pauses ingestion (collectors get `503` and retry), administration, and the worker,
-   and waits out their timeouts. If the observations table survived, it waits up to 30 minutes
+1. **Freeze.** Pauses ingestion (collectors get `503` and retry), administration, the worker and
+   the re-merge pass, and waits out their timeouts (for a re-merge run already going, up to 15
+   minutes, by its concurrency metric). If the observations table survived, it waits up to 30 minutes
    for the archiver to confirm the observations (their copies are already in the bucket), and
    counts the decisions the worker committed but never copied to the bucket: the restore decides
    those occurrences again, and the result may differ (ADR-0018 section 4).

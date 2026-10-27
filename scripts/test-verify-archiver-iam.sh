@@ -36,6 +36,9 @@ case "$*" in
   *ControlTableName*) echo "muster-dev-control" ;;
   *InventoryTableName*) echo "${STUB_INVENTORY:-}" ;;
   *list-attached-role-policies*) echo "" ;;
+  *"list-role-policies --role-name muster-dev-iam-check"*)
+    [[ -n "${STUB_ROLE_GONE:-}" ]] && { echo "An error occurred (NoSuchEntity) when calling the ListRolePolicies operation" >&2; exit 254; } || true ;;
+  *"create-role"*) [[ -n "${STUB_CREATE_FAILS:-}" ]] && { echo "An error occurred (EntityAlreadyExists)" >&2; exit 254; } || true ;;
   *"sts assume-role"*) echo '{"AccessKeyId":"AK","SecretAccessKey":"SK","SessionToken":"ST"}' ;;
   *"dynamodb get-item"*) echo '{"Item":{"pk":{"S":"x"}}}' ;;
   *transact-write-items*)
@@ -258,6 +261,17 @@ grep -q "^ok   remerge: a head shard of the byHead index" <<<"$out" &&
   grep -q 'delete-item .*--table-name muster-dev-control .*"SWEEP#process-remerge"},"sk":{"S":"IAMPROBE-' "$AWS_LOG" &&
   ok "the re-merge role is probed, and its checkpoint probe is cleaned up" ||
   bad "remerge probes: $(grep -c 'remerge' <<<"$out") lines"
+
+# A temporary role that never came into being (a Ctrl-C during its creation) is not a failed
+# cleanup; one this run could not create is never deleted, since it may be another run's.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_ROLE_GONE=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+[[ "$out" != *"cleanup incomplete"* ]] && ! grep -q "iam delete-role " "$AWS_LOG" &&
+  ok "cleanup passes over a temporary role that was never created" || bad "role gone: $(grep -c 'delete-role ' "$AWS_LOG")"
+fresh
+out=$(STUB_CREATE_FAILS=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"cannot create muster-dev-iam-check-archiver"* ]] && ! grep -q "iam delete-role\|list-role-policies --role-name muster-dev-iam" "$AWS_LOG" &&
+  ok "a temporary role this run could not create is left alone" || bad "create failed ($rc)"
 
 # The wait must be whole seconds, checked before anything is created; a leading zero is decimal.
 for bad_wait in 3m 1.5 -1 'PASS[$(touch '"$TMPD"'/ran)]'; do

@@ -629,12 +629,27 @@ writes nothing to it. It differs from this section as follows:
 - **The merge engine version is the code's constant; `MERGEENGINE` / `ACTIVE` and its activation
   role are not built.** Without the marker, a worker still running the previous code during a
   deploy can publish a merge under the old engine. Its head then carries the old target key, so
-  the next pass merges it again. The guarantee "every published merge was computed by the active
+  the next pass merges it again (and the pass itself never downgrades, below). The guarantee "every published merge was computed by the active
   engine" becomes "within an hour of a deploy". The marker returns when a merge engine change
   needs the stronger guarantee.
 - **One checkpoint item** (`SWEEP#process-remerge` / `CHECKPOINT`) holds the target, the shards
-  this pass finished, a cursor for each shard part-way, and when a pass was last clean. Each run
-  works for 10 minutes, then saves.
+  this pass finished, a cursor for each shard part-way, and when a pass was last clean. It is
+  saved after every page, so a run that dies loses one page per shard at most. No projection
+  starts after 10 minutes, and a fold still running at 13 stops between its chunks (each commits
+  on its own) and is left for the next run, so a run ends inside Lambda's 15.
+- **A checkpoint that does not parse**, or claims a time to come, is corruption: only the pass
+  writes it. The run counts `Corruption`, starts a new pass, and dates the last clean pass at the
+  epoch, so the backlog alarm fires until a pass is clean.
+- **Never a downgrade.** A run of the previous code still going during a deploy would see every
+  record the new engine merged as stale. The pass leaves a head merged, or blocked, under a newer
+  engine than its own, both when it picks assets and again inside the merge (`keepNewerEngine`).
+  The worker has no such guard; an old-engine merge it publishes is caught by the next pass.
+- **Quiesce.** `scripts/rebuild.sh` also requires the pass's reserved concurrency to be zero and
+  its `ConcurrentExecutions` metric idle; `scripts/restore.sh` waits after the freeze until that
+  metric shows no run for five minutes (at most 20).
+- **Its index is built after the deploy.** CloudFormation reports a deploy finished while
+  DynamoDB is still building a new index; until it is built, each run fails every shard and
+  tries again the next hour.
 - **Clean, as indexed:** a full pass that merged, blocked and failed nothing. An entry the index
   still shows as stale but whose head is current is a no-op, not a merge. A pass that merged
   something and failed nothing is followed at once by one more pass, to confirm it left nothing

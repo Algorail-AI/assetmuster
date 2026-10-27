@@ -33,7 +33,12 @@ for tool in aws jq; do command -v "$tool" >/dev/null || die "$tool is required";
 PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
 REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
+ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
 [[ $(jq -r '.fipsEndpoints // false' "$CONFIG") == true ]] && export AWS_USE_FIPS_ENDPOINT=true
+
+# The same stack name can exist in another account: never invoke someone else's pass.
+CALLER=$(aws sts get-caller-identity --query Account --output text) || die "no AWS credentials"
+[[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, not $ACCOUNT"
 
 output() {
   aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
@@ -61,9 +66,13 @@ if [[ -n "$(jq -r '.FunctionError // empty' <<<"$meta")" ]]; then
   echo "remerge-now: the run failed: $(jq -r '.errorMessage // .' "$OUT/report.json" 2>/dev/null | head -c 500)" >&2
   exit 1
 fi
+if ! jq -e 'type == "object" and (.passes | type) == "number"' "$OUT/report.json" >/dev/null 2>&1; then
+  echo "remerge-now: the run's report is not what the pass returns: $(head -c 300 "$OUT/report.json")" >&2
+  exit 1
+fi
 jq . "$OUT/report.json"
 if [[ $(jq -r .clean "$OUT/report.json") == true ]]; then
-  echo "remerge-now: every asset is current under the active rules"
+  echo "remerge-now: complete, as indexed: every asset the index lists was current under the rules this run started with"
 elif [[ $(jq -r .passes "$OUT/report.json") == 0 ]]; then
   echo "remerge-now: the run ran out of time part-way; run it again to continue"
 elif [[ $(jq -r .failed "$OUT/report.json") != 0 ]]; then

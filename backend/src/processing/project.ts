@@ -15,18 +15,27 @@ import {
   MAX_INDEX_CHANGES,
   type SourceView,
 } from './model.js';
-import { blockedEnvelope, mergeRecord, targetKeyOf } from './merge.js';
+import { blockedEnvelope, mergeRecord, newerEngine, targetKeyOf } from './merge.js';
 import type { ProcessingStore } from './ports.js';
 import { evidenceDigestOf, loadOccurrence, recordedDecision } from './load.js';
 import { ValidationFailure } from './validate.js';
 import { applyOccurrence } from './views.js';
 
 export class ProjectionError extends Error {}
+/** A projection stopped between fold chunks at its caller's deadline; its progress is kept. */
+export class ProjectionDeadline extends Error {}
 
 export interface ProjectDeps {
   store: ProcessingStore;
   log: Logger;
   metrics: ProcessingMetrics;
+  /** Stop folding once `now()` reaches `at` (the re-merge pass, inside Lambda's time limit). */
+  deadline?: { at: number; now: () => number };
+  /**
+   * Leave a record a newer merge engine published (the re-merge pass): during a deploy, a run of
+   * the old code must not merge it back under the old engine.
+   */
+  keepNewerEngine?: true;
 }
 
 /** How many times one projection retries after losing a compare-and-swap. */
@@ -54,6 +63,11 @@ export async function fold(deps: ProjectDeps, assetId: string): Promise<void> {
     const G = head.assignGen;
     const F = head.foldedGen;
     if (G === F) return;
+    // Each chunk commits on its own, so stopping here loses nothing: the next call continues.
+    if (deps.deadline && deps.deadline.now() >= deps.deadline.at)
+      throw new ProjectionDeadline(
+        `fold of ${assetId} stopped at its deadline, at generation ${F}`,
+      );
     const to = Math.min(G, F + FOLD_CHUNK);
     const markers = await store.queryPending(assetId, F + 1, to);
     const gens = new Set(markers.map((m) => m.gen));
@@ -129,6 +143,8 @@ async function merge(
     s.targetKey === target;
   // Already merged (or already blocked) for exactly these inputs: nothing to do.
   if (same(head.mergedState) && !head.mergeBlocked) return 'current';
+  if (deps.keepNewerEngine && newerEngine((head.mergeBlocked ?? head.mergedState)?.targetKey))
+    return 'current';
   if (same(head.mergeBlocked)) return 'blocked';
 
   // The published record's index entries, to be replaced. Read after the head: a merge that

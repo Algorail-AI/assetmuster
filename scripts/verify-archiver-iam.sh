@@ -273,9 +273,14 @@ cleanup() {
       done < <(jq -r '((.Versions // []) + (.DeleteMarkers // []))[] | [.Key, .VersionId] | @tsv' <<<"$listing")
     done
   fi
-  local r p
+  local r p policies
   for r in ${CREATED_ROLES[@]+"${CREATED_ROLES[@]}"}; do
-    for p in $(aws iam list-role-policies --role-name "$r" --query PolicyNames --output text); do
+    if ! policies=$(aws iam list-role-policies --role-name "$r" --query PolicyNames --output text 2>&1); then
+      # Interrupted while it was being created: it never existed.
+      [[ "$policies" == *NoSuchEntity* ]] || ok=1
+      continue
+    fi
+    for p in $policies; do
       aws iam delete-role-policy --role-name "$r" --policy-name "$p" || ok=1
     done
     aws iam delete-role --role-name "$r" || ok=1
@@ -313,10 +318,13 @@ use_policies() {
   UNSETTLED=""
   [[ -z "$(aws iam list-attached-role-policies --role-name "$source" --query 'AttachedPolicies[].PolicyArn' --output text)" ]] ||
     die "$source has managed policies attached; this script copies inline policies only"
-  aws iam create-role --role-name "$temp" --assume-role-policy-document "file://$TMP/trust.json" \
-    --max-session-duration 3600 --description "TEMPORARY: scripts/verify-archiver-iam.sh; safe to delete" >/dev/null ||
-    die "cannot create $temp"
+  # Listed before it is created, so a Ctrl-C during the call still cleans it up.
   CREATED_ROLES+=("$temp")
+  if ! aws iam create-role --role-name "$temp" --assume-role-policy-document "file://$TMP/trust.json" \
+    --max-session-duration 3600 --description "TEMPORARY: scripts/verify-archiver-iam.sh; safe to delete" >/dev/null; then
+    unset 'CREATED_ROLES[-1]' # not ours: it may be another run's
+    die "cannot create $temp"
+  fi
   for p in $(aws iam list-role-policies --role-name "$source" --query PolicyNames --output text); do
     aws iam get-role-policy --role-name "$source" --policy-name "$p" --query PolicyDocument --output json > "$TMP/p.json"
     aws iam put-role-policy --role-name "$temp" --policy-name "$p" --policy-document "file://$TMP/p.json" ||

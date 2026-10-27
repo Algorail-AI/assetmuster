@@ -16,7 +16,7 @@
 import { mapLimit } from '../archive/sweep.js';
 import type { Logger } from '../logging.js';
 import { HEAD_SHARDS } from './keys.js';
-import { targetKeyOf } from './merge.js';
+import { newerEngine, targetKeyOf } from './merge.js';
 import {
   count,
   ProcessingMetric,
@@ -24,7 +24,7 @@ import {
   type ProcessingMetricsWriter,
 } from './metrics.js';
 import type { ProcessingStore } from './ports.js';
-import { project, ProjectionError } from './project.js';
+import { project, ProjectionDeadline, ProjectionError } from './project.js';
 import { ValidationFailure } from './validate.js';
 
 /** One `byHead` index entry: the target its record was merged, or blocked, under. */
@@ -59,7 +59,8 @@ export interface RemergeStore {
   ): Promise<{ entries: HeadEntry[]; next?: HeadCursor }>;
   /** The cursor that resumes just after `entry`. */
   resumeAfter(shard: string, entry: HeadEntry): HeadCursor;
-  getCheckpoint(): Promise<RemergeCheckpoint | undefined>;
+  /** The checkpoint; 'malformed' when one is stored but does not parse. */
+  getCheckpoint(): Promise<RemergeCheckpoint | 'malformed' | undefined>;
   putCheckpoint(checkpoint: RemergeCheckpoint): Promise<void>;
 }
 
@@ -68,8 +69,13 @@ export interface RemergeBudget {
   shardsInParallel: number;
   /** Projections in flight per shard. */
   perShardInFlight: number;
-  /** Wall-clock budget for projecting, kept well inside Lambda's 15-minute limit. */
+  /** No projection starts after this long. */
   timeBudgetMs: number;
+  /**
+   * A projection still folding at this point stops between chunks and is left for the next run,
+   * so the run saves its checkpoint well inside Lambda's 15-minute limit.
+   */
+  hardStopMs: number;
   /** Index page size. */
   pageSize: number;
 }
@@ -78,6 +84,7 @@ export const DEFAULT_REMERGE_BUDGET: RemergeBudget = {
   shardsInParallel: 4,
   perShardInFlight: 4,
   timeBudgetMs: 10 * 60_000,
+  hardStopMs: 13 * 60_000,
   pageSize: 100,
 };
 
@@ -107,6 +114,8 @@ export interface RemergeReport {
 
 /** Whether an entry needs merging under `target`. Blocked under it: a person must act first. */
 export function needsRemerge(entry: HeadEntry, target: string): boolean {
+  // Merged by a newer engine: this is old code still running during a deploy. Never downgrade.
+  if (newerEngine(entry.blockedTarget ?? entry.mergedTarget)) return false;
   if (entry.blockedTarget !== undefined) return entry.blockedTarget !== target;
   return entry.mergedTarget !== target;
 }
@@ -126,141 +135,175 @@ export async function runRemerge(deps: RemergeDeps): Promise<RemergeReport> {
   const pointers = await deps.processing.getPointers();
   if (!pointers) throw new ProjectionError('schema or registry pointer is missing');
   const target = targetKeyOf(pointers.schemaRevision, pointers.registryVersion);
-  const saved = await deps.store.getCheckpoint();
-  // A target change discards the pass in progress: its done shards were current under old rules.
-  let cp =
-    saved?.target === target
-      ? saved
-      : newPass(target, started.toISOString(), saved?.lastCleanAt ?? started.toISOString());
-  const deadline = started.getTime() + deps.budget.timeBudgetMs;
+  const stored = await deps.store.getCheckpoint();
   const tally: ProcessingMetrics = {};
-  const run = { scanned: 0, merged: 0, blocked: 0, failed: 0 };
+  // Only this pass writes its checkpoint, so one that does not parse, or that claims a time to
+  // come, is corruption. Start over, and count the backlog from the epoch so its alarm fires
+  // until a clean pass.
+  const corrupt =
+    stored === 'malformed' || (stored !== undefined && !inThePast(stored, started.getTime()));
+  if (corrupt) {
+    count(tally, ProcessingMetric.corruption);
+    deps.log.error('re-merge checkpoint is malformed; starting a new pass');
+  }
+  const saved = corrupt ? undefined : (stored as RemergeCheckpoint | undefined);
+  const lastCleanAt = corrupt
+    ? new Date(0).toISOString()
+    : (saved?.lastCleanAt ?? started.toISOString());
+  const run: Run = {
+    deps,
+    target,
+    // A target change discards the pass in progress: its done shards were current under old rules.
+    cp: saved?.target === target ? saved : newPass(target, started.toISOString(), lastCleanAt),
+    tally,
+    totals: { scanned: 0, merged: 0, blocked: 0, failed: 0 },
+    softStop: started.getTime() + deps.budget.timeBudgetMs,
+    hardStop: started.getTime() + deps.budget.hardStopMs,
+    saving: Promise.resolve(),
+  };
   let passes = 0;
   let clean = false;
 
   for (;;) {
-    const todo = HEAD_SHARDS.filter((s) => !cp.done.includes(s));
-    const reports = await mapLimit(todo, deps.budget.shardsInParallel, (shard) =>
-      remergeShard(deps, tally, target, shard, cp.cursors[shard], deadline),
-    );
-    for (const r of reports) {
-      run.scanned += r.scanned;
-      run.merged += r.merged;
-      run.blocked += r.blocked;
-      run.failed += r.failed;
-      cp.changed += r.merged + r.blocked;
-      cp.failed += r.failed;
-      delete cp.cursors[r.shard];
-      if (r.completed) cp.done.push(r.shard);
-      else if (r.cursor) cp.cursors[r.shard] = r.cursor;
-    }
-    if (cp.done.length < HEAD_SHARDS.length) break; // out of time: the next run resumes
+    const todo = HEAD_SHARDS.filter((s) => !run.cp.done.includes(s));
+    await mapLimit(todo, deps.budget.shardsInParallel, (shard) => remergeShard(run, shard));
+    if (run.cp.done.length < HEAD_SHARDS.length) break; // out of time: the next run resumes
     passes++;
-    clean = cp.changed === 0 && cp.failed === 0;
+    clean = run.cp.changed === 0 && run.cp.failed === 0;
     const at = deps.now().toISOString();
-    const confirm = !clean && cp.failed === 0;
-    cp = newPass(target, at, clean ? at : cp.lastCleanAt);
+    const confirm = !clean && run.cp.failed === 0;
+    run.cp = newPass(target, at, clean ? at : run.cp.lastCleanAt);
     // A pass that merged everything it found and failed nothing gets one more pass, to confirm it
     // left nothing behind; one that failed waits for the next run.
-    if (!confirm || passes > 1 || deps.now().getTime() >= deadline) break;
+    if (!confirm || passes > 1 || deps.now().getTime() >= run.softStop) break;
   }
 
-  await deps.store.putCheckpoint(cp);
+  await run.saving;
+  await deps.store.putCheckpoint(run.cp);
   const backlogAgeSeconds = Math.max(
     0,
-    Math.floor((deps.now().getTime() - Date.parse(cp.lastCleanAt)) / 1000),
+    Math.floor((deps.now().getTime() - Date.parse(run.cp.lastCleanAt)) / 1000),
   );
   const report: RemergeReport = {
     target,
     passes,
     clean,
-    shardsDone: cp.done.length,
-    ...run,
+    shardsDone: run.cp.done.length,
+    ...run.totals,
     backlogAgeSeconds,
   };
   deps.log.info('re-merge run finished', { ...report });
-  count(tally, ProcessingMetric.remergeRuns);
-  tally[ProcessingMetric.remergeBacklogAgeSeconds] = backlogAgeSeconds;
-  deps.metrics(tally);
+  count(run.tally, ProcessingMetric.remergeRuns);
+  run.tally[ProcessingMetric.remergeBacklogAgeSeconds] = backlogAgeSeconds;
+  deps.metrics(run.tally);
   return report;
 }
 
-interface ShardReport {
-  shard: string;
-  completed: boolean;
-  cursor?: HeadCursor;
-  scanned: number;
-  merged: number;
-  blocked: number;
-  failed: number;
+interface Run {
+  deps: RemergeDeps;
+  target: string;
+  /** The pass in progress; shards update it as they go. */
+  cp: RemergeCheckpoint;
+  tally: ProcessingMetrics;
+  totals: { scanned: number; merged: number; blocked: number; failed: number };
+  softStop: number;
+  hardStop: number;
+  /** Checkpoint writes, one at a time, in order. */
+  saving: Promise<void>;
 }
 
-async function remergeShard(
-  deps: RemergeDeps,
-  tally: ProcessingMetrics,
-  target: string,
-  shard: string,
-  start: HeadCursor | undefined,
-  deadline: number,
-): Promise<ShardReport> {
-  const report: ShardReport = {
-    shard,
-    completed: false,
-    scanned: 0,
-    merged: 0,
-    blocked: 0,
-    failed: 0,
-  };
+/**
+ * Save the pass's progress so far. A run that dies (a Lambda timeout, say) then loses at most the
+ * page each shard was working on. A failed save is logged; the run's last save must succeed.
+ */
+function save(run: Run): void {
+  const snapshot = structuredClone(run.cp);
+  run.saving = run.saving.then(() =>
+    run.deps.store.putCheckpoint(snapshot).catch((err: unknown) => {
+      run.deps.log.warn('re-merge checkpoint save failed', { error: (err as Error).message });
+    }),
+  );
+}
+
+type Outcome = 'done' | 'unreached';
+
+async function remergeShard(run: Run, shard: string): Promise<void> {
+  const { deps, cp } = run;
   const log = deps.log.child({ shard });
-  const pastDeadline = () => deps.now().getTime() >= deadline;
-  let cursor = start;
+  const pastSoftStop = () => deps.now().getTime() >= run.softStop;
+  let cursor = cp.cursors[shard];
   try {
     for (;;) {
-      if (pastDeadline()) return { ...report, ...(cursor ? { cursor } : {}) };
+      if (pastSoftStop()) return; // its cursor, if any, is already in the checkpoint
       const page = await deps.store.listHeads(shard, deps.budget.pageSize, cursor);
-      let stoppedEarly = false;
-      let launched = 0; // entries are launched in page order, so the launched ones are a prefix
-      await mapLimit(page.entries, deps.budget.perShardInFlight, async (entry) => {
-        // Checked before every asset, not just between pages, so a slow page cannot overrun.
-        if (pastDeadline()) {
-          stoppedEarly = true;
-          return;
-        }
-        launched++;
-        report.scanned++;
-        if (!needsRemerge(entry, target)) return;
-        try {
-          const outcome = await project(
-            { store: deps.processing, log, metrics: tally },
-            entry.assetId,
-          );
-          if (outcome === 'merged') report.merged++;
-          else if (outcome === 'blocked') report.blocked++;
-        } catch (err) {
-          report.failed++;
-          if (err instanceof ValidationFailure) count(tally, ProcessingMetric.validationFailures);
-          log.error('re-merge of an asset failed; left for the next pass', {
-            assetId: entry.assetId,
-            error: (err as Error).message,
-            errorName: (err as Error).name,
-          });
-        }
-      });
-      // A page cut short resumes just after the last asset this run tried; the ones it never
-      // reached come first next time.
-      if (stoppedEarly) {
-        if (launched > 0) cursor = deps.store.resumeAfter(shard, page.entries[launched - 1]!);
-        continue;
+      const outcomes = await mapLimit(
+        page.entries,
+        deps.budget.perShardInFlight,
+        async (entry): Promise<Outcome> => {
+          // Checked before every asset, not just between pages, so a slow page cannot overrun.
+          if (pastSoftStop()) return 'unreached';
+          run.totals.scanned++;
+          if (!needsRemerge(entry, run.target)) return 'done';
+          try {
+            const outcome = await project(
+              {
+                store: deps.processing,
+                log,
+                metrics: run.tally,
+                deadline: { at: run.hardStop, now: () => deps.now().getTime() },
+                keepNewerEngine: true,
+              },
+              entry.assetId,
+            );
+            if (outcome === 'merged') run.totals.merged++;
+            else if (outcome === 'blocked') run.totals.blocked++;
+            if (outcome !== 'current') cp.changed++;
+          } catch (err) {
+            if (err instanceof ProjectionDeadline) return 'unreached';
+            run.totals.failed++;
+            cp.failed++;
+            if (err instanceof ValidationFailure)
+              count(run.tally, ProcessingMetric.validationFailures);
+            log.error('re-merge of an asset failed; left for the next pass', {
+              assetId: entry.assetId,
+              error: (err as Error).message,
+              errorName: (err as Error).name,
+            });
+          }
+          return 'done';
+        },
+      );
+      // A page cut short resumes just after the last asset before the first one this run did not
+      // finish: assets it never reached, or stopped folding, come first next time. Any done after
+      // that point are merged already, and are no-ops then.
+      const first = outcomes.indexOf('unreached');
+      if (first !== -1) {
+        if (first > 0) cursor = deps.store.resumeAfter(shard, page.entries[first - 1]!);
+        if (cursor) cp.cursors[shard] = cursor;
+        save(run);
+        return;
       }
       cursor = page.next;
-      if (!cursor) return { ...report, completed: true };
+      if (!cursor) {
+        delete cp.cursors[shard];
+        cp.done.push(shard);
+        save(run);
+        return;
+      }
+      cp.cursors[shard] = cursor;
+      save(run);
     }
   } catch (err) {
-    // The shard's paging failed: count it as a failure, keep its cursor, and try again next run.
+    // The shard's paging failed: count it, keep its cursor, and try again next run.
+    run.totals.failed++;
+    cp.failed++;
     log.error('re-merge shard failed', { error: (err as Error).message });
-    return { ...report, failed: report.failed + 1, ...(cursor ? { cursor } : {}) };
   }
 }
+
+/** Its times are not in the future (a minute's allowance for clocks). */
+const inThePast = (c: RemergeCheckpoint, now: number) =>
+  Date.parse(c.passStartedAt) <= now + 60_000 && Date.parse(c.lastCleanAt) <= now + 60_000;
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -287,6 +330,8 @@ export function parseCheckpoint(v: unknown): RemergeCheckpoint | undefined {
   if (!Array.isArray(done) || !done.every((s) => HEAD_SHARDS.includes(s as string)))
     return undefined;
   if (new Set(done).size !== done.length || !isObject(cursors)) return undefined;
+  // A finished pass is never stored: the next pass replaces it at once.
+  if (done.length === HEAD_SHARDS.length) return undefined;
   const parsed: Record<string, HeadCursor> = {};
   for (const [shard, c] of Object.entries(cursors)) {
     const cursor = HEAD_SHARDS.includes(shard) ? parseCursor(shard, c) : undefined;

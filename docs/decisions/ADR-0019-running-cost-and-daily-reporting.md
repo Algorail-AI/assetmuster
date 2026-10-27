@@ -118,11 +118,11 @@ for each changed searchable or sortable value, nothing for a report that changes
 in ten reports, that is about $0.10 a month at 2,000 assets and $0.50 at 10,000, inside the
 rounding of the table below.
 
-**Since 2026-10-27 the re-merge pass** (ADR-0017 section 7) runs hourly. Each merge also writes
-the asset's `byHead` index entry (about 2 write units, counted as if doubled inside the merge's
-transaction). Each run reads the whole index (about 50 read units at 2,000 assets) and runs about
-two seconds. With its two alarms and two metric series, about $0.90 a month at 2,000 assets and
-$1.25 at 10,000, mostly the alarms and metrics. Each schema activation or source edit then
+**Since 2026-10-27 the re-merge pass** (ADR-0017 section 7) runs hourly. Each merge also updates
+the asset's `byHead` index entry: one write unit, since an index write is not transactional and
+the entry is under 1 KB. Each run reads the whole index (about 50 read units at 2,000 assets) and
+runs about two seconds. With its two alarms and two metric series, about $0.85 a month at 2,000
+assets and $1.05 at 10,000, mostly the alarms and metrics. Each schema activation or source edit then
 recomputes every asset once: about $0.04 at 2,000 assets and $0.20 at 10,000.
 
 Adding two S3 PUTs per observation (occurrence and decision), one raw-body PUT per request, one

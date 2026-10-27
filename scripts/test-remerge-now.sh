@@ -13,6 +13,7 @@ cat > "$TMPD/bin/aws" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$AWS_LOG"
 case "$*" in
+  *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
   *RemergeFunctionName*) echo "${STUB_FUNCTION-muster-dev-remerge}" ;;
   *Paused*) echo "${STUB_PAUSED:-false}" ;;
   *"lambda invoke"*)
@@ -21,7 +22,9 @@ case "$*" in
       exit 254
     fi
     for out; do :; done # the last argument is the output file
-    printf '%s' "${STUB_REPORT:-{\"passes\":2,\"clean\":true,\"shardsDone\":0,\"merged\":3,\"failed\":0}}" > "$out"
+    report=${STUB_REPORT:-}
+    [[ -n "$report" ]] || report='{"passes":2,"clean":true,"shardsDone":0,"merged":3,"failed":0}'
+    printf '%s' "$report" > "$out"
     if [[ -n "${STUB_FUNCTION_ERROR:-}" ]]; then echo '{"StatusCode":200,"FunctionError":"Unhandled"}'
     else echo '{"StatusCode":200}'; fi ;;
   *) exit 0 ;;
@@ -30,6 +33,11 @@ EOF
 chmod +x "$TMPD/bin/aws"
 export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log"
 printf '{"namePrefix":"muster","environment":"dev","region":"example-region-1","account":"123456789012"}\n' > "$TMPD/cfg.json"
+# Each fixture below must be the JSON it claims to be.
+for f in '{"passes":0,"clean":false,"shardsDone":5,"merged":40,"failed":0}' \
+  '{"passes":1,"clean":false,"shardsDone":0,"merged":2,"failed":1}'; do
+  jq -e . <<<"$f" >/dev/null || { echo "FAIL: fixture is not JSON: $f"; exit 1; }
+done
 run() { : > "$AWS_LOG"; out=$(bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?; }
 
 bash -n "$SCRIPT" && ok "parses" || bad "syntax error"
@@ -39,9 +47,17 @@ bash "$SCRIPT" "$TMPD/missing.json" >/dev/null 2>&1; rc=$?
 [[ $rc -eq 2 ]] && ok "missing config exits 2" || bad "missing config exited $rc"
 
 run
-[[ $rc -eq 0 && "$out" == *"every asset is current"* ]] &&
+[[ $rc -eq 0 && "$out" == *"complete, as indexed"* ]] &&
   grep -q -- "lambda invoke --region example-region-1 --function-name muster-dev-remerge --cli-read-timeout 960" "$AWS_LOG" &&
   ok "a clean run is reported as every asset current" || bad "clean run (rc=$rc): $out"
+
+STUB_ACCOUNT=999999999999 run
+[[ $rc -eq 2 && "$out" == *"not 123456789012"* ]] && ! grep -q "lambda invoke\|describe-stacks" "$AWS_LOG" &&
+  ok "credentials for another account are refused before anything is read or invoked" || bad "account (rc=$rc)"
+
+STUB_REPORT='not json' run
+[[ $rc -eq 1 && "$out" == *"report is not what the pass returns"* ]] && ok "a report that is not the pass's fails" ||
+  bad "bad report (rc=$rc): $out"
 
 STUB_FUNCTION=None run
 [[ $rc -eq 2 && "$out" == *"is processing enabled"* ]] && ! grep -q "lambda invoke" "$AWS_LOG" &&
