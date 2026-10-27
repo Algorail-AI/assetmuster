@@ -927,6 +927,106 @@ describe('inventory search', () => {
     expect(listed(requests)).toEqual([]);
   });
 
+  it('keeps Search and Clear for a bookmarked search, even after its last setting is removed', async () => {
+    const b = searchBackend();
+    const doc = b.schema!.document as { fields: Record<string, unknown>[] };
+    for (const f of doc.fields) {
+      f.searchable = false;
+      f.sortable = false;
+    }
+    const { requests } = await start(
+      ['muster-reader'],
+      `${VS}?where=hostname%3Aequals%3Aa&sort=cpuCount`,
+      b,
+    );
+    await screen.findByText('Hostname is not searchable.');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove filter 1' }));
+    // The sort's problem is part of its label.
+    fireEvent.change(screen.getByLabelText(/^Sort by/), { target: { value: '' } });
+    expect(screen.getByRole('button', { name: 'Clear' })).toBeTruthy();
+    search();
+    await waitFor(() => expect(window.location.hash).toBe(VS));
+    await waitFor(() => expect(listed(requests)).toEqual(['?type=virtual-system']));
+  });
+
+  it('puts focus on the results when a sort brings back no header to return to', async () => {
+    const b = searchBackend();
+    const answers = [
+      jsonResponse(200, { assets: [b.assets[0]], columns: ['hostname'] }),
+      jsonResponse(200, { assets: [], columns: ['hostname'] }),
+      jsonResponse(503, { error: 'the inventory is answering too slowly; try again' }),
+    ];
+    let n = 0;
+    b.override['GET /v1/assets'] = () => answers[Math.min(n++, answers.length - 1)]!;
+    await start(['muster-reader'], `${VS}?where=hostname%3AstartsWith%3Aw`, b);
+    fireEvent.click(await screen.findByRole('button', { name: /^Hostname/ }));
+    expect(await screen.findByText('No assets match this search')).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('region', { name: 'Results' })),
+    );
+    // From an empty page, another search that fails: focus still lands on the results.
+    window.location.hash = `${VS}?where=hostname%3AstartsWith%3Aw&sort=hostname&order=desc`;
+    expect(await screen.findByText('The inventory is answering slowly')).toBeTruthy();
+  });
+
+  it('never takes back focus the person moved while a sort was loading', async () => {
+    const b = searchBackend();
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    b.override['GET /v1/assets'] = async () => {
+      calls++;
+      if (calls === 2) await held;
+      return jsonResponse(200, { assets: [b.assets[0]], columns: ['hostname'] });
+    };
+    await start(['muster-reader'], VS, b);
+    fireEvent.click(await screen.findByRole('button', { name: /^Hostname/ }));
+    await waitFor(() => expect(calls).toBe(2));
+    const searchButton = screen.getByRole('button', { name: 'Search' });
+    searchButton.focus();
+    release();
+    await screen.findByRole('button', { name: /^Hostname/ });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Search' }));
+  });
+
+  it("never hands a sort's focus to another type's screen", async () => {
+    const b = searchBackend();
+    b.assets.push({
+      assetId: '01JASSET000000000000000009',
+      assetType: 'printer',
+      attributes: { hostname: { value: 'prn-01' } },
+    });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    b.override['GET /v1/assets'] = async () => {
+      calls++;
+      if (calls === 2) await held;
+      return jsonResponse(200, { assets: [b.assets[calls === 2 ? 0 : 5]], columns: ['hostname'] });
+    };
+    await start(['muster-reader'], VS, b);
+    fireEvent.click(await screen.findByRole('button', { name: /^Hostname/ }));
+    await waitFor(() => expect(calls).toBe(2));
+    window.location.hash = '#/inventory/printer';
+    release();
+    expect(await screen.findByText('prn-01')).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(document.activeElement?.textContent ?? '').not.toMatch(/^Hostname/);
+  });
+
+  it('shortens a long unknown field or sort name from an address', async () => {
+    const long = 'x'.repeat(500);
+    await start(
+      ['muster-reader'],
+      `${VS}?where=${long}%3Aequals%3Ay&sort=${long}`,
+      searchBackend(),
+    );
+    expect(await screen.findByText('This search was not run')).toBeTruthy();
+    for (const option of screen.getAllByRole('option'))
+      expect((option.textContent ?? '').length).toBeLessThan(120);
+  });
+
   it('opens the other type with no search, and says the export holds every asset', async () => {
     await start(['muster-reader'], `${VS}?where=hostname%3AstartsWith%3Aweb`, searchBackend());
     await screen.findByText('web-01');

@@ -5,7 +5,7 @@
  * shared. A search runs only when asked for, and a partial page continues only on a click: never
  * in a loop (search part 3's security review, S2). The column chooser comes later.
  */
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import { useApp, useFailure } from '../App.js';
 import { ApiError, type AssetField } from '../api.js';
 import { href, navigate } from '../router.js';
@@ -133,15 +133,34 @@ export function InventoryPage({ assetType, search }: { assetType?: string; searc
 }
 
 /**
- * Where keyboard focus goes once a new search is on screen: applying a search replaces the
- * search bar and the table, so the control that applied it is focused again.
+ * Applying a search replaces the search bar and the table, so keyboard focus is put back on the
+ * control that applied it: Search, or the column header that sorted (the results, when no
+ * header comes back). Only on the address it was applied for, and only if focus has not moved
+ * since: a late answer never takes focus from where the person put it.
  */
-let focusAfter: { search: true } | { sort: string } | undefined;
+type FocusTarget = 'search' | { sort: string };
+let pendingFocus: { address: string; target: FocusTarget } | undefined;
+
+/** The pending focus for `kind` on this address, taken once; undefined when there is none. */
+function takeFocus(kind: 'search' | 'sort'): FocusTarget | undefined {
+  const p = pendingFocus;
+  if (!p) return undefined;
+  if (p.address !== window.location.hash) {
+    pendingFocus = undefined;
+    return undefined;
+  }
+  if ((p.target === 'search') !== (kind === 'search')) return undefined;
+  pendingFocus = undefined;
+  const free = !document.activeElement || document.activeElement === document.body;
+  return free ? p.target : undefined;
+}
 
 /** Go to a search of this type; an empty one is the plain list. */
-function go(assetType: string, search: Search) {
+function go(assetType: string, search: Search, focus?: FocusTarget) {
   const text = writeSearch(search);
-  navigate({ screen: 'inventory', assetType, ...(text ? { search: text } : {}) });
+  const route = { screen: 'inventory' as const, assetType, ...(text ? { search: text } : {}) };
+  pendingFocus = focus ? { address: href(route), target: focus } : undefined;
+  navigate(route);
 }
 
 /** The search bar and its results, for the search in the address (`text`, still encoded). */
@@ -172,10 +191,11 @@ function SearchArea({
       .map((f) => f.name),
   );
   const onSort = (field: string) => {
-    focusAfter = { sort: field };
-    if (applied.sort !== field) go(assetType, { ...applied, sort: field, order: 'asc' });
-    else if (applied.order !== 'desc') go(assetType, { ...applied, sort: field, order: 'desc' });
-    else go(assetType, { filters: applied.filters });
+    const focus = { sort: field };
+    if (applied.sort !== field) go(assetType, { ...applied, sort: field, order: 'asc' }, focus);
+    else if (applied.order !== 'desc')
+      go(assetType, { ...applied, sort: field, order: 'desc' }, focus);
+    else go(assetType, { filters: applied.filters }, focus);
   };
   return (
     <>
@@ -257,21 +277,12 @@ function SearchBar({
   const [sortProblem, setSortProblem] = useState(linkCheck?.sort);
   const searchButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (focusAfter && 'search' in focusAfter) {
-      focusAfter = undefined;
-      searchButton.current?.focus();
-    }
+    if (takeFocus('search')) searchButton.current?.focus();
   }, []);
 
-  // Whatever the address asked for stays visible with its problems, even if the schema no
-  // longer offers anything to choose.
-  if (
-    searchable.length === 0 &&
-    sortable.length === 0 &&
-    rows.length === 0 &&
-    !sort &&
-    general.length === 0
-  )
+  // An address with a search keeps the bar, with Search and Clear, even if the schema no longer
+  // offers anything to choose.
+  if (searchable.length === 0 && sortable.length === 0 && text === '')
     return <p className="field-hint">No field of this type is searchable or sortable yet.</p>;
 
   const draft = (): Search => ({
@@ -310,16 +321,12 @@ function SearchBar({
     setSortProblem(check.sort);
     if (!passes(check)) return;
     if (writeSearch(search) === text) onSame();
-    else {
-      focusAfter = { search: true };
-      go(assetType, search);
-    }
+    else go(assetType, search, 'search');
   };
   // Back to the plain list at its first page, whatever the address held.
   const clear = () => {
     if (text !== '') {
-      focusAfter = { search: true };
-      go(assetType, { filters: [] });
+      go(assetType, { filters: [] }, 'search');
       return;
     }
     setRows([]);
@@ -411,7 +418,7 @@ function SearchBar({
               <option value="">No sort</option>
               {sort && !sortable.some((f) => f.name === sort) && (
                 <option value={sort} disabled>
-                  {sort}
+                  {shorten(sort)}
                 </option>
               )}
               {sortable.map((f) => {
@@ -561,21 +568,34 @@ function FilterRow({
   );
 }
 
-function AssetTable({
-  assetType,
-  search,
-  labels,
-  sortable,
-  onSort,
-  onClear,
-}: {
+interface TableProps {
   assetType: string;
   search: Search;
   labels: Map<string, string>;
   sortable: Set<string>;
   onSort: (field: string) => void;
   onClear: () => void;
-}) {
+}
+
+/** The results, in a region that takes focus after a sort when no header comes back. */
+function AssetTable(props: TableProps) {
+  const results = useRef<HTMLElement>(null);
+  return (
+    <section className="results" ref={results} tabIndex={-1} aria-label="Results">
+      <AssetResults {...props} results={results} />
+    </section>
+  );
+}
+
+function AssetResults({
+  assetType,
+  search,
+  labels,
+  sortable,
+  onSort,
+  onClear,
+  results,
+}: TableProps & { results: RefObject<HTMLElement | null> }) {
   const { api } = useApp();
   const fail = useFailure();
   const searching = !isEmpty(search);
@@ -589,6 +609,17 @@ function AssetTable({
         .catch((e) => Promise.reject(fail(e))),
     [assetType, cursor, writeSearch(search)],
   );
+  const settled =
+    page.state.status !== 'loading' &&
+    !(page.state.status === 'error' && page.state.error instanceof Superseded);
+  useEffect(() => {
+    if (!settled) return;
+    const target = takeFocus('sort');
+    if (!target || target === 'search') return;
+    const headers = results.current?.querySelectorAll<HTMLButtonElement>('button[data-sort]');
+    const header = [...(headers ?? [])].find((b) => b.dataset.sort === target.sort);
+    (header ?? results.current)?.focus();
+  }, [settled, results]);
 
   if (page.state.status === 'loading') return <Loading what="assets" />;
   if (page.state.status === 'error') {
@@ -756,13 +787,6 @@ function ColumnHead({
   sorted?: 'asc' | 'desc' | 'none';
   onSort?: () => void;
 }) {
-  const button = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (focusAfter && 'sort' in focusAfter && focusAfter.sort === field && button.current) {
-      focusAfter = undefined;
-      button.current.focus();
-    }
-  }, [field]);
   if (!onSort || !sorted) return <th scope="col">{label}</th>;
   const ariaSort = sorted === 'asc' ? 'ascending' : sorted === 'desc' ? 'descending' : 'none';
   const next = sorted === 'none' ? 'A to Z' : sorted === 'asc' ? 'Z to A' : 'no sort';
@@ -773,7 +797,7 @@ function ColumnHead({
         className="th-sort"
         title={`Sort ${next}`}
         onClick={onSort}
-        ref={button}
+        data-sort={field}
       >
         {label}
         <span aria-hidden="true">{sorted === 'asc' ? ' ▲' : sorted === 'desc' ? ' ▼' : ''}</span>
