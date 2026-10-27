@@ -10,9 +10,12 @@ export const DECISION_FORMAT = 1;
 export const RESOLVER_VERSION = 'resolver-1';
 /**
  * The merge engine's version. Part of every target key; the deployment-time `MERGEENGINE`
- * activation marker (section 11) arrives with the re-merge pass (section 7).
+ * activation marker (section 11) arrives with the re-merge pass (section 7). `merge-2` writes
+ * the field index; a record merged by `merge-1` has none, so its next merge puts every entry.
  */
-export const MERGE_ENGINE_VERSION = 'merge-1';
+export const MERGE_ENGINE_VERSION = 'merge-2';
+/** Most index entries one merge may delete plus put: 40 indexed fields, each replaced (data-model 6.5). */
+export const MAX_INDEX_CHANGES = 80;
 
 /** An asset may have views from at most this many sources (section 6). */
 export const MAX_SOURCES_PER_ASSET = 20;

@@ -9,6 +9,7 @@ import {
   type InventorySchemaInput,
   type NormalizedObservation,
 } from '@muster/shared';
+import type { IndexItem } from '../src/field-index.js';
 import { evidenceKeys } from '../src/keys.js';
 import { occurrenceArchiveBody } from '../src/occurrence.js';
 import { processingKeys, type OccurrenceId, type ViewPart } from '../src/processing/keys.js';
@@ -47,6 +48,8 @@ export class FakeProcessingStore implements ProcessingStore {
   typeListings = new Map<string, Set<string>>();
   views = new Map<string, Map<string, Record<ViewPart, { version: number; body: unknown }>>>();
   current = new Map<string, Record<string, unknown>>();
+  /** Field-index entries by `pk|sk`. */
+  fieldIndex = new Map<string, IndexItem>();
   reviews = new Map<string, Record<string, unknown>>();
   decisionObjects = new Map<string, string>();
   /** Occurrence archive objects (observations/…), written by `ingest` as ingestion does. */
@@ -369,6 +372,10 @@ export class FakeProcessingStore implements ProcessingStore {
   async getRegistration(sourceId: string, _registryVersion: string) {
     return this.registrations.get(sourceId);
   }
+  async getCurrent(assetId: string) {
+    const record = this.current.get(assetId);
+    return record ? structuredClone(record) : undefined;
+  }
   merges = 0;
   async commitMerge(m: MergeCommit) {
     const head = this.heads.get(m.assetId);
@@ -382,6 +389,9 @@ export class FakeProcessingStore implements ProcessingStore {
       this.pointers?.registryVersion !== m.pointers.registryVersion
     )
       return 'conflict' as const;
+    // DynamoDB refuses a transaction that names one key twice, before applying any of it.
+    const keys = [...m.index.delete, ...m.index.put].map((i) => `${i.pk}|${i.sk}`);
+    if (new Set(keys).size !== keys.length) throw new Error('two operations on one item');
     head.mergeGen += 1;
     head.mergedState = m.state;
     if (m.blocked) head.mergeBlocked = m.state;
@@ -389,6 +399,8 @@ export class FakeProcessingStore implements ProcessingStore {
     delete head.projectPendingAt;
     delete head.projectPendingShard;
     this.current.set(m.assetId, structuredClone(m.current));
+    for (const k of m.index.delete) this.fieldIndex.delete(`${k.pk}|${k.sk}`);
+    for (const i of m.index.put) this.fieldIndex.set(`${i.pk}|${i.sk}`, structuredClone(i));
     this.merges++;
     return 'ok' as const;
   }

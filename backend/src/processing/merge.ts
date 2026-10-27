@@ -4,7 +4,8 @@
  * same evidence and rules always give the same record, and a rebuild reproduces it byte for byte.
  *
  * Not in this batch, by design: manual overrides (Phase 3; `manual_then_precedence` therefore
- * behaves as `precedence`), the change log (section 8), findings (section 9), field-index items.
+ * behaves as `precedence`), the change log (section 8), findings (section 9). The field-index
+ * entries are derived from the record this builds (field-index.ts) and written with it.
  */
 import type { ArtifactReference, CompiledSchema, FieldDefinition } from '@muster/shared';
 import type { SourceRecord } from '../store/types.js';

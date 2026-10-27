@@ -595,6 +595,7 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
                 ExpressionAttributeValues: { ':reg': p.pointers.registryVersion },
               },
             },
+            ...p.index.map((item) => ({ Put: { TableName: this.t.target, Item: item } })),
           ],
         }),
       );

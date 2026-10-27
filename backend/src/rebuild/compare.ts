@@ -1,13 +1,15 @@
 /**
  * Compare two inventory tables' logical content (ADR-0017 section 13, acceptance): source views,
  * current records or blocked envelopes, claims and lookups with owners and raw spellings, type
- * listings, heads' identity and source sets, and the set of ledger entries.
+ * listings, field-index entries, heads' identity and source sets, and the set of ledger entries.
  *
  * Only documented housekeeping is excluded: versions, generations, guard counters, merge state
  * and pending markers. One more allowance, reported as a count: an asset whose original current
- * record was merged under older rules (an earlier schema revision or registry version than the
- * rebuild's) is compared without those version stamps. Its values and provenance must still
- * match. The re-merge pass (section 7) is what will keep originals current; it is not built yet.
+ * record was merged under older rules (an earlier schema revision, registry version or merge
+ * engine than the rebuild's) is compared without those version stamps, and without its
+ * field-index entries, which follow the rules they were merged under (a `merge-1` record has
+ * none). Its values and provenance must still match. The re-merge pass (section 7) is what will
+ * keep originals current; it is not built yet.
  */
 import { canonicalJson } from '@muster/shared';
 
@@ -34,7 +36,7 @@ const HEAD_HOUSEKEEPING = [
   'projectPendingAt',
   'rebuiltBy',
 ];
-const RULE_STAMPS = ['schemaRevision', 'schemaVersion', 'registryVersion'];
+const RULE_STAMPS = ['schemaRevision', 'schemaVersion', 'registryVersion', 'mergeEngineVersion'];
 const MAX_DIFFERENCES = 50;
 
 /** Sets become sorted lists, so canonical JSON can compare them. */
@@ -94,6 +96,7 @@ export function compareInventories(oldItems: Item[], newItems: Item[]): Comparis
   const index = (items: Item[]) => {
     const m = new Map<string, string>();
     for (const item of items) {
+      if (item.pk.startsWith('IDX#') && older.has(`ASSET#${String(item.assetId)}`)) continue;
       let form = logical(item);
       if (!form) continue;
       if (item.sk === 'CURRENT' && older.has(item.pk)) form = withoutRuleStamps(form);

@@ -781,6 +781,10 @@ export class DynamoProcessingStore implements ProcessingStore {
     return item?.record;
   }
 
+  async getCurrent(assetId: string) {
+    return this.get(this.t.inventory, processingKeys.current(assetId));
+  }
+
   async commitMerge(m: MergeCommit) {
     const items: TransactItem[] = [
       {
@@ -823,6 +827,12 @@ export class DynamoProcessingStore implements ProcessingStore {
           ExpressionAttributeValues: { ':reg': m.pointers.registryVersion },
         },
       },
+      ...m.index.delete.map((key): TransactItem => ({
+        Delete: { TableName: this.t.inventory, Key: key },
+      })),
+      ...m.index.put.map((item): TransactItem => ({
+        Put: { TableName: this.t.inventory, Item: item },
+      })),
     ];
     try {
       await this.doc.send(new TransactWriteCommand({ TransactItems: items }));

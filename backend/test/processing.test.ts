@@ -14,8 +14,10 @@ import {
   processTodo,
   type DecideDeps,
 } from '../src/processing/decide.js';
+import { indexItems } from '../src/field-index.js';
 import { decisionObjectKey, identifierPk, reviewKey } from '../src/processing/keys.js';
 import type { Decision, Occurrence } from '../src/processing/model.js';
+import type { MergeCommit } from '../src/processing/ports.js';
 import { mergeRaws } from '../src/processing/resolve.js';
 import type { SourceRecord } from '../src/store/types.js';
 import { silentLog } from './fakes.js';
@@ -141,7 +143,7 @@ describe('resolution and the decision transaction', () => {
       instance: occ.instance,
       rule: 'manual_then_precedence:deviceName',
       schemaRevision: '1',
-      mergeEngineVersion: 'merge-1',
+      mergeEngineVersion: 'merge-2',
     });
     // Markers are cleaned up once folded; the decision is archived with ttl = its hotUntil.
     expect(store.pending.get(assetId)!.size).toBe(0);
@@ -298,6 +300,91 @@ describe('resolution and the decision transaction', () => {
     expect(a!.raws).toEqual(['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7']);
     expect(a!.rawOverflow).toBe(true);
     expect(mergeRaws(a, 'H0', 8).changed).toBe(false);
+  });
+});
+
+describe('the field index (data-model 6.5)', () => {
+  const entries = (assetId: string) =>
+    [...store.fieldIndex.values()]
+      .filter((i) => i.assetId === assetId)
+      .map((i) => `${i.pk} ${i.sk}`)
+      .sort();
+  const expected = (assetId: string, schema = compiled) =>
+    indexItems(store.current.get(assetId)!, schema)
+      .map((i) => `${i.pk} ${i.sk}`)
+      .sort();
+  /** Record every merge commit's index changes from here on. */
+  function watch() {
+    const seen: MergeCommit['index'][] = [];
+    const commit = store.commitMerge.bind(store);
+    store.commitMerge = async (m) => {
+      seen.push(structuredClone(m.index));
+      return commit(m);
+    };
+    return seen;
+  }
+  async function first() {
+    const occ = ingest(observe('cmdb'));
+    expect(await processTodo(deps, occ)).toBe('done');
+    return (decisionOf(occ) as { assetId: string }).assetId;
+  }
+  const report = (attributes: Record<string, unknown>) =>
+    processTodo(deps, ingest(observe('cmdb', { attributes })));
+  const base = { deviceName: 'web-01', hypervisor: 'hv-a', cpuCount: 2, environment: 'test' };
+
+  it("writes the record's entries in the transaction that publishes it", async () => {
+    const assetId = await first();
+    expect(entries(assetId)).toEqual(expected(assetId));
+    expect(entries(assetId)).toContain(`IDX#virtual-system#deviceName =web-01#ASSET#${assetId}`);
+  });
+
+  it('replaces only a changed entry, and changes none when no indexed value changed', async () => {
+    const assetId = await first();
+    const seen = watch();
+    // A new report with the same values: the record is merged again (new provenance), the index not.
+    expect(await report(base)).toBe('done');
+    expect(seen.at(-1)).toEqual({ put: [], delete: [] });
+    expect(await report({ ...base, deviceName: 'Web-02' })).toBe('done');
+    expect(seen.at(-1)).toEqual({
+      put: [
+        {
+          pk: 'IDX#virtual-system#deviceName',
+          sk: `=web-02#ASSET#${assetId}`,
+          assetId,
+        },
+      ],
+      delete: [{ pk: 'IDX#virtual-system#deviceName', sk: `=web-01#ASSET#${assetId}` }],
+    });
+    expect(entries(assetId)).toEqual(expected(assetId));
+  });
+
+  it('puts every entry, deleting none, when the published record came from merge-1', async () => {
+    const assetId = await first();
+    // As a deployment from before the index left it: a merge-1 record and no entries.
+    store.current.get(assetId)!.mergeEngineVersion = 'merge-1';
+    store.fieldIndex.clear();
+    const seen = watch();
+    expect(await report({ ...base, deviceName: 'web-03' })).toBe('done');
+    expect(seen.at(-1)!.delete).toEqual([]);
+    expect(entries(assetId)).toEqual(expected(assetId));
+  });
+
+  it("removes a field's entries when a new schema revision stops indexing it", async () => {
+    const assetId = await first();
+    const doc = structuredClone(SCHEMA) as { fields: Record<string, unknown>[] };
+    const device = doc.fields.find((f) => f.name === 'deviceName')!;
+    device.searchable = false;
+    device.sortable = false;
+    const second = store.addSchema(2, doc as InventorySchemaInput);
+    store.pointers = { ...store.pointers!, schemaRevision: '2' };
+    const seen = watch();
+    expect(await report(base)).toBe('done');
+    // The old entry is found under the revision the record was merged with, and deleted.
+    expect(seen.at(-1)!.delete).toEqual([
+      { pk: 'IDX#virtual-system#deviceName', sk: `=web-01#ASSET#${assetId}` },
+    ]);
+    expect(entries(assetId)).toEqual(expected(assetId, second));
+    expect(entries(assetId).some((e) => e.includes('#deviceName '))).toBe(false);
   });
 });
 

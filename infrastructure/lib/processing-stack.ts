@@ -173,6 +173,14 @@ export class ProcessingStack extends Stack {
       ['PENDING#*'],
       transactionOnly,
     );
+    // The field index (data-model 6.5): replaced in the merge's own transaction, never alone.
+    grant(
+      'InvFieldIndex',
+      ['dynamodb:PutItem', 'dynamodb:DeleteItem'],
+      inventory.tableArn,
+      ['IDX#*'],
+      transactionOnly,
+    );
     grant(
       'InvChecks',
       ['dynamodb:ConditionCheckItem'],
@@ -471,6 +479,12 @@ export class ProcessingStack extends Stack {
       );
       grant('TargetWrites', ['dynamodb:PutItem', 'dynamodb:UpdateItem'], targetArn, {
         ...keys(['ASSET#*', 'ID#*', 'TYPE#*']),
+        ...noReturn,
+      });
+      // The field index goes in with the record it describes, in the publish transaction only.
+      grant('TargetIndexPuts', ['dynamodb:PutItem'], targetArn, {
+        ...keys(['IDX#*']),
+        StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
         ...noReturn,
       });
       grant('TargetChecks', ['dynamodb:ConditionCheckItem'], targetArn, {

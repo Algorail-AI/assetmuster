@@ -170,7 +170,8 @@ WORKER_STRAY_OBS=("$(key "DECSTEWARD#$RUN" probe)" "$(key "DECAUTO#$RUN#probe" x
 WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" "STANDALONE")"
   "$(key "ID#IAMPROBE-$RUN" CLAIM)" "$(key "ID#IAMPROBE-$RUN" STANDALONE)"
   "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "TYPE#IAMPROBE-$RUN" STANDALONE)"
-  "$(key "PENDING#IAMPROBE-$RUN" 000000000001)" "$(key "PENDING#IAMPROBE-$RUN" STANDALONE)")
+  "$(key "PENDING#IAMPROBE-$RUN" 000000000001)" "$(key "PENDING#IAMPROBE-$RUN" STANDALONE)"
+  "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" "$(key "IDX#IAMPROBE-$RUN" STANDALONE)")
 READ_ROLE=$(output ingestion ReadRoleName 2>/dev/null) || READ_ROLE=""
 [[ "$READ_ROLE" == None ]] && READ_ROLE=""
 EXPORT_ROLE=$(output ingestion ExportRoleName 2>/dev/null) || EXPORT_ROLE=""
@@ -183,7 +184,8 @@ REBUILD_TARGET=$(output processing RebuildTargetTable 2>/dev/null) || REBUILD_TA
 # Keys rebuild probes write, or must never write; cleanup removes any that exist.
 REBUILD_TARGET_KEYS=("$(key "ASSET#IAMPROBE-$RUN" HEAD)" "$(key "ID#IAMPROBE-$RUN" CLAIM)"
   "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "PENDING#IAMPROBE-$RUN" 000000000001)"
-  "$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" OLD)")
+  "$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" OLD)"
+  "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" "$(key "IDX#IAMPROBE-$RUN" STANDALONE)")
 REBUILD_CTL_KEYS=("$(key "REBUILD#$RUN" RUN)" "$(key "REVIEW#IAMPROBE-$RUN" rebuild)" "$(key "SCHEMA" "PROBE-$RUN")")
 RESTORE_STAGE=$(output processing RestoreStage 2>/dev/null) || RESTORE_STAGE=""
 [[ "$RESTORE_STAGE" == None ]] && RESTORE_STAGE=""
@@ -558,12 +560,18 @@ if [[ -n "$WORKER_ROLE" ]]; then
     probe "worker: standalone head put" denied \
       as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
     probe "worker: a manual value (MANUAL#)" denied put_tx "$INVENTORY" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
-    for p in "ID#IAMPROBE-$RUN CLAIM" "TYPE#IAMPROBE-$RUN ASSET#probe" "PENDING#IAMPROBE-$RUN 000000000001"; do
+    for p in "ID#IAMPROBE-$RUN CLAIM" "TYPE#IAMPROBE-$RUN ASSET#probe" "PENDING#IAMPROBE-$RUN 000000000001" \
+      "IDX#IAMPROBE-$RUN ASSET#probe"; do
       read -r ppk psk <<<"$p"
       probe "worker: transactional ${ppk%%#*}# put" allowed put_tx "$INVENTORY" "$(item "$ppk" "$psk")"
       probe "worker: standalone ${ppk%%#*}# put" denied \
         as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "$ppk" STANDALONE)"
     done
+    # The merge replaces field-index entries: a delete, also only inside a transaction.
+    probe "worker: transactional IDX# delete" allowed \
+      transact "$(printf '[{"Delete":{"TableName":"%s","Key":%s}}]' "$INVENTORY" "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")")"
+    probe "worker: standalone IDX# delete" denied \
+      as_role dynamodb delete-item --region "$REGION" --table-name "$INVENTORY" --key "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")"
   fi
   probe "worker: transactional review put" allowed put_tx "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" probe)"
   probe "worker: standalone review put" denied \
@@ -618,6 +626,10 @@ if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   probe "read: a type listing's asset ids" allowed \
     as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
     --expression-attribute-values "{\":p\":{\"S\":\"TYPE#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk, assetId'
+  # Not yet: search (a later pull request) grants a projected query of IDX# on purpose.
+  probe "read: a field-index partition" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"IDX#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk, assetId'
   probe "read: a query of an asset's items" denied \
     as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
     --expression-attribute-values "{\":p\":{\"S\":\"ASSET#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk'
@@ -698,6 +710,10 @@ if [[ -n "$EXPORT_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   probe "export: a report" denied rget "$TABLE" "$OBS_KEY" 'pk, sk, instance, receivedAt, observation'
   probe "export: a source record in the control table" denied \
     rget "$CONTROL" "$(key "SOURCE#$RUN" META)" 'pk, sk'
+  # Not yet: search (a later pull request) grants a projected query of IDX# on purpose.
+  probe "export: a field-index partition" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"IDX#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk, assetId'
   probe "export: a query of an asset's items" denied \
     as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
     --expression-attribute-values "{\":p\":{\"S\":\"ASSET#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk'
@@ -803,6 +819,10 @@ elif [[ -n "$REBUILD_ROLE" && -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None 
   probe "rebuild: standalone head put in the target" allowed tput_ "$REBUILD_TARGET" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
   probe "rebuild: standalone claim put in the target" allowed tput_ "$REBUILD_TARGET" "$(item "ID#IAMPROBE-$RUN" CLAIM)"
   probe "rebuild: type listing put in the target" allowed tput_ "$REBUILD_TARGET" "$(item "TYPE#IAMPROBE-$RUN" "ASSET#probe")"
+  probe "rebuild: transactional field-index put in the target" allowed \
+    transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$REBUILD_TARGET" "$(item "IDX#IAMPROBE-$RUN" "ASSET#probe")")"
+  probe "rebuild: standalone field-index put in the target" denied \
+    tput_ "$REBUILD_TARGET" "$(item "IDX#IAMPROBE-$RUN" STANDALONE)"
   probe "rebuild: update of a target head" allowed \
     as_role dynamodb update-item --region "$REGION" --table-name "$REBUILD_TARGET" --key "$(key "ASSET#IAMPROBE-$RUN" HEAD)" \
     --update-expression 'SET note = :n' --expression-attribute-values '{":n":{"S":"x"}}'

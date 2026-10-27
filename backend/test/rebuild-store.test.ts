@@ -458,9 +458,16 @@ describe('DynamoRebuildStore', () => {
       blocked: false,
       current: { assetId: 'A' },
       pointers: { schemaRevision: '1', registryVersion: 'v' },
+      index: [{ pk: 'IDX#server#hostname', sk: '=web-01#ASSET#A', assetId: 'A' }],
     };
     expect(await store.publish(p)).toBe('ok');
     const items = sent[0]!.input.TransactItems;
+    // The index entries go to the fresh target in the same transaction.
+    expect(items).toHaveLength(5);
+    expect(items[4].Put).toEqual({
+      TableName: 'inv-g2',
+      Item: { pk: 'IDX#server#hostname', sk: '=web-01#ASSET#A', assetId: 'A' },
+    });
     expect(items[0].Update.ConditionExpression).toBe(
       'attribute_exists(pk) AND attribute_not_exists(rebuiltBy)',
     );
@@ -500,6 +507,7 @@ describe('DynamoRebuildStore', () => {
         blocked: false,
         current: {},
         pointers: { schemaRevision: '1', registryVersion: 'v' },
+        index: [],
       });
     expect(await cancel(['None', 'None', 'TransactionConflict', 'None'])).toBe('contended');
     expect(await cancel(['ConditionalCheckFailed', 'None', 'TransactionConflict', 'None'])).toBe(
@@ -594,6 +602,39 @@ describe('compareInventories', () => {
         [head('u'), { pk: 'ASSET#A', sk: 'CURRENT' }],
       ).equal,
     ).toBe(true);
+  });
+});
+
+describe('compareInventories and the field index', () => {
+  const head = (targetKey: string): Item => ({
+    pk: 'ASSET#A',
+    sk: 'HEAD',
+    assetId: 'A',
+    mergedState: { targetKey },
+  });
+  const entry = (sk: string): Item => ({ pk: 'IDX#vs#deviceName', sk, assetId: 'A' });
+
+  it('compares index entries, except those of an asset merged under an older engine', () => {
+    // Same rules: a missing or different entry is a real difference.
+    const exact = compareInventories(
+      [head('1|r|merge-2'), entry('=web-01#ASSET#A')],
+      [head('1|r|merge-2'), entry('=web-02#ASSET#A')],
+    );
+    expect(exact.differences).toEqual([
+      'only in the original: IDX#vs#deviceName / =web-01#ASSET#A',
+      'only in the rebuild: IDX#vs#deviceName / =web-02#ASSET#A',
+    ]);
+    // A merge-1 original has no entries; the rebuild's are not held against it, and the
+    // record's mergeEngineVersion stamp is compared away like the other rule stamps.
+    const older = compareInventories(
+      [head('1|r|merge-1'), { pk: 'ASSET#A', sk: 'CURRENT', mergeEngineVersion: 'merge-1' }],
+      [
+        head('1|r|merge-2'),
+        { pk: 'ASSET#A', sk: 'CURRENT', mergeEngineVersion: 'merge-2' },
+        entry('=web-01#ASSET#A'),
+      ],
+    );
+    expect(older).toMatchObject({ equal: true, olderRules: 1 });
   });
 });
 

@@ -371,6 +371,7 @@ export class FakeRebuildStore implements RebuildStore {
     else delete next.mergeBlocked;
     this.putItem(next);
     this.putItem({ ...processingKeys.current(p.assetId), ...p.current });
+    for (const item of p.index) this.putItem({ ...item });
     this.publishes++;
     if (this.loseNextPublish) {
       this.loseNextPublish = false;
@@ -486,5 +487,6 @@ export function inventoryItems(s: FakeProcessingStore): Item[] {
     }
   for (const [assetId, record] of s.current)
     out.push({ ...processingKeys.current(assetId), ...structuredClone(record) });
+  for (const item of s.fieldIndex.values()) out.push({ ...item });
   return out;
 }

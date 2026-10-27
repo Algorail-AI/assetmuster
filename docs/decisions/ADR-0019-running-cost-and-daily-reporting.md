@@ -111,6 +111,13 @@ no retries, batches of 100, and two sources per asset.
 Code: `backend/src/store/dynamo.ts`, `backend/src/archive/confirm.ts`,
 `backend/src/processing/decide.ts`, `load.ts`, `resolve.ts`, `store.ts` and `project.ts`.
 
+**Since 2026-10-26 the merge also keeps the field index** (data-model 6.5). It reads the
+published record once (2 read units) and changes only entries whose value changed: 4 write units
+for each changed searchable or sortable value, nothing for a report that changes none, and about
+2 per indexed field when an asset is new. At daily reporting with an assumed one changed value
+in ten reports, that is about $0.10 a month at 2,000 assets and $0.50 at 10,000, inside the
+rounding of the table below.
+
 Adding two S3 PUTs per observation (occurrence and decision), one raw-body PUT per request, one
 archive GET, Lambda (about one 512 MB second per observation, a planning allowance), the HTTP API,
 and log ingestion gives **about $80 per million observations** in batches of 100, and about $88

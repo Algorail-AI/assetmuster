@@ -256,7 +256,7 @@ describe('merge', () => {
   });
 
   it('builds the target key and a bounded blocked envelope', () => {
-    expect(targetKeyOf('3', 'R9')).toBe('3|R9|merge-1');
+    expect(targetKeyOf('3', 'R9')).toBe('3|R9|merge-2');
     const env = blockedEnvelope(
       {
         assetId: 'A',

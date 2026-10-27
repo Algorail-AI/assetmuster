@@ -7,6 +7,7 @@
  * Reads come from the live tables and the evidence bucket; writes go only to the fresh target
  * inventory table and the run's own checkpoint item.
  */
+import type { IndexItem } from '../field-index.js';
 import type { BoundedObject } from '../store/bounded-object.js';
 import type { SourceRecord } from '../store/types.js';
 import type { OccurrenceId } from '../processing/keys.js';
@@ -50,6 +51,8 @@ export interface RebuildPublish {
   current: Record<string, unknown>;
   /** The pointers the run started with; the publish is conditional on them being unchanged. */
   pointers: { schemaRevision: string; registryVersion: string };
+  /** The record's field-index entries; the target is fresh, so there is nothing to delete. */
+  index: IndexItem[];
 }
 
 export interface RebuildHead {
