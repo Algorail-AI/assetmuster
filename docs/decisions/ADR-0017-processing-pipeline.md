@@ -645,7 +645,9 @@ writes nothing to it. It differs from this section as follows:
   16 at once, a dev catch-up of 2,600 assets met about 3,000 cancellations and a few assets lost
   all eight attempts. A lost race now waits a random time (up to 50 ms, doubling, at most 2 s)
   before retrying. The worker's own merges meet the same contention during a catch-up, and the
-  stream retries them.
+  stream retries them. The pointers' own writes (a source edit, a schema activation) meet the same
+  conflicts during a catch-up: in dev a source save failed with a 500. They now wait a random
+  time (up to 50 ms, doubling, at most 1 s) and retry, up to eight attempts.
 - **A checkpoint that does not parse**, or claims a time to come, is corruption: only the pass
   writes it. The run counts `Corruption`, starts a new pass, and dates the last clean pass at the
   epoch, so the backlog alarm fires until a pass is clean.

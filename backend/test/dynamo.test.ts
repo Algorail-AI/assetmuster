@@ -146,11 +146,53 @@ describe('DynamoControlStore registry writes', () => {
     await expect(
       new DynamoControlStore(lost.doc, 'control').putSource({ ...source }),
     ).rejects.toThrow(/version race/);
-    expect(lost.sent).toHaveLength(5);
-    const other = stubClient((_, items) => items.map(() => 'TransactionConflict'));
+    expect(lost.sent).toHaveLength(8);
+    const other = stubClient((_, items) => items.map(() => 'ThrottlingError'));
     await expect(
       new DynamoControlStore(other.doc, 'control').deleteCollector({ ...collector }),
     ).rejects.toThrow('cancelled');
     expect(other.sent).toHaveLength(1);
+  });
+
+  it('waits and retries a registry write that met a merge holding the pointer', async () => {
+    // A re-merge catch-up condition-checks the pointer in every merge: the write meets a
+    // transaction conflict on it twice, then commits.
+    const { doc, sent } = stubClient((attempt, items) =>
+      attempt < 2
+        ? items.map((_, i) => (i === items.length - 1 ? 'TransactionConflict' : 'None'))
+        : undefined,
+    );
+    const waits: number[] = [];
+    const store = new DynamoControlStore(doc, 'control', async (ms) => {
+      waits.push(ms);
+    });
+    const v = await store.putSource({ ...source });
+    expect(sent).toHaveLength(3);
+    expect(pointerOf(sent[2]!).Item!.version).toBe(v);
+    expect(waits).toHaveLength(2);
+    waits.forEach((ms, attempt) => expect(ms).toBeLessThan(50 * 2 ** attempt));
+    // One that never gets through gives up after eight attempts, waiting between them.
+    const stuck = stubClient((_, items) => items.map(() => 'TransactionConflict'));
+    const stuckWaits: number[] = [];
+    await expect(
+      new DynamoControlStore(stuck.doc, 'control', async (ms) => {
+        stuckWaits.push(ms);
+      }).putSource({ ...source }),
+    ).rejects.toThrow(/version race/);
+    expect(stuck.sent).toHaveLength(8);
+    expect(stuckWaits).toHaveLength(8);
+  });
+
+  it('waits and retries a schema activation that met a merge holding the pointer', async () => {
+    const { doc, sent } = stubClient((attempt) =>
+      attempt < 3 ? ['None', 'TransactionConflict'] : undefined,
+    );
+    const waits: number[] = [];
+    const store = new DynamoControlStore(doc, 'control', async (ms) => {
+      waits.push(ms);
+    });
+    await store.putSchema({ schemaVersion: '1.0' }, '2026-10-27T12:00:00.000Z');
+    expect(sent).toHaveLength(4);
+    expect(waits).toHaveLength(3);
   });
 });
