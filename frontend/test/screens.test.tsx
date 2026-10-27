@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App.js';
 import { Api } from '../src/api.js';
@@ -9,7 +10,7 @@ interface Backend {
   collectors: Record<string, unknown>[];
   schema?: { version: number; activatedAt: string; document: unknown };
   /** Force a reply for "METHOD /path". */
-  override: Record<string, () => Response>;
+  override: Record<string, () => Response | Promise<Response>>;
   assets: Record<string, unknown>[];
   details: Record<string, Record<string, unknown>>;
   reviews: Record<string, unknown>[];
@@ -213,7 +214,10 @@ function apiHandler(b: Backend, requests: Request[]) {
     if (key === 'GET /v1/assets') {
       const type = u.searchParams.get('type');
       const cursor = u.searchParams.get('cursor');
-      const list = b.assets.filter((a) => a.assetType === type);
+      const list = searched(
+        b.assets.filter((a) => a.assetType === type),
+        u.searchParams,
+      );
       const start = cursor ? Number(cursor) : 0;
       const page = list.slice(start, start + 2);
       return jsonResponse(200, {
@@ -294,13 +298,51 @@ function apiHandler(b: Backend, requests: Request[]) {
   };
 }
 
-async function start(groups: string[], hash = '#/', backend = newBackend()) {
+/** The search API, roughly: whole-value or prefix matches ignoring case, and a sort. */
+function searched(assets: Record<string, unknown>[], q: URLSearchParams) {
+  const valueOf = (a: Record<string, unknown>, field: string) => {
+    const v = (a.attributes as Record<string, { value?: unknown }> | undefined)?.[field]?.value;
+    return v === undefined || v === null ? undefined : String(v).toLowerCase();
+  };
+  let list = assets;
+  for (const where of q.getAll('where')) {
+    const [, field, op, value] = /^([^:]+):(equals|startsWith):([\s\S]*)$/.exec(where)!;
+    list = list.filter((a) => {
+      const v = valueOf(a, field!);
+      return (
+        v !== undefined &&
+        (op === 'equals' ? v === value!.toLowerCase() : v.startsWith(value!.toLowerCase()))
+      );
+    });
+  }
+  const sort = q.get('sort');
+  if (sort) {
+    const sign = q.get('order') === 'desc' ? -1 : 1;
+    list = [...list].sort((a, b) => {
+      const [x, y] = [valueOf(a, sort), valueOf(b, sort)];
+      if (x === y) return 0;
+      if (x === undefined) return 1;
+      if (y === undefined) return -1;
+      return x < y ? -sign : sign;
+    });
+  }
+  return list;
+}
+
+async function start(
+  groups: string[],
+  hash = '#/',
+  backend = newBackend(),
+  { strict = false } = {},
+) {
   window.location.hash = hash;
   const s = await signedInSession(groups);
   const requests: Request[] = [];
   const f = fakeFetch(apiHandler(backend, requests));
   const api = new Api(config.apiUrl, s.session, f.fn);
-  render(<App services={{ config, session: s.session, api }} />);
+  const app = <App services={{ config, session: s.session, api }} />;
+  // StrictMode runs every effect twice, as the production entry point's development build does.
+  render(strict ? <StrictMode>{app}</StrictMode> : app);
   await screen.findByRole('navigation', { name: 'Main' });
   return { ...s, backend, requests, api };
 }
@@ -416,6 +458,591 @@ describe('inventory', () => {
   it('shows not found for an unknown asset', async () => {
     await start(['muster-reader'], '#/assets/01JNOPE000000000000000000');
     expect(await screen.findByText('Not found')).toBeTruthy();
+  });
+});
+
+describe('inventory search', () => {
+  const VS = '#/inventory/virtual-system';
+  function searchBackend() {
+    const b = newBackend();
+    b.schema = {
+      version: 4,
+      activatedAt: NOW,
+      document: {
+        name: 'Example inventory',
+        assetTypes: [
+          { name: 'virtual-system', label: 'Virtual system' },
+          { name: 'printer', label: 'Printer' },
+        ],
+        identifierTypes: [],
+        fields: [
+          { name: 'hostname', label: 'Hostname', type: 'string', searchable: true, sortable: true },
+          {
+            name: 'environment',
+            label: 'Environment',
+            type: 'enum',
+            allowedValues: ['production', 'test'],
+            searchable: true,
+            sortable: true,
+            lowCardinality: true,
+          },
+          { name: 'cpuCount', label: 'CPUs', type: 'integer', searchable: true, sortable: true },
+          {
+            name: 'owner',
+            label: 'Owner',
+            type: 'string',
+            sensitivity: 'confidential',
+            searchable: true,
+            sortable: true,
+          },
+          { name: 'tags', label: 'Tags', type: 'list', items: 'string', searchable: true },
+        ],
+      },
+    };
+    const host = (n: number, hostname: string, environment: string) => ({
+      assetId: `01JASSET00000000000000000${n}`,
+      assetType: 'virtual-system',
+      sourceCount: 1,
+      attributes: { hostname: { value: hostname }, environment: { value: environment } },
+    });
+    b.assets = [
+      host(1, 'web-01', 'production'),
+      host(2, 'db-01', 'production'),
+      host(3, 'web-02', 'test'),
+      host(4, 'WEB-03', 'production'),
+      host(5, 'mail-01', 'test'),
+    ];
+    return b;
+  }
+  const listed = (requests: { path: string; query?: string }[]) =>
+    requests.filter((r) => r.path === '/v1/assets').map((r) => r.query ?? '');
+  const search = () => fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+
+  it('searches with a prefix and a sort, kept in the address, and pages within it', async () => {
+    const { requests } = await start(['muster-reader'], VS, searchBackend());
+    await screen.findByText('web-01');
+    fireEvent.click(screen.getByRole('button', { name: 'Add a filter' }));
+    fireEvent.change(screen.getByLabelText('Test'), { target: { value: 'startsWith' } });
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: 'web' } });
+    fireEvent.change(screen.getByLabelText('Sort by'), { target: { value: 'hostname' } });
+    fireEvent.change(screen.getByLabelText('Order'), { target: { value: 'desc' } });
+    search();
+    const text = 'where=hostname%3AstartsWith%3Aweb&sort=hostname&order=desc';
+    await waitFor(() => expect(window.location.hash).toBe(`${VS}?${text}`));
+    expect(await screen.findByText('web-02')).toBeTruthy();
+    expect(screen.getByText('WEB-03')).toBeTruthy();
+    expect(screen.queryByText('mail-01')).toBeNull();
+    expect(listed(requests).at(-1)).toBe(`?type=virtual-system&${text}`);
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(await screen.findByText('web-01')).toBeTruthy();
+    expect(listed(requests).at(-1)).toBe(`?type=virtual-system&cursor=2&${text}`);
+    // A different search starts at its first page, with no old cursor.
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: 'we' } });
+    search();
+    await waitFor(() => expect(listed(requests).at(-1)).toContain('%3Awe&'));
+    expect(listed(requests).at(-1)).not.toContain('cursor');
+    // Back returns to the previous search, at its first page, with its controls.
+    window.history.back();
+    await waitFor(() => expect(window.location.hash).toBe(`${VS}?${text}`));
+    await waitFor(() => expect(listed(requests).at(-1)).toBe(`?type=virtual-system&${text}`));
+    expect((screen.getByLabelText('Value') as HTMLInputElement).value).toBe('web');
+  });
+
+  it('sends nothing while a person types, only when they search', async () => {
+    const { requests } = await start(['muster-reader'], VS, searchBackend());
+    await screen.findByText('web-01');
+    const before = listed(requests).length;
+    fireEvent.click(screen.getByRole('button', { name: 'Add a filter' }));
+    for (const v of ['w', 'we', 'web'])
+      fireEvent.change(screen.getByLabelText('Value'), { target: { value: v } });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(listed(requests).length).toBe(before);
+    search();
+    await waitFor(() => expect(listed(requests).length).toBe(before + 1));
+  });
+
+  it('offers "starts with" only where the API takes it, and a pick-list its values', async () => {
+    await start(['muster-reader'], VS, searchBackend());
+    await screen.findByText('web-01');
+    fireEvent.click(screen.getByRole('button', { name: 'Add a filter' }));
+    const field = screen.getByLabelText('Filter 1: field');
+    fireEvent.change(field, { target: { value: 'cpuCount' } });
+    expect(
+      (screen.getByRole('option', { name: 'starts with' }) as HTMLOptionElement).disabled,
+    ).toBe(true);
+    fireEvent.change(field, { target: { value: 'environment' } });
+    const values = screen.getByLabelText('Value');
+    expect(values.tagName).toBe('SELECT');
+    expect(
+      within(values)
+        .getAllByRole('option')
+        .map((o) => o.textContent),
+    ).toEqual(['Choose a value', 'production', 'test']);
+    fireEvent.change(screen.getByLabelText('Test'), { target: { value: 'startsWith' } });
+    expect(screen.getByLabelText('Value').tagName).toBe('INPUT');
+  });
+
+  it('lists fields it cannot use, disabled, each with its reason', async () => {
+    await start(['muster-reader'], VS, searchBackend());
+    await screen.findByText('web-01');
+    fireEvent.click(screen.getByRole('button', { name: 'Add a filter' }));
+    const field = screen.getByLabelText('Filter 1: field');
+    const option = (name: string) =>
+      within(field).getByRole('option', { name }) as HTMLOptionElement;
+    expect(option('Owner (Confidential: no role may search or sort on it yet.)').disabled).toBe(
+      true,
+    );
+    expect(option("Tags (Lists and structured values can't be searched.)").disabled).toBe(true);
+    expect(option('Hostname').disabled).toBe(false);
+    const sort = screen.getByLabelText('Sort by');
+    expect(
+      (
+        within(sort).getByRole('option', {
+          name: 'Owner (Confidential: no role may search or sort on it yet.)',
+        }) as HTMLOptionElement
+      ).disabled,
+    ).toBe(true);
+  });
+
+  it('sorts from a column header, A to Z, Z to A, then off, with no order sent without a sort', async () => {
+    const { requests } = await start(['muster-reader'], VS, searchBackend());
+    await screen.findByText('web-01');
+    const header = () => screen.getByRole('button', { name: /^Hostname/ });
+    fireEvent.click(header());
+    await waitFor(() => expect(listed(requests).at(-1)).toBe('?type=virtual-system&sort=hostname'));
+    expect(await screen.findByText('db-01')).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: /Hostname/ }).getAttribute('aria-sort')).toBe(
+      'ascending',
+    );
+    fireEvent.click(header());
+    await waitFor(() =>
+      expect(listed(requests).at(-1)).toBe('?type=virtual-system&sort=hostname&order=desc'),
+    );
+    await screen.findByText('web-02');
+    fireEvent.click(header());
+    await waitFor(() => expect(listed(requests).at(-1)).toBe('?type=virtual-system'));
+    expect(window.location.hash).toBe(VS);
+    // A confidential column is not sortable.
+    expect(screen.queryByRole('button', { name: /^Owner/ })).toBeNull();
+  });
+
+  it('clears back to the plain list, with no filter, sort or order', async () => {
+    const { requests } = await start(
+      ['muster-reader'],
+      `${VS}?where=hostname%3AstartsWith%3Aweb&sort=hostname&order=desc`,
+      searchBackend(),
+    );
+    await screen.findByText('web-02');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await waitFor(() => expect(window.location.hash).toBe(VS));
+    await waitFor(() => expect(listed(requests).at(-1)).toBe('?type=virtual-system'));
+  });
+
+  it('passes a value with +, spaces, commas and % to the API exactly once encoded', async () => {
+    const b = searchBackend();
+    b.assets[0] = {
+      ...b.assets[0]!,
+      attributes: { hostname: { value: 'a+b c,d%e%2B' } },
+    };
+    const value = 'a+b c,d%e%2B';
+    const text = new URLSearchParams({ where: `hostname:equals:${value}` }).toString();
+    const { requests } = await start(['muster-reader'], `${VS}?${text}`, b);
+    expect(await screen.findByText(value)).toBeTruthy();
+    expect(listed(requests).at(-1)).toBe(
+      `?type=virtual-system&where=hostname%3Aequals%3Aa%2Bb+c%2Cd%25e%252B`,
+    );
+    expect((screen.getByLabelText('Value') as HTMLInputElement).value).toBe(value);
+  });
+
+  it('runs no shared search it cannot run, shows why, and keeps every filter for fixing', async () => {
+    const five = Array.from({ length: 5 }, (_, i) => `where=hostname%3Aequals%3Ah${i}`).join('&');
+    const { requests } = await start(['muster-reader'], `${VS}?${five}`, searchBackend());
+    expect(await screen.findByText(/This search has 5 filters/)).toBeTruthy();
+    expect(screen.getByText('This search was not run')).toBeTruthy();
+    expect(screen.getAllByLabelText(/^Filter \d: field$/)).toHaveLength(5);
+    expect(listed(requests)).toEqual([]);
+    // Remove one and search: it runs.
+    fireEvent.click(screen.getByRole('button', { name: 'Remove filter 5' }));
+    search();
+    await waitFor(() => expect(listed(requests)).toHaveLength(1));
+    cleanup();
+
+    const hostile = [
+      'where=nope%3Aequals%3Aa',
+      'where=owner%3Aequals%3Ab',
+      'where=hostname%3Aequals%3A%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E',
+      'where=hostname%3Acontains%3Ax',
+    ].join('&');
+    const second = await start(['muster-reader'], `${VS}?${hostile}`, searchBackend());
+    expect(await screen.findByText('“nope” is not a field of Virtual system.')).toBeTruthy();
+    expect(screen.getByText('Confidential: no role may search or sort on it yet.')).toBeTruthy();
+    expect(screen.getByText(/“hostname:contains:x” is not a filter Muster can read/)).toBeTruthy();
+    // A value is text, never markup.
+    expect(screen.getByDisplayValue('<img src=x onerror=alert(1)>')).toBeTruthy();
+    expect(document.querySelector('img')).toBeNull();
+    expect(listed(second.requests)).toEqual([]);
+  });
+
+  it('refuses a search too long to send, from a link or from sign-in', async () => {
+    const { requests } = await start(['muster-reader'], `${VS}?too-long`, searchBackend());
+    expect(await screen.findByText(/This search is too long to send/)).toBeTruthy();
+    expect(listed(requests)).toEqual([]);
+  });
+
+  it('offers Keep searching on a partial page, and asks for nothing until it is clicked', async () => {
+    const b = searchBackend();
+    const pages = [
+      { assets: [], columns: ['hostname'], partial: true, nextCursor: 'c1' },
+      { assets: [b.assets[0]], columns: ['hostname'], partial: true, nextCursor: 'c2' },
+      { assets: [b.assets[2]], columns: ['hostname'], nextCursor: 'c3' },
+      { assets: [], columns: ['hostname'] },
+    ];
+    let n = 0;
+    b.override['GET /v1/assets'] = () => jsonResponse(200, pages[Math.min(n++, pages.length - 1)]);
+    const { requests } = await start(
+      ['muster-reader'],
+      `${VS}?where=environment%3Aequals%3Atest`,
+      b,
+    );
+    expect(await screen.findByText('No matches among the assets checked so far')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toMatch(/More may match/);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(listed(requests)).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Keep searching' }));
+    expect(await screen.findByText('web-01')).toBeTruthy();
+    expect(listed(requests).at(-1)).toContain('cursor=c1');
+    expect(screen.queryByRole('button', { name: 'Next' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Keep searching' }));
+    expect(await screen.findByText('web-02')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(await screen.findByText('No further matches')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Previous' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(listed(requests)).toHaveLength(4);
+  });
+
+  it('says when nothing matches, and offers to clear the search', async () => {
+    await start(['muster-reader'], `${VS}?where=hostname%3Aequals%3Anothing`, searchBackend());
+    expect(await screen.findByText('No assets match this search')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+    await waitFor(() => expect(window.location.hash).toBe(VS));
+  });
+
+  it("shows the API's refusals of a search, and retries one that was too slow", async () => {
+    const b = searchBackend();
+    const answers = [
+      jsonResponse(400, {
+        error: 'invalid search',
+        problems: [{ path: 'where[0]', message: 'expected a integer' }],
+        requestId: 'req-400',
+      }),
+      jsonResponse(403, { error: "you may not search on 'owner'", problems: [] }),
+      jsonResponse(503, {
+        error: 'the inventory is answering too slowly; try again',
+        requestId: 'req-503',
+      }),
+    ];
+    let n = 0;
+    b.override['GET /v1/assets'] = () =>
+      answers[n++] ?? jsonResponse(200, { assets: [b.assets[0]], columns: ['hostname'] });
+    const link = `${VS}?where=hostname%3Aequals%3Aweb-01`;
+    await start(['muster-reader'], link, b);
+    expect(await screen.findByText('expected a integer')).toBeTruthy();
+    expect(screen.getByText('Muster could not run this search')).toBeTruthy();
+    search();
+    expect(await screen.findByText("you may not search on 'owner'")).toBeTruthy();
+    search();
+    expect(await screen.findByText('The inventory is answering slowly')).toBeTruthy();
+    expect(screen.getByText('req-503')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('web-01')).toBeTruthy();
+  });
+
+  it('sends one request at a time: the latest, once the one in flight settles', async () => {
+    const b = searchBackend();
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    b.override['GET /v1/assets'] = async () => {
+      calls++;
+      if (calls === 2) await held;
+      return jsonResponse(200, { assets: [b.assets[calls === 2 ? 1 : 4]], columns: ['hostname'] });
+    };
+    const { requests } = await start(['muster-reader'], VS, b, { strict: true });
+    await screen.findByText('mail-01');
+    window.location.hash = `${VS}?sort=hostname`;
+    await waitFor(() => expect(calls).toBe(2));
+    // Two more searches while the second request is held: neither is sent yet.
+    window.location.hash = `${VS}?where=hostname%3Aequals%3Aa`;
+    await new Promise((r) => setTimeout(r, 20));
+    fireEvent.click(screen.getByRole('link', { name: 'Printer' }));
+    await waitFor(() => expect(window.location.hash).toBe('#/inventory/printer'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls).toBe(2);
+    release();
+    // Only the latest, the printer list, follows.
+    await waitFor(() => expect(calls).toBe(3));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(listed(requests)).toEqual([
+      '?type=virtual-system',
+      '?type=virtual-system&sort=hostname',
+      '?type=printer',
+    ]);
+    // The held answer, for a search no longer on screen, never shows.
+    expect(screen.queryByText('db-01')).toBeNull();
+  });
+
+  it('keeps a filter it cannot read until it is removed, even when another is edited', async () => {
+    const { requests } = await start(
+      ['muster-reader'],
+      `${VS}?where=hostname%3Aequals%3Aa&where=hostname%3Acontains%3Az`,
+      searchBackend(),
+    );
+    expect(await screen.findByText('This search was not run')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: 'web-01' } });
+    search();
+    expect(
+      await screen.findByText(/hostname:contains:z.*is not a filter Muster can read/),
+    ).toBeTruthy();
+    expect(listed(requests)).toEqual([]);
+    expect(window.location.hash).toBe(
+      `${VS}?where=hostname%3Aequals%3Aa&where=hostname%3Acontains%3Az`,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Remove filter 2' }));
+    search();
+    await waitFor(() =>
+      expect(listed(requests)).toEqual(['?type=virtual-system&where=hostname%3Aequals%3Aweb-01']),
+    );
+  });
+
+  it('clears to the plain list at its first page, from any address', async () => {
+    for (const link of [`${VS}?too-long`, `${VS}?where=zzz`, `${VS}?order=desc`]) {
+      const { requests } = await start(['muster-reader'], link, searchBackend());
+      expect(await screen.findByText('This search was not run')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+      await waitFor(() => expect(window.location.hash).toBe(VS));
+      await waitFor(() => expect(listed(requests)).toEqual(['?type=virtual-system']));
+      cleanup();
+    }
+    // On a later page of the plain list, Clear goes back to the first.
+    const { requests } = await start(['muster-reader'], VS, searchBackend());
+    await screen.findByText('web-01');
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await screen.findByText('web-02');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await screen.findByText('web-01');
+    expect(listed(requests)).toEqual([
+      '?type=virtual-system',
+      '?type=virtual-system&cursor=2',
+      '?type=virtual-system',
+    ]);
+  });
+
+  it('runs an address it could not, once Search writes it properly', async () => {
+    const { requests } = await start(
+      ['muster-reader'],
+      `${VS}?sort=hostname&order=sideways`,
+      searchBackend(),
+    );
+    expect(await screen.findByText('“sideways” is not an order; choose A→Z or Z→A.')).toBeTruthy();
+    expect(listed(requests)).toEqual([]);
+    search();
+    await waitFor(() => expect(window.location.hash).toBe(`${VS}?sort=hostname`));
+    await waitFor(() => expect(listed(requests)).toEqual(['?type=virtual-system&sort=hostname']));
+  });
+
+  it("shows a bookmarked search's settings and problems after the schema stops offering them", async () => {
+    const b = searchBackend();
+    const doc = b.schema!.document as { fields: Record<string, unknown>[] };
+    for (const f of doc.fields) {
+      f.searchable = false;
+      f.sortable = false;
+    }
+    const { requests } = await start(
+      ['muster-reader'],
+      `${VS}?where=hostname%3Aequals%3Aa&sort=cpuCount`,
+      b,
+    );
+    expect(await screen.findByText('Hostname is not searchable.')).toBeTruthy();
+    expect(screen.getByText('CPUs is not sortable.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Clear' })).toBeTruthy();
+    expect(listed(requests)).toEqual([]);
+  });
+
+  it('never sends a search whose screen went away before its turn', async () => {
+    const b = searchBackend();
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    b.override['GET /v1/assets'] = async () => {
+      calls++;
+      if (calls === 2) await held;
+      return jsonResponse(200, { assets: [b.assets[0]], columns: ['hostname'] });
+    };
+    const { requests } = await start(['muster-reader'], VS, b, { strict: true });
+    await screen.findByText('web-01');
+    window.location.hash = `${VS}?sort=hostname`;
+    await waitFor(() => expect(calls).toBe(2));
+    // A valid search, then away to a screen that sends no list request.
+    window.location.hash = `${VS}?where=hostname%3Aequals%3Aa`;
+    await new Promise((r) => setTimeout(r, 20));
+    window.location.hash = '#/schema';
+    await waitFor(() => expect(screen.queryByRole('search')).toBeNull());
+    release();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(listed(requests)).toEqual([
+      '?type=virtual-system',
+      '?type=virtual-system&sort=hostname',
+    ]);
+  });
+
+  it('keeps keyboard focus on the control that applied a search', async () => {
+    await start(['muster-reader'], VS, searchBackend());
+    await screen.findByText('web-01');
+    fireEvent.click(screen.getByRole('button', { name: 'Add a filter' }));
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: 'web-01' } });
+    search();
+    await waitFor(() => expect(window.location.hash).toContain('where='));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Search' })),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /^Hostname/ }));
+    await waitFor(() => expect(window.location.hash).toContain('sort=hostname'));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: /^Hostname/ })),
+    );
+  });
+
+  it('refuses an asset type the schema does not have, without repeating its name', async () => {
+    const odd = encodeURIComponent('server, and your account is locked. Call IT at 555-0100');
+    const { requests } = await start(
+      ['muster-reader'],
+      `#/inventory/${odd}?where=x%3Aequals%3Ay`,
+      searchBackend(),
+    );
+    expect(await screen.findByText('Muster has no asset type by that name')).toBeTruthy();
+    expect(screen.queryByText(/Call IT/)).toBeNull();
+    expect(screen.queryByRole('search')).toBeNull();
+    expect(listed(requests)).toEqual([]);
+  });
+
+  it('keeps Search and Clear for a bookmarked search, even after its last setting is removed', async () => {
+    const b = searchBackend();
+    const doc = b.schema!.document as { fields: Record<string, unknown>[] };
+    for (const f of doc.fields) {
+      f.searchable = false;
+      f.sortable = false;
+    }
+    const { requests } = await start(
+      ['muster-reader'],
+      `${VS}?where=hostname%3Aequals%3Aa&sort=cpuCount`,
+      b,
+    );
+    await screen.findByText('Hostname is not searchable.');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove filter 1' }));
+    // The sort's problem is part of its label.
+    fireEvent.change(screen.getByLabelText(/^Sort by/), { target: { value: '' } });
+    expect(screen.getByRole('button', { name: 'Clear' })).toBeTruthy();
+    search();
+    await waitFor(() => expect(window.location.hash).toBe(VS));
+    await waitFor(() => expect(listed(requests)).toEqual(['?type=virtual-system']));
+  });
+
+  it('puts focus on the results when a sort brings back no header to return to', async () => {
+    const b = searchBackend();
+    const table = () => jsonResponse(200, { assets: [b.assets[0]], columns: ['hostname'] });
+    const answers = [
+      table(),
+      jsonResponse(200, { assets: [], columns: ['hostname'] }),
+      table(),
+      jsonResponse(503, { error: 'the inventory is answering too slowly; try again' }),
+    ];
+    let n = 0;
+    b.override['GET /v1/assets'] = () => answers[n++]!;
+    const results = () => screen.getByRole('region', { name: 'Results' });
+    await start(['muster-reader'], `${VS}?where=hostname%3AstartsWith%3Aw`, b);
+    // A sort that finds nothing.
+    fireEvent.click(await screen.findByRole('button', { name: /^Hostname/ }));
+    expect(await screen.findByText('No assets match this search')).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(results()));
+    // A sort that fails.
+    window.location.hash = `${VS}?where=hostname%3AstartsWith%3Awe`;
+    fireEvent.click(await screen.findByRole('button', { name: /^Hostname/ }));
+    expect(await screen.findByText('The inventory is answering slowly')).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(results()));
+  });
+
+  it('never takes back focus the person moved while a sort was loading', async () => {
+    const b = searchBackend();
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    b.override['GET /v1/assets'] = async () => {
+      calls++;
+      if (calls === 2) await held;
+      return jsonResponse(200, { assets: [b.assets[0]], columns: ['hostname'] });
+    };
+    await start(['muster-reader'], VS, b);
+    fireEvent.click(await screen.findByRole('button', { name: /^Hostname/ }));
+    await waitFor(() => expect(calls).toBe(2));
+    const searchButton = screen.getByRole('button', { name: 'Search' });
+    searchButton.focus();
+    release();
+    await screen.findByRole('button', { name: /^Hostname/ });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Search' }));
+  });
+
+  it("never hands a sort's focus to another type's screen", async () => {
+    const b = searchBackend();
+    b.assets.push({
+      assetId: '01JASSET000000000000000009',
+      assetType: 'printer',
+      attributes: { hostname: { value: 'prn-01' } },
+    });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    b.override['GET /v1/assets'] = async () => {
+      calls++;
+      if (calls === 2) await held;
+      return jsonResponse(200, { assets: [b.assets[calls === 2 ? 0 : 5]], columns: ['hostname'] });
+    };
+    await start(['muster-reader'], VS, b);
+    fireEvent.click(await screen.findByRole('button', { name: /^Hostname/ }));
+    await waitFor(() => expect(calls).toBe(2));
+    window.location.hash = '#/inventory/printer';
+    release();
+    expect(await screen.findByText('prn-01')).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(document.activeElement?.textContent ?? '').not.toMatch(/^Hostname/);
+  });
+
+  it('shortens a long unknown field or sort name from an address', async () => {
+    const long = 'x'.repeat(500);
+    await start(
+      ['muster-reader'],
+      `${VS}?where=${long}%3Aequals%3Ay&sort=${long}`,
+      searchBackend(),
+    );
+    expect(await screen.findByText('This search was not run')).toBeTruthy();
+    for (const option of screen.getAllByRole('option'))
+      expect((option.textContent ?? '').length).toBeLessThan(120);
+  });
+
+  it('opens the other type with no search, and says the export holds every asset', async () => {
+    await start(['muster-reader'], `${VS}?where=hostname%3AstartsWith%3Aweb`, searchBackend());
+    await screen.findByText('web-01');
+    fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
+    expect(
+      screen.getByText(
+        'This exports every Virtual system asset, not only the matches of the search on screen.',
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Printer' }).getAttribute('href')).toBe(
+      '#/inventory/printer',
+    );
   });
 });
 

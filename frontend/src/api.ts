@@ -4,6 +4,7 @@
  * problems, and the request id to quote when reporting.
  */
 import type { Session } from './auth/session.js';
+import { oneAtATime, writeSearch, type Search } from './search.js';
 
 export interface Problem {
   path: string;
@@ -93,6 +94,8 @@ export interface AssetPage {
   assets: AssetSummary[];
   columns: string[];
   nextCursor?: string;
+  /** A search stopped at its limit before filling the page; more may match. */
+  partial?: true;
 }
 
 export interface Asset {
@@ -233,9 +236,16 @@ export class Api {
   deleteCollector(collectorId: string) {
     return this.call<unknown>('DELETE', `/v1/collectors/${enc(collectorId)}`).then(() => undefined);
   }
-  listAssets(assetType: string, cursor?: string) {
+  /**
+   * A page of assets of one type, searched when `search` has filters or a sort. One at a time
+   * (oneAtATime); `abandoned` drops it if it has not been sent yet.
+   */
+  listAssets(assetType: string, cursor?: string, search?: Search, abandoned?: AbortSignal) {
     const q = new URLSearchParams({ type: assetType, ...(cursor ? { cursor } : {}) });
-    return this.call<AssetPage>('GET', `/v1/assets?${q}`);
+    // Each filter is its own `where`, encoded once: the API reads them from the raw query string.
+    const searched = search ? writeSearch(search) : '';
+    const path = `/v1/assets?${q}${searched ? `&${searched}` : ''}`;
+    return oneAtATime(this, () => this.call<AssetPage>('GET', path), abandoned);
   }
   getAsset(assetId: string) {
     return this.call<{ asset: Asset }>('GET', `/v1/assets/${enc(assetId)}`).then((b) => b.asset);

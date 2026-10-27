@@ -793,3 +793,30 @@ code,
   padding: 10px 16px 12px 32px;
   font-size: 12px;
 }
+
+/* ----- inventory search ----- */
+.search-filter {
+  align-items: flex-end;
+  padding: 6px 0;
+}
+.search-filter .search-op {
+  flex: 0 0 auto;
+  min-width: 120px;
+}
+.search-remove {
+  margin-bottom: 4px;
+}
+.th-sort {
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+}
+.th-sort:hover,
+.th-sort:focus-visible {
+  text-decoration: underline;
+}

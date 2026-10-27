@@ -9,6 +9,7 @@
  * removed the moment the callback reads them.
  */
 import type { WebConfig } from '../config.js';
+import { MAX_SEARCH_CHARS, TOO_LONG } from '../search.js';
 
 export interface Tokens {
   accessToken: string;
@@ -31,6 +32,26 @@ export class SignInError extends Error {}
 const PENDING_KEY = 'muster.signin.pending';
 /** A screen address this app produces: `#/` then letters, digits and URL-safe punctuation. */
 const SCREEN_FRAGMENT = /^#\/[A-Za-z0-9/%._~-]{0,200}$/;
+/**
+ * An inventory search address: one asset type, then the encoded search, which needs `?=&+:*`.
+ * Only ever restored as this site's fragment, and read by the screen as untrusted input.
+ */
+const INVENTORY_SEARCH_FRAGMENT =
+  /^#\/inventory\/(?=[a-z0-9-]{1,64}\?)[a-z][a-z0-9]*(?:-[a-z0-9]+)*\?[A-Za-z0-9/%._~?:=&+*-]+(?![\s\S])/;
+
+/**
+ * The screen to come back to after sign-in, checked both when it is kept and when it is read
+ * back: a screen address, or an inventory search, or '' for anything else. A search too long to
+ * send is kept as its type and TOO_LONG, so the screen can say so rather than drop it.
+ */
+export function returnScreen(fragment: string): string {
+  if (SCREEN_FRAGMENT.test(fragment)) return fragment;
+  if (!INVENTORY_SEARCH_FRAGMENT.test(fragment)) return '';
+  const at = fragment.indexOf('?');
+  return fragment.length - at - 1 > MAX_SEARCH_CHARS
+    ? `${fragment.slice(0, at)}?${TOO_LONG}`
+    : fragment;
+}
 /** OAuth error codes managed login may return, in plain words. */
 const SIGN_IN_ERRORS: Record<string, string> = {
   access_denied: 'Sign-in was cancelled or refused. Try again, or ask an administrator.',
@@ -83,13 +104,13 @@ export class Session {
 
   /**
    * Begin sign-in: remember a fresh verifier and state, and the screen to come back to, then go
-   * to managed login. `returnTo` is a screen fragment such as `#/sources/a`; anything else is
-   * dropped.
+   * to managed login. `returnTo` is a screen fragment such as `#/sources/a`, or an inventory
+   * search; anything else is dropped (returnScreen).
    */
   async signIn(returnTo = ''): Promise<void> {
     const verifier = randomString(this.deps.crypto);
     const state = randomString(this.deps.crypto, 16);
-    const back = SCREEN_FRAGMENT.test(returnTo) ? returnTo : '';
+    const back = returnScreen(returnTo);
     this.deps.storage.setItem(PENDING_KEY, JSON.stringify({ verifier, state, returnTo: back }));
     const q = new URLSearchParams({
       response_type: 'code',
@@ -145,8 +166,7 @@ export class Session {
     });
     if (!tokens.refresh_token) throw new SignInError('Sign-in returned no refresh token.');
     this.store(tokens, tokens.refresh_token);
-    const back = typeof pending.returnTo === 'string' ? pending.returnTo : '';
-    return SCREEN_FRAGMENT.test(back) ? back : '';
+    return typeof pending.returnTo === 'string' ? returnScreen(pending.returnTo) : '';
   }
 
   /**
@@ -261,6 +281,14 @@ interface TokenResponse {
   access_token: string;
   refresh_token?: string;
   expires_in: number;
+}
+
+/**
+ * The address to show once a callback is handled: this site's own path, without the callback's
+ * `?code=…&state=…`, and the screen to return to (or the one already in the fragment).
+ */
+export function addressAfterSignIn(pathname: string, returnTo: string | undefined, hash: string) {
+  return pathname + (returnTo ?? hash);
 }
 
 /**

@@ -1,6 +1,12 @@
 import { webcrypto } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { pkceChallenge, startSession } from '../src/auth/session.js';
+import {
+  addressAfterSignIn,
+  pkceChallenge,
+  returnScreen,
+  startSession,
+} from '../src/auth/session.js';
+import { MAX_SEARCH_CHARS, TOO_LONG } from '../src/search.js';
 import {
   config,
   fakeFetch,
@@ -144,6 +150,100 @@ describe('completeSignIn', () => {
     ] as const) {
       const { session, navigations } = makeSession({ fetch: f.fn });
       await session.signIn(from);
+      const state = new URL(navigations[0]!).searchParams.get('state');
+      expect(await session.completeSignIn(`?code=c&state=${state}`)).toBe(back);
+    }
+  });
+
+  it('keeps an inventory search through sign-in, checked again when it comes back', async () => {
+    const f = fakeFetch(() =>
+      jsonResponse(200, { access_token: 'a', refresh_token: 'r', expires_in: 900 }),
+    );
+    const search = new URLSearchParams([
+      ['where', 'hostname:startsWith:web 01+*,a%2B'],
+      ['where', 'environment:equals:Production'],
+      ['where', 'owner:equals:Zoë Ångström'],
+      ['sort', 'hostname'],
+      ['order', 'desc'],
+    ]).toString();
+    const long = `#/inventory/virtual-system?${search}&${'where=a%3Aequals%3Ab&'.repeat(20)}`;
+    expect(long.length).toBeGreaterThan(200);
+    const atLimit = `#/inventory/server?where=${'a'.repeat(MAX_SEARCH_CHARS - 6)}`;
+    expect(atLimit.length - '#/inventory/server?'.length).toBe(MAX_SEARCH_CHARS);
+    for (const [from, back] of [
+      [`#/inventory/virtual-system?${search}`, `#/inventory/virtual-system?${search}`],
+      [long, long],
+      // Raw colons and a sort alone.
+      [
+        '#/inventory/server?where=hostname:equals:a&sort=hostname',
+        '#/inventory/server?where=hostname:equals:a&sort=hostname',
+      ],
+      // At the limit it is kept; one character over, the screen is told it was too long.
+      [atLimit, atLimit],
+      [`${atLimit}a`, `#/inventory/server?${TOO_LONG}`],
+      // The general screen pattern is unchanged.
+      [`#/sources/${'a'.repeat(192)}`, `#/sources/${'a'.repeat(192)}`],
+      [`#/sources/${'a'.repeat(193)}`, ''],
+      ['#/sources/a?x=1', ''],
+      // Anything else is refused.
+      ['https://evil.example.com/#/inventory/server?where=a', ''],
+      ['//evil.example.com/#/inventory/server?where=a', ''],
+      ['javascript:alert(1)//#/inventory/server?x', ''],
+      ['#/inventory?where=hostname:equals:a', ''],
+      ['#/inventory/server/extra?where=a', ''],
+      ['#/inventory/Server?where=a', ''],
+      ['#/inventory/server?', ''],
+      ['#/assets/a?where=a', ''],
+      ['#/inventory/server?where=<script>', ''],
+      ['#/inventory/server?where="a"', ''],
+      ["#/inventory/server?where='a'", ''],
+      ['#/inventory/server?where=a\\b', ''],
+      ['#/inventory/server?where=a b', ''],
+      ['#/inventory/server?where=a\n', ''],
+      ['#/inventory/server?where=a\u0000', ''],
+    ] as const) {
+      expect(returnScreen(from)).toBe(back);
+      const { session, navigations } = makeSession({ fetch: f.fn });
+      await session.signIn(from);
+      const sent = new URL(navigations[0]!);
+      // The search never goes to the sign-in service.
+      expect(sent.href.includes('inventory')).toBe(false);
+      const state = sent.searchParams.get('state');
+      expect(await session.completeSignIn(`?code=c&state=${state}`)).toBe(back);
+    }
+  });
+
+  it('restores the kept search on this site, without the callback parameters', () => {
+    const back = '#/inventory/server?where=hostname%3Aequals%3A%3Cscript%3E';
+    const address = addressAfterSignIn('/', returnScreen(back), '');
+    expect(address).toBe(`/${back}`);
+    // A path, not an origin: replaceState keeps the browser on this site.
+    expect(new URL(address, ORIGIN).origin).toBe(ORIGIN);
+    expect(new URL(address, ORIGIN).search).toBe('');
+    expect(addressAfterSignIn('/', undefined, '#/sources')).toBe('/#/sources');
+  });
+
+  it('checks the kept screen again when it comes back, whatever was stored', async () => {
+    const f = fakeFetch(() =>
+      jsonResponse(200, { access_token: 'a', refresh_token: 'r', expires_in: 900 }),
+    );
+    for (const [stored, back] of [
+      ['#/inventory/server?where=a%3Aequals%3Ab', '#/inventory/server?where=a%3Aequals%3Ab'],
+      ['https://evil.example.com/', ''],
+      ['#/inventory/server?where=<b>', ''],
+      [
+        `#/inventory/server?where=${'a'.repeat(MAX_SEARCH_CHARS)}`,
+        `#/inventory/server?${TOO_LONG}`,
+      ],
+      [42, ''],
+      [{ hash: '#/' }, ''],
+    ] as const) {
+      const { session, navigations, storage } = makeSession({ fetch: f.fn });
+      await session.signIn('#/inventory/server?where=a');
+      const key = [...storage.map.keys()][0]!;
+      const pending = JSON.parse(storage.map.get(key)!) as Record<string, unknown>;
+      // Tampered with after sign-in started.
+      storage.setItem(key, JSON.stringify({ ...pending, returnTo: stored }));
       const state = new URL(navigations[0]!).searchParams.get('state');
       expect(await session.completeSignIn(`?code=c&state=${state}`)).toBe(back);
     }

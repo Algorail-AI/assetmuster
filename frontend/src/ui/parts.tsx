@@ -172,9 +172,10 @@ export function FormError({ error }: { error: unknown }) {
 
 /**
  * Load something once and on demand; the screens' one data-fetching shape. A change in `deps`
- * shows loading at once, so a screen never renders the previous address's data.
+ * shows loading at once, so a screen never renders the previous address's data. The signal
+ * fires when the load is no longer wanted (new deps, or the screen went away).
  */
-export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = []) {
+export function useLoad<T>(load: (abandoned: AbortSignal) => Promise<T>, deps: unknown[] = []) {
   type State =
     { status: 'loading' } | { status: 'ok'; value: T } | { status: 'error'; error: unknown };
   const [tick, setTick] = useState(0);
@@ -185,13 +186,15 @@ export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = []) {
   });
   useEffect(() => {
     let live = true;
+    const unwanted = new AbortController();
     setState({ key, state: { status: 'loading' } });
-    load().then(
+    load(unwanted.signal).then(
       (value) => live && setState({ key, state: { status: 'ok', value } }),
       (error: unknown) => live && setState({ key, state: { status: 'error', error } }),
     );
     return () => {
       live = false;
+      unwanted.abort();
     };
     // `load` is a fresh closure each render; `key` captures what it depends on.
   }, [key]);

@@ -153,8 +153,22 @@ In scope:
   in the export function's log. When search and filters arrive, the export should take the same
   filter as the list.
 
-Still to come in Phase 1: search, sort, filters and the column chooser (they need the field
-index).
+- inventory search (2026-10-27, search part 4 of 4): up to four filters, all of which must match,
+  each "is" or "starts with" on a `searchable` field, and a sort on a `sortable` field, from the
+  search bar or a column header. "Starts with" is offered only for the types the API takes it
+  for. Masked fields, and lists and structured values, are listed disabled with the reason. The
+  search lives in the page address after the inventory screen's `?`, so it can be bookmarked and
+  shared, and sign-in keeps it (a second, narrow pattern for inventory search addresses beside
+  the general one). An address is untrusted: a search that cannot run as written is not run, and
+  its problems are shown, never dropped. A search runs only on Search, Enter, a header click,
+  Next, Keep searching or Retry, one request at a time with only the latest waiting one sent; a
+  partial page continues only on a **Keep searching** click (search part 3's review, S2). A
+  search is at most 6,000 characters in the address, because the API gateway takes 10,240 bytes
+  of request line and headers. While a search is on screen, CSV export still holds every asset
+  of the type, and says so.
+
+Still to come in Phase 1: the column chooser, CSV export of a search result, and identifier
+lookup.
 
 Deliberately absent in Phase 1, because the backend does not produce it yet:
 
