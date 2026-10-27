@@ -268,6 +268,11 @@ scripts/verify-archiver-iam.sh               # uses infrastructure/config/dev.js
 
 It copies the deployed archiver role's policies onto a temporary role, checks that the one
 housekeeping update is allowed and every other kind of write is refused, and deletes the role.
+It does the same for the ingest, admin, read, export, worker and (when deployed) rebuild roles.
+IAM takes a while to settle after a policy is copied, so a probe refused where it should be
+allowed is retried for up to a minute before it counts as a failure; its line then says how long
+it waited. A probe allowed where it should be refused fails at once, and every refusal is asked
+twice, so one out-of-date answer cannot make a grant look refused.
 
 ## The archiver
 

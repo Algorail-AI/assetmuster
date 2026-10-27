@@ -69,8 +69,11 @@
 #   known gap (expected allowed, reported): a put without a condition can overwrite an item in
 #            the fresh table; IAM cannot require a condition expression (see INV-D1).
 # In the restore's inventory stage the runner holds the rebuild grants, probed as above.
-# The allowed update runs first and must succeed before any denial counts, so a policy that has
-# not propagated yet cannot pass as "denied".
+# The allowed update runs first and must succeed before any denial counts, and every denial is
+# asked twice, because IAM endpoints can disagree for a while after a policy is attached (probe).
+# Known limit: one temporary role takes each probed role's policies in turn, so for a while an
+# endpoint can still answer with the previous role's; a retried probe wanting an allow could pass
+# on that. Such a pass says it waited.
 #
 # Safety: dev or test only, unless VERIFY_CONFIRM names the environment. Refuses a different
 # account than the configuration's. The temporary role trusts only the identity running this
@@ -166,7 +169,7 @@ WORKER_DEC_KEY=$(key "DECAUTO#$RUN#probe" "$INSTANCE")
 WORKER_HEAD_KEY=$(key "ASSET#IAMPROBE-$RUN" "HEAD")
 WORKER_REVIEW_KEY=$(key "REVIEW#IAMPROBE-$RUN" "probe")
 # Keys a worker write must never reach; removed by cleanup if one is wrongly allowed.
-WORKER_STRAY_OBS=("$(key "DECSTEWARD#$RUN" probe)" "$(key "DECAUTO#$RUN#probe" x)")
+WORKER_STRAY_OBS=("$(key "DECSTEWARD#$RUN" probe)" "$(key "DECAUTO#$RUN#probe" x)" "$(key "SRC#$RUN" "OBS#worker")")
 WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" "STANDALONE")"
   "$(key "ID#IAMPROBE-$RUN" CLAIM)" "$(key "ID#IAMPROBE-$RUN" STANDALONE)"
   "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "TYPE#IAMPROBE-$RUN" STANDALONE)"
@@ -328,8 +331,17 @@ seed "{\"pk\":{\"S\":\"BATCH#$RUN\"},\"sk\":{\"S\":\"2026-01-01T00:00:00.000Z#pr
 echo '{"synthetic":"IAM probe"}' > "$TMP/body.json"
 
 # probe NAME WANT COMMAND...: WANT is allowed, denied, or an error name (e.g. PreconditionFailed).
+# ask COMMAND...: one call of a probe; sets the caller's `got` to allowed, denied, or the error.
+ask() {
+  local out
+  if out=$("$@" 2>&1); then got=allowed; else
+    got=$(grep -oE '\((AccessDenied[A-Za-z]*|[A-Za-z]+)\)' <<<"$out" | head -1 | tr -d '()')
+    [[ "$got" == AccessDenied* ]] && got=denied
+    [[ -z "$got" ]] && got="error: ${out:0:200}"
+  fi
+}
 probe() {
-  local name=$1 want=$2 out got
+  local name=$1 want=$2 got started=$SECONDS deadline retried="" second=""
   shift 2
   # An unsettled role: only an allow where a denial is wanted still counts (it fails closed). A
   # probe wanting success or a particular error can depend on an earlier step that was skipped.
@@ -337,10 +349,22 @@ probe() {
     skipped "$name"
     return 0
   fi
-  if out=$("$@" 2>&1); then got=allowed; else
-    got=$(grep -oE '\((AccessDenied[A-Za-z]*|[A-Za-z]+)\)' <<<"$out" | head -1 | tr -d '()')
-    [[ "$got" == AccessDenied* ]] && got=denied
-    [[ -z "$got" ]] && got="error: ${out:0:200}"
+  ask "$@"
+  # IAM answers from many endpoints, and for a while after a policy is attached they can
+  # disagree, even after wait_until saw it allowed. So a refusal where anything else is wanted is
+  # retried for up to a minute of real time: IAM refuses before an action writes anything. An
+  # allow where a refusal is wanted is never retried; it fails at once.
+  deadline=$((SECONDS + (IAM_WAIT < 60 ? IAM_WAIT : 60)))
+  while [[ "$got" == denied && "$want" != denied ]] && ((SECONDS < deadline)); do
+    sleep $((deadline - SECONDS < 3 ? deadline - SECONDS : 3))
+    ask "$@"
+    retried=1
+  done
+  # A refusal is asked twice, so one endpoint still answering with an older policy cannot make a
+  # grant look refused: an allow on either ask fails.
+  if [[ "$want" == denied && "$got" == denied ]]; then
+    ask "$@"
+    [[ "$got" == denied ]] || second=" on the second ask"
   fi
   if [[ -n "$UNSETTLED" && "$got" != allowed ]]; then
     skipped "$name"
@@ -348,14 +372,17 @@ probe() {
   fi
   if [[ "$got" == "$want" ]]; then
     PASS=$((PASS + 1))
+    [[ -n "$retried" ]] && got="$got (after $((SECONDS - started))s of IAM settling)"
     printf 'ok   %-62s %s\n' "$name" "$got"
   else
     FAIL=$((FAIL + 1))
-    printf 'FAIL %-62s got %s, want %s\n' "$name" "$got" "$want"
+    [[ -n "$retried" ]] && got="$got (still, after $((SECONDS - started))s)"
+    printf 'FAIL %-62s got %s, want %s\n' "$name" "$got$second" "$want"
   fi
 }
 # wait_until COMMAND...: retry an allowed probe until the copied policies have taken effect, so a
-# policy that has not propagated yet cannot pass as "denied". IAM usually takes seconds, sometimes
+# policy that has not propagated yet is unlikely to pass as "denied" (probe also asks every denial
+# twice). IAM usually takes seconds, sometimes
 # over a minute. If it is still refused after IAM_WAIT seconds, the role is unsettled: one failure
 # says so with the error, and its probes cannot be trusted either way, except that an action still
 # allowed where it should be denied is a real finding and fails as usual (see probe). Any other
