@@ -819,9 +819,12 @@ describe('review regressions (Codex round 1, security review)', () => {
 class FakeRemergeStore implements RemergeStore {
   checkpoint?: RemergeCheckpoint;
   pages: string[] = [];
+  /** Each page asked for: the shard, and the asset id its cursor resumes after. */
+  starts: [string, string | undefined][] = [];
   constructor(private readonly p: FakeProcessingStore) {}
   async listHeads(shard: string, limit: number, cursor?: HeadCursor) {
     this.pages.push(shard);
+    this.starts.push([shard, cursor?.assetId]);
     const ids = [...this.p.heads.values()]
       .filter((h) => h.headShard === shard)
       .map((h) => h.assetId)
@@ -1026,6 +1029,37 @@ describe('the re-merge pass (ADR-0017 section 7)', () => {
     const third = await runRemerge(remergeDeps());
     expect(new Set(remerge.pages)).toEqual(new Set(HEAD_SHARDS));
     expect(third).toMatchObject({ target: target(), merged: ids.length, clean: true });
+  });
+
+  it('resumes a page cut short at the first asset the run did not reach', async () => {
+    const ids = (await assets(12)).sort();
+    newSchema();
+    // Every head in one shard, four to a page, one merge at a time, a minute each: the tenth
+    // merge ends the 10-minute budget part-way through the third page.
+    for (const id of ids) store.heads.get(id)!.headShard = 'H00';
+    const commit = store.commitMerge.bind(store);
+    store.commitMerge = async (m) => {
+      clock += 60_000;
+      return commit(m);
+    };
+    const budget = {
+      ...DEFAULT_REMERGE_BUDGET,
+      pageSize: 4,
+      shardsInParallel: 1,
+      perShardInFlight: 1,
+    };
+    const first = await runRemerge(remergeDeps({ budget }));
+    expect(first).toMatchObject({ passes: 0, merged: 10 });
+    const current = (id: string) => store.heads.get(id)!.mergedState!.targetKey === target();
+    expect(ids.map(current)).toEqual([...Array(10).fill(true), false, false]);
+    expect(remerge.checkpoint!.cursors.H00!.assetId).toBe(ids[9]);
+    // The next run starts there and merges exactly the two left, in its first pass.
+    remerge.starts = [];
+    store.commitMerge = commit;
+    const second = await runRemerge(remergeDeps({ budget }));
+    expect(remerge.starts[0]).toEqual(['H00', ids[9]]);
+    expect(second).toMatchObject({ passes: 2, clean: true, merged: 2 });
+    expect(ids.every(current)).toBe(true);
   });
 
   it('reads a malformed checkpoint or cursor as none', () => {
