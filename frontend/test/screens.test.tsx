@@ -951,22 +951,26 @@ describe('inventory search', () => {
 
   it('puts focus on the results when a sort brings back no header to return to', async () => {
     const b = searchBackend();
+    const table = () => jsonResponse(200, { assets: [b.assets[0]], columns: ['hostname'] });
     const answers = [
-      jsonResponse(200, { assets: [b.assets[0]], columns: ['hostname'] }),
+      table(),
       jsonResponse(200, { assets: [], columns: ['hostname'] }),
+      table(),
       jsonResponse(503, { error: 'the inventory is answering too slowly; try again' }),
     ];
     let n = 0;
-    b.override['GET /v1/assets'] = () => answers[Math.min(n++, answers.length - 1)]!;
+    b.override['GET /v1/assets'] = () => answers[n++]!;
+    const results = () => screen.getByRole('region', { name: 'Results' });
     await start(['muster-reader'], `${VS}?where=hostname%3AstartsWith%3Aw`, b);
+    // A sort that finds nothing.
     fireEvent.click(await screen.findByRole('button', { name: /^Hostname/ }));
     expect(await screen.findByText('No assets match this search')).toBeTruthy();
-    await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByRole('region', { name: 'Results' })),
-    );
-    // From an empty page, another search that fails: focus still lands on the results.
-    window.location.hash = `${VS}?where=hostname%3AstartsWith%3Aw&sort=hostname&order=desc`;
+    await waitFor(() => expect(document.activeElement).toBe(results()));
+    // A sort that fails.
+    window.location.hash = `${VS}?where=hostname%3AstartsWith%3Awe`;
+    fireEvent.click(await screen.findByRole('button', { name: /^Hostname/ }));
     expect(await screen.findByText('The inventory is answering slowly')).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(results()));
   });
 
   it('never takes back focus the person moved while a sort was loading', async () => {
