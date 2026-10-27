@@ -135,6 +135,28 @@ export function indexValue(
   return cut(FOLDED_TYPES.has(type) ? stored.toLowerCase() : stored, MAX_INDEXED_VALUE_BYTES);
 }
 
+/** Field types a "starts with" search applies to: those indexed as text. */
+export const PREFIX_TYPES: ReadonlySet<FieldType> = new Set([
+  ...FOLDED_TYPES,
+  'ipAddress',
+  'date',
+  'datetime',
+]);
+
+/**
+ * The indexed form of the start of a value, for a "starts with" search, or undefined for a type
+ * that is not indexed as text. Only folded: a field's normalization is for whole values, and can
+ * change a partial one (a trailing dot or space is dropped). IP addresses are folded too, which
+ * is safe: their stored form is already lower case.
+ */
+export function indexPrefix(type: FieldType, text: string): string | undefined {
+  if (!PREFIX_TYPES.has(type)) return undefined;
+  return cut(
+    FOLDED_TYPES.has(type) || type === 'ipAddress' ? text.toLowerCase() : text,
+    MAX_INDEXED_VALUE_BYTES,
+  );
+}
+
 /**
  * A value as it appears in a sort key. Every character up to `%` is escaped, so the `#` that
  * ends the value sorts before any continuation of it ("web" before "web 2" before "web-01"),
@@ -145,6 +167,27 @@ export function encodeIndexValue(v: string): string {
     /[\u0000-\u0025]/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`,
   );
+}
+
+/** The value `encodeIndexValue` escaped. */
+export function decodeIndexValue(encoded: string): string {
+  return encoded.replace(/%([0-9A-F]{2})/g, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+}
+
+/**
+ * An entry's position: its indexed value (undefined for a "no value" entry) and asset id, or
+ * undefined when the sort key is not an entry's.
+ */
+export function parseSortKey(sk: string): { value?: string; assetId: string } | undefined {
+  const at = sk.indexOf('#ASSET#');
+  if (at < 0) return undefined;
+  const head = sk.slice(0, at);
+  const assetId = sk.slice(at + '#ASSET#'.length);
+  if (head === '~') return { assetId };
+  if (!head.startsWith('=')) return undefined;
+  return { value: decodeIndexValue(head.slice(1)), assetId };
 }
 
 export const valueSortKey = (v: string, assetId: string) =>

@@ -13,7 +13,7 @@ import {
   type StoredReport,
   type StoredReview,
 } from '../src/read/review.js';
-import type { ReadStore } from '../src/read/service.js';
+import type { SearchStore } from '../src/read/search.js';
 import { silentLog } from './fakes.js';
 
 const schema = compileSchema({
@@ -137,7 +137,7 @@ function fakeStore(
     reports?: Record<string, StoredReport>;
     records?: Record<string, Record<string, unknown>>;
   } = {},
-): ReadStore & ReviewStore & { queries: { after?: IndexPosition; limit: number }[] } {
+): SearchStore & ReviewStore & { queries: { after?: IndexPosition; limit: number }[] } {
   const queries: { after?: IndexPosition; limit: number }[] = [];
   const order = (i: ControlItem) => `${i.updatedAt}|${i.pk}|${i.sk}`;
   return {
@@ -163,6 +163,7 @@ function fakeStore(
     async getReport(sourceId, observationId) {
       return opts.reports?.[`${sourceId}/${observationId}`];
     },
+    queryIndex: async () => ({ entries: [], done: true }),
     async listType() {
       return { assetIds: [], more: false };
     },

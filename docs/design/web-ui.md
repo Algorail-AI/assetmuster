@@ -178,7 +178,7 @@ Detail and rationale in ADR-0015. Summary, so the gap is countable:
 
 | Endpoint | Purpose | Phase |
 |---|---|---|
-| `GET /v1/assets?filter&sort&cursor` | the inventory list | 1 |
+| `GET /v1/assets?where&sort&order&cursor` | the inventory list | 1 |
 | `GET /v1/assets/{assetId}` | current record; per-field provenance from Phase 2 | 1 |
 | `GET /v1/lookup?type=&value=` | identifier lookup, one or more hits | 1 |
 | `GET /v1/suggest?q=` | per-field search suggestions with the operator and a count | 1 |

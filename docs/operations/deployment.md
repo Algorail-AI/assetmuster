@@ -324,10 +324,14 @@ it), the worker reads its archived copy from S3 instead (ADR-0018 section 6), wi
 checks.
 
 The inventory pages of the web interface and `GET /v1/assets` read the result. Fields marked
-confidential or restricted are masked for everyone until ADR-0012 is decided.
+confidential or restricted are masked for everyone until ADR-0012 is decided. `GET /v1/assets`
+also searches: `where=field:equals:value` or `where=field:startsWith:text` (up to four, all of
+which must match) and `sort=field&order=asc|desc`, on fields the schema marks searchable or
+sortable (`docs/api/openapi.yaml`). A search on a masked field is refused. A search reads at most
+500 records a request; one that stops on that bound says `partial` and gives a cursor to continue.
 
 With each record, the worker also keeps the **field index**: a sorted entry for every
-searchable or sortable field (data-model 6.5), which search and sort will read. A record built
+searchable or sortable field (data-model 6.5), which search and sort read. A record built
 before the index existed (merge engine `merge-1`) gets its entries on its next merge: when its
 asset next reports, or from the re-merge pass within the hour. Upgrading needs nothing else; the
 deploy that brings the index is ordinary.

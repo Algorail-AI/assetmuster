@@ -458,14 +458,18 @@ Two limits and how they are handled:
    `active` is one hot partition. Fields the schema marks `lowCardinality` are spread over eight
    partitions (`…#status#0` to `#7`), chosen from the SHA-256 of the asset id, and reads fan out
    across them. Configured, not automatic, so it is visible.
-2. **Multi-field filters intersect in code, with a planner.** "os = rhel-8.9 AND location =
-   bldg-23 AND systemId = ABC" is not three full reads and a blind intersection. The query layer
-   consults `IDXSTAT`, starts from the most selective predicate (fewest expected matches), pages
-   through that partition, and filters each candidate against the remaining predicates by reading
-   its current record in batches. Candidate sets are capped; a query that would exceed the cap
-   returns a clear "narrow your filter" error rather than timing out. If an inventory outgrows
-   this, a search projection (OpenSearch or Athena over S3 exports) is the documented next step
-   and does not change the tables above.
+2. **Multi-field filters intersect in code, with a planner** (`backend/src/read/search.ts`).
+   "os = rhel-8.9 AND location = bldg-23 AND systemId = ABC" is not three full reads and a blind
+   intersection. The planner walks one partition: the sort field's when there is a sort,
+   otherwise the filter likely to be narrowest, by rule while `IDXSTAT` is deferred (an `equals`
+   on an ordinary field, then a `startsWith` on one, then a `lowCardinality` field's). It reads
+   each candidate's current record in batches and keeps it only if the entry is still the
+   record's own and every predicate matches the record's value. Each request reads at most 500
+   records and starts no batch after 10 seconds; a page not full by then is returned as
+   `partial`, with a cursor to continue, rather than refused, so a narrow filter under a sort on
+   another field still works, a page at a time. If an inventory outgrows this, a search
+   projection (OpenSearch or Athena over S3 exports) is the documented next step and does not
+   change the tables above.
 
 Index items are written in the same transaction as the current record, so they never drift.
 The merge reads the published record after the head, works out its entries under the schema

@@ -308,7 +308,7 @@ describe('ingestion stack', () => {
     ).toBe(false);
   });
 
-  it('gives the read function read-only access to asset records, type listings, the schema, reviews and reports', () => {
+  it('gives the read function read-only access to asset records, type listings, the field index, the schema, reviews and reports', () => {
     const policy = Object.values(template.findResources('AWS::IAM::Policy')).find((p) =>
       String(p.Properties.PolicyName).startsWith('ReadRoleDefaultPolicy'),
     )!;
@@ -338,6 +338,20 @@ describe('ingestion stack', () => {
         StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
       },
     });
+    // Search: the field index's keys and asset ids only, with a mandatory projection.
+    expect(st.find((s) => s.Sid === 'SearchFieldIndex')!).toMatchObject({
+      Action: 'dynamodb:Query',
+      Condition: {
+        'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['IDX#*'] },
+        Null: { 'dynamodb:LeadingKeys': 'false' },
+        'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'sk', 'assetId'] },
+        StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+      },
+    });
+    const onInventory = st.filter(
+      (s) => acts(s).includes('dynamodb:Query') && JSON.stringify(s.Condition).includes('IDX#'),
+    );
+    expect(onInventory.map((s) => s.Sid)).toEqual(['SearchFieldIndex']);
     const current = st.find((s) => s.Sid === 'ReadCurrentRecords')!;
     expect(current.Action).toBe('dynamodb:BatchGetItem');
     const attrs = (current.Condition as Record<string, Record<string, string[]>>)[

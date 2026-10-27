@@ -806,6 +806,35 @@ else
       index_entry "IDX#virtual-system#environment#$SHARD" "=test#ASSET#$ASSET_A"
   fi
 
+  # Search (search part 3): filters and a sort on the asset list, read from the field index.
+  if [[ -n "$ASSET_A" ]]; then
+    found_a() { jq -e --arg a "$ASSET_A" '[.assets[].assetId] | index($a) != null' "$TMP/body" >/dev/null; }
+    check "a search by deviceName answers" 200 \
+      "$(admin GET '/v1/assets?type=virtual-system&where=deviceName:equals:smoke-vm01')" "$(body)"
+    found_a
+    expect $? "it finds the smoke asset" "$(head -c 300 "$TMP/body")"
+    check "a search by the start of a deviceName, in capitals, answers" 200 \
+      "$(admin GET '/v1/assets?type=virtual-system&where=deviceName:startsWith:SMOKE-VM0')" "$(body)"
+    found_a
+    expect $? "it finds the smoke asset too" "$(head -c 300 "$TMP/body")"
+    check "a search on a sharded field and a prefix answers" 200 \
+      "$(admin GET '/v1/assets?type=virtual-system&where=environment:equals:test&where=deviceName:startsWith:smoke-')" "$(body)"
+    found_a
+    expect $? "it finds the smoke asset, every filter applied" "$(head -c 300 "$TMP/body")"
+    for order in asc desc; do
+      check "the list sorted by deviceName ($order) answers" 200 \
+        "$(admin GET "/v1/assets?type=virtual-system&sort=deviceName&order=$order&limit=50")" "$(body)"
+      jq -e --arg o "$order" '[.assets[].attributes.deviceName.value // empty | ascii_downcase] as $v
+        | ($v | length) > 1 and $v == (if $o == "asc" then ($v | sort) else ($v | sort | reverse) end)' \
+        "$TMP/body" >/dev/null
+      expect $? "its names are in $order order" "$(head -c 300 "$TMP/body")"
+    done
+    check "a search on a confidential field is refused" 403 \
+      "$(admin GET '/v1/assets?type=virtual-system&where=pointOfContactEmail:equals:person@example.com')" "$(body)"
+    check "a sort on a field that is not sortable is refused" 400 \
+      "$(admin GET '/v1/assets?type=virtual-system&sort=environment')" "$(body)"
+  fi
+
   # The re-merge pass (ADR-0017 section 7). The deploy that adds its index leaves DynamoDB
   # building it; wait for that once. Then re-saving a source changes the rules without a new
   # report, and one run on demand must merge the smoke asset under the new registry version.

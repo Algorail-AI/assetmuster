@@ -332,6 +332,23 @@ export class IngestionStack extends Stack {
         },
       }),
     );
+    // Search (data-model 6.5): the field index's keys, which name an asset and one field's value
+    // folded to lower case. The code refuses a search on a masked field before it queries, and
+    // re-reads each asset's current record, masked, before showing anything. The export role
+    // does not get this.
+    this.readFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'SearchFieldIndex',
+        actions: ['dynamodb:Query'],
+        resources: [liveInventoryArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['IDX#*'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'sk', 'assetId'] },
+          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+        },
+      }),
+    );
     // The authorizer only verifies tokens; it gets no data-store access at all.
     this.authorizerFunction = fn('Authorizer', 'auth/authorizer.ts', {
       memorySize: 256,

@@ -712,10 +712,19 @@ if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   probe "read: a type listing's asset ids" allowed \
     as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
     --expression-attribute-values "{\":p\":{\"S\":\"TYPE#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk, assetId'
-  # Not yet: search (a later pull request) grants a projected query of IDX# on purpose.
-  probe "read: a field-index partition" denied \
+  # Search: a field-index partition's keys and asset ids, never anything else in it.
+  probe "read: a field-index partition's keys" allowed \
     as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
     --expression-attribute-values "{\":p\":{\"S\":\"IDX#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk, assetId'
+  probe "read: a field-index partition without a projection (everything)" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"IDX#IAMPROBE-$RUN\"}}"
+  probe "read: a field-index partition with another attribute" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"IDX#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk, assetId, attributes'
+  probe "read: a field-index entry by key" denied \
+    as_role dynamodb get-item --region "$REGION" --table-name "$INVENTORY" \
+    --key "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" --projection-expression 'pk, sk, assetId'
   probe "read: a query of an asset's items" denied \
     as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
     --expression-attribute-values "{\":p\":{\"S\":\"ASSET#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk'
@@ -794,7 +803,7 @@ if [[ -n "$EXPORT_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   probe "export: a report" denied rget "$TABLE" "$OBS_KEY" 'pk, sk, instance, receivedAt, observation'
   probe "export: a source record in the control table" denied \
     rget "$CONTROL" "$(key "SOURCE#$RUN" META)" 'pk, sk'
-  # Not yet: search (a later pull request) grants a projected query of IDX# on purpose.
+  # Search is the read role's alone.
   probe "export: a field-index partition" denied \
     as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
     --expression-attribute-values "{\":p\":{\"S\":\"IDX#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk, assetId'

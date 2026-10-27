@@ -1,0 +1,501 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- these tests assert on response and SDK command shapes */
+import { compileSchema } from '@muster/shared';
+import type { APIGatewayProxyEventV2 } from 'aws-lambda';
+import { describe, expect, it } from 'vitest';
+import { indexItems, shardOf, type IndexItem } from '../src/field-index.js';
+import { createHandler, DynamoReadStore } from '../src/read/handler.js';
+import type { ReviewStore } from '../src/read/review.js';
+import {
+  INDEX_PAGE,
+  MAX_CANDIDATES,
+  MAX_FILTERS,
+  SEARCH_TIME_BUDGET_MS,
+  searchAssets,
+  type SearchQuery,
+  type SearchStore,
+} from '../src/read/search.js';
+import { silentLog } from './fakes.js';
+
+const schema = compileSchema({
+  schemaVersion: '1.0',
+  assetTypes: [
+    { name: 'server', label: 'Server' },
+    { name: 'printer', label: 'Printer' },
+  ],
+  identifierTypes: [{ name: 'k', label: 'k', strength: 'strong', namespace: { kind: 'global' } }],
+  fields: [
+    { name: 'hostname', label: 'Hostname', type: 'string', searchable: true, sortable: true },
+    {
+      name: 'env',
+      label: 'Environment',
+      type: 'enum',
+      allowedValues: ['prod', 'test', 'dev'],
+      searchable: true,
+      sortable: true,
+      lowCardinality: true,
+    },
+    { name: 'cpus', label: 'CPUs', type: 'integer', searchable: true, sortable: true },
+    { name: 'site', label: 'Site', type: 'string', searchable: true },
+    { name: 'rack', label: 'Rack', type: 'string', sortable: true },
+    { name: 'notes', label: 'Notes', type: 'string' },
+    {
+      name: 'owner',
+      label: 'Owner',
+      type: 'email',
+      sensitivity: 'confidential',
+      searchable: true,
+      sortable: true,
+    },
+    { name: 'tray', label: 'Tray', type: 'string', searchable: true, appliesTo: ['printer'] },
+  ],
+});
+
+const id = (n: number) => `01JASSET${String(n).padStart(18, '0')}`;
+const prov = { sourceId: 'cmdb', rule: 'precedence:x' };
+const byBytes = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+
+type Values = Record<string, unknown>;
+
+function record(n: number, values: Values, assetType = 'server') {
+  return {
+    assetId: id(n),
+    assetType,
+    sources: [{ sourceId: 'cmdb' }],
+    attributes: Object.fromEntries(
+      Object.entries(values).map(([k, v]) => [k, { value: v, provenance: prov }]),
+    ),
+  };
+}
+
+const noReviews: ReviewStore = {
+  listOpenReviews: async () => ({ items: [] }),
+  getReview: async () => undefined,
+  getReport: async () => undefined,
+};
+
+/** An in-memory inventory: records, and their index entries as the merge writes them. */
+function fakeStore(records: Record<string, unknown>[], extra: IndexItem[] = []) {
+  const byId = new Map(records.map((r) => [String(r.assetId), r]));
+  const index = [...records.flatMap((r) => indexItems(r, schema)), ...extra];
+  const queries: { partition: string; prefix: string; after?: string; descending: boolean }[] = [];
+  const reads: string[][] = [];
+  const store: SearchStore & ReviewStore = {
+    ...noReviews,
+    async queryIndex(partition, prefix, after, descending, limit) {
+      queries.push({ partition, prefix, ...(after ? { after } : {}), descending });
+      let items = index
+        .filter((e) => e.pk === partition && e.sk.startsWith(prefix))
+        .sort((a, b) => byBytes(a.sk, b.sk));
+      if (descending) items.reverse();
+      if (after !== undefined)
+        items = items.filter((e) =>
+          descending ? byBytes(e.sk, after) < 0 : byBytes(e.sk, after) > 0,
+        );
+      return {
+        entries: items.slice(0, limit).map(({ sk, assetId }) => ({ sk, assetId })),
+        done: items.length <= limit,
+      };
+    },
+    async listType() {
+      throw new Error('a search never lists the type');
+    },
+    async getCurrent(ids) {
+      reads.push(ids);
+      return new Map(
+        ids.filter((x) => byId.has(x)).map((x) => [x, byId.get(x) as Record<string, unknown>]),
+      );
+    },
+    async getActiveSchema() {
+      return schema;
+    },
+  };
+  return { store, queries, reads, index };
+}
+
+const search = (store: SearchStore, q: Partial<SearchQuery>, clock?: () => number) =>
+  searchAssets(store, { type: 'server', where: [], ...q }, clock);
+
+/** Every page of a search, following its cursor. */
+async function allPages(store: SearchStore, q: Partial<SearchQuery>) {
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  for (let pages = 0; pages < 100; pages++) {
+    const r = await search(store, { ...q, ...(cursor ? { cursor } : {}) });
+    expect(r.statusCode).toBe(200);
+    const body = r.body as { assets: { assetId: string }[]; nextCursor?: string };
+    ids.push(...body.assets.map((a) => a.assetId));
+    if (!body.nextCursor) return ids;
+    cursor = body.nextCursor;
+  }
+  throw new Error('the search never ended');
+}
+
+const fleet = () => [
+  record(1, { hostname: 'Web-01', env: 'prod', cpus: 8, site: 'bldg-1', owner: 'a@example.com' }),
+  record(2, { hostname: 'web-02', env: 'test', cpus: 2, site: 'bldg-2' }),
+  record(3, { hostname: 'db-01', env: 'prod', cpus: 16, site: 'bldg-1' }),
+  record(4, { hostname: 'web-03', env: 'prod', cpus: -1, site: 'bldg-1' }),
+  record(5, { env: 'dev', site: 'bldg-3' }),
+  record(6, { hostname: 'web 2', env: 'prod', cpus: 4, site: 'Bldg-1' }),
+  record(7, { tray: 'a' }, 'printer'),
+];
+
+describe('searchAssets', () => {
+  it('finds assets equal to a value, ignoring case, with masked summaries', async () => {
+    const { store } = fakeStore(fleet());
+    const r = await search(store, { where: ['hostname:equals:WEB-01'] });
+    expect(r.statusCode).toBe(200);
+    const body = r.body as {
+      assets: Record<string, any>[];
+      columns: string[];
+      nextCursor?: string;
+    };
+    expect(body.assets.map((a) => a.assetId)).toEqual([id(1)]);
+    expect(body.assets[0]!.attributes).toMatchObject({
+      hostname: { value: 'Web-01' },
+      owner: { masked: true },
+    });
+    expect(JSON.stringify(body)).not.toContain('a@example.com');
+    expect(body.nextCursor).toBeUndefined();
+  });
+
+  it('matches a whole value only: "web" is not "web 2" or "web-01"', async () => {
+    const { store, queries } = fakeStore([...fleet(), record(8, { hostname: 'web' })]);
+    expect(await allPages(store, { where: ['hostname:equals:web'] })).toEqual([id(8)]);
+    // The value's own range, ended by its '#': no other value is read.
+    expect(queries.map((q) => q.prefix)).toEqual(['=web#']);
+  });
+
+  it('finds assets by the start of a value, ignoring case', async () => {
+    const { store } = fakeStore(fleet());
+    expect(await allPages(store, { where: ['hostname:startsWith:WEB-'] })).toEqual([
+      id(1),
+      id(2),
+      id(4),
+    ]);
+  });
+
+  it('sorts by a field, either way, with assets that have no value last both times', async () => {
+    const { store } = fakeStore(fleet());
+    // "web 2" sorts before "web-01": the space is escaped below the hyphen.
+    const up = await allPages(store, { sort: 'hostname', limit: '2' });
+    expect(up).toEqual([id(3), id(6), id(1), id(2), id(4), id(5)]);
+    const down = await allPages(store, { sort: 'hostname', order: 'desc', limit: '2' });
+    expect(down).toEqual([id(4), id(2), id(1), id(6), id(3), id(5)]);
+  });
+
+  it('sorts numbers by value, negatives first', async () => {
+    const { store } = fakeStore(fleet());
+    expect(await allPages(store, { sort: 'cpus' })).toEqual([
+      id(4),
+      id(2),
+      id(6),
+      id(1),
+      id(3),
+      id(5),
+    ]);
+    expect(await allPages(store, { where: ['cpus:equals:16'] })).toEqual([id(3)]);
+  });
+
+  it('reads all eight shards of a low-variety field and merges them in order', async () => {
+    const many = Array.from({ length: 40 }, (_, i) =>
+      record(i + 1, { hostname: `h${i + 1}`, env: i % 4 === 0 ? 'test' : 'prod' }),
+    );
+    const { store, queries } = fakeStore(many);
+    const found = await allPages(store, { where: ['env:equals:prod'], limit: '7' });
+    const want = many.filter((_, i) => i % 4 !== 0).map((r) => r.assetId);
+    // Within one value, entries are in asset-id order across all the shards.
+    expect(found).toEqual([...want].sort());
+    expect(new Set(queries.map((q) => q.partition)).size).toBe(8);
+    expect(new Set(many.map((r) => shardOf(r.assetId))).size).toBeGreaterThan(1);
+  });
+
+  it('sorts by a low-variety field across its shards, either way', async () => {
+    const many = Array.from({ length: 30 }, (_, i) =>
+      record(i + 1, i % 7 === 0 ? {} : { env: ['prod', 'test', 'dev'][i % 3] }),
+    );
+    const { store } = fakeStore(many);
+    const rank = (r: Record<string, any>) => r.attributes.env?.value as string | undefined;
+    const withValue = many.filter((r) => rank(r) !== undefined);
+    const none = many.filter((r) => rank(r) === undefined).map((r) => r.assetId);
+    const up = [...withValue]
+      .sort((a, b) => byBytes(rank(a)!, rank(b)!) || byBytes(a.assetId, b.assetId))
+      .map((r) => r.assetId);
+    expect(await allPages(store, { sort: 'env', limit: '4' })).toEqual([...up, ...none.sort()]);
+    expect(await allPages(store, { sort: 'env', order: 'desc', limit: '4' })).toEqual([
+      ...[...up].reverse(),
+      ...none.sort().reverse(),
+    ]);
+  });
+
+  it('checks every other filter against the record, and keeps the sort order', async () => {
+    const { store } = fakeStore(fleet());
+    expect(
+      await allPages(store, { where: ['env:equals:prod', 'site:equals:bldg-1'], sort: 'cpus' }),
+    ).toEqual([id(4), id(6), id(1), id(3)]);
+  });
+
+  it('walks only a filter range when the filter is on the sort field', async () => {
+    const { store, queries } = fakeStore(fleet());
+    expect(
+      await allPages(store, {
+        where: ['hostname:startsWith:web-'],
+        sort: 'hostname',
+        order: 'desc',
+      }),
+    ).toEqual([id(4), id(2), id(1)]);
+    expect(queries.every((q) => q.prefix === '=web-' && q.descending)).toBe(true);
+  });
+
+  it('starts from the narrowest-looking filter: equals, then startsWith, then a low-variety field', async () => {
+    const plan = async (where: string[]) => {
+      const { store, queries } = fakeStore(fleet());
+      await search(store, { where });
+      return queries[0]!.partition;
+    };
+    expect(await plan(['env:equals:prod', 'hostname:startsWith:web', 'site:equals:bldg-1'])).toBe(
+      'IDX#server#site',
+    );
+    expect(await plan(['env:equals:prod', 'hostname:startsWith:web'])).toBe('IDX#server#hostname');
+    expect(await plan(['env:equals:prod'])).toMatch(/^IDX#server#env#[0-7]$/);
+  });
+
+  it('skips a stale entry and never lists an asset twice', async () => {
+    const records = fleet();
+    // An entry left by old code for a value since replaced, beside the record's own entry.
+    const stale: IndexItem = {
+      pk: 'IDX#server#hostname',
+      sk: `=web-00#ASSET#${id(3)}`,
+      assetId: id(3),
+    };
+    const ghost: IndexItem = {
+      pk: 'IDX#server#hostname',
+      sk: `=web-00#ASSET#${id(99)}`,
+      assetId: id(99),
+    };
+    // An entry in a shard its asset id does not pick.
+    const shard = (shardOf(id(1)) + 1) % 8;
+    const misplaced: IndexItem = {
+      pk: `IDX#server#env#${shard}`,
+      sk: `=prod#ASSET#${id(1)}`,
+      assetId: id(1),
+    };
+    // A printer's entry in a server partition.
+    const printer = record(10, { hostname: 'web-00' }, 'printer');
+    const stray: IndexItem = {
+      pk: 'IDX#server#hostname',
+      sk: `=web-00#ASSET#${id(10)}`,
+      assetId: id(10),
+    };
+    const { store } = fakeStore([...records, printer], [stale, ghost, misplaced, stray]);
+    expect(await allPages(store, { where: ['hostname:equals:web-00'] })).toEqual([]);
+    // One asset a page, so the stale entry and the real one land on different pages.
+    const sorted = await allPages(store, { sort: 'hostname', limit: '1' });
+    expect(sorted).toEqual([id(3), id(6), id(1), id(2), id(4), id(5)]);
+    const prod = await allPages(store, { where: ['env:equals:prod'] });
+    expect(prod.filter((x) => x === id(1))).toHaveLength(1);
+  });
+
+  it('reads at most its candidate bound per request, and continues where it stopped', async () => {
+    const many = Array.from({ length: 1200 }, (_, i) =>
+      record(i + 1, { hostname: `h${String(i + 1).padStart(4, '0')}`, site: 'bldg-1' }),
+    );
+    // One match, sorted after a thousand non-matching assets.
+    many[1100] = record(1101, { hostname: 'h1101', site: 'bldg-9' });
+    const { store, reads } = fakeStore(many);
+    const first = await search(store, { where: ['site:equals:bldg-9'], sort: 'hostname' });
+    const body = first.body as { assets: unknown[]; nextCursor?: string; partial?: boolean };
+    expect(body.assets).toEqual([]);
+    expect(body.partial).toBe(true);
+    expect(body.nextCursor).toBeDefined();
+    expect(reads.flat().length).toBeLessThanOrEqual(MAX_CANDIDATES);
+    reads.length = 0;
+    expect(
+      await allPages(store, {
+        where: ['site:equals:bldg-9'],
+        sort: 'hostname',
+        cursor: body.nextCursor!,
+      }),
+    ).toEqual([id(1101)]);
+  });
+
+  it('starts no batch of records after its time budget, and says the page is partial', async () => {
+    const many = Array.from({ length: 300 }, (_, i) => record(i + 1, { hostname: `h${i}` }));
+    const { store, reads } = fakeStore(many);
+    let now = 0;
+    const clock = () => {
+      now += SEARCH_TIME_BUDGET_MS / 2;
+      return now;
+    };
+    const r = await search(store, { where: ['site:equals:nowhere'], sort: 'hostname' }, clock);
+    expect((r.body as { partial?: boolean }).partial).toBe(true);
+    expect(reads.length).toBeLessThanOrEqual(1);
+  });
+
+  it('pages a long walk in index pages, never more than one partition per field', async () => {
+    const many = Array.from({ length: 250 }, (_, i) =>
+      record(i + 1, { hostname: `h${String(i).padStart(3, '0')}` }),
+    );
+    const { store, queries } = fakeStore(many);
+    expect(await allPages(store, { sort: 'hostname', limit: '100' })).toHaveLength(250);
+    expect(new Set(queries.map((q) => q.partition))).toEqual(new Set(['IDX#server#hostname']));
+    expect(queries.length).toBeLessThanOrEqual(Math.ceil(250 / INDEX_PAGE) + 4);
+  });
+});
+
+describe('searchAssets refusals, before the index is read', () => {
+  const refused = async (q: Partial<SearchQuery>) => {
+    const { store, queries, reads } = fakeStore(fleet());
+    const r = await search(store, q);
+    expect(queries).toEqual([]);
+    expect(reads).toEqual([]);
+    return r;
+  };
+
+  it('refuses a masked field with 403, whether filtered, prefixed or sorted', async () => {
+    for (const q of [
+      { where: ['owner:equals:a@example.com'] },
+      { where: ['owner:startsWith:a'] },
+      { sort: 'owner' },
+      { where: ['hostname:equals:web-01', 'owner:equals:a@example.com'] },
+    ]) {
+      const r = await refused(q);
+      expect(r.statusCode).toBe(403);
+      expect(JSON.stringify(r.body)).not.toContain('a@example.com');
+    }
+  });
+
+  it('refuses everything else that is wrong with 400', async () => {
+    const cases: Partial<SearchQuery>[] = [
+      { where: ['nosuch:equals:x'] },
+      { where: ['tray:equals:a'] }, // a printer field
+      { where: ['notes:equals:x'] }, // not searchable
+      { where: ['rack:equals:x'] }, // sortable only
+      { sort: 'site' }, // searchable only
+      { sort: 'tray' }, // a printer field
+      { sort: 'nosuch' },
+      { where: ['hostname=web'] },
+      { where: ['hostname:contains:web'] },
+      { where: ['cpus:equals:eight'] },
+      { where: ['cpus:equals:1.5'] },
+      { where: ['cpus:startsWith:1'] },
+      { where: ['env:equals:staging'] },
+      { where: ['hostname:startsWith:'] },
+      { where: [`hostname:equals:${'x'.repeat(1100)}`] },
+      { where: Array.from({ length: MAX_FILTERS + 1 }, () => 'site:equals:bldg-1') },
+      { where: ['site:equals:bldg-1'], order: 'desc' },
+      { sort: 'hostname', order: 'down' },
+      { sort: 'hostname', limit: '0' },
+      { sort: 'hostname', limit: '101' },
+      { type: 'boat', sort: 'hostname' },
+    ];
+    for (const q of cases) expect((await refused(q)).statusCode, JSON.stringify(q)).toBe(400);
+    // Refused on length, before it is parsed.
+    const long = await refused({ where: [`hostname:equals:${'x'.repeat(1100)}`] });
+    expect(JSON.stringify(long.body)).toContain('longer than 1024 characters');
+  });
+
+  it('refuses a cursor from another search, a forged one, and one outside the range', async () => {
+    const { store } = fakeStore(fleet());
+    const page = (await search(store, { where: ['hostname:startsWith:web'], limit: '1' })).body as {
+      nextCursor: string;
+    };
+    const cursor = page.nextCursor;
+    expect((await search(store, { where: ['hostname:startsWith:web'], cursor })).statusCode).toBe(
+      200,
+    );
+    const forge = (c: unknown) => Buffer.from(JSON.stringify(c)).toString('base64url');
+    const real = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    for (const c of [
+      'garbage',
+      forge({ ...real, q: 'x' }),
+      forge({ ...real, t: 'printer' }),
+      forge({ ...real, p: [...real.p, 0] }),
+      forge({ ...real, p: [[0, 'web-01', '../x']] }),
+      forge({ ...real, p: [[0, 'db-01', id(3)]] }), // before the filter's range
+      forge({ ...real, p: [[1]] }),
+      forge({ ...real, p: [[0, 'web'.repeat(100), id(1)]] }),
+    ])
+      expect(
+        (await refused({ where: ['hostname:startsWith:web'], cursor: c })).statusCode,
+        String(c),
+      ).toBe(400);
+    expect((await search(store, { where: ['hostname:startsWith:db'], cursor })).statusCode).toBe(
+      400,
+    );
+  });
+});
+
+describe('the list route', () => {
+  const issuer = 'https://cognito-idp.example-region-1.amazonaws.com/pool';
+  const reader = {
+    iss: issuer,
+    token_use: 'access',
+    client_id: 'web',
+    sub: 'u1',
+    'cognito:groups': ['muster-reader'],
+  };
+  const event = (rawQueryString: string, q: Record<string, string>) =>
+    ({
+      routeKey: 'GET /v1/assets',
+      rawQueryString,
+      queryStringParameters: q,
+      requestContext: { requestId: 'r1', authorizer: { jwt: { claims: reader } } },
+      headers: {},
+    }) as unknown as APIGatewayProxyEventV2;
+
+  it('reads repeated filters from the raw query string, commas and all', async () => {
+    const { store } = fakeStore([...fleet(), record(9, { hostname: 'a,b', site: 'bldg-1' })]);
+    const handler = createHandler({
+      store,
+      access: { issuer, clientIds: ['web'] },
+      log: silentLog,
+    });
+    const raw = 'type=server&where=hostname%3Aequals%3Aa%2Cb&where=site:equals:bldg-1';
+    // What the gateway makes of the repeated parameter.
+    const r = (await handler(
+      event(raw, { type: 'server', where: 'hostname:equals:a,b,site:equals:bldg-1' }),
+    )) as { statusCode: number; body: string };
+    expect(r.statusCode).toBe(200);
+    expect(JSON.parse(r.body).assets.map((a: { assetId: string }) => a.assetId)).toEqual([id(9)]);
+    const sorted = (await handler(
+      event('type=server&sort=cpus&order=desc', { type: 'server', sort: 'cpus', order: 'desc' }),
+    )) as { body: string };
+    expect(JSON.parse(sorted.body).assets[0].assetId).toBe(id(3));
+    const masked = (await handler(
+      event('type=server&sort=owner', { type: 'server', sort: 'owner' }),
+    )) as { statusCode: number };
+    expect(masked.statusCode).toBe(403);
+  });
+});
+
+describe('DynamoReadStore.queryIndex', () => {
+  const TABLES = { inventory: 'inv', control: 'ctl', observations: 'obs' };
+  it('queries one range for key attributes only, either way, and reads past empty pages', async () => {
+    const sent: any[] = [];
+    const answers = [
+      { Items: [], LastEvaluatedKey: { pk: 'IDX#server#hostname', sk: '=a#ASSET#x' } },
+      { Items: [{ pk: 'IDX#server#hostname', sk: `=web#ASSET#${id(1)}`, assetId: id(1) }] },
+    ];
+    const client = {
+      async send(cmd: any) {
+        sent.push(cmd);
+        return answers[sent.length - 1];
+      },
+    };
+    const store = new DynamoReadStore(client as never, TABLES);
+    const after = `=w#ASSET#${id(9)}`;
+    const r = await store.queryIndex('IDX#server#hostname', '=w', after, true, 50);
+    expect(r).toEqual({ entries: [{ sk: `=web#ASSET#${id(1)}`, assetId: id(1) }], done: true });
+    expect(sent[0].input).toMatchObject({
+      TableName: 'inv',
+      KeyConditionExpression: 'pk = :pk AND begins_with(sk, :p)',
+      ExpressionAttributeValues: { ':pk': 'IDX#server#hostname', ':p': '=w' },
+      ProjectionExpression: 'pk, sk, assetId',
+      ScanIndexForward: false,
+      Limit: 50,
+      ExclusiveStartKey: { pk: 'IDX#server#hostname', sk: after },
+    });
+    expect(sent[1].input.ExclusiveStartKey).toEqual(answers[0]!.LastEvaluatedKey);
+  });
+});

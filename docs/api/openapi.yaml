@@ -291,17 +291,51 @@ paths:
         '503': { description: Configuration is paused for maintenance; retry after Retry-After }
   /v1/assets:
     get:
-      summary: List assets of one type (ADR-0015, data-model access pattern A2)
+      summary: List or search assets of one type (ADR-0015, data-model access patterns A2 and A3)
       description: >-
-        Cursor-paged, in asset-id order, no totals. Each asset carries a summary of up to eight
-        display fields (listed in `columns`), without provenance. An asset whose decision has
-        committed but whose record is not merged yet is listed with `pending: true`. Fields marked
-        confidential or restricted come back as {"masked": true} for every role until ADR-0012
-        is accepted.
+        Cursor-paged, no totals. Each asset carries a summary of up to eight display fields
+        (listed in `columns`), without provenance. Fields marked confidential or restricted come
+        back as {"masked": true} for every role until ADR-0012 is accepted.
+
+
+        Without `where`, `sort` or `order`, every asset of the type in asset-id order; an asset
+        whose decision has committed but whose record is not merged yet is listed with
+        `pending: true`.
+
+
+        With them, a search over the field index (data-model 6.5): only assets matching every
+        filter, in the sort field's order (ascending by default, assets with no value last
+        either way), or the walked filter's order when there is no sort. Matching ignores case
+        for text. Each result is checked against the asset's current record. A request reads at
+        most 500 records and starts no new batch after 10 seconds; a page not full by then comes
+        back with `partial: true` and a `nextCursor`, so more may match. An asset whose index
+        entries are not written yet (a field made searchable since it last merged) is found
+        within about an hour, after the re-merge pass.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, operator, auditor, reader]
       parameters:
         - { in: query, name: type, required: true, schema: { type: string } }
+        - in: query
+          name: where
+          required: false
+          description: >-
+            A filter, `field:equals:value` or `field:startsWith:text`, on a field the schema marks
+            searchable; repeat it, up to 4 times, and every filter must match. `startsWith`
+            applies to text, address, date and datetime fields. A value is checked and normalized
+            as ingestion would check it.
+          schema: { type: array, maxItems: 4, items: { type: string, maxLength: 1024 } }
+          style: form
+          explode: true
+        - in: query
+          name: sort
+          required: false
+          description: A field the schema marks sortable.
+          schema: { type: string }
+        - in: query
+          name: order
+          required: false
+          description: Needs `sort`.
+          schema: { type: string, enum: [asc, desc], default: asc }
         - { in: query, name: cursor, required: false, schema: { type: string } }
         - {
             in: query,
@@ -310,8 +344,16 @@ paths:
             schema: { type: integer, minimum: 1, maximum: 100, default: 25 },
           }
       responses:
-        '200': { description: 'Assets, columns, and nextCursor when another page exists' }
-        '400': { description: Missing or unknown type, bad limit, or a cursor from another list }
+        '200':
+          description: >-
+            Assets, columns, nextCursor when another page may exist, and partial when the search
+            stopped on its bound before the page was full
+        '400':
+          description: >-
+            Missing or unknown type, bad limit, a cursor from another list or search, a filter
+            or sort on a field that is not of the type or not searchable (sortable), a bad value,
+            more than 4 filters, or an order without a sort
+        '403': { description: A filter or sort on a field the caller may not read (masked) }
         '404': { description: No active schema }
   /v1/assets.csv:
     get:
