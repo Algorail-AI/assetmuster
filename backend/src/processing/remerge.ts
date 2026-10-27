@@ -282,7 +282,12 @@ async function remergeShard(run: Run, shard: string): Promise<void> {
             );
             if (outcome === 'merged') run.totals.merged++;
             else if (outcome === 'blocked') run.totals.blocked++;
-            if (outcome !== 'current') cp.changed++;
+            if (outcome === 'merged' || outcome === 'blocked') cp.changed++;
+            // The index was behind: the live head names a newer engine. Counted as above.
+            if (outcome === 'newer') {
+              run.totals.newerEngine++;
+              cp.newer++;
+            }
           } catch (err) {
             if (err instanceof ProjectionDeadline) return 'unreached';
             run.totals.failed++;

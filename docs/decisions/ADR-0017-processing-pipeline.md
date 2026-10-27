@@ -636,8 +636,10 @@ writes nothing to it. It differs from this section as follows:
   this pass finished, a cursor for each shard part-way, and when a pass was last clean. It is
   saved after every page, so a run that dies loses one page per shard at most. No projection
   starts after 10 minutes. At 13, a projection still running stops before its next occurrence
-  load or merge (a fold chunk writes only after loading all of its occurrences, and each chunk
-  commits on its own) and is left for the next run, so a run ends inside Lambda's 15.
+  load, before its merge reads the source registrations, or just before the merge's transaction
+  (a fold chunk writes only after loading all of its occurrences, each chunk commits on its own,
+  and a merge writes only in that one transaction) and is left for the next run. Only a request
+  already in flight can outlast the stop, so a run ends inside Lambda's 15.
 - **Four merges at once, with backoff.** Every merge transaction condition-checks the schema and
   registry pointers, and DynamoDB cancels concurrent transactions that include the same item. At
   16 at once, a dev catch-up of 2,600 assets met about 3,000 cancellations and a few assets lost
@@ -651,7 +653,8 @@ writes nothing to it. It differs from this section as follows:
   record the new engine merged as stale. The pass leaves a head merged, or blocked, under a newer
   engine than its own, both when it picks assets and again inside the merge (`keepNewerEngine`).
   The worker has no such guard; an old-engine merge it publishes is caught by the next pass.
-  Such heads are counted (`newerEngine` in the run's report) and keep the pass unclean, because
+  Such heads are counted (`newerEngine` in the run's report), whether the index or only the live
+  head shows the newer engine, and keep the pass unclean, because
   after a **rollback** of a merge engine they stay as the newer engine left them: rolling back
   a merge engine needs a repair rebuild, and the backlog alarm fires until one runs.
 - **Quiesce.** `scripts/rebuild.sh` also requires the pass's reserved concurrency to be zero and

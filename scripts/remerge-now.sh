@@ -73,6 +73,8 @@ fi
 jq . "$OUT/report.json"
 if [[ $(jq -r .clean "$OUT/report.json") == true ]]; then
   echo "remerge-now: complete, as indexed: every asset the index lists was current under the rules this run started with"
+elif [[ $(jq -r '.newerEngine // 0' "$OUT/report.json") != 0 ]]; then
+  echo "remerge-now: $(jq -r .newerEngine "$OUT/report.json") record(s) were merged by a newer merge engine than this code's and left alone; after a rollback of that engine, run a repair rebuild"
 elif [[ $(jq -r .passes "$OUT/report.json") == 0 ]]; then
   echo "remerge-now: the run ran out of time part-way; run it again to continue"
 elif [[ $(jq -r .failed "$OUT/report.json") != 0 ]]; then

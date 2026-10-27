@@ -1152,8 +1152,33 @@ describe('the re-merge pass (ADR-0017 section 7)', () => {
         entries: page.entries.map((e) => ({ assetId: e.assetId, mergedTarget: 'old' })),
       };
     };
-    expect(await runRemerge(remergeDeps())).toMatchObject({ merged: 0, failed: 0 });
+    // And it is counted: the pass is not clean.
+    expect(await runRemerge(remergeDeps())).toMatchObject({
+      merged: 0,
+      failed: 0,
+      newerEngine: 1,
+      clean: false,
+    });
     expect(store.merges).toBe(merges);
+  });
+
+  it('stops a merge at its hard deadline before it writes anything', async () => {
+    const [id] = await assets(1);
+    newSchema();
+    // Reading the source registration takes the run past its hard stop.
+    const getRegistration = store.getRegistration.bind(store);
+    store.getRegistration = async (s, v) => {
+      clock += 14 * 60_000;
+      return getRegistration(s, v);
+    };
+    const merges = store.merges;
+    expect(await runRemerge(remergeDeps())).toMatchObject({ merged: 0, failed: 0, passes: 0 });
+    expect(store.merges).toBe(merges);
+    expect(store.heads.get(id!)!.mergedState!.targetKey).not.toBe(target());
+    // The next run, with time to spare, merges it.
+    store.getRegistration = getRegistration;
+    clock += 3600_000;
+    expect(await runRemerge(remergeDeps())).toMatchObject({ merged: 1, failed: 0 });
   });
 
   it('backs off and retries a merge that loses a race, with a random wait that grows', async () => {

@@ -49,7 +49,7 @@ const MAX_ATTEMPTS = 8;
 export async function project(
   deps: ProjectDeps,
   assetId: string,
-): Promise<'merged' | 'blocked' | 'current'> {
+): Promise<'merged' | 'blocked' | 'current' | 'newer'> {
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     await fold(deps, assetId);
     stopAtDeadline(deps, `merge of ${assetId}`);
@@ -138,7 +138,7 @@ export async function fold(deps: ProjectDeps, assetId: string): Promise<void> {
 async function merge(
   deps: ProjectDeps,
   assetId: string,
-): Promise<'merged' | 'blocked' | 'current' | 'retry'> {
+): Promise<'merged' | 'blocked' | 'current' | 'newer' | 'retry'> {
   const { store } = deps;
   const head = await store.getHead(assetId);
   if (!head) throw new ProjectionError(`asset ${assetId} has no head`);
@@ -155,7 +155,7 @@ async function merge(
   // Already merged (or already blocked) for exactly these inputs: nothing to do.
   if (same(head.mergedState) && !head.mergeBlocked) return 'current';
   if (deps.keepNewerEngine && newerEngine((head.mergeBlocked ?? head.mergedState)?.targetKey))
-    return 'current';
+    return 'newer';
   if (same(head.mergeBlocked)) return 'blocked';
 
   // The published record's index entries, to be replaced. Read after the head: a merge that
@@ -165,6 +165,7 @@ async function merge(
   const schema = await store.getSchemaRevision(pointers.schemaRevision);
   if (!schema)
     throw new ProjectionError(`active schema revision ${pointers.schemaRevision} is missing`);
+  stopAtDeadline(deps, `merge of ${assetId}`);
   const registrations = new Map();
   for (const v of views) {
     const r = await store.getRegistration(v.sourceId, pointers.registryVersion);
@@ -197,6 +198,8 @@ async function merge(
     throw new ProjectionError(
       `merge of ${assetId} would change ${index.put.length + index.delete.length} index entries`,
     );
+  // The last point to stop at a deadline: nothing of this merge is written before it.
+  stopAtDeadline(deps, `merge of ${assetId}`);
   const result = await store.commitMerge({
     assetId,
     read: { mergeGen: head.mergeGen, viewsVersion: head.viewsVersion, assignGen: head.assignGen },

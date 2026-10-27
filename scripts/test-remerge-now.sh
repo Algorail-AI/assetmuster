@@ -77,6 +77,10 @@ STUB_FUNCTION_ERROR=1 STUB_REPORT='{"errorMessage":"schema or registry pointer i
 STUB_REPORT='{"passes":0,"clean":false,"shardsDone":5,"merged":40,"failed":0}' run
 [[ $rc -eq 0 && "$out" == *"ran out of time part-way"* ]] && ok "a run cut short says to run again" || bad "partial: $out"
 
+STUB_REPORT='{"passes":1,"clean":false,"shardsDone":0,"merged":0,"failed":0,"newerEngine":3}' run
+[[ $rc -eq 0 && "$out" == *"3 record(s) were merged by a newer merge engine"*"repair rebuild"* ]] &&
+  ok "records a newer engine merged are reported, with what to do" || bad "newer: $out"
+
 STUB_REPORT='{"passes":1,"clean":false,"shardsDone":0,"merged":2,"failed":1}' run
 [[ $rc -eq 0 && "$out" == *"1 asset(s) failed to merge"*"/muster/dev/remerge"* ]] &&
   ok "failures point at the function's log" || bad "failures: $out"
