@@ -3,7 +3,7 @@ import { Match, Template } from 'aws-cdk-lib/assertions';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/app.js';
 import { parseConfig } from '../lib/config.js';
-import { ACCESS_LOG_FIELDS, READ_ROUTES } from '../lib/ingestion-stack.js';
+import { READ_ROUTES } from '../lib/ingestion-stack.js';
 import type { AwsSolutionsChecks } from 'cdk-nag';
 import type { Stack } from 'aws-cdk-lib';
 
@@ -143,20 +143,19 @@ describe('ingestion stack', () => {
     const format = JSON.parse(
       (stage!.Properties as { AccessLogSettings: { Format: string } }).AccessLogSettings.Format,
     ) as Record<string, string>;
-    expect(format).toEqual(ACCESS_LOG_FIELDS);
-    expect(format.routeKey).toBe('$context.routeKey');
-    expect(format.integrationStatus).toBe('$context.integrationStatus');
-    // resourcePath is always "-" on an HTTP API; the person and error text stay out.
-    const variables = Object.values(format).join(' ');
-    for (const absent of [
-      'resourcePath',
-      'identity.user',
-      'identity.caller',
-      'authorizer',
-      'error',
-      '$context.path',
-    ])
-      expect(variables).not.toContain(absent);
+    // Exactly these fields: resourcePath is always "-" on an HTTP API, and the person, the query
+    // string and error text stay out.
+    expect(format).toEqual({
+      requestId: '$context.requestId',
+      ip: '$context.identity.sourceIp',
+      requestTime: '$context.requestTime',
+      httpMethod: '$context.httpMethod',
+      routeKey: '$context.routeKey',
+      status: '$context.status',
+      integrationStatus: '$context.integrationStatus',
+      protocol: '$context.protocol',
+      responseLength: '$context.responseLength',
+    });
   });
 
   it('alarms on a refused read request, and on heavy reading of the live inventory table', () => {

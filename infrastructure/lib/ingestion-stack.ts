@@ -115,7 +115,7 @@ export const EXPORT_THROTTLE = { ThrottlingRateLimit: 1, ThrottlingBurstLimit: 3
  * asset id or query string is logged, and `integrationStatus` is Lambda's own answer: 429 when
  * Lambda refused to run the function. No person, and no error text.
  */
-export const ACCESS_LOG_FIELDS = {
+const ACCESS_LOG_FIELDS = {
   requestId: '$context.requestId',
   ip: '$context.identity.sourceIp',
   requestTime: '$context.requestTime',
