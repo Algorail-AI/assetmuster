@@ -492,6 +492,24 @@ GET|/v1/review/$ABSENT_REVIEW||$reviewers|404
 ROWS
 }
 
+# read_alarms_ok PREFIX-ENV ENVIRONMENT FUNCTION TABLE ALARMS-JSON: the three read alarms (search
+# part 3's finding S2) exist and watch this read function, this environment's gateway refusals,
+# and this inventory table. An alarm left on a retired table generation would never fire.
+read_alarms_ok() {
+  local p=$1 env=$2 fn=$3 table=$4 file=$5
+  [[ -n "$env" && -n "$fn" && "$fn" != None && -n "$table" && "$table" != None ]] || return 1
+  jq -e --arg p "$p" --arg env "$env" --arg fn "$fn" --arg t "$table" '
+    any(.MetricAlarms[]; .AlarmName == $p + "-read-throttles"
+      and .Namespace == "AWS/Lambda" and .MetricName == "Throttles"
+      and .Dimensions == [{Name: "FunctionName", Value: $fn}])
+    and any(.MetricAlarms[]; .AlarmName == $p + "-read-gateway-refusals"
+      and .Namespace == "Muster/Read" and .MetricName == "GatewayRefusals"
+      and .Dimensions == [{Name: "Environment", Value: $env}])
+    and any(.MetricAlarms[]; .AlarmName == $p + "-read-inventory-units"
+      and .Namespace == "AWS/DynamoDB" and .MetricName == "ConsumedReadCapacityUnits"
+      and .Dimensions == [{Name: "TableName", Value: $t}])' "$file" >/dev/null
+}
+
 # Everything above defines functions only; scripts/test-smoke-dev.sh sources it to test them.
 [[ "${SMOKE_LIB_ONLY:-}" == 1 ]] && return 0 2>/dev/null
 
@@ -590,6 +608,14 @@ for src in "$SRC_A" "$SRC_B"; do
     check "source $src is absent or ours" 404 "$code" "$(body)" || exit 1
   fi
 done
+
+READ_FN=$(output ingestion ReadFunctionName 2>/dev/null) || READ_FN=""
+aws cloudwatch describe-alarms --region "$REGION" --output json --alarm-names \
+  "$PREFIX-$ENVIRONMENT-read-throttles" "$PREFIX-$ENVIRONMENT-read-gateway-refusals" \
+  "$PREFIX-$ENVIRONMENT-read-inventory-units" > "$TMP/alarms.json" 2> "$TMP/why"
+read_alarms_ok "$PREFIX-$ENVIRONMENT" "$ENVIRONMENT" "$READ_FN" "$INVENTORY_TABLE" "$TMP/alarms.json"
+expect $? "the read alarms watch $READ_FN and $INVENTORY_TABLE" \
+  "$(head -c 300 "$TMP/why"; jq -c '[.MetricAlarms[]? | {AlarmName, Namespace, MetricName, Dimensions}]' "$TMP/alarms.json" 2>/dev/null)"
 
 echo "--- admin API (IAM-signed)"
 SOURCES_TOUCHED=1

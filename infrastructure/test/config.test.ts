@@ -185,6 +185,28 @@ describe('deployment config', () => {
     );
   });
 
+  it('defaults the read-use alarm threshold and validates it', () => {
+    const alarms = (v: unknown) => parseConfig({ ...valid, alarms: v });
+    expect(parseConfig(valid).alarms).toEqual({ inventoryReadUnitsPerHour: 500_000 });
+    expect(alarms({}).alarms.inventoryReadUnitsPerHour).toBe(500_000);
+    expect(alarms({ inventoryReadUnitsPerHour: 10_000 }).alarms.inventoryReadUnitsPerHour).toBe(
+      10_000,
+    );
+    expect(
+      alarms({ inventoryReadUnitsPerHour: 1_000_000_000 }).alarms.inventoryReadUnitsPerHour,
+    ).toBe(1_000_000_000);
+    for (const bad of [0, 9_999, 1_000_000_001, 12_345.5, '500000', null])
+      expect(() => alarms({ inventoryReadUnitsPerHour: bad }), String(bad)).toThrow(
+        /alarms.inventoryReadUnitsPerHour must be an integer/,
+      );
+    // A misspelt setting or a malformed section fails rather than leaving the default.
+    expect(() => alarms({ inventoryReadUnitsPerHr: 20_000 })).toThrow(
+      /alarms.inventoryReadUnitsPerHr is not a setting/,
+    );
+    for (const bad of [[], 'x', null, 5])
+      expect(() => alarms(bad), JSON.stringify(bad)).toThrow(/alarms must be an object/);
+  });
+
   it('defaults the archive settings and validates them', () => {
     expect(parseConfig(valid).archive).toEqual({
       sweepIntervalMinutes: 60,

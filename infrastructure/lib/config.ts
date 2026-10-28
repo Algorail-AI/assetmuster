@@ -166,6 +166,14 @@ export interface DeploymentConfig {
     /** Minutes one sweep run may spend confirming, 1 to 12 (inside Lambda's 15-minute limit). */
     sweepTimeBudgetMinutes: number;
   };
+  /** Alarm thresholds that depend on the deployment's size. */
+  alarms: {
+    /**
+     * Read units the live inventory table may use in any 60 minutes before the read-use alarm
+     * fires, 10,000 to 1,000,000,000. The default, 500,000, is about 6 cents of reads.
+     */
+    inventoryReadUnitsPerHour: number;
+  };
 }
 
 /**
@@ -487,6 +495,14 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   )
     fail('maintenance must be an object');
   const mnt = (r.maintenance ?? {}) as Record<string, unknown>;
+  // A misspelt threshold must fail, not quietly leave the alarm at its default.
+  if (r.alarms !== undefined) {
+    if (typeof r.alarms !== 'object' || r.alarms === null || Array.isArray(r.alarms))
+      fail('alarms must be an object');
+    for (const key of Object.keys(r.alarms))
+      if (key !== 'inventoryReadUnitsPerHour') fail(`alarms.${key} is not a setting`);
+  }
+  const alm = (r.alarms ?? {}) as Record<string, unknown>;
   const devOrTest = ['dev', 'test'].includes(r.environment);
   const opt = <T>(v: unknown, fallback: T, check: (v: unknown) => T): T =>
     v === undefined ? fallback : check(v);
@@ -573,6 +589,11 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     adminApi: {
       iamRoutes: opt(api.iamRoutes, true, (v) => requireBoolean(v, 'adminApi.iamRoutes')),
       testSignIn: opt(api.testSignIn, false, (v) => requireBoolean(v, 'adminApi.testSignIn')),
+    },
+    alarms: {
+      inventoryReadUnitsPerHour: opt(alm.inventoryReadUnitsPerHour, 500_000, (v) =>
+        requireRange(v, 'alarms.inventoryReadUnitsPerHour', 10_000, 1_000_000_000),
+      ),
     },
   };
   // The test sign-in client exists only where nothing real lives (ADR-0016 decision 7).
