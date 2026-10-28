@@ -175,7 +175,7 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
   okay || exit 1
   # Each must fail: the wrong function, a retired generation, another environment, an alarm
   # missing, and outputs the stacks did not give.
-  set_alarms "${throttles/m-dev-read/m-dev-export}" "$gateway" "$units"
+  set_alarms "$(alarm throttles AWS/Lambda Throttles FunctionName m-dev-export)" "$gateway" "$units"
   okay && exit 2
   set_alarms "$throttles" "$gateway" "${units/inventory-g2/inventory-g1}"
   okay && exit 3
@@ -184,7 +184,7 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
   set_alarms "$throttles" "$units"
   okay && exit 5
   # A missing stack output reads as None or nothing; it fails even if an alarm names the same.
-  set_alarms "${throttles/m-dev-read/None}" "$gateway" "$units"
+  set_alarms "$(alarm throttles AWS/Lambda Throttles FunctionName None)" "$gateway" "$units"
   read_alarms_ok m-dev dev None m-dev-inventory-g2 "$TMPD/alarms.json" && exit 6
   set_alarms "$throttles" "$gateway" "${units/m-dev-inventory-g2/}"
   read_alarms_ok m-dev dev m-dev-read "" "$TMPD/alarms.json" && exit 7

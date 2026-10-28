@@ -412,19 +412,19 @@ but CDK does not delete a stack that is already deployed. Delete it explicitly:
 ## Read alarms
 
 Three alarms watch the read side: the list, search, asset and review pages. Those pages share the
-read function's 5 slots and one gateway allowance of 10 requests a second (burst 20), so one person
-running searches in a loop can slow them for everyone. The alarms have no notification target yet,
+read function's 5 slots, and each of their routes has a gateway allowance of 10 requests a second
+(burst 20) shared by everyone, so one person running searches in a loop can slow them for everyone. The alarms have no notification target yet,
 like Muster's other alarms; wire them to your paging or email topic.
 
 | Alarm | Fires when |
 |---|---|
 | `<prefix>-<env>-read-throttles` | Lambda refused to run the read function for a request, at least once in 5 minutes. Either all 5 slots were busy, or requests came faster than Lambda's per-function rate limit. The person got a 503, and the search screen said the inventory was answering slowly. |
-| `<prefix>-<env>-read-gateway-refusals` | The API gateway refused a read request at the read routes' allowance (10 a second, burst 20, shared by everyone), at least once in 5 minutes. The read function never ran, so `read-throttles` stays quiet. The person got a 429. Counted from the access log into the `Muster/Read` metric `GatewayRefusals`. |
+| `<prefix>-<env>-read-gateway-refusals` | The API gateway refused a read request without running the read function, at least once in 5 minutes: usually at the route's allowance (10 a second, burst 20, shared by everyone), possibly at the account's own API Gateway limit. `read-throttles` stays quiet for these. The person got a 429. Counted from the access log into the `Muster/Read` metric `GatewayRefusals`. The gateway applies its allowance loosely: in dev, 150 requests to one route over 5 seconds saw 6 refused by the gateway and 106 by Lambda, so `read-throttles` usually fires first. |
 | `<prefix>-<env>-read-inventory-units` | The live inventory table used more read units in the last 60 minutes than `alarms.inventoryReadUnitsPerHour` (default 500,000, about 6 cents of reads). It is checked every minute, so it fires within minutes of the line being crossed. |
 
-**Cost.** $0.10 a month for each alarm. The gateway-refusals count adds $0.30, but only in a month
-when the gateway refuses a read request, since it is published only then. So $0.30 to $0.60 a month
-in all.
+**Cost.** $0.10 a month for each alarm, so $0.30. The gateway-refusals count adds up to $0.30 a
+month, charged by the hour only while it has data, which is only when the gateway refuses a read
+request. So $0.30 to $0.60 a month in all.
 
 **Setting the line.** 500,000 read units an hour is far above normal use: dev's busiest hour in two
 weeks used about 346,000, during restore work, and an hour with a smoke run about 50,000. A search
@@ -471,8 +471,8 @@ the deployment configuration (10,000 to 1,000,000,000):
    own network or VPN records, or the person's own word.
 4. To disable someone, see [Managing people](#managing-people). Their access token keeps working for
    up to 15 minutes afterwards.
-5. If the load is legitimate and growing, raise it as an issue: the 5 slots and the allowance are
-   fixed in code.
+5. If the load is legitimate and growing, raise it as an issue: the 5 slots and the route
+   allowances are fixed in code.
 
 **When `read-inventory-units` fires:**
 

@@ -656,7 +656,7 @@ export class IngestionStack extends Stack {
     });
 
     // ----- Alarms (search part 3's finding S2): read requests refused, and heavy reading.
-    // A caller fast enough to hit the read routes' gateway limit (10 a second, burst 20, shared
+    // A caller fast enough to hit a read route's gateway allowance (10 a second, burst 20, shared
     // by everyone) is refused before the read function runs, so its throttles stay at 0: count
     // those refusals from the access log. Published only when one happens.
     new logs.MetricFilter(this, 'ReadGatewayRefusals', {
@@ -672,7 +672,7 @@ export class IngestionStack extends Stack {
     new cloudwatch.Alarm(this, 'AlarmReadGatewayRefusals', {
       alarmName: name('read-gateway-refusals'),
       alarmDescription:
-        "The API gateway refused list, search, asset or review requests at the read routes' limit (10 a second, burst 20, shared by everyone), before the read function ran.",
+        "The API gateway refused list, search, asset or review requests before the read function ran: at the route's allowance (10 a second, burst 20, shared by everyone), or at the account's API Gateway limit.",
       metric: new cloudwatch.Metric({
         namespace: READ_METRIC_NAMESPACE,
         metricName: 'GatewayRefusals',
