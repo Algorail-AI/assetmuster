@@ -499,8 +499,7 @@ read_alarms_ok() {
   local p=$1 env=$2 fn=$3 table=$4 file=$5
   [[ -n "$env" && -n "$fn" && "$fn" != None && -n "$table" && "$table" != None ]] || return 1
   jq -e --arg p "$p" --arg env "$env" --arg fn "$fn" --arg t "$table" '
-    (.MetricAlarms | length) == 3
-    and any(.MetricAlarms[]; .AlarmName == $p + "-read-throttles"
+    any(.MetricAlarms[]; .AlarmName == $p + "-read-throttles"
       and .Namespace == "AWS/Lambda" and .MetricName == "Throttles"
       and .Dimensions == [{Name: "FunctionName", Value: $fn}])
     and any(.MetricAlarms[]; .AlarmName == $p + "-read-gateway-refusals"

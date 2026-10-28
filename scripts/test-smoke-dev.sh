@@ -183,8 +183,10 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
   okay && exit 4
   set_alarms "$throttles" "$units"
   okay && exit 5
-  set_alarms "$throttles" "$gateway" "$units"
+  # A missing stack output reads as None or nothing; it fails even if an alarm names the same.
+  set_alarms "${throttles/m-dev-read/None}" "$gateway" "$units"
   read_alarms_ok m-dev dev None m-dev-inventory-g2 "$TMPD/alarms.json" && exit 6
+  set_alarms "$throttles" "$gateway" "${units/m-dev-inventory-g2/}"
   read_alarms_ok m-dev dev m-dev-read "" "$TMPD/alarms.json" && exit 7
   echo 'not json' > "$TMPD/alarms.json"
   okay && exit 8
