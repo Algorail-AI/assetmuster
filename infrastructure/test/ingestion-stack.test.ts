@@ -1,7 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/app.js';
 import { parseConfig } from '../lib/config.js';
+import { ACCESS_LOG_FIELDS, READ_ROUTES } from '../lib/ingestion-stack.js';
 import type { AwsSolutionsChecks } from 'cdk-nag';
 import type { Stack } from 'aws-cdk-lib';
 
@@ -134,6 +136,57 @@ describe('ingestion stack', () => {
       DefaultRouteSettings: { ThrottlingRateLimit: 100, ThrottlingBurstLimit: 200 },
       AccessLogSettings: Match.objectLike({ DestinationArn: Match.anyValue() }),
     });
+  });
+
+  it("logs each request's route and Lambda's own status, and no person or query string", () => {
+    const [stage] = Object.values(template.findResources('AWS::ApiGatewayV2::Stage'));
+    const format = JSON.parse(
+      (stage!.Properties as { AccessLogSettings: { Format: string } }).AccessLogSettings.Format,
+    ) as Record<string, string>;
+    expect(format).toEqual(ACCESS_LOG_FIELDS);
+    expect(format.routeKey).toBe('$context.routeKey');
+    expect(format.integrationStatus).toBe('$context.integrationStatus');
+    // resourcePath is always "-" on an HTTP API; the person and error text stay out.
+    const variables = Object.values(format).join(' ');
+    for (const absent of [
+      'resourcePath',
+      'identity.user',
+      'identity.caller',
+      'authorizer',
+      'error',
+      '$context.path',
+    ])
+      expect(variables).not.toContain(absent);
+  });
+
+  it('alarms on a refused read request, and on heavy reading of the live inventory table', () => {
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'muster-test-read-throttles',
+      Namespace: 'AWS/Lambda',
+      MetricName: 'Throttles',
+      Dimensions: [
+        { Name: 'FunctionName', Value: { Ref: Match.stringLikeRegexp('^Read[0-9A-F]{8}$') } },
+      ],
+      Statistic: 'Sum',
+      Period: 300,
+      Threshold: 1,
+      ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+      EvaluationPeriods: 1,
+      TreatMissingData: 'notBreaching',
+    });
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'muster-test-read-inventory-units',
+      Namespace: 'AWS/DynamoDB',
+      MetricName: 'ConsumedReadCapacityUnits',
+      Dimensions: [{ Name: 'TableName', Value: 'muster-test-inventory-g1' }],
+      Statistic: 'Sum',
+      Period: 3600,
+      Threshold: 500_000,
+      ComparisonOperator: 'GreaterThanThreshold',
+      EvaluationPeriods: 1,
+      TreatMissingData: 'notBreaching',
+    });
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 2);
   });
 
   it('gives the admin function the people issuer and accepted clients, matching the gateway', () => {
@@ -583,8 +636,8 @@ describe('ingestion stack', () => {
   });
 });
 
-describe('ingestion stack (customer-managed key, FIPS)', () => {
-  it('lets the ingest function encrypt under the key and sets FIPS endpoints', () => {
+describe('ingestion stack (customer-managed key, FIPS, generation 3, own alarm threshold)', () => {
+  it('lets the ingest function encrypt under the key, sets FIPS endpoints, and alarms on the live table', () => {
     const { ingestion, nag } = buildApp(
       parseConfig({
         ...base,
@@ -592,9 +645,17 @@ describe('ingestion stack (customer-managed key, FIPS)', () => {
         removalPolicy: 'retain',
         encryption: { customerManagedKey: true },
         fipsEndpoints: true,
+        inventory: { tableGeneration: 3, retainedGenerations: [] },
+        alarms: { inventoryReadUnitsPerHour: 20_000 },
       }),
     );
     const template = Template.fromStack(ingestion);
+    // The read-use alarm follows the live generation and the deployment's own threshold.
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'muster-prod-read-inventory-units',
+      Dimensions: [{ Name: 'TableName', Value: 'muster-prod-inventory-g3' }],
+      Threshold: 20_000,
+    });
     const policies = Object.values(template.findResources('AWS::IAM::Policy')).map(
       (p) =>
         p.Properties as {
@@ -702,5 +763,22 @@ describe('ingestion stack (web interface configured, test sign-in, IAM routes of
       }),
     });
     template.hasOutput('PeopleTestClientId', Match.anyValue());
+  });
+});
+
+describe('the read-throttles runbook', () => {
+  it('names every read route, and its /iam twin, in the refused-requests query', () => {
+    const doc = readFileSync(
+      new URL('../../docs/operations/deployment.md', import.meta.url),
+      'utf8',
+    );
+    const start = doc.indexOf('## Read alarms');
+    const section = doc.slice(start, doc.indexOf('\n## ', start));
+    const query = /filter integrationStatus = "429"[\s\S]*?\]/.exec(section)?.[0] ?? '';
+    const named = [...query.matchAll(/"(GET [^"]+)"/g)].map((m) => m[1]).sort();
+    const expected = READ_ROUTES.flatMap(([path, methods]) =>
+      methods.flatMap((m) => [`${m} ${path}`, `${m} /iam${path}`]),
+    ).sort();
+    expect(named).toEqual(expected);
   });
 });

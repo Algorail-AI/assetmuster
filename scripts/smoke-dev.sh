@@ -591,6 +591,22 @@ for src in "$SRC_A" "$SRC_B"; do
   fi
 done
 
+# The read alarms (search part 3's finding S2) watch the live read function and inventory table:
+# an alarm left on a retired table generation would never fire.
+READ_FN=$(output ingestion ReadFunctionName 2>/dev/null) || READ_FN=""
+aws cloudwatch describe-alarms --region "$REGION" --output json --alarm-names \
+  "$PREFIX-$ENVIRONMENT-read-throttles" "$PREFIX-$ENVIRONMENT-read-inventory-units" \
+  > "$TMP/alarms.json" 2> "$TMP/why"
+[[ -n "$READ_FN" && "$READ_FN" != None && -n "$INVENTORY_TABLE" && "$INVENTORY_TABLE" != None ]] &&
+  jq -e --arg p "$PREFIX-$ENVIRONMENT" --arg fn "$READ_FN" --arg t "$INVENTORY_TABLE" '
+    (.MetricAlarms | length) == 2
+    and any(.MetricAlarms[]; .AlarmName == $p + "-read-throttles"
+      and .Dimensions == [{Name: "FunctionName", Value: $fn}])
+    and any(.MetricAlarms[]; .AlarmName == $p + "-read-inventory-units"
+      and .Dimensions == [{Name: "TableName", Value: $t}])' "$TMP/alarms.json" >/dev/null
+expect $? "the read alarms watch $READ_FN and $INVENTORY_TABLE" \
+  "$(head -c 300 "$TMP/why"; jq -c '[.MetricAlarms[]? | {AlarmName, Dimensions}]' "$TMP/alarms.json" 2>/dev/null)"
+
 echo "--- admin API (IAM-signed)"
 SOURCES_TOUCHED=1
 check "PUT source $SRC_A (enable)" "200 201" "$(admin PUT "/v1/sources/$SRC_A" "$(source_json "$SRC_A" true)")" "$(body)"

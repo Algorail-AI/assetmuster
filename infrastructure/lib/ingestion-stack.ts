@@ -10,6 +10,7 @@ import {
 } from 'aws-cdk-lib';
 import { AccessLogFormat } from 'aws-cdk-lib/aws-apigateway';
 import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import {
   HttpIamAuthorizer,
   HttpLambdaAuthorizer,
@@ -108,6 +109,23 @@ export const EXPORT_ROUTES = [['/v1/assets.csv', ['GET']]] as const;
 export const EXPORT_CONCURRENCY = 2;
 /** How often exports may start: a guard on the read cost of a caller looping on the route. */
 export const EXPORT_THROTTLE = { ThrottlingRateLimit: 1, ThrottlingBurstLimit: 3 };
+
+/**
+ * One JSON line per API request. The route is its template (`GET /v1/assets/{assetId}`), so no
+ * asset id or query string is logged, and `integrationStatus` is Lambda's own answer: 429 when
+ * Lambda refused to run the function. No person, and no error text.
+ */
+export const ACCESS_LOG_FIELDS = {
+  requestId: '$context.requestId',
+  ip: '$context.identity.sourceIp',
+  requestTime: '$context.requestTime',
+  httpMethod: '$context.httpMethod',
+  routeKey: '$context.routeKey',
+  status: '$context.status',
+  integrationStatus: '$context.integrationStatus',
+  protocol: '$context.protocol',
+  responseLength: '$context.responseLength',
+};
 
 /**
  * The API (ADR-0004, ADR-0007, ADR-0010, ADR-0016): a Cognito user pool that issues machine
@@ -538,17 +556,7 @@ export class IngestionStack extends Stack {
       throttle: { rateLimit: 100, burstLimit: 200 },
       accessLogSettings: {
         destination: new apigwv2.LogGroupLogDestination(accessLogs),
-        format: AccessLogFormat.jsonWithStandardFields({
-          caller: false,
-          httpMethod: true,
-          ip: true,
-          protocol: true,
-          requestTime: true,
-          resourcePath: true,
-          responseLength: true,
-          status: true,
-          user: false,
-        }),
+        format: AccessLogFormat.custom(JSON.stringify(ACCESS_LOG_FIELDS)),
       },
     });
     // Verifies the collector's Cognito access token (signature, issuer, expiry, scope) and
@@ -637,6 +645,39 @@ export class IngestionStack extends Stack {
         'Threat protection is enabled with the PLUS feature plan; the rule predates the featurePlan property.',
     });
 
+    // ----- Alarms (search part 3's finding S2): read requests refused, and heavy reading.
+    new cloudwatch.Alarm(this, 'AlarmReadThrottles', {
+      alarmName: name('read-throttles'),
+      alarmDescription:
+        "Lambda refused to run the read function for a request: its 5 slots were busy, or requests came faster than Lambda's rate limit. People's list, search, asset or review requests failed.",
+      metric: this.readFunction.metricThrottles({
+        statistic: 'Sum',
+        period: Duration.minutes(5),
+      }),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    // The live generation's table by name, so a rebuild's switch moves the alarm with it. The
+    // table's own reads only: index reads are reported apart, and only the re-merge pass's are
+    // large enough to matter (its byHead index).
+    new cloudwatch.Alarm(this, 'AlarmReadInventoryUnits', {
+      alarmName: name('read-inventory-units'),
+      alarmDescription: `The live inventory table used more than ${config.alarms.inventoryReadUnitsPerHour} read units in 60 minutes (alarms.inventoryReadUnitsPerHour).`,
+      metric: new cloudwatch.Metric({
+        namespace: 'AWS/DynamoDB',
+        metricName: 'ConsumedReadCapacityUnits',
+        dimensionsMap: { TableName: liveInventory },
+        statistic: 'Sum',
+        period: Duration.hours(1), // any 60 minutes: alarms use a sliding window
+      }),
+      threshold: config.alarms.inventoryReadUnitsPerHour,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
     // ----- Outputs ---------------------------------------------------------------------
     new CfnOutput(this, 'ApiUrl', { value: stage.url });
     this.collectorTokenUrl = `${domain.baseUrl({ fips: config.fipsEndpoints })}/oauth2/token`;
@@ -654,6 +695,8 @@ export class IngestionStack extends Stack {
     new CfnOutput(this, 'AdminRoleName', { value: this.adminFunction.role!.roleName });
     new CfnOutput(this, 'ReadRoleName', { value: this.readFunction.role!.roleName });
     new CfnOutput(this, 'ExportRoleName', { value: this.exportFunction.role!.roleName });
+    // For make smoke, which checks the read alarms watch this function.
+    new CfnOutput(this, 'ReadFunctionName', { value: this.readFunction.functionName });
     if (this.people.testClient)
       new CfnOutput(this, 'PeopleTestClientId', {
         value: this.people.testClient.userPoolClientId,
