@@ -163,6 +163,35 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
   [[ "$out" == "FAIL "* ]]
 ) && ok "settle fails a refusal given for the wrong reason" || bad "settle reason"
 
+(
+  lib
+  alarm() { printf '{"AlarmName":"m-dev-read-%s","Namespace":"%s","MetricName":"%s","Dimensions":[{"Name":"%s","Value":"%s"}]}' "$@"; }
+  throttles=$(alarm throttles AWS/Lambda Throttles FunctionName m-dev-read)
+  gateway=$(alarm gateway-refusals Muster/Read GatewayRefusals Environment dev)
+  units=$(alarm inventory-units AWS/DynamoDB ConsumedReadCapacityUnits TableName m-dev-inventory-g2)
+  set_alarms() { printf '{"MetricAlarms":[%s]}' "$(IFS=,; echo "$*")" > "$TMPD/alarms.json"; }
+  okay() { read_alarms_ok m-dev dev m-dev-read m-dev-inventory-g2 "$TMPD/alarms.json"; }
+  set_alarms "$throttles" "$gateway" "$units"
+  okay || exit 1
+  # Each must fail: the wrong function, a retired generation, another environment, an alarm
+  # missing, and outputs the stacks did not give.
+  set_alarms "${throttles/m-dev-read/m-dev-export}" "$gateway" "$units"
+  okay && exit 2
+  set_alarms "$throttles" "$gateway" "${units/inventory-g2/inventory-g1}"
+  okay && exit 3
+  set_alarms "$throttles" "${gateway/\"dev\"/\"test\"}" "$units"
+  okay && exit 4
+  set_alarms "$throttles" "$units"
+  okay && exit 5
+  set_alarms "$throttles" "$gateway" "$units"
+  read_alarms_ok m-dev dev None m-dev-inventory-g2 "$TMPD/alarms.json" && exit 6
+  read_alarms_ok m-dev dev m-dev-read "" "$TMPD/alarms.json" && exit 7
+  echo 'not json' > "$TMPD/alarms.json"
+  okay && exit 8
+  true
+) && ok "the read alarms check passes only for the live function, environment and table" ||
+  bad "read_alarms_ok (case $?)"
+
 # ---- Cleanup: deletes a pending collector, disables the sources, and reports failure.
 (
   lib

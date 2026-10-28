@@ -29,7 +29,7 @@ already taken in your region. The `web` and `adminApi` settings are described un
 ## What it costs
 
 Muster has no servers. With nothing reporting it costs about $4 a month (CloudWatch metrics and
-alarms, the two [read alarms](#read-alarms) among them at $0.20, and the hourly archive sweep and re-merge pass), plus $0.02 for each person who signs in that month. The
+alarms, the three [read alarms](#read-alarms) among them at $0.30 to $0.60, and the hourly archive sweep and re-merge pass), plus $0.02 for each person who signs in that month. The
 rest scales with **how many reports arrive**, because every report is stored and processed in
 full, even when nothing in it changed. Estimates at us-east-1 list prices, for a deployment 400
 days old (ADR-0019 section 2):
@@ -183,8 +183,9 @@ most 15 minutes later.** That is the reason for the short lifetime.
 Cognito writes sign-in and risk events to `/aws/vendedlogs/<prefix>/<env>/people-auth-events`.
 API calls appear in the API access log (`/muster/<env>/api-access`): one JSON line per request with
 the caller's address, the route (`routeKey`, the route's template, such as `GET /v1/assets/{assetId}`),
-the status, and Lambda's own status (`integrationStatus`, 429 when Lambda refused to run the
-function). It records no person and no query string. What each call changed
+the status, Lambda's own status (`integrationStatus`: 429 when Lambda refused to run the function,
+`-` when the gateway answered without calling it), and the environment's name. It records no person
+and no query string. What each call changed
 appears in the admin function's log as `audit` lines naming the actor: `user:<sub>` with the
 username for a person, or the IAM ARN for the `/iam/v1` routes.
 
@@ -224,8 +225,8 @@ would, and checks about 110 results:
 
 - Admin routes refuse requests without a token or signature, and return the schema, sources,
   and collectors.
-- The two [read alarms](#read-alarms) exist and watch the read function and the live inventory
-  table.
+- The three [read alarms](#read-alarms) exist and watch the read function, the gateway's
+  refusals in this environment, and the live inventory table.
 - People sign-in (dev and test): one temporary user per role, plus one in no group, enrolls in
   TOTP and signs in. Every administration route is called as every one of them and must answer
   as the permission table says. An ID token, a tampered token, a collector token, and a people
@@ -410,14 +411,20 @@ but CDK does not delete a stack that is already deployed. Delete it explicitly:
 
 ## Read alarms
 
-Two alarms watch the read side: the list, search, asset and review pages, which share the read
-function's 5 slots. They have no notification target yet, like Muster's other alarms; wire them to
-your paging or email topic. Together they cost $0.20 a month.
+Three alarms watch the read side: the list, search, asset and review pages. Those pages share the
+read function's 5 slots and one gateway allowance of 10 requests a second (burst 20), so one person
+running searches in a loop can slow them for everyone. The alarms have no notification target yet,
+like Muster's other alarms; wire them to your paging or email topic.
 
 | Alarm | Fires when |
 |---|---|
-| `<prefix>-<env>-read-throttles` | Lambda refused to run the read function for a request, at least once in 5 minutes. Either all 5 slots were busy, or requests came faster than Lambda's per-function rate limit. A person's request failed. |
+| `<prefix>-<env>-read-throttles` | Lambda refused to run the read function for a request, at least once in 5 minutes. Either all 5 slots were busy, or requests came faster than Lambda's per-function rate limit. The person got a 503, and the search screen said the inventory was answering slowly. |
+| `<prefix>-<env>-read-gateway-refusals` | The API gateway refused a read request at the read routes' allowance (10 a second, burst 20, shared by everyone), at least once in 5 minutes. The read function never ran, so `read-throttles` stays quiet. The person got a 429. Counted from the access log into the `Muster/Read` metric `GatewayRefusals`. |
 | `<prefix>-<env>-read-inventory-units` | The live inventory table used more read units in the last 60 minutes than `alarms.inventoryReadUnitsPerHour` (default 500,000, about 6 cents of reads). It is checked every minute, so it fires within minutes of the line being crossed. |
+
+**Cost.** $0.10 a month for each alarm. The gateway-refusals count adds $0.30, but only in a month
+when the gateway refuses a read request, since it is published only then. So $0.30 to $0.60 a month
+in all.
 
 **Setting the line.** 500,000 read units an hour is far above normal use: dev's busiest hour in two
 weeks used about 346,000, during restore work, and an hour with a smoke run about 50,000. A search
@@ -431,18 +438,20 @@ the deployment configuration (10,000 to 1,000,000,000):
 "alarms": { "inventoryReadUnitsPerHour": 500000 }
 ```
 
-**When `read-throttles` fires:**
+**When `read-throttles` or `read-gateway-refusals` fires:**
 
-1. Look at the read function's `ConcurrentExecutions` metric (function `<prefix>-<env>-read`). At
+1. For `read-throttles`, look at the read function's `ConcurrentExecutions` metric (function
+   `<prefix>-<env>-read`), statistic **Maximum**, at a 1-minute period over the alarm's window. At
    5, the slots were full; below 5, requests came too fast.
 2. In CloudWatch Logs Insights, on the log group `/muster/<env>/api-access`, over the alarm's
-   window, find the refused requests:
+   window, find the refused requests. `integrationStatus` 429 means Lambda refused; `-` means the
+   gateway did.
 
    ```
-   filter integrationStatus = "429"
+   filter (status = "429" or integrationStatus = "429")
      and routeKey in ["GET /v1/assets", "GET /v1/assets/{assetId}", "GET /v1/review", "GET /v1/review/{itemId}",
                       "GET /iam/v1/assets", "GET /iam/v1/assets/{assetId}", "GET /iam/v1/review", "GET /iam/v1/review/{itemId}"]
-   | stats count(*) as refused by ip, routeKey
+   | stats count(*) as refused by ip, routeKey, integrationStatus
    | sort refused desc
    ```
 
@@ -455,12 +464,15 @@ the deployment configuration (10,000 to 1,000,000,000):
    | limit 20
    ```
 
+   A signed-in person in no group still uses up the gateway allowance: each of their requests is
+   refused with a 403, quickly, and counts in the second query.
 3. The log shows an address, not a person, and many people can share one address (a NAT gateway
    or a proxy). Disable a person only when something else ties them to the traffic, such as your
    own network or VPN records, or the person's own word.
 4. To disable someone, see [Managing people](#managing-people). Their access token keeps working for
    up to 15 minutes afterwards.
-5. If the load is legitimate and growing, raise it as an issue: the 5 slots are fixed in code.
+5. If the load is legitimate and growing, raise it as an issue: the 5 slots and the allowance are
+   fixed in code.
 
 **When `read-inventory-units` fires:**
 

@@ -113,9 +113,10 @@ export const EXPORT_THROTTLE = { ThrottlingRateLimit: 1, ThrottlingBurstLimit: 3
 /**
  * One JSON line per API request. The route is its template (`GET /v1/assets/{assetId}`), so no
  * asset id or query string is logged, and `integrationStatus` is Lambda's own answer: 429 when
- * Lambda refused to run the function. No person, and no error text.
+ * Lambda refused to run the function, `-` when the gateway answered without calling it. No
+ * person, and no error text. The environment is a fixed label for the gateway-refusals metric.
  */
-const ACCESS_LOG_FIELDS = {
+const accessLogFields = (environment: string) => ({
   requestId: '$context.requestId',
   ip: '$context.identity.sourceIp',
   requestTime: '$context.requestTime',
@@ -125,7 +126,16 @@ const ACCESS_LOG_FIELDS = {
   integrationStatus: '$context.integrationStatus',
   protocol: '$context.protocol',
   responseLength: '$context.responseLength',
-};
+  environment,
+});
+
+/** Where the gateway-refusals count is published, beside Muster/Archive and Muster/Processing. */
+export const READ_METRIC_NAMESPACE = 'Muster/Read';
+
+/** The read function's routes as the access log names them, with their /iam twins. */
+export const READ_ROUTE_KEYS = READ_ROUTES.flatMap(([path, methods]) =>
+  methods.flatMap((m) => [`${m} ${path}`, `${m} /iam${path}`]),
+);
 
 /**
  * The API (ADR-0004, ADR-0007, ADR-0010, ADR-0016): a Cognito user pool that issues machine
@@ -556,7 +566,7 @@ export class IngestionStack extends Stack {
       throttle: { rateLimit: 100, burstLimit: 200 },
       accessLogSettings: {
         destination: new apigwv2.LogGroupLogDestination(accessLogs),
-        format: AccessLogFormat.custom(JSON.stringify(ACCESS_LOG_FIELDS)),
+        format: AccessLogFormat.custom(JSON.stringify(accessLogFields(config.environment))),
       },
     });
     // Verifies the collector's Cognito access token (signature, issuer, expiry, scope) and
@@ -646,6 +656,35 @@ export class IngestionStack extends Stack {
     });
 
     // ----- Alarms (search part 3's finding S2): read requests refused, and heavy reading.
+    // A caller fast enough to hit the read routes' gateway limit (10 a second, burst 20, shared
+    // by everyone) is refused before the read function runs, so its throttles stay at 0: count
+    // those refusals from the access log. Published only when one happens.
+    new logs.MetricFilter(this, 'ReadGatewayRefusals', {
+      logGroup: accessLogs,
+      metricNamespace: READ_METRIC_NAMESPACE,
+      metricName: 'GatewayRefusals',
+      filterPattern: logs.FilterPattern.literal(
+        `{ $.status = "429" && $.integrationStatus = "-" && (${READ_ROUTE_KEYS.map((k) => `$.routeKey = "${k}"`).join(' || ')}) }`,
+      ),
+      metricValue: '1',
+      dimensions: { Environment: '$.environment' },
+    });
+    new cloudwatch.Alarm(this, 'AlarmReadGatewayRefusals', {
+      alarmName: name('read-gateway-refusals'),
+      alarmDescription:
+        "The API gateway refused list, search, asset or review requests at the read routes' limit (10 a second, burst 20, shared by everyone), before the read function ran.",
+      metric: new cloudwatch.Metric({
+        namespace: READ_METRIC_NAMESPACE,
+        metricName: 'GatewayRefusals',
+        dimensionsMap: { Environment: config.environment },
+        statistic: 'Sum',
+        period: Duration.minutes(5),
+      }),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
     new cloudwatch.Alarm(this, 'AlarmReadThrottles', {
       alarmName: name('read-throttles'),
       alarmDescription:
