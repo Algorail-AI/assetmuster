@@ -1006,17 +1006,18 @@ settle "Cognito refuses the deleted collector's credentials" refused "" -- token
 check "deleted collector's existing token is refused" 403 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
 
 echo "--- the access log names who made each request"
-# access_line REQUEST-ID: that request's access log line into $TMP/access-line, waiting up to 2
+# access_line REQUEST-ID: that request's access log lines into $TMP/access-line, waiting up to 2
 # minutes for log delivery. The look-back starts 5 minutes before the run, in case this machine's
-# clock is ahead; the request id picks the line.
+# clock is ahead; the request id picks the line. JSON output, because with text output the CLI
+# applies the query to each page of results and prints None for every empty page.
 access_line() {
   local i msg
   request_id_ok "$1" || { echo bad-request-id; return; }
   for i in {1..13}; do
     msg=$(aws logs filter-log-events --region "$REGION" --log-group-name "/muster/$ENVIRONMENT/api-access" \
       --start-time "$ACCESS_FROM_MS" --filter-pattern "{ \$.requestId = \"$1\" }" \
-      --query 'events[0].message' --output text 2>/dev/null)
-    if [[ -n "$msg" && "$msg" != None ]]; then
+      --query 'events[].message' --output json 2>/dev/null | jq -r '.[]' 2>/dev/null)
+    if [[ -n "$msg" ]]; then
       printf '%s\n' "$msg" > "$TMP/access-line"
       echo found
       return

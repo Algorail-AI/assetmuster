@@ -513,10 +513,15 @@ the deployment configuration (10,000 to 1,000,000,000):
      aws iam list-roles --query "Roles[?RoleId=='AROA…'].RoleName"   # the part before the colon
      aws iam list-users --query "Users[?UserId=='AIDA…'].UserName"
      ```
-   - `-` in both: the request was turned away before a caller was established, for example for a
-     missing or bad token. For these lines only the address is known, and many people can share
-     one address (a NAT gateway or a proxy). Act on an address only when something else ties it to
-     a person, such as your own network or VPN records.
+   - `-` in both: the request was turned away before a caller was established: a missing or bad
+     token or signature, or a people token sent to an `/iam` route. For these lines only the
+     address is known, and many people can share one address (a NAT gateway or a proxy). Act on an
+     address only when something else ties it to a person, such as your own network or VPN records.
+
+   Refusals for load still name the caller. In a dev test on 2026-10-29, one person's 150 searches
+   over 5 seconds saw 43 refused by the gateway and 81 by Lambda, and every line carried their
+   `personId`. AWS does not document the order of the gateway's checks, so take this as what dev
+   showed, not a promise.
 
    Heavy reading can be legitimate work. Unless it is slowing everyone else, talk to the person
    first.
