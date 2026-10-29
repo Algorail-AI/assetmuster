@@ -119,7 +119,8 @@ export const EXPORT_THROTTLE = { ThrottlingRateLimit: 1, ThrottlingBurstLimit: 3
  * Who made the request (#94): `personId` is the Cognito `sub` from a people token the gateway
  * verified, and no other claim (a username can be an email address). `iamCaller` is the IAM
  * principal id (`AROA…:<session>` or `AIDA…`), as CloudTrail records it. Not the ARN: an IAM
- * user's path may hold a quote, and the gateway substitutes values into this JSON unescaped.
+ * user's path may hold a quote, and AWS does not promise to escape values substituted into this
+ * JSON.
  */
 const accessLogFields = (environment: string) => ({
   requestId: '$context.requestId',

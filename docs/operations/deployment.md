@@ -205,13 +205,16 @@ administrative activity to be recorded.
     aws cognito-idp list-users --user-pool-id "$POOL" --filter 'sub = "<personId>"'
     ```
   - `iamCaller`: an IAM caller's principal id, as CloudTrail records it in
-    `userIdentity.principalId`: `AROA…:<session name>` for a role, `AIDA…` for an IAM user. **The
-    session name can be a username or an email address**, for example with IAM Identity Center.
+    `userIdentity.principalId`: `AROA…:<session name>` for a role, `AIDA…` for an IAM user,
+    `<account>:<name>` for a federated user (from `GetFederationToken`), or the account id alone
+    for the root user. **The session name can be a username or an email address**, for example with
+    IAM Identity Center.
   - A collector's request, and a request turned away before a caller was established, has `-` in
     both.
 - **How long:** `logging.retentionDays`, rounded up to the next period CloudWatch Logs offers and at
   most 3,653 days, as for every Muster log group: 90 stays 90, and 91 becomes 120. The example
-  configuration sets 90. To see the deployed value:
+  configuration sets 90. CloudWatch Logs deletes lines after they expire, usually within 72 hours
+  and occasionally later. To see the deployed value:
   ```bash
   aws logs describe-log-groups --log-group-name-prefix /muster/<env>/api-access \
     --query 'logGroups[].retentionInDays'
@@ -513,6 +516,9 @@ the deployment configuration (10,000 to 1,000,000,000):
      aws iam list-roles --query "Roles[?RoleId=='AROA…'].RoleName"   # the part before the colon
      aws iam list-users --query "Users[?UserId=='AIDA…'].UserName"
      ```
+     `<account>:<name>` is a federated user that an IAM user created with `GetFederationToken`;
+     CloudTrail's `GetFederationToken` event names that IAM user. The account id alone is the root
+     user.
    - `-` in both: the request was turned away before a caller was established: a missing or bad
      token or signature, or a people token sent to an `/iam` route. For these lines only the
      address is known, and many people can share one address (a NAT gateway or a proxy). Act on an
@@ -530,12 +536,18 @@ the deployment configuration (10,000 to 1,000,000,000):
      to 15 minutes afterwards.
    - **An IAM caller:** Cognito cannot stop them, and removing their access alone can leave
      credentials already issued working for hours.
-     1. Stop them now with an explicit Deny for that caller. Add it to the role or the IAM user, or,
-        for IAM Identity Center, as the permission set's inline policy; then provision the
-        permission set to the account and wait for that to finish. IAM checks it on every
-        request, so it applies to credentials already issued, after a short propagation delay.
-        `<api-id>` is the first part of the API's address (the ingestion stack's `ApiUrl` output),
-        and `<iamCaller>` is the value from the log, whole:
+     1. Stop them now with an explicit Deny for that caller. Do not overwrite a policy already
+        there:
+        - **A role or an IAM user** (for a federated user, the IAM user that created it): add it as
+          a new inline policy with a name of its own. `put-role-policy` and `put-user-policy`
+          replace any policy of the same name.
+        - **IAM Identity Center:** add the statement to the permission set's existing inline
+          policy and keep the statements already in it; saving replaces the whole document. Then
+          provision the permission set to the account and wait for that to finish.
+
+        IAM checks it on every request, so it applies to credentials already issued, after a short
+        propagation delay. `<api-id>` is the first part of the API's address (the ingestion
+        stack's `ApiUrl` output), and `<iamCaller>` is the value from the log, whole:
         ```json
         {
           "Version": "2012-10-17",
@@ -552,9 +564,14 @@ the deployment configuration (10,000 to 1,000,000,000):
      2. Then close the way back. The Deny matches that session name only, and a caller who can
         assume the role again under another name gets back in. Remove their permission to assume
         the role (or the role's trust in them), the IAM user's policy, or the Identity Center
-        assignment.
+        assignment. Deactivate an IAM user's access keys.
+     3. Keep the Deny until every credential issued before step 2 has expired (a role session
+        lasts at most 12 hours, a federated user's at most 36), or leave it in place.
 
-     As a last resort for the whole deployment, set `adminApi.iamRoutes` to false and deploy.
+     A caller who can change IAM can remove a Deny from their own role or user: for them, use a
+     service control policy from AWS Organizations, or the switch below. No IAM policy applies to
+     the root user. As a last resort for the whole deployment, set `adminApi.iamRoutes` to false
+     and deploy.
 5. If the load is legitimate and growing, raise it as an issue: the 5 slots and the route
    allowances are fixed in code.
 
