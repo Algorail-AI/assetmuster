@@ -193,6 +193,38 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
   true
 ) && ok "the read alarms check passes only for the live function, environment and table" ||
   bad "read_alarms_ok (case $?)"
+(
+  lib
+  # Synthetic ids. A subject need not be a UUID: Cognito does not promise its shape.
+  line() { printf '{"requestId":"%s","ip":"192.0.2.1","personId":"%s","iamCaller":"%s","routeKey":"GET /v1/assets"}\n' "$@" > "$TMPD/line"; }
+  names() { access_line_names "$1" "$2" "$3" "$TMPD/line"; }
+  line Req-1= sub-0001 -
+  names Req-1= personId sub-0001 || exit 1
+  line Req-2= - AROAEXAMPLEID:smoke-session
+  names Req-2= iamCaller AROAEXAMPLEID:smoke-session || exit 2
+  # Each must fail: another person, the field left as "-", nothing expected, another request's
+  # line, a field that is not an identity, two lines, and a line that is not JSON.
+  line Req-1= sub-0001 -
+  names Req-1= personId sub-0002 && exit 3
+  names Req-1= iamCaller - && exit 4
+  line Req-1= - -
+  names Req-1= personId - && exit 5
+  line Req-1= sub-0001 -
+  names Req-1= personId "" && exit 6
+  names Req-9= personId sub-0001 && exit 7
+  names Req-1= ip 192.0.2.1 && exit 8
+  line Req-1= sub-0001 - && cat "$TMPD/line" "$TMPD/line" > "$TMPD/two" && mv "$TMPD/two" "$TMPD/line"
+  names Req-1= personId sub-0001 && exit 9
+  echo 'not json' > "$TMPD/line"
+  names Req-1= personId sub-0001 && exit 10
+  # Request ids go into a filter pattern: only the backend's own shape is accepted.
+  request_id_ok 'Abc-1_2.3:4=' || exit 11
+  request_id_ok 'a" || $.x = "b' && exit 12
+  request_id_ok 'a b' && exit 13
+  request_id_ok '' && exit 14
+  true
+) && ok "the access log check passes only for that request and that caller" ||
+  bad "access_line_names / request_id_ok (case $?)"
 
 # ---- Cleanup: deletes a pending collector, disables the sources, and reports failure.
 (

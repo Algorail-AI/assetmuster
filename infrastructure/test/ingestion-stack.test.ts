@@ -138,16 +138,19 @@ describe('ingestion stack', () => {
     });
   });
 
-  it("logs each request's route and Lambda's own status, and no person or query string", () => {
+  it("logs each request's route, Lambda's own status and who made it, and no query string", () => {
     const [stage] = Object.values(template.findResources('AWS::ApiGatewayV2::Stage'));
     const format = JSON.parse(
       (stage!.Properties as { AccessLogSettings: { Format: string } }).AccessLogSettings.Format,
     ) as Record<string, string>;
-    // Exactly these fields: resourcePath is always "-" on an HTTP API, and the person, the query
-    // string and error text stay out.
+    // Exactly these fields: resourcePath is always "-" on an HTTP API; a person is their Cognito
+    // id and no other claim; an IAM caller is the principal id, never the ARN, whose path may hold
+    // a quote; the query string and error text stay out.
     expect(format).toEqual({
       requestId: '$context.requestId',
       ip: '$context.identity.sourceIp',
+      personId: '$context.authorizer.claims.sub',
+      iamCaller: '$context.identity.caller',
       requestTime: '$context.requestTime',
       httpMethod: '$context.httpMethod',
       routeKey: '$context.routeKey',
@@ -811,18 +814,16 @@ describe('ingestion stack (web interface configured, test sign-in, IAM routes of
 });
 
 describe('the read alarms runbook', () => {
+  const doc = readFileSync(new URL('../../docs/operations/deployment.md', import.meta.url), 'utf8');
+  const start = doc.indexOf('## Read alarms');
+  const section = doc.slice(start, doc.indexOf('\n## ', start));
+  // The section's Logs Insights queries: refusals, then the busiest callers of list and search.
+  const queries = [...section.matchAll(/^ *```[a-z]*\n([\s\S]*?)^ *```$/gm)]
+    .map((m) => m[1]!.replace(/^ {3}/gm, ''))
+    .filter((q) => q.startsWith('filter'));
+
   it('finds refused requests on every read route, and its /iam twin', () => {
-    const doc = readFileSync(
-      new URL('../../docs/operations/deployment.md', import.meta.url),
-      'utf8',
-    );
-    const start = doc.indexOf('## Read alarms');
-    const section = doc.slice(start, doc.indexOf('\n## ', start));
-    // The section's first query: refusals by the gateway or by Lambda, on these routes only.
-    const query =
-      [...section.matchAll(/^ *```[a-z]*\n([\s\S]*?)^ *```$/gm)]
-        .map((m) => m[1]!.replace(/^ {3}/gm, ''))
-        .find((q) => q.startsWith('filter')) ?? '';
+    const query = queries[0] ?? '';
     const found =
       /^filter \(status = "429" or integrationStatus = "429"\)\n\s+and routeKey in \[([^\]]*)\]\n/.exec(
         query,
@@ -833,5 +834,18 @@ describe('the read alarms runbook', () => {
       methods.flatMap((m) => [`${m} ${path}`, `${m} /iam${path}`]),
     ).sort();
     expect(named).toEqual(expected);
+  });
+
+  it('finds the busiest callers of list and search', () => {
+    const found = /^filter routeKey in \[([^\]]*)\]\n/.exec(queries[1] ?? '');
+    expect(found, queries[1]).not.toBeNull();
+    const named = [...found![1]!.matchAll(/"(GET [^"]+)"/g)].map((m) => m[1]).sort();
+    expect(named).toEqual(['GET /iam/v1/assets', 'GET /v1/assets']);
+  });
+
+  it('counts by who made each request, not by address alone (#94)', () => {
+    expect(queries).toHaveLength(2);
+    for (const query of queries)
+      expect(query).toMatch(/^\| stats count\(\*\) as \w+ by personId, iamCaller, ip(,|$)/m);
   });
 });
