@@ -516,9 +516,9 @@ the deployment configuration (10,000 to 1,000,000,000):
      aws iam list-roles --query "Roles[?RoleId=='AROA…'].RoleName"   # the part before the colon
      aws iam list-users --query "Users[?UserId=='AIDA…'].UserName"
      ```
-     `<account>:<name>` is a federated user that an IAM user created with `GetFederationToken`;
-     CloudTrail's `GetFederationToken` event names that IAM user. The account id alone is the root
-     user.
+     `<account>:<name>` is a federated user, created with `GetFederationToken` by an IAM user or by
+     the root user; CloudTrail's `GetFederationToken` event names which. The account id alone is
+     the root user.
    - `-` in both: the request was turned away before a caller was established: a missing or bad
      token or signature, or a people token sent to an `/iam` route. For these lines only the
      address is known, and many people can share one address (a NAT gateway or a proxy). Act on an
@@ -538,8 +538,9 @@ the deployment configuration (10,000 to 1,000,000,000):
      credentials already issued working for hours.
      1. Stop them now with an explicit Deny for that caller. Do not overwrite a policy already
         there:
-        - **A role or an IAM user** (for a federated user, the IAM user that created it): add it as
-          a new inline policy with a name of its own. `put-role-policy` and `put-user-policy`
+        - **A role or an IAM user** (for a federated user, the IAM user that created it; if the
+          root user created it, treat it as the root user, below): add it as a new inline policy
+          with a name of its own. `put-role-policy` and `put-user-policy`
           replace any policy of the same name.
         - **IAM Identity Center:** add the statement to the permission set's existing inline
           policy and keep the statements already in it; saving replaces the whole document. Then
@@ -569,9 +570,10 @@ the deployment configuration (10,000 to 1,000,000,000):
         lasts at most 12 hours, a federated user's at most 36), or leave it in place.
 
      A caller who can change IAM can remove a Deny from their own role or user: for them, use a
-     service control policy from AWS Organizations, or the switch below. No IAM policy applies to
-     the root user. As a last resort for the whole deployment, set `adminApi.iamRoutes` to false
-     and deploy.
+     service control policy from AWS Organizations, or the switch below. The same goes for the root
+     user: no identity policy can be attached to it, but a service control policy applies to the
+     root user of a member account. As a last resort for the whole deployment, set
+     `adminApi.iamRoutes` to false and deploy.
 5. If the load is legitimate and growing, raise it as an issue: the 5 slots and the route
    allowances are fixed in code.
 
