@@ -209,9 +209,13 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
   names Req-1= iamCaller - && exit 4
   line Req-1= - -
   names Req-1= personId - && exit 5
-  line Req-1= sub-0001 -
+  line Req-1= "" -
   names Req-1= personId "" && exit 6
+  line Req-1= sub-0001 -
   names Req-9= personId sub-0001 && exit 7
+  line "" sub-0001 -
+  names "" personId sub-0001 && exit 15
+  line Req-1= sub-0001 -
   names Req-1= ip 192.0.2.1 && exit 8
   line Req-1= sub-0001 - && cat "$TMPD/line" "$TMPD/line" > "$TMPD/two" && mv "$TMPD/two" "$TMPD/line"
   names Req-1= personId sub-0001 && exit 9
