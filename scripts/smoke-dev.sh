@@ -650,49 +650,65 @@ probe_result() {
       end' "$3" 2>/dev/null || echo "failed: unreadable alarm history"
 }
 
-# A history or state read that hangs gives up after two tries of 10 + 20 seconds.
-PROBE_AWS=(--cli-connect-timeout 10 --cli-read-timeout 20)
+# probe_call_opts SECONDS-LEFT: CLI options that let one call take at most the seconds left (at
+# least 2): up to 10 to connect and 20 to read. Calls made with them are tried once (the waits
+# below retry), so a hung call can't carry a wait past its deadline.
+probe_call_opts() {
+  local left=$(($1 > 2 ? $1 : 2)) connect
+  connect=$((left / 3 > 10 ? 10 : left / 3))
+  ((connect < 1)) && connect=1
+  echo "--cli-connect-timeout $connect --cli-read-timeout $((left - connect > 20 ? 20 : left - connect))"
+}
+
+# probe_nap DEADLINE: sleep up to 10 seconds, leaving at least 2 before DEADLINE (a SECONDS
+# value) for one more call. Returns non-zero when there is no longer time for one.
+probe_nap() {
+  local left=$(($1 - SECONDS - 2))
+  ((left > 0)) && sleep $((left < 10 ? left : 10))
+  (($1 - SECONDS >= 2))
+}
 
 # probe_wait ALARM REASON TOPIC FROM-EPOCH-SECONDS: read the alarm's history until probe_result
-# is no longer waiting, until SMOKE_PROBE_SECONDS (default 120) have passed, time spent in AWS
-# calls included. Prints ok or the failure.
+# is no longer waiting, for at most SMOKE_PROBE_SECONDS (default 120, and at least the first
+# call's 2 seconds), time spent in AWS calls included. Prints ok or the failure.
 probe_wait() {
-  local limit=${SMOKE_PROBE_SECONDS:-120} deadline result
+  local limit=${SMOKE_PROBE_SECONDS:-120} deadline result opts
   deadline=$((SECONDS + limit))
   while :; do
+    read -ra opts <<<"$(probe_call_opts $((deadline - SECONDS)))"
     : > "$TMP/probe-history.json"
-    if AWS_MAX_ATTEMPTS=2 aws cloudwatch describe-alarm-history "${PROBE_AWS[@]}" --region "$REGION" \
+    if AWS_MAX_ATTEMPTS=1 aws cloudwatch describe-alarm-history "${opts[@]}" --region "$REGION" \
       --alarm-name "$1" --start-date "$4" --output json > "$TMP/probe-history.json" 2>"$TMP/why"; then
       result=$(probe_result "$2" "$3" "$TMP/probe-history.json")
     else
       result="failed: cannot read the alarm's history: $(head -c 200 "$TMP/why")"
     fi
     [[ "$result" != waiting ]] && { echo "$result"; return 0; }
-    [[ $SECONDS -ge $deadline ]] && { echo "failed: no action entry for the test change within ${limit}s"; return 0; }
-    sleep 10
+    probe_nap "$deadline" || { echo "failed: no action entry for the test change within ${limit}s"; return 0; }
   done
 }
 
-# probe_report ALARM: after the publication test, wait up to SMOKE_PROBE_SECONDS for the alarm to
-# go back to OK and say what it saw. A report for a person, not a pass or fail: an alarm still in
-# ALARM may be a real one.
+# probe_report ALARM: after the publication test, wait at most SMOKE_PROBE_SECONDS for the alarm
+# to go back to OK and say what it saw. A report for a person, not a pass or fail: an alarm still
+# in ALARM may be a real one.
 probe_report() {
-  local limit=${SMOKE_PROBE_SECONDS:-120} deadline state
+  local limit=${SMOKE_PROBE_SECONDS:-120} deadline state opts
   deadline=$((SECONDS + limit))
   while :; do
-    state=$(AWS_MAX_ATTEMPTS=2 aws cloudwatch describe-alarms "${PROBE_AWS[@]}" --region "$REGION" \
-      --alarm-names "$1" --query 'MetricAlarms[0].[StateValue, StateReason]' --output text 2>/dev/null |
-      tr -d '\000-\010\012-\037\177') || state=""
+    read -ra opts <<<"$(probe_call_opts $((deadline - SECONDS)))"
+    : > "$TMP/probe-state"
+    AWS_MAX_ATTEMPTS=1 aws cloudwatch describe-alarms "${opts[@]}" --region "$REGION" --alarm-names "$1" \
+      --query 'MetricAlarms[0].[StateValue, StateReason]' --output text > "$TMP/probe-state" 2>/dev/null ||
+      : > "$TMP/probe-state"
+    state=$(tr -d '\000-\010\012-\037\177' < "$TMP/probe-state")
     [[ "$state" == OK* ]] && { echo "$1 is back to OK"; return 0; }
-    if [[ $SECONDS -ge $deadline ]]; then
-      if [[ "$state" == ALARM* ]]; then
-        echo "$1 is still in ALARM, so look at it: ${state#ALARM?}"
-      else
-        echo "$1 state after the test: ${state:-unreadable}"
-      fi
-      return 0
+    probe_nap "$deadline" && continue
+    if [[ "$state" == ALARM* ]]; then
+      echo "$1 is still in ALARM, so look at it: ${state#ALARM?}"
+    else
+      echo "$1 state after the test: ${state:-unreadable}"
     fi
-    sleep 10
+    return 0
   done
 }
 

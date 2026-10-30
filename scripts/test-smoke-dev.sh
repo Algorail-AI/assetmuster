@@ -397,12 +397,31 @@ T=arn:aws:sns:example-region-1:123456789012:m-dev-alarms
   sleep() { :; }
   aws() { echo '{"AlarmHistoryItems": []}'; }
   [[ "$(probe_wait m-dev-read-throttles r "$T" 0)" == "failed: no action entry for the test change within 0s" ]] || exit 1
-  # Time spent in AWS calls counts: each call here takes 40 seconds, so a 60-second limit allows two.
-  SMOKE_PROBE_SECONDS=60
-  aws() { echo x >> "$TMPD/calls"; SECONDS=$((SECONDS + 40)); echo '{"AlarmHistoryItems": []}'; }
-  : > "$TMPD/calls"
-  probe_wait m-dev-read-throttles r "$T" 0 > "$TMPD/out"
-  [[ $(wc -l < "$TMPD/calls") -eq 2 && "$(cat "$TMPD/out")" == *"within 60s" ]] || exit 6
+  # Time spent in AWS calls and sleeps counts. Each simulated call hangs until its own timeouts
+  # give up (at most 40 seconds); the wait must still end within its limit (plus a 2-second floor).
+  slow() { # slow OUTPUT: a hung call that lasts as long as its timeout options allow
+    local a c=0 r=0 prev=""
+    for a in "$@"; do
+      [[ "$prev" == --cli-connect-timeout ]] && c=$a
+      [[ "$prev" == --cli-read-timeout ]] && r=$a
+      prev=$a
+    done
+    echo "$AWS_MAX_ATTEMPTS" >> "$TMPD/calls"
+    SECONDS=$((SECONDS + (c + r < 40 ? c + r : 40)))
+  }
+  sleep() { SECONDS=$((SECONDS + $1)); }
+  for limit in 120 60 41 35 25 7 3 1 0; do
+    SMOKE_PROBE_SECONDS=$limit
+    aws() { slow "$@"; echo '{"AlarmHistoryItems": []}'; }
+    : > "$TMPD/calls"; SECONDS=0
+    probe_wait m-dev-read-throttles r "$T" 0 > "$TMPD/out"
+    [[ $SECONDS -le $((limit > 2 ? limit : 2)) && "$(cat "$TMPD/out")" == *"within ${limit}s" ]] || exit 6
+    ! grep -qv '^1$' "$TMPD/calls" || exit 8 # each call is tried once
+    aws() { slow "$@"; printf 'ALARM\tstill\n'; }
+    SECONDS=0
+    [[ "$(probe_report m-dev-read-throttles)" == *"still in ALARM"* && $SECONDS -le $((limit > 2 ? limit : 2)) ]] || exit 9
+  done
+  sleep() { :; }
   SMOKE_PROBE_SECONDS=0
   aws() { echo "AccessDenied" >&2; return 254; }
   [[ "$(probe_wait m-dev-read-throttles r "$T" 0)" == "failed: cannot read the alarm's history: AccessDenied"* ]] || exit 2
