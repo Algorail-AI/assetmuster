@@ -1,7 +1,8 @@
-import { Stack } from 'aws-cdk-lib';
+import { Aspects, Stack } from 'aws-cdk-lib';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import { Template } from 'aws-cdk-lib/assertions';
 import { describe, expect, it } from 'vitest';
+import { AlarmNotifications } from '../lib/alarm-notifications.js';
 import { buildApp } from '../lib/app.js';
 import { parseConfig } from '../lib/config.js';
 
@@ -101,6 +102,20 @@ describe('alarm notifications', () => {
       expect(a.AlarmActions, a.AlarmName).toBeUndefined();
       expect(a.OKActions, a.AlarmName).toBeUndefined();
     }
+  });
+
+  it('adds the topic once per alarm, however often CDK runs the aspect', () => {
+    const built = buildApp(parseConfig({ ...base, alarms: { topicArn: TOPIC } }));
+    // A forced synthesis runs the aspects again; so does visiting an alarm directly.
+    built.app.synth({ force: true });
+    built.app.synth({ force: true });
+    const aspect = Aspects.of(built.app).all.find((a) => a instanceof AlarmNotifications);
+    expect(aspect).toBeDefined();
+    aspect!.visit(built.archive.alarms.heartbeat);
+    const alarms = Object.values(
+      Template.fromStack(built.archive).findResources('AWS::CloudWatch::Alarm'),
+    ).map((r) => r.Properties as AlarmProps);
+    expectAllNotify(alarms, 4);
   });
 
   it('refuses an alarm built from the low-level resource, which it could not reach', () => {

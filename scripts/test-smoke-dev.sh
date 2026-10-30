@@ -268,6 +268,9 @@ T=arn:aws:sns:example-region-1:123456789012:m-dev-alarms
   wired "" absent || exit 10
   alarms "[\"$T\"]" true "${ALWAYS_ALARMS[@]}"
   wired "" absent && exit 11
+  alarms '[]' true "${ALWAYS_ALARMS[@]}"
+  jq --arg t "$T" '.MetricAlarms[0].InsufficientDataActions = [$t]' "$TMPD/wired.json" > "$TMPD/w2" && mv "$TMPD/w2" "$TMPD/wired.json"
+  wired "" absent && exit 14 # an INSUFFICIENT_DATA action is an action too
   # A stack lookup that failed, or an unreadable answer, never passes.
   alarms "[\"$T\"]" true "${ALWAYS_ALARMS[@]}"
   [[ "$(alarms_wired m-dev "$T" failed "$TMPD/wired.json")" == "cannot tell whether the processing stack is deployed"* ]] || exit 12
@@ -289,10 +292,10 @@ T=arn:aws:sns:example-region-1:123456789012:m-dev-alarms
 (
   lib
   TMP=$TMPD REGION=example-region-1
-  other=arn:aws:sns:example-region-1:210987654321:ops-alarms
-  [[ "$(topic_key_arn "$other" alias/ops)" == arn:aws:kms:example-region-1:210987654321:alias/ops ]] || exit 1
-  [[ "$(topic_key_arn "$other" 1234abcd-12ab-34cd-56ef-1234567890ab)" == arn:aws:kms:example-region-1:210987654321:key/1234abcd-12ab-34cd-56ef-1234567890ab ]] || exit 2
-  [[ "$(topic_key_arn "$other" arn:aws:kms:example-region-1:210987654321:key/k)" == arn:aws:kms:example-region-1:210987654321:key/k ]] || exit 3
+  other=arn:aws:sns:example-region-1:111122223333:ops-alarms
+  [[ "$(topic_key_arn "$other" alias/ops)" == arn:aws:kms:example-region-1:111122223333:alias/ops ]] || exit 1
+  [[ "$(topic_key_arn "$other" 1234abcd-12ab-34cd-56ef-1234567890ab)" == arn:aws:kms:example-region-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab ]] || exit 2
+  [[ "$(topic_key_arn "$other" arn:aws:kms:example-region-1:111122223333:key/k)" == arn:aws:kms:example-region-1:111122223333:key/k ]] || exit 3
   aws() {
     case "$1 $2" in
       "sns get-topic-attributes") [[ -n "${SNS_FAIL:-}" ]] && { echo "AuthorizationError" >&2; return 254; }; echo "$KEY" ;;
@@ -369,26 +372,131 @@ T=arn:aws:sns:example-region-1:123456789012:m-dev-alarms
   # Whole seconds, with no fraction.
   { act 2026-10-30T12:26:46.630000+00:00 1793363206000 Succeeded "$T"; su 2026-10-30T12:26:46+00:00 ALARM "$R"; } | hist
   [[ "$(res)" == ok ]] || exit 10
+  # The CLI prints times in the local zone: the same instant east and west of UTC, and Z.
+  for at in 2026-10-30T13:26:46.557000+01:00 2026-10-30T07:26:46.557-05:00 2026-10-30T12:26:46.557Z; do
+    { act $O $A_MS Succeeded "$T"; su "$at" ALARM "$R"; } | hist
+    [[ "$(res)" == ok ]] || exit 12
+    # A success from a minute before the change is still stale in any zone.
+    { act $O $((A_MS - 60000)) Succeeded "$T"; su "$at" ALARM "$R"; } | hist
+    [[ "$(res)" == waiting ]] || exit 13
+  done
+  # cli_timestamp_format wire: epoch seconds.
+  { act $O $A_MS Succeeded "$T"; jq -n --arg r "$R" '{Timestamp: 1793363206.557, HistoryItemType: "StateUpdate",
+      HistoryData: ({newState: {stateValue: "ALARM", stateReason: $r}} | tojson)}'; } | hist
+  [[ "$(res)" == ok ]] || exit 14
+  # A time in any other shape is unreadable, never a pass.
+  { act $O $A_MS Succeeded "$T"; su "30 Oct 2026 12:26:46" ALARM "$R"; } | hist
+  [[ "$(res)" == "failed: unreadable alarm history" ]] || exit 15
   echo 'not json' > "$TMPD/hist.json"
   [[ "$(res)" == "failed: unreadable alarm history" ]]
 ) && ok "the publication check passes only on this run's successful publish to the topic" ||
   bad "probe_result (case $?)"
 (
   lib
-  TMP=$TMPD REGION=example-region-1 SMOKE_PROBE_SECONDS=20
+  TMP=$TMPD REGION=example-region-1 SMOKE_PROBE_SECONDS=0
   sleep() { :; }
   aws() { echo '{"AlarmHistoryItems": []}'; }
-  [[ "$(probe_wait m-dev-read-throttles r "$T" 0)" == "failed: no action entry for the test change within 20s" ]] || exit 1
+  [[ "$(probe_wait m-dev-read-throttles r "$T" 0)" == "failed: no action entry for the test change within 0s" ]] || exit 1
+  # Time spent in AWS calls counts: each call here takes 40 seconds, so a 60-second limit allows two.
+  SMOKE_PROBE_SECONDS=60
+  aws() { echo x >> "$TMPD/calls"; SECONDS=$((SECONDS + 40)); echo '{"AlarmHistoryItems": []}'; }
+  : > "$TMPD/calls"
+  probe_wait m-dev-read-throttles r "$T" 0 > "$TMPD/out"
+  [[ $(wc -l < "$TMPD/calls") -eq 2 && "$(cat "$TMPD/out")" == *"within 60s" ]] || exit 6
+  SMOKE_PROBE_SECONDS=0
   aws() { echo "AccessDenied" >&2; return 254; }
   [[ "$(probe_wait m-dev-read-throttles r "$T" 0)" == "failed: cannot read the alarm's history: AccessDenied"* ]] || exit 2
   aws() { printf 'OK\tThreshold Crossed\n'; }
   [[ "$(probe_report m-dev-read-throttles)" == "m-dev-read-throttles is back to OK" ]] || exit 3
   aws() { printf 'ALARM\tmake smoke notification test x\n'; }
   [[ "$(probe_report m-dev-read-throttles)" == "m-dev-read-throttles is still in ALARM, so look at it: make smoke notification test x" ]] || exit 4
+  # A reason is anyone's text: escape sequences never reach the terminal.
+  aws() { printf 'ALARM\tred \033[31malert\n'; }
+  out=$(probe_report m-dev-read-throttles)
+  [[ "$out" != *$'\033'* && "$out" == *"red [31malert" ]] || exit 7
   aws() { return 254; }
   [[ "$(probe_report m-dev-read-throttles)" == "m-dev-read-throttles state after the test: unreadable" ]]
 ) && ok "the publication wait gives up with a reason, and the report says what it saw" ||
   bad "probe_wait / probe_report (case $?)"
+(
+  lib
+  out=$(check name ok failed $'detail \033[2Jcleared')
+  [[ "$out" != *$'\033'* && "$out" == *"detail [2Jcleared"* ]]
+) && ok "a failed check's detail never carries control characters" || bad "check detail sanitizing"
+(
+  lib
+  # The whole alarm section, with AWS stubbed. $TMPD/mutations records every state change asked for.
+  TMP=$TMPD PREFIX=m ENVIRONMENT=dev REGION=example-region-1 COLLECTOR=smoke-r-beef SMOKE_PROBE_SECONDS=0
+  sleep() { :; }
+  printf '{"alarms":{"topicArn":"%s"}}' "$T" > "$TMPD/cfg-topic.json"
+  printf '{}' > "$TMPD/cfg-none.json"
+  CONFIG=$TMPD/cfg-topic.json
+  ACTIONS="[\"$T\"]" STACK=deployed KEY=alias/k MANAGER=CUSTOMER HIST=ok
+  aws() {
+    case "$1 $2" in
+      "cloudwatch describe-alarms")
+        [[ -n "${LIST_FAIL:-}" ]] && { echo "Throttling" >&2; return 254; }
+        jq -n --argjson a "$ACTIONS" --arg p "m-$ENVIRONMENT-" '{MetricAlarms: [$ARGS.positional[] | {AlarmName: ($p + .),
+          StateValue: "OK", ActionsEnabled: true, AlarmActions: $a, OKActions: $a, InsufficientDataActions: []}]}' \
+          --args "${ALWAYS_ALARMS[@]}" "${PROCESSING_ALARMS[@]}" ;;
+      "cloudformation describe-stacks")
+        [[ "$STACK" == deployed ]] && { echo CREATE_COMPLETE; return 0; }
+        echo "An error occurred (ExpiredToken)" >&2; return 254 ;;
+      "sns get-topic-attributes") echo "$KEY" ;;
+      "kms describe-key") echo "$MANAGER" ;;
+      "cloudwatch set-alarm-state")
+        echo "$*" >> "$TMPD/mutations"
+        [[ -n "${SET_FAIL:-}" ]] && { echo "AccessDenied" >&2; return 254; }
+        return 0 ;;
+      "cloudwatch describe-alarm-history")
+        # This run's reason, as the section passed it to set-alarm-state.
+        local reason
+        reason=$(sed -n 's/.*--state-reason //p' "$TMPD/mutations" | tail -1)
+        jq -n --arg r "$reason" --arg t "$T" --arg h "$HIST" '{AlarmHistoryItems: [
+          {Timestamp: "2026-10-30T12:26:46.630000+00:00", HistoryItemType: "Action", HistorySummary: "s",
+           HistoryData: ({actionState: (if $h == "ok" then "Succeeded" else "Failed" end),
+             stateUpdateTimestamp: 1793363206557, notificationResource: $t,
+             error: (if $h == "ok" then null else "KMS denied" end)} | tojson)},
+          {Timestamp: "2026-10-30T12:26:46.557000+00:00", HistoryItemType: "StateUpdate",
+           HistoryData: ({newState: {stateValue: "ALARM", stateReason: $r}} | tojson)}]}' ;;
+      *) echo "unexpected aws $*" >&2; return 254 ;;
+    esac
+  }
+  run() { PASS=0 FAIL=0 PROBE=""; : > "$TMPD/mutations"; alarm_notifications > "$TMPD/section.out" 2>&1; }
+  mutations() { wc -l < "$TMPD/mutations"; }
+  run
+  [[ $PASS -eq 3 && $FAIL -eq 0 && $(mutations) -eq 1 && "$PROBE" == m-dev-read-throttles ]] || exit 1
+  grep -q -- '--alarm-name m-dev-read-throttles --state-value ALARM --state-reason make smoke notification test r-beef$' \
+    "$TMPD/mutations" || exit 2
+  # Outside dev and test nothing is forced, whatever SMOKE_CONFIRM says; the read-only checks run.
+  ENVIRONMENT=prod SMOKE_CONFIRM=prod
+  run
+  [[ $PASS -eq 2 && $FAIL -eq 0 && $(mutations) -eq 0 && -z "$PROBE" ]] || exit 3
+  ENVIRONMENT=dev
+  # Any failed check stops the probe: the alarm list, the wiring, the stack lookup, the key.
+  LIST_FAIL=1; run; [[ $FAIL -ge 1 && $(mutations) -eq 0 ]] || exit 4
+  LIST_FAIL=""
+  ACTIONS="[\"$T\", \"arn:aws:lambda:example-region-1:123456789012:function:f\"]"; run
+  [[ $FAIL -eq 1 && $(mutations) -eq 0 ]] || exit 5
+  ACTIONS="[\"$T\"]"
+  STACK=failed; run; [[ $FAIL -eq 1 && $(mutations) -eq 0 ]] || exit 6
+  STACK=deployed
+  MANAGER=AWS; run; [[ $FAIL -eq 1 && $(mutations) -eq 0 ]] || exit 7
+  KEY=None; run; [[ $FAIL -eq 1 && $(mutations) -eq 0 ]] || exit 8
+  KEY=alias/k MANAGER=CUSTOMER
+  # A refused state change fails and records no probe; a failed publish fails with its reason.
+  SET_FAIL=1; run; [[ $FAIL -eq 1 && -z "$PROBE" ]] || exit 9
+  SET_FAIL=""
+  HIST=failed; run; [[ $FAIL -eq 1 ]] && grep -q 'KMS denied' "$TMPD/section.out" || exit 10
+  HIST=ok
+  # Setting off: one check, no topic or key lookups, nothing forced.
+  CONFIG=$TMPD/cfg-none.json ACTIONS='[]'; run
+  [[ $PASS -eq 1 && $FAIL -eq 0 && $(mutations) -eq 0 ]] && grep -q 'skip alarm topic checks' "$TMPD/section.out" ||
+    exit 11
+  ACTIONS="[\"$T\"]"; run; [[ $FAIL -eq 1 ]] || exit 12
+) && ok "the alarm section forces an alarm only in dev or test, and only after its checks pass" ||
+  bad "alarm_notifications (case $?)"
+
 
 # ---- Cleanup: deletes a pending collector, disables the sources, and reports failure.
 (

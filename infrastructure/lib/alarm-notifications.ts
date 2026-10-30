@@ -8,10 +8,13 @@ import type { IConstruct } from 'constructs';
  * Added to the whole app, so an alarm a later change adds is covered without anyone listing it.
  * It goes through each alarm's own action methods, so CDK's deferred action lists are never read
  * or spliced. The topic is every alarm's only target (the infrastructure tests require exactly
- * that). An alarm made from the low-level resource alone would escape this, so synth refuses one.
+ * that), and it is added once per alarm, however often CDK runs the aspect (a forced second
+ * synthesis runs it again). An alarm made from the low-level resource alone would escape this, so
+ * synth refuses one.
  */
 export class AlarmNotifications implements IAspect {
   private readonly action: cloudwatch.IAlarmAction;
+  private readonly done = new WeakSet<IConstruct>();
 
   constructor(topicArn: string) {
     this.action = { bind: () => ({ alarmActionArn: topicArn }) };
@@ -19,6 +22,8 @@ export class AlarmNotifications implements IAspect {
 
   visit(node: IConstruct): void {
     if (node instanceof cloudwatch.Alarm || node instanceof cloudwatch.CompositeAlarm) {
+      if (this.done.has(node)) return;
+      this.done.add(node);
       node.addAlarmAction(this.action);
       node.addOkAction(this.action);
     } else if (

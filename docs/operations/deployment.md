@@ -29,7 +29,7 @@ already taken in your region. The `web` and `adminApi` settings are described un
 ## What it costs
 
 Muster has no servers. With nothing reporting it costs about $4 a month (CloudWatch metrics and
-alarms, the three [read alarms](#read-alarms) among them at $0.30 to $0.60, and the hourly archive sweep and re-merge pass), plus $0.02 for each person who signs in that month, and $1 for the [alarm topic's](#alarm-notifications) key if you create one. The
+alarms, the three [read alarms](#read-alarms) among them at $0.30 to $0.60, and the hourly archive sweep and re-merge pass), plus $0.02 for each person who signs in that month, and $1 to $3 for the [alarm topic's](#alarm-notifications) key if you create one. The
 rest scales with **how many reports arrive**, because every report is stored and processed in
 full, even when nothing in it changed. Estimates at us-east-1 list prices, for a deployment 400
 days old (ADR-0019 section 2):
@@ -349,6 +349,10 @@ The topic is yours, not Muster's. Muster needs it to be:
 - **A standard topic, for email.** A FIFO topic is accepted, for alarms sent on to an SQS queue,
   but it can't deliver email, and Lambda can't subscribe to one directly.
 
+**In dev and test, use a test topic, not your production pager.** Every `make smoke` run there
+forces a read alarm into ALARM to prove the topic works, so a real pager would be paged on every
+deploy, and people learn to ignore Muster's alarms.
+
 ### Setting it up
 
 Replace `<partition>` (`aws`, or `aws-us-gov` in GovCloud), `<region>`, `<account>`, and
@@ -397,13 +401,16 @@ Replace `<partition>` (`aws`, or `aws-us-gov` in GovCloud), `<region>`, `<accoun
    echo "$TOPIC"
    ```
 
-   Turning on yearly rotation (`aws kms enable-key-rotation --key-id "$KEY"`) is good practice; each
-   of the first two rotations adds $1 a month.
+3. Turn on yearly key rotation, as Muster's own key has:
 
-3. Open the email from AWS Notifications and confirm the subscription. Until then nothing is
+   ```bash
+   aws kms enable-key-rotation --region <region> --key-id "$KEY"
+   ```
+
+4. Open the email from AWS Notifications and confirm the subscription. Until then nothing is
    delivered to that address.
 
-4. Add the topic to the deployment configuration and deploy:
+5. Add the topic to the deployment configuration and deploy:
 
    ```json
    "alarms": { "topicArn": "arn:<partition>:sns:<region>:<account>:<prefix>-<env>-alarms" }
@@ -412,16 +419,38 @@ Replace `<partition>` (`aws`, or `aws-us-gov` in GovCloud), `<region>`, `<accoun
    The deploy only adds the topic to each alarm. It doesn't change any alarm's state, so it sends
    nothing by itself.
 
-5. Test it (below).
+6. Test it (below).
 
 The topic's default access policy is enough for a topic in the same account: dev's topic kept it.
-**A topic in another account** needs a statement in its access policy that lets
-`cloudwatch.amazonaws.com` call `SNS:Publish` on it, with the same two conditions as the key
-policy. Its key, if it is in that account too, needs the key-policy statement above. The alarm
-messages then leave this account.
-
 An existing topic and key of your own work just as well, if they meet the three requirements
 above.
+
+**A topic in another account.** The alarm messages then leave Muster's account. Here
+`<muster-account>` is the account Muster runs in and `<topic-account>` the one that owns the topic.
+
+- Add this statement to the topic's access policy, or alarms from any account could publish to it:
+
+  ```json
+  {
+    "Sid": "MusterAlarmsPublish",
+    "Effect": "Allow",
+    "Principal": { "Service": "cloudwatch.amazonaws.com" },
+    "Action": "SNS:Publish",
+    "Resource": "arn:<partition>:sns:<region>:<topic-account>:<topic-name>",
+    "Condition": {
+      "StringEquals": { "aws:SourceAccount": "<muster-account>" },
+      "ArnLike": { "aws:SourceArn": "arn:<partition>:cloudwatch:<region>:<muster-account>:alarm:<prefix>-<env>-*" }
+    }
+  }
+  ```
+
+- The topic's key stays administered by its own account: in the key policy above,
+  `AccountAdministration` names `<topic-account>`, and only `MusterAlarmsPublish` names
+  `<muster-account>`.
+- `make smoke` reads the topic's attributes and its key in every environment, to check the
+  encryption. Grant the role you run it as `sns:GetTopicAttributes` on the topic and
+  `kms:DescribeKey` on the key, naming that role's ARN, not the whole account. Without them the
+  smoke fails, by design; don't widen the policies further to make it pass.
 
 ### Testing it
 
@@ -463,8 +492,11 @@ has arrived.** Until then, treat them as silent.
   of a deploy, so its alarms keep their old settings. Destroy it, as
   [Turning it off](#the-processing-pipeline) says; `make smoke` fails while such alarms lack the
   topic.
-- **What a message carries:** the alarm's name, description, threshold, reason, account ID and
-  region. Never inventory data. Email leaves AWS as ordinary email.
+- **What a message carries:** the alarm's name, ARN and description; the old and new state and
+  the reason, which includes the datapoint values; the metric's namespace, name and dimensions,
+  which for the read alarms name the read function and the live inventory table; the threshold;
+  the action's topic ARN; and the account ID and region. Never inventory data. So resource names
+  leave the account with every message, and email leaves AWS as ordinary email.
 
 ### Cost
 
@@ -475,9 +507,10 @@ CloudWatch doesn't charge for alarm actions; the alarms themselves are already i
   shared with anything else in the account. After that, $2 per 100,000 emails and $0.50 per
   million publishes. Each subscriber is a separate delivery; SMS and other endpoints are priced
   differently.
-- **The key:** $1 a month if you create one for this, $0 if you reuse one. KMS requests are $0.03
-  per 10,000 after KMS's monthly free allowance; each message needs a request or two.
-- **In a normal month** the alarms change state a few times, so this costs the key's $1 and
+- **The key:** $1 a month if you create one for this, $0 if you reuse one. Yearly rotation adds
+  $1 a month at each of the first two rotations, so $3 a month from the third year. KMS requests
+  are $0.03 per 10,000 after KMS's monthly free allowance; each message needs a request or two.
+- **In a normal month** the alarms change state a few times, so this costs the key's $1 to $3 and
   nothing else, at 2,000 assets or 10,000: the number of alarms doesn't grow with the inventory.
 - **A bad month, as an example:** an alarm flipping between ALARM and OK every five minutes all
   month sends about 8,600 emails to each subscriber. For one subscriber that is about $0.15 once
