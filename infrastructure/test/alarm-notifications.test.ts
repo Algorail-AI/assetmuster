@@ -43,9 +43,7 @@ function build(extra: Record<string, unknown>) {
     ),
   );
   const findings = stacks.flatMap((stack) =>
-    built.nag
-      .validateScope(stack)
-      .violations.map((v) => `${stack.stackName} ${v.ruleName}`),
+    built.nag.validateScope(stack).violations.map((v) => `${stack.stackName} ${v.ruleName}`),
   );
   return { built, alarms, findings };
 }

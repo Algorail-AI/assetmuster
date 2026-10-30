@@ -29,7 +29,7 @@ already taken in your region. The `web` and `adminApi` settings are described un
 ## What it costs
 
 Muster has no servers. With nothing reporting it costs about $4 a month (CloudWatch metrics and
-alarms, the three [read alarms](#read-alarms) among them at $0.30 to $0.60, and the hourly archive sweep and re-merge pass), plus $0.02 for each person who signs in that month. The
+alarms, the three [read alarms](#read-alarms) among them at $0.30 to $0.60, and the hourly archive sweep and re-merge pass), plus $0.02 for each person who signs in that month, and $1 for the [alarm topic's](#alarm-notifications) key if you create one. The
 rest scales with **how many reports arrive**, because every report is stored and processed in
 full, even when nothing in it changed. Estimates at us-east-1 list prices, for a deployment 400
 days old (ADR-0019 section 2):
@@ -264,6 +264,13 @@ would, and checks about 110 results:
   and collectors.
 - The three [read alarms](#read-alarms) exist and watch the read function, the gateway's
   refusals in this environment, and the live inventory table.
+- [Alarm notifications](#alarm-notifications): every Muster alarm sends its ALARM and OK changes
+  to `alarms.topicArn` and nowhere else, or has no action when the setting is off. With it on,
+  the topic must be encrypted with a customer managed key. In dev and test, the run then forces
+  one read alarm that is in OK into ALARM and checks that CloudWatch published the change to the
+  topic, so the topic's subscribers get an ALARM message and usually an OK one. Your credentials
+  need `cloudwatch:SetAlarmState`, `cloudwatch:DescribeAlarmHistory`, `sns:GetTopicAttributes` and
+  `kms:DescribeKey` for this.
 - People sign-in (dev and test): one temporary user per role, plus one in no group, enrolls in
   TOTP and signs in. Every administration route is called as every one of them and must answer
   as the permission table says. An ID token, a tampered token, a collector token, and a people
@@ -322,6 +329,161 @@ allowed is retried for up to a minute before it counts as a failure; its line th
 it waited. A probe allowed where it should be refused fails at once, and every refusal is asked
 twice, so one out-of-date answer cannot make a grant look refused.
 
+## Alarm notifications
+
+Muster has 14 alarms: four for the [archiver](#the-archiver), seven for the
+[processing pipeline](#the-processing-pipeline), and three [read alarms](#read-alarms). On their
+own they only change state in the CloudWatch console. Set `alarms.topicArn` to an SNS topic and
+every one of them sends its ALARM and OK changes to it. Subscribe email addresses to the topic, or
+anything else SNS can deliver to, such as a paging service's HTTPS endpoint or Slack through AWS
+Chatbot. Alarms added in later versions are covered automatically.
+
+The topic is yours, not Muster's. Muster needs it to be:
+
+- **In the deployment's region.** CloudWatch refuses another region's topic: in dev, a test alarm
+  pointing at one failed with "Invalid region us-west-2 specified. Only us-east-1 is supported."
+  The configuration must name its `region` when `alarms.topicArn` is set, and the two must match.
+- **Encrypted with a customer managed KMS key** whose policy lets CloudWatch use it. Muster keeps
+  data encrypted at rest (INV-S4), and CloudWatch can't publish to a topic encrypted with the AWS
+  managed SNS key.
+- **A standard topic, for email.** A FIFO topic is accepted, for alarms sent on to an SQS queue,
+  but it can't deliver email, and Lambda can't subscribe to one directly.
+
+### Setting it up
+
+Replace `<partition>` (`aws`, or `aws-us-gov` in GovCloud), `<region>`, `<account>`, and
+`<prefix>-<env>` (your `namePrefix` and `environment`, such as `muster-prod`).
+
+1. Save this key policy as `alarm-key-policy.json`. The first statement keeps the key manageable
+   by the account, as a new key's default policy does. The second lets CloudWatch use the key, but
+   only for this account's Muster alarms.
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Sid": "AccountAdministration",
+         "Effect": "Allow",
+         "Principal": { "AWS": "arn:<partition>:iam::<account>:root" },
+         "Action": "kms:*",
+         "Resource": "*"
+       },
+       {
+         "Sid": "MusterAlarmsPublish",
+         "Effect": "Allow",
+         "Principal": { "Service": "cloudwatch.amazonaws.com" },
+         "Action": ["kms:GenerateDataKey*", "kms:Decrypt"],
+         "Resource": "*",
+         "Condition": {
+           "StringEquals": { "aws:SourceAccount": "<account>" },
+           "ArnLike": { "aws:SourceArn": "arn:<partition>:cloudwatch:<region>:<account>:alarm:<prefix>-<env>-*" }
+         }
+       }
+     ]
+   }
+   ```
+
+2. Create the key, the topic, and an email subscription:
+
+   ```bash
+   KEY=$(aws kms create-key --region <region> --description "Muster <prefix>-<env> alarm topic" \
+     --policy file://alarm-key-policy.json --query KeyMetadata.Arn --output text)
+   aws kms create-alias --region <region> --alias-name alias/<prefix>-<env>-alarms --target-key-id "$KEY"
+   TOPIC=$(aws sns create-topic --region <region> --name <prefix>-<env>-alarms \
+     --attributes KmsMasterKeyId="$KEY" --query TopicArn --output text)
+   aws sns subscribe --region <region> --topic-arn "$TOPIC" --protocol email \
+     --notification-endpoint ops@example.com
+   echo "$TOPIC"
+   ```
+
+   Turning on yearly rotation (`aws kms enable-key-rotation --key-id "$KEY"`) is good practice; each
+   of the first two rotations adds $1 a month.
+
+3. Open the email from AWS Notifications and confirm the subscription. Until then nothing is
+   delivered to that address.
+
+4. Add the topic to the deployment configuration and deploy:
+
+   ```json
+   "alarms": { "topicArn": "arn:<partition>:sns:<region>:<account>:<prefix>-<env>-alarms" }
+   ```
+
+   The deploy only adds the topic to each alarm. It doesn't change any alarm's state, so it sends
+   nothing by itself.
+
+5. Test it (below).
+
+The topic's default access policy is enough for a topic in the same account: dev's topic kept it.
+**A topic in another account** needs a statement in its access policy that lets
+`cloudwatch.amazonaws.com` call `SNS:Publish` on it, with the same two conditions as the key
+policy. Its key, if it is in that account too, needs the key-policy statement above. The alarm
+messages then leave this account.
+
+An existing topic and key of your own work just as well, if they meet the three requirements
+above.
+
+### Testing it
+
+Pick an alarm that is in OK, so the test doesn't hide a real one, and force it into ALARM:
+
+```bash
+aws cloudwatch set-alarm-state --region <region> --alarm-name <prefix>-<env>-read-throttles \
+  --state-value ALARM --state-reason "testing notifications"
+```
+
+An ALARM email should arrive within a minute or so. The alarm goes back to OK at its next
+evaluation (44 seconds later in dev), which sends an OK email. If nothing arrives:
+
+```bash
+aws cloudwatch describe-alarm-history --region <region> --alarm-name <prefix>-<env>-read-throttles \
+  --history-item-type Action --max-items 4
+aws sns list-subscriptions-by-topic --region <region> --topic-arn "$TOPIC"
+```
+
+The history says whether CloudWatch published. "Successfully executed action" means it did, so
+check the subscription: `PendingConfirmation` means the email was never confirmed. "Failed to
+execute action" gives CloudWatch's reason, such as a key policy that refuses CloudWatch.
+
+`make smoke` runs the same test in dev and test, and checks the wiring and the key
+(see [Verify](#verify)). It proves CloudWatch can publish to the topic, not that anyone receives
+the message. **The alarms reach a person only once a subscription is confirmed and a test message
+has arrived.** Until then, treat them as silent.
+
+### What to expect
+
+- **A new deployment:** a new alarm starts in INSUFFICIENT_DATA and settles into OK or ALARM when
+  first evaluated, which sends that change. The two heartbeat alarms treat silence as breaching,
+  so they can start in ALARM and clear only after their scheduled runs succeed and are evaluated:
+  roughly two hours for the archive heartbeat and three for the re-merge heartbeat, longer if a
+  run fails.
+- **Pausing processing** for three hours sets off `processing-remerge-heartbeat`. That is expected
+  during a pause, a rebuild or a restore.
+- **A processing stack left deployed** after `processing.enabled` was turned off is no longer part
+  of a deploy, so its alarms keep their old settings. Destroy it, as
+  [Turning it off](#the-processing-pipeline) says; `make smoke` fails while such alarms lack the
+  topic.
+- **What a message carries:** the alarm's name, description, threshold, reason, account ID and
+  region. Never inventory data. Email leaves AWS as ordinary email.
+
+### Cost
+
+CloudWatch doesn't charge for alarm actions; the alarms themselves are already in
+[What it costs](#what-it-costs). At us-east-1 list prices (AWS Pricing API, 2026-10-30):
+
+- **SNS:** the first 1,000 email deliveries and the first million publishes each month are free,
+  shared with anything else in the account. After that, $2 per 100,000 emails and $0.50 per
+  million publishes. Each subscriber is a separate delivery; SMS and other endpoints are priced
+  differently.
+- **The key:** $1 a month if you create one for this, $0 if you reuse one. KMS requests are $0.03
+  per 10,000 after KMS's monthly free allowance; each message needs a request or two.
+- **In a normal month** the alarms change state a few times, so this costs the key's $1 and
+  nothing else, at 2,000 assets or 10,000: the number of alarms doesn't grow with the inventory.
+- **A bad month, as an example:** an alarm flipping between ALARM and OK every five minutes all
+  month sends about 8,600 emails to each subscriber. For one subscriber that is about $0.15 once
+  the free 1,000 are used, plus about 5 cents of KMS requests.
+- **Each `make smoke` run** sends up to two messages.
+
 ## The archiver
 
 The archiver (ADR-0011) lets an observation expire from DynamoDB only after its S3 copy is
@@ -337,7 +499,7 @@ confirmed. It runs from the observations table's stream and from an hourly sweep
 
 On a brand-new deployment the heartbeat alarm starts in ALARM, because it has no history yet. It
 clears once the sweep has reported in two of the last three clock hours, about two hours after the
-first deploy. The alarms have no notification target yet; wire them to your paging or email topic. The sweep's
+first deploy. To have the alarms tell someone, see [Alarm notifications](#alarm-notifications). The sweep's
 interval and budgets are in the optional `archive` section of the deployment configuration (see
 `config/dev.example.json`).
 
@@ -454,8 +616,8 @@ but CDK does not delete a stack that is already deployed. Delete it explicitly:
 
 Three alarms watch the read side: the list, search, asset and review pages. Those pages share the
 read function's 5 slots, and each of their routes has a gateway allowance of 10 requests a second
-(burst 20) shared by everyone, so one person running searches in a loop can slow them for everyone. The alarms have no notification target yet,
-like Muster's other alarms; wire them to your paging or email topic.
+(burst 20) shared by everyone, so one person running searches in a loop can slow them for everyone. They reach a
+person only through [Alarm notifications](#alarm-notifications).
 
 | Alarm | Fires when |
 |---|---|
