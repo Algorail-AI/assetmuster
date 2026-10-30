@@ -410,16 +410,20 @@ T=arn:aws:sns:example-region-1:123456789012:m-dev-alarms
     SECONDS=$((SECONDS + (c + r < 40 ? c + r : 40)))
   }
   sleep() { SECONDS=$((SECONDS + $1)); }
+  # SECONDS also counts real time; simulated() takes off what really passed since start().
+  start() { T0=$(date +%s); SECONDS=0; }
+  simulated() { echo $((SECONDS - ($(date +%s) - T0))); }
   for limit in 120 60 41 35 25 7 3 1 0; do
     SMOKE_PROBE_SECONDS=$limit
     aws() { slow "$@"; echo '{"AlarmHistoryItems": []}'; }
-    : > "$TMPD/calls"; SECONDS=0
+    : > "$TMPD/calls"; start
     probe_wait m-dev-read-throttles r "$T" 0 > "$TMPD/out"
-    [[ $SECONDS -le $((limit > 2 ? limit : 2)) && "$(cat "$TMPD/out")" == *"within ${limit}s" ]] || exit 6
+    [[ $(simulated) -le $((limit > 2 ? limit : 2)) && "$(cat "$TMPD/out")" == *"within ${limit}s" ]] || exit 6
     ! grep -qv '^1$' "$TMPD/calls" || exit 8 # each call is tried once
     aws() { slow "$@"; printf 'ALARM\tstill\n'; }
-    SECONDS=0
-    [[ "$(probe_report m-dev-read-throttles)" == *"still in ALARM"* && $SECONDS -le $((limit > 2 ? limit : 2)) ]] || exit 9
+    start
+    probe_report m-dev-read-throttles > "$TMPD/out" # not in $(...): its time must count here
+    [[ "$(cat "$TMPD/out")" == *"still in ALARM"* && $(simulated) -le $((limit > 2 ? limit : 2)) ]] || exit 9
   done
   sleep() { :; }
   SMOKE_PROBE_SECONDS=0
