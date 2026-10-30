@@ -230,6 +230,166 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
 ) && ok "the access log check passes only for that request and that caller" ||
   bad "access_line_names / request_id_ok (case $?)"
 
+# ---- Alarm notifications (#93). Shapes follow real describe-alarms and history output from dev.
+T=arn:aws:sns:example-region-1:123456789012:m-dev-alarms
+(
+  lib
+  TMP=$TMPD
+  # alarms ACTIONS-JSON ENABLED NAME-SUFFIX...: a describe-alarms answer for m-dev-<suffix> alarms.
+  alarms() {
+    local actions=$1 enabled=$2; shift 2
+    jq -n --argjson a "$actions" --argjson e "$enabled" '{MetricAlarms: [$ARGS.positional[]
+      | {AlarmName: ("m-dev-" + .), ActionsEnabled: $e, AlarmActions: $a, OKActions: $a, InsufficientDataActions: []}]}' \
+      --args "$@" > "$TMPD/wired.json"
+  }
+  wired() { alarms_wired m-dev "$1" "$2" "$TMPD/wired.json" >/dev/null; }
+  alarms "[\"$T\"]" true "${ALWAYS_ALARMS[@]}" "${PROCESSING_ALARMS[@]}"
+  wired "$T" deployed || exit 1
+  alarms "[\"$T\"]" true "${ALWAYS_ALARMS[@]}"
+  wired "$T" absent || exit 2
+  wired "$T" deployed && exit 3 # the processing alarms are missing
+  [[ "$(alarms_wired m-dev "$T" deployed "$TMPD/wired.json")" == *"missing m-dev-processing-corruption"* ]] || exit 4
+  # A processing alarm left behind by a stack the configuration no longer deploys is still checked.
+  alarms "[\"$T\"]" true "${ALWAYS_ALARMS[@]}"
+  jq '.MetricAlarms += [{AlarmName: "m-dev-processing-corruption", ActionsEnabled: true, AlarmActions: [], OKActions: []}]' \
+    "$TMPD/wired.json" > "$TMPD/w2" && mv "$TMPD/w2" "$TMPD/wired.json"
+  wired "$T" absent && exit 5
+  alarms "[\"$T\", \"arn:aws:sns:example-region-1:123456789012:other\"]" true "${ALWAYS_ALARMS[@]}"
+  wired "$T" absent && exit 6 # an extra action
+  alarms '["arn:aws:sns:example-region-1:123456789012:other"]' true "${ALWAYS_ALARMS[@]}"
+  wired "$T" absent && exit 7 # the wrong topic
+  alarms "[\"$T\"]" false "${ALWAYS_ALARMS[@]}"
+  wired "$T" absent && exit 8 # actions disabled
+  alarms "[\"$T\"]" true "${ALWAYS_ALARMS[@]}"
+  jq --arg t "$T" '.MetricAlarms[0].InsufficientDataActions = [$t]' "$TMPD/wired.json" > "$TMPD/w2" && mv "$TMPD/w2" "$TMPD/wired.json"
+  wired "$T" absent && exit 9
+  # Setting off: no alarm may have an action.
+  alarms '[]' true "${ALWAYS_ALARMS[@]}"
+  wired "" absent || exit 10
+  alarms "[\"$T\"]" true "${ALWAYS_ALARMS[@]}"
+  wired "" absent && exit 11
+  # A stack lookup that failed, or an unreadable answer, never passes.
+  alarms "[\"$T\"]" true "${ALWAYS_ALARMS[@]}"
+  [[ "$(alarms_wired m-dev "$T" failed "$TMPD/wired.json")" == "cannot tell whether the processing stack is deployed"* ]] || exit 12
+  echo 'not json' > "$TMPD/wired.json"
+  wired "$T" absent && exit 13
+  true
+) && ok "every alarm must send ALARM and OK to the topic only, with actions enabled" ||
+  bad "alarms_wired (case $?)"
+(
+  lib
+  TMP=$TMPD PREFIX=m ENVIRONMENT=dev REGION=example-region-1
+  aws() { [[ "$STUB" == ok ]] && { echo CREATE_COMPLETE; return 0; }; echo "$STUB" >&2; return 254; }
+  STUB=ok; [[ "$(stack_state processing)" == deployed ]] || exit 1
+  STUB='An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id m-dev-processing does not exist'
+  [[ "$(stack_state processing)" == absent ]] || exit 2
+  STUB='An error occurred (ExpiredToken) when calling the DescribeStacks operation: expired'
+  [[ "$(stack_state processing)" == failed ]]
+) && ok "the processing stack is absent only when CloudFormation says so" || bad "stack_state (case $?)"
+(
+  lib
+  TMP=$TMPD REGION=example-region-1
+  other=arn:aws:sns:example-region-1:210987654321:ops-alarms
+  [[ "$(topic_key_arn "$other" alias/ops)" == arn:aws:kms:example-region-1:210987654321:alias/ops ]] || exit 1
+  [[ "$(topic_key_arn "$other" 1234abcd-12ab-34cd-56ef-1234567890ab)" == arn:aws:kms:example-region-1:210987654321:key/1234abcd-12ab-34cd-56ef-1234567890ab ]] || exit 2
+  [[ "$(topic_key_arn "$other" arn:aws:kms:example-region-1:210987654321:key/k)" == arn:aws:kms:example-region-1:210987654321:key/k ]] || exit 3
+  aws() {
+    case "$1 $2" in
+      "sns get-topic-attributes") [[ -n "${SNS_FAIL:-}" ]] && { echo "AuthorizationError" >&2; return 254; }; echo "$KEY" ;;
+      "kms describe-key") echo "$*" > "$TMPD/describe-key"; [[ -n "${KMS_FAIL:-}" ]] && { echo "AccessDenied" >&2; return 254; }; echo "$MANAGER" ;;
+    esac
+  }
+  KEY=alias/m-dev-alarms MANAGER=CUSTOMER
+  [[ "$(topic_encryption "$T")" == customer ]] || exit 4
+  # The alias is looked up in the topic's own account and region.
+  grep -q -- '--key-id arn:aws:kms:example-region-1:123456789012:alias/m-dev-alarms' "$TMPD/describe-key" || exit 5
+  KEY=None; [[ "$(topic_encryption "$T")" == none ]] || exit 6
+  KEY=alias/aws/sns MANAGER=AWS; [[ "$(topic_encryption "$T")" == aws-managed ]] || exit 7
+  # The AWS managed key cannot pass under its key ARN either.
+  KEY=arn:aws:kms:example-region-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab MANAGER=AWS
+  [[ "$(topic_encryption "$T")" == aws-managed ]] || exit 8
+  SNS_FAIL=1; [[ "$(topic_encryption "$T")" == unreadable-topic ]] || exit 9
+  SNS_FAIL='' KMS_FAIL=1 KEY=alias/x; [[ "$(topic_encryption "$T")" == unreadable-key ]]
+) && ok "the topic passes only under a customer managed key" || bad "topic_encryption (case $?)"
+(
+  lib
+  probe_alarms() { jq -n --arg t "$1" --argjson te "$2" --arg g "$3" '{MetricAlarms: [
+    {AlarmName: "m-dev-read-gateway-refusals", StateValue: $g, ActionsEnabled: true},
+    {AlarmName: "m-dev-read-throttles", StateValue: $t, ActionsEnabled: $te}]}' > "$TMPD/probe.json"; }
+  probe_alarms OK true OK; [[ "$(pick_probe m-dev "$TMPD/probe.json")" == m-dev-read-throttles ]] || exit 1
+  probe_alarms ALARM true OK; [[ "$(pick_probe m-dev "$TMPD/probe.json")" == m-dev-read-gateway-refusals ]] || exit 2
+  probe_alarms OK false OK; [[ "$(pick_probe m-dev "$TMPD/probe.json")" == m-dev-read-gateway-refusals ]] || exit 3
+  probe_alarms ALARM true ALARM; [[ -z "$(pick_probe m-dev "$TMPD/probe.json")" ]] || exit 4
+  probe_alarms INSUFFICIENT_DATA true ALARM; [[ -z "$(pick_probe m-dev "$TMPD/probe.json")" ]] || exit 5
+  probe_allowed dev && probe_allowed test && ! probe_allowed prod && ! probe_allowed staging
+) && ok "the publication test forces only a read alarm in OK, and only in dev or test" ||
+  bad "pick_probe / probe_allowed (case $?)"
+(
+  lib
+  R="make smoke notification test 20261030122646-beef"
+  # su TIMESTAMP STATE REASON and act TIMESTAMP STATE-UPDATE-MS OUTCOME RESOURCE [ERROR]: history
+  # entries shaped like dev's (newest first, HistoryData a JSON string).
+  su() { jq -n --arg t "$1" --arg s "$2" --arg r "$3" '{Timestamp: $t, HistoryItemType: "StateUpdate",
+    HistorySummary: "Alarm updated to \($s)", HistoryData: ({version: "1.0", newState: {stateValue: $s, stateReason: $r}} | tojson)}'; }
+  act() { jq -n --arg t "$1" --argjson ms "$2" --arg a "$3" --arg r "$4" --arg e "${5:-}" '{Timestamp: $t, HistoryItemType: "Action",
+    HistorySummary: ((if $a == "Succeeded" then "Successfully executed action " else "Failed to execute action " end) + $r)[0:255],
+    HistoryData: ({actionState: $a, stateUpdateTimestamp: $ms, notificationResource: $r, publishedMessage: null,
+      error: (if $e == "" then null else $e end)} | tojson)}'; }
+  hist() { jq -s '{AlarmHistoryItems: .}' > "$TMPD/hist.json"; }
+  res() { probe_result "$R" "${1:-$T}" "$TMPD/hist.json"; }
+  A=2026-10-30T12:26:46.557000+00:00 A_MS=1793363206557
+  O=2026-10-30T12:27:30.791000+00:00 O_MS=1793363250791
+  # As dev recorded it: the forced ALARM, its action, the recovery to OK, and its action.
+  { act 2026-10-30T12:27:30.835000+00:00 $O_MS Succeeded "$T"; su $O OK "Threshold Crossed"
+    act 2026-10-30T12:26:46.630000+00:00 $A_MS Succeeded "$T"; su $A ALARM "$R"; } | hist
+  [[ "$(res)" == ok ]] || exit 1
+  # The recovery's action may be recorded before the forced change's; one success is enough.
+  { act 2026-10-30T12:27:30.835000+00:00 $O_MS Succeeded "$T"; su $O OK "x"; su $A ALARM "$R"; } | hist
+  [[ "$(res)" == ok ]] || exit 2
+  # Nothing yet: no state change with this run's reason, or no action after it.
+  { act 2026-10-30T12:20:00.100000+00:00 1793362800000 Succeeded "$T"; } | hist
+  [[ "$(res)" == waiting ]] || exit 3
+  { su $A ALARM "$R"; } | hist
+  [[ "$(res)" == waiting ]] || exit 4
+  # A success from before this run's change is stale.
+  { su $A ALARM "$R"; act 2026-10-30T12:20:00.100000+00:00 1793362800000 Succeeded "$T"; } | hist
+  [[ "$(res)" == waiting ]] || exit 5
+  # A failure fails, with CloudWatch's error, even next to a success.
+  { act 2026-10-30T12:26:46.630000+00:00 $A_MS Failed "$T" "Topic does not exist"; su $A ALARM "$R"; } | hist
+  [[ "$(res)" == "failed: Failed to execute action $T (Topic does not exist)" ]] || exit 6
+  { act $O $O_MS Failed "$T" "KMS denied"; act 2026-10-30T12:26:46.630000+00:00 $A_MS Succeeded "$T"; su $A ALARM "$R"; } | hist
+  [[ "$(res)" == failed:* ]] || exit 7
+  # A success for another topic is not this topic's.
+  { act 2026-10-30T12:26:46.630000+00:00 $A_MS Succeeded "${T}-other"; su $A ALARM "$R"; } | hist
+  [[ "$(res)" == failed:* ]] || exit 8
+  # A long topic ARN: the summary is cut at 255 characters, the structured data is whole.
+  long="arn:aws:sns:example-region-1:123456789012:$(printf 'a%.0s' {1..256})"
+  { act 2026-10-30T12:26:46.630000+00:00 $A_MS Succeeded "$long"; su $A ALARM "$R"; } | hist
+  [[ "$(jq -r '.AlarmHistoryItems[0].HistorySummary | length' "$TMPD/hist.json")" -eq 255 && "$(res "$long")" == ok ]] || exit 9
+  # Whole seconds, with no fraction.
+  { act 2026-10-30T12:26:46.630000+00:00 1793363206000 Succeeded "$T"; su 2026-10-30T12:26:46+00:00 ALARM "$R"; } | hist
+  [[ "$(res)" == ok ]] || exit 10
+  echo 'not json' > "$TMPD/hist.json"
+  [[ "$(res)" == "failed: unreadable alarm history" ]]
+) && ok "the publication check passes only on this run's successful publish to the topic" ||
+  bad "probe_result (case $?)"
+(
+  lib
+  TMP=$TMPD REGION=example-region-1 SMOKE_PROBE_SECONDS=20
+  sleep() { :; }
+  aws() { echo '{"AlarmHistoryItems": []}'; }
+  [[ "$(probe_wait m-dev-read-throttles r "$T" 0)" == "failed: no action entry for the test change within 20s" ]] || exit 1
+  aws() { echo "AccessDenied" >&2; return 254; }
+  [[ "$(probe_wait m-dev-read-throttles r "$T" 0)" == "failed: cannot read the alarm's history: AccessDenied"* ]] || exit 2
+  aws() { printf 'OK\tThreshold Crossed\n'; }
+  [[ "$(probe_report m-dev-read-throttles)" == "m-dev-read-throttles is back to OK" ]] || exit 3
+  aws() { printf 'ALARM\tmake smoke notification test x\n'; }
+  [[ "$(probe_report m-dev-read-throttles)" == "m-dev-read-throttles is still in ALARM, so look at it: make smoke notification test x" ]] || exit 4
+  aws() { return 254; }
+  [[ "$(probe_report m-dev-read-throttles)" == "m-dev-read-throttles state after the test: unreadable" ]]
+) && ok "the publication wait gives up with a reason, and the report says what it saw" ||
+  bad "probe_wait / probe_report (case $?)"
+
 # ---- Cleanup: deletes a pending collector, disables the sources, and reports failure.
 (
   lib

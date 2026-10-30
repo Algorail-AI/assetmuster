@@ -51,6 +51,16 @@
 # the API (CORS) and managed login accept the interface's address. Skipped, and says so, when the
 # web stack is not deployed.
 #
+# Alarm notifications (#93): every Muster alarm must send its ALARM and OK changes to
+# alarms.topicArn and nowhere else, or, with the setting off, have no action. With it on, the topic
+# must be encrypted with a customer managed key. In dev and test only (SMOKE_CONFIRM doesn't
+# extend it), the run then forces one read alarm that is in OK into ALARM and checks CloudWatch
+# published the change to the topic, so the topic's subscribers get an ALARM message and usually
+# an OK one. It proves publication, not delivery: that depends on the subscriptions. Your
+# credentials need cloudwatch:SetAlarmState and cloudwatch:DescribeAlarmHistory (they can be
+# limited to the read-throttles and read-gateway-refusals alarms), sns:GetTopicAttributes on the
+# topic, and kms:DescribeKey on its key. SMOKE_PROBE_SECONDS (default 120) bounds each wait.
+#
 # Not exercised here (unit-tested in backend/test/ingest.test.ts instead):
 #   - 404 "source not registered": unreachable live, because a collector can only be scoped
 #     to registered sources and sources cannot be deleted.
@@ -524,6 +534,152 @@ access_line_names() {
     'length == 1 and (.[0] | .requestId == $id and .[$field] == $want)' "$file" >/dev/null 2>&1
 }
 
+# Muster's alarms (#93): the archive and read ones always exist, the processing ones with its stack.
+ALWAYS_ALARMS=(archive-backlog-age archive-content-mismatch archive-heartbeat archive-incomplete-pass
+  read-gateway-refusals read-inventory-units read-throttles)
+PROCESSING_ALARMS=(processing-archive-mismatches processing-corruption processing-failures
+  processing-missing-markers processing-remerge-heartbeat processing-remerge-incomplete
+  processing-validation-failures)
+
+# stack_state STACK-SUFFIX: deployed, absent, or failed. Only CloudFormation's own "does not
+# exist" answer means absent; any other error is a failure, never read as "not deployed".
+stack_state() {
+  if aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-$1" \
+    --query 'Stacks[0].StackStatus' --output text >/dev/null 2>"$TMP/stack-why"; then
+    echo deployed
+  elif grep -q 'does not exist' "$TMP/stack-why"; then
+    echo absent
+  else
+    echo failed
+  fi
+}
+
+# alarms_wired PREFIX-ENV TOPIC PROCESSING-STATE ALARMS-JSON: every Muster alarm that exists sends
+# its ALARM and OK changes to TOPIC and nowhere else, with actions enabled; with no TOPIC, none has
+# an action. The archive and read alarms must exist, and the processing ones when its stack is
+# deployed; one left behind by an undeployed stack is checked all the same. Prints what is wrong.
+alarms_wired() {
+  local p=$1 topic=$2 processing=$3 file=$4
+  [[ "$processing" == deployed || "$processing" == absent ]] ||
+    { echo "cannot tell whether the processing stack is deployed: $(head -c 200 "$TMP/stack-why" 2>/dev/null)"; return 1; }
+  local required=("${ALWAYS_ALARMS[@]}") problems
+  [[ "$processing" == deployed ]] && required+=("${PROCESSING_ALARMS[@]}")
+  problems=$(jq -r --arg p "$p" --arg topic "$topic" '
+    ($ARGS.positional | map($p + "-" + .)) as $required
+    | [.MetricAlarms[].AlarmName] as $found
+    | ($required - $found | map("missing " + .))
+      + [.MetricAlarms[]
+         | select(if $topic == "" then (.AlarmActions != [] or .OKActions != [])
+                  else (.ActionsEnabled != true or .AlarmActions != [$topic] or .OKActions != [$topic]
+                        or (.InsufficientDataActions // []) != []) end)
+         | "\(.AlarmName): enabled \(.ActionsEnabled), alarm \(.AlarmActions | tostring), ok \(.OKActions | tostring)"]
+    | join("; ")' "$file" --args "${required[@]}" 2>&1) || { echo "unreadable alarm list: ${problems:0:200}"; return 1; }
+  [[ -z "$problems" ]] || { echo "$problems"; return 1; }
+}
+
+# topic_key_arn TOPIC-ARN KEY-ID: the topic's KmsMasterKeyId as a key or alias ARN in the topic's
+# own account and region, so an alias or bare key id is never looked up in the caller's account.
+topic_key_arn() {
+  local base=${1%:*}
+  base=${base/:sns:/:kms:}
+  case "$2" in
+    arn:*) echo "$2" ;;
+    alias/*) echo "$base:$2" ;;
+    *) echo "$base:key/$2" ;;
+  esac
+}
+
+# topic_encryption TOPIC-ARN: customer, none, aws-managed, unreadable-topic or unreadable-key.
+# INV-S4: the topic must be encrypted, and CloudWatch can publish only under a customer managed key.
+topic_encryption() {
+  local key manager
+  key=$(aws sns get-topic-attributes --region "$REGION" --topic-arn "$1" \
+    --query 'Attributes.KmsMasterKeyId' --output text 2>"$TMP/why") || { echo unreadable-topic; return; }
+  [[ -z "$key" || "$key" == None ]] && { echo none; return; }
+  manager=$(aws kms describe-key --region "$REGION" --key-id "$(topic_key_arn "$1" "$key")" \
+    --query 'KeyMetadata.KeyManager' --output text 2>"$TMP/why") || { echo unreadable-key; return; }
+  case "$manager" in
+    CUSTOMER) echo customer ;;
+    AWS) echo aws-managed ;;
+    *) echo "unknown-key-manager-$manager" ;;
+  esac
+}
+
+# probe_allowed ENVIRONMENT: forcing an alarm's state notifies whoever is subscribed, so the
+# publication test runs only in dev and test, whatever SMOKE_CONFIRM says.
+probe_allowed() { [[ "$1" == dev || "$1" == test ]]; }
+
+# pick_probe PREFIX-ENV ALARMS-JSON: the first read alarm that is in OK with actions enabled, so
+# the publication test never forces an alarm out of a real ALARM. Prints nothing if neither is.
+pick_probe() {
+  jq -r --arg p "$1" 'first(($p + "-read-throttles", $p + "-read-gateway-refusals") as $n
+    | .MetricAlarms[] | select(.AlarmName == $n and .StateValue == "OK" and .ActionsEnabled == true)
+    | .AlarmName) // empty' "$2"
+}
+
+# probe_result REASON TOPIC HISTORY-JSON: ok, waiting, or "failed: ...". The start line is the
+# state change carrying this run's REASON. Every action entry for that change or a later one (the
+# alarm's own recovery to OK follows within seconds, in no promised order) must have succeeded for
+# TOPIC, and at least one must exist. Action entries name the state change they acted on
+# (stateUpdateTimestamp, in milliseconds) and the full topic ARN, which the summary may truncate.
+probe_result() {
+  jq -r --arg reason "$1" --arg topic "$2" '
+    def ms: (.[0:19] + "Z" | fromdateiso8601) * 1000
+      + (if .[19:20] == "." then (.[20:] | capture("^(?<f>[0-9]+)").f + "00" | .[0:3] | tonumber) else 0 end);
+    def data: .HistoryData | fromjson? // {};
+    [.AlarmHistoryItems[] | select(.HistoryItemType == "StateUpdate" and (data.newState.stateReason == $reason))
+     | .Timestamp | ms] as $starts
+    | if $starts == [] then "waiting" else
+        ($starts | min) as $start
+        | [.AlarmHistoryItems[] | select(.HistoryItemType == "Action") | data as $d
+           | select(($d.stateUpdateTimestamp // 0) >= $start)
+           | {state: $d.actionState, resource: $d.notificationResource, error: $d.error, summary: .HistorySummary}] as $actions
+        | ($actions | map(select(.state != "Succeeded" or .resource != $topic))) as $bad
+        | if $bad != [] then "failed: " + ($bad | map(.summary + (if .error then " (\(.error))" else "" end)) | join("; "))
+          elif $actions == [] then "waiting" else "ok" end
+      end' "$3" 2>/dev/null || echo "failed: unreadable alarm history"
+}
+
+# probe_wait ALARM REASON TOPIC FROM-EPOCH-SECONDS: read the alarm's history until probe_result
+# is no longer waiting, for up to SMOKE_PROBE_SECONDS (default 120). Prints ok or the failure.
+probe_wait() {
+  local waited=0 limit=${SMOKE_PROBE_SECONDS:-120} result
+  while :; do
+    if aws cloudwatch describe-alarm-history --region "$REGION" --alarm-name "$1" --start-date "$4" \
+      --output json > "$TMP/probe-history.json" 2>"$TMP/why"; then
+      result=$(probe_result "$2" "$3" "$TMP/probe-history.json")
+    else
+      result="failed: cannot read the alarm's history: $(head -c 200 "$TMP/why")"
+    fi
+    [[ "$result" != waiting ]] && { echo "$result"; return 0; }
+    [[ $waited -ge $limit ]] && { echo "failed: no action entry for the test change within ${limit}s"; return 0; }
+    sleep 10
+    waited=$((waited + 10))
+  done
+}
+
+# probe_report ALARM: after the publication test, wait up to SMOKE_PROBE_SECONDS for the alarm to
+# go back to OK and say what it saw. A report for a person, not a pass or fail: an alarm still in
+# ALARM may be a real one.
+probe_report() {
+  local waited=0 limit=${SMOKE_PROBE_SECONDS:-120} state
+  while :; do
+    state=$(aws cloudwatch describe-alarms --region "$REGION" --alarm-names "$1" \
+      --query 'MetricAlarms[0].[StateValue, StateReason]' --output text 2>/dev/null) || state=""
+    [[ "$state" == OK* ]] && { echo "$1 is back to OK"; return 0; }
+    if [[ $waited -ge $limit ]]; then
+      if [[ "$state" == ALARM* ]]; then
+        echo "$1 is still in ALARM, so look at it: ${state#ALARM?}"
+      else
+        echo "$1 state after the test: ${state:-unreadable}"
+      fi
+      return 0
+    fi
+    sleep 10
+    waited=$((waited + 10))
+  done
+}
+
 # Everything above defines functions only; scripts/test-smoke-dev.sh sources it to test them.
 [[ "${SMOKE_LIB_ONLY:-}" == 1 ]] && return 0 2>/dev/null
 
@@ -631,6 +787,58 @@ aws cloudwatch describe-alarms --region "$REGION" --output json --alarm-names \
 read_alarms_ok "$PREFIX-$ENVIRONMENT" "$ENVIRONMENT" "$READ_FN" "$INVENTORY_TABLE" "$TMP/alarms.json"
 expect $? "the read alarms watch $READ_FN and $INVENTORY_TABLE" \
   "$(head -c 300 "$TMP/why"; jq -c '[.MetricAlarms[]? | {AlarmName, Namespace, MetricName, Dimensions}]' "$TMP/alarms.json" 2>/dev/null)"
+
+echo "--- alarm notifications (#93)"
+ALARM_TOPIC=$(jq -r '.alarms.topicArn // empty' "$CONFIG")
+PROBE=""
+alarm_names=()
+for n in "${ALWAYS_ALARMS[@]}" "${PROCESSING_ALARMS[@]}"; do alarm_names+=("$PREFIX-$ENVIRONMENT-$n"); done
+if aws cloudwatch describe-alarms --region "$REGION" --output json --alarm-names "${alarm_names[@]}" \
+  > "$TMP/all-alarms.json" 2> "$TMP/why"; then
+  problems=$(alarms_wired "$PREFIX-$ENVIRONMENT" "$ALARM_TOPIC" "$(stack_state processing)" "$TMP/all-alarms.json")
+  rc=$?
+else
+  rc=1
+  problems="cannot list the alarms: $(head -c 300 "$TMP/why")"
+fi
+if [[ -n "$ALARM_TOPIC" ]]; then
+  expect $rc "every alarm sends ALARM and OK to the alarm topic, only" "$problems"
+  : > "$TMP/why"
+  encryption=$(topic_encryption "$ALARM_TOPIC")
+  case "$encryption" in
+    unreadable-topic) hint="needs sns:GetTopicAttributes on the topic: $(head -c 200 "$TMP/why")" ;;
+    unreadable-key) hint="needs kms:DescribeKey on the topic's key: $(head -c 200 "$TMP/why")" ;;
+    none) hint="the topic is not encrypted (INV-S4); see deployment.md, Alarm notifications" ;;
+    aws-managed) hint="CloudWatch cannot publish under the AWS managed key; use a customer managed key" ;;
+    *) hint="" ;;
+  esac
+  check "the alarm topic is encrypted with a customer managed key" customer "$encryption" "$hint"
+  # Proves CloudWatch can publish through the topic's policy and key; whether anyone receives it
+  # depends on the topic's subscriptions.
+  if ! probe_allowed "$ENVIRONMENT"; then
+    echo "skip alarm publication test: it changes an alarm's state, which only dev and test allow"
+  else
+    probe=$(pick_probe "$PREFIX-$ENVIRONMENT" "$TMP/all-alarms.json" 2>/dev/null)
+    if [[ -z "$probe" ]]; then
+      check "a read alarm is in OK, to test publishing with" found none \
+        "both read alarms are in ALARM or have actions disabled; look at them, then run again"
+    else
+      reason="make smoke notification test ${COLLECTOR#smoke-}"
+      from=$(($(date +%s) - 60))
+      if aws cloudwatch set-alarm-state --region "$REGION" --alarm-name "$probe" --state-value ALARM \
+        --state-reason "$reason" 2> "$TMP/why"; then
+        PROBE=$probe
+        check "CloudWatch publishes $probe's test change to the topic" ok \
+          "$(probe_wait "$probe" "$reason" "$ALARM_TOPIC" "$from")"
+      else
+        check "set $probe to ALARM to test publishing" ok failed "$(head -c 300 "$TMP/why")"
+      fi
+    fi
+  fi
+else
+  expect $rc "no alarm has an action (alarms.topicArn is not set)" "$problems"
+  echo "skip alarm topic checks: alarms.topicArn is not set"
+fi
 
 echo "--- admin API (IAM-signed)"
 SOURCES_TOUCHED=1
@@ -1080,6 +1288,11 @@ else
   loc=$(curl -sS -o /dev/null -w '%{redirect_url}' "$SIGNIN/oauth2/authorize?response_type=code&client_id=$WEB_CLIENT&redirect_uri=$WEB/&scope=openid&state=smoke&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256")
   [[ -n "$loc" && "$loc" != *error=* ]]
   expect $? "managed login accepts the interface's return address" "${loc:0:200}"
+fi
+
+if [[ -n "$PROBE" ]]; then
+  echo "--- alarm publication test, afterwards"
+  echo "info: $(probe_report "$PROBE")"
 fi
 
 echo

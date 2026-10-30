@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
-import { App, Validations } from 'aws-cdk-lib';
+import { App, Aspects, Validations } from 'aws-cdk-lib';
 import { AwsSolutionsChecks } from 'cdk-nag';
+import { AlarmNotifications } from './alarm-notifications.js';
 import { ArchiveStack } from './archive-stack.js';
 import type { DeploymentConfig } from './config.js';
 import { IngestionStack } from './ingestion-stack.js';
@@ -77,6 +78,10 @@ export function buildApp(
     });
     web.addDependency(ingestion);
   }
+
+  // Every alarm in every stack sends its ALARM and OK changes to the operator's topic (#93).
+  if (config.alarms.topicArn !== undefined)
+    Aspects.of(app).add(new AlarmNotifications(config.alarms.topicArn));
 
   // cdk-nag: AWS Solutions rule pack on every stack. A violation fails synth.
   const nag = new AwsSolutionsChecks(app, { verbose: true });
