@@ -113,12 +113,20 @@ export const EXPORT_THROTTLE = { ThrottlingRateLimit: 1, ThrottlingBurstLimit: 3
 /**
  * One JSON line per API request. The route is its template (`GET /v1/assets/{assetId}`), so no
  * asset id or query string is logged, and `integrationStatus` is Lambda's own answer: 429 when
- * Lambda refused to run the function, `-` when the gateway answered without calling it. No
- * person, and no error text. The environment is a fixed label for the gateway-refusals metric.
+ * Lambda refused to run the function, `-` when the gateway answered without calling it. No error
+ * text. The environment is a fixed label for the gateway-refusals metric.
+ *
+ * Who made the request (#94): `personId` is the Cognito `sub` from a people token the gateway
+ * verified, and no other claim (a username can be an email address). `iamCaller` is the IAM
+ * principal id (`AROA…:<session>` or `AIDA…`), as CloudTrail records it. Not the ARN: an IAM
+ * user's path may hold a quote, and AWS does not promise to escape values substituted into this
+ * JSON.
  */
 const accessLogFields = (environment: string) => ({
   requestId: '$context.requestId',
   ip: '$context.identity.sourceIp',
+  personId: '$context.authorizer.claims.sub',
+  iamCaller: '$context.identity.caller',
   requestTime: '$context.requestTime',
   httpMethod: '$context.httpMethod',
   routeKey: '$context.routeKey',

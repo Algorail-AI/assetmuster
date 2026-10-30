@@ -510,6 +510,20 @@ read_alarms_ok() {
       and .Dimensions == [{Name: "TableName", Value: $t}])' "$file" >/dev/null
 }
 
+# request_id_ok ID: the gateway's request id, in the shape the backend accepts (backend/src/http.ts),
+# so it can go inside a CloudWatch Logs filter pattern.
+request_id_ok() { [[ "$1" =~ ^[A-Za-z0-9._:=-]{1,128}$ ]]; }
+
+# access_line_names REQUEST-ID FIELD EXPECTED FILE: FILE holds exactly one access log line, the one
+# for REQUEST-ID, and its FIELD (personId or iamCaller) is EXPECTED (#94). Identities are opaque:
+# compared whole, never checked for shape.
+access_line_names() {
+  local id=$1 field=$2 want=$3 file=$4
+  [[ -n "$id" && -n "$want" && "$want" != - && ("$field" == personId || "$field" == iamCaller) ]] || return 1
+  jq -e -s --arg id "$id" --arg field "$field" --arg want "$want" \
+    'length == 1 and (.[0] | .requestId == $id and .[$field] == $want)' "$file" >/dev/null 2>&1
+}
+
 # Everything above defines functions only; scripts/test-smoke-dev.sh sources it to test them.
 [[ "${SMOKE_LIB_ONLY:-}" == 1 ]] && return 0 2>/dev/null
 
@@ -567,6 +581,7 @@ case "$ENVIRONMENT" in
 esac
 
 RUN=$(date -u +%Y%m%d%H%M%S)
+ACCESS_FROM_MS=$((($(date +%s) - 300) * 1000))
 COLLECTOR="smoke-$RUN-$(printf '%04x' $((RANDOM % 65536)))"
 TMP=$(mktemp -d)
 CLIENT_ID=""
@@ -622,7 +637,10 @@ SOURCES_TOUCHED=1
 check "PUT source $SRC_A (enable)" "200 201" "$(admin PUT "/v1/sources/$SRC_A" "$(source_json "$SRC_A" true)")" "$(body)"
 check "PUT source $SRC_B (enable)" "200 201" "$(admin PUT "/v1/sources/$SRC_B" "$(source_json "$SRC_B" true)")" "$(body)"
 check "GET unknown source is 404" 404 "$(admin GET /v1/sources/smoke-test-no-such-source)" "$(body)"
-check "GET /v1/sources" 200 "$(admin GET /v1/sources)" "$(body)"
+code=$(admin GET /v1/sources)
+IAM_REQUEST=$(jq -r '.requestId // empty' "$TMP/body" 2>/dev/null) # marked: see the access log check
+check "GET /v1/sources" 200 "$code" "$(body)"
+IAM_CALLER=$(aws sts get-caller-identity --region "$REGION" --query UserId --output text 2>/dev/null)
 COLLECTOR_PENDING=1 # from here on, cleanup deletes $COLLECTOR whatever happens
 check "register collector for unknown source is 400" 400 \
   "$(admin POST /v1/collectors "{\"collectorId\":\"$COLLECTOR\",\"displayName\":\"x\",\"sourceIds\":[\"smoke-test-no-such-source\"]}")" "$(body)"
@@ -670,6 +688,12 @@ else
       check "$role: $method $path" "$expected" "$code" "$(body)"
     done
   done < <(role_matrix)
+  # A marked request as the reader; the end of the run checks the access log names them (#94).
+  code=$(person GET "/v1/assets?type=virtual-system" "$(token_of "smoke-$RUN-reader" AccessToken)")
+  READER_REQUEST=$(jq -r '.requestId // empty' "$TMP/body" 2>/dev/null)
+  check "a marked list request as the reader" 200 "$code" "$(body)"
+  READER_SUB=$(idp admin-get-user "$(jq -cn --arg p "$PEOPLE_POOL" --arg u "smoke-$RUN-reader" '{UserPoolId: $p, Username: $u}')" |
+    jq -r '.UserAttributes[] | select(.Name == "sub") | .Value')
   ADMIN_USER=smoke-$RUN-administrator
   check "an ID token is refused, though its audience and groups are right" 403 \
     "$(person GET /v1/schema "$(token_of "$ADMIN_USER" IdToken)")" "$(body)"
@@ -980,6 +1004,39 @@ settle "delete it again is 404" 404 "" -- admin DELETE "/v1/collectors/$COLLECTO
 settle "collector is gone from the list" gone "" -- absent
 settle "Cognito refuses the deleted collector's credentials" refused "" -- token_refused
 check "deleted collector's existing token is refused" 403 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
+
+echo "--- the access log names who made each request"
+# access_line REQUEST-ID: that request's access log lines into $TMP/access-line, waiting up to 2
+# minutes for log delivery. The look-back starts 5 minutes before the run, in case this machine's
+# clock is ahead; the request id picks the line. JSON output, because with text output the CLI
+# applies the query to each page of results and prints None for every empty page.
+access_line() {
+  local i msg
+  request_id_ok "$1" || { echo bad-request-id; return; }
+  for i in {1..13}; do
+    msg=$(aws logs filter-log-events --region "$REGION" --log-group-name "/muster/$ENVIRONMENT/api-access" \
+      --start-time "$ACCESS_FROM_MS" --filter-pattern "{ \$.requestId = \"$1\" }" \
+      --query 'events[].message' --output json 2>/dev/null | jq -r '.[]' 2>/dev/null)
+    if [[ -n "$msg" ]]; then
+      printf '%s\n' "$msg" > "$TMP/access-line"
+      echo found
+      return
+    fi
+    [[ $i -lt 13 ]] && sleep 10
+  done
+  echo missing
+}
+# names REQUEST-ID FIELD EXPECTED: found, missing, or wrong; never the identity itself.
+names() {
+  local r
+  r=$(access_line "$1")
+  [[ $r == found ]] || { echo "$r"; return; }
+  access_line_names "$1" "$2" "$3" "$TMP/access-line" && echo named || echo wrong
+}
+if [[ -n "$TEST_CLIENT" ]]; then
+  check "the reader's list request names their Cognito id" named "$(names "${READER_REQUEST:-}" personId "${READER_SUB:-}")"
+fi
+check "an IAM-signed request names this script's principal id" named "$(names "${IAM_REQUEST:-}" iamCaller "${IAM_CALLER:-}")"
 
 echo "--- web interface (only when web.hosting is on)"
 WEB=$(output web WebUrl 2>/dev/null || true)

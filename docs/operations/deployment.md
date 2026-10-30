@@ -182,12 +182,49 @@ most 15 minutes later.** That is the reason for the short lifetime.
 
 Cognito writes sign-in and risk events to `/aws/vendedlogs/<prefix>/<env>/people-auth-events`.
 API calls appear in the API access log (`/muster/<env>/api-access`): one JSON line per request with
-the caller's address, the route (`routeKey`, the route's template, such as `GET /v1/assets/{assetId}`),
-the status, Lambda's own status (`integrationStatus`: 429 when Lambda refused to run the function,
-`-` when the gateway answered without calling it), and the environment's name. It records no person
-and no query string. What each call changed
+the caller's address, who made it (`personId` or `iamCaller`; see
+[What Muster records about people](#what-muster-records-about-people)), the route (`routeKey`, the
+route's template, such as `GET /v1/assets/{assetId}`), the status, Lambda's own status
+(`integrationStatus`: 429 when Lambda refused to run the function, `-` when the gateway answered
+without calling it), and the environment's name. It records no query string. What each call changed
 appears in the admin function's log as `audit` lines naming the actor: `user:<sub>` with the
-username for a person, or the IAM ARN for the `/iam/v1` routes.
+username for a person, where `<sub>` is the access log's `personId`, or the IAM ARN for the
+`/iam/v1` routes.
+
+### What Muster records about people
+
+The API access log names who made each request, so that when the [read alarms](#read-alarms) fire
+you can find who is behind heavy reading. The requirements also ask for authentication and
+administrative activity to be recorded.
+
+- **What is kept, for each request:** the time, the address, the route (its template, never an
+  asset id or the query string), the status, and who made it:
+  - `personId`: a person's Cognito id (`sub`). No name or email is taken from their token. To find
+    the person:
+    ```bash
+    aws cognito-idp list-users --user-pool-id "$POOL" --filter 'sub = "<personId>"'
+    ```
+  - `iamCaller`: an IAM caller's principal id, as CloudTrail records it in
+    `userIdentity.principalId`: `AROA…:<session name>` for a role, `AIDA…` for an IAM user,
+    `<account>:<name>` for a federated user (from `GetFederationToken`), or the account id alone
+    for the root user. **The session name can be a username or an email address**, for example with
+    IAM Identity Center.
+  - A collector's request, and a request turned away before a caller was established, has `-` in
+    both.
+- **How long:** `logging.retentionDays`, rounded up to the next period CloudWatch Logs offers and at
+  most 3,653 days, as for every Muster log group: 90 stays 90, and 91 becomes 120. The example
+  configuration sets 90. CloudWatch Logs deletes lines after they expire, usually within 72 hours
+  and occasionally later. To see the deployed value:
+  ```bash
+  aws logs describe-log-groups --log-group-name-prefix /muster/<env>/api-access \
+    --query 'logGroups[].retentionInDays'
+  ```
+- **Who can read it:** anyone with CloudWatch Logs read access to `/muster/<env>/api-access` in the
+  account.
+- **Removing a person does not remove their past lines.** CloudWatch Logs cannot delete single
+  lines; they age out with the retention. Once a person is deleted from Cognito, their id can no
+  longer be looked up there. The admin function's `audit` lines still name the username for any
+  change they made.
 
 ### Upgrading from IAM-only administration
 
@@ -244,6 +281,10 @@ would, and checks about 110 results:
   of scope, source disabled, or collector disabled.
 - After deletion, the collector is gone from the list, Cognito no longer issues it tokens, and its
   existing token is refused.
+- The API access log names who made each request: the reader's list request carries their Cognito
+  id, and an IAM-signed request carries the script's own principal id. Each line is found by its
+  request id, waiting up to two minutes for log delivery. Only "named", "missing" or "wrong" is
+  printed, never the id.
 
 Checks that follow a change retry for up to 20 seconds (`SMOKE_SETTLE_SECONDS`), because those
 reads are eventually consistent.
@@ -451,7 +492,7 @@ the deployment configuration (10,000 to 1,000,000,000):
    filter (status = "429" or integrationStatus = "429")
      and routeKey in ["GET /v1/assets", "GET /v1/assets/{assetId}", "GET /v1/review", "GET /v1/review/{itemId}",
                       "GET /iam/v1/assets", "GET /iam/v1/assets/{assetId}", "GET /iam/v1/review", "GET /iam/v1/review/{itemId}"]
-   | stats count(*) as refused by ip, routeKey, integrationStatus
+   | stats count(*) as refused by personId, iamCaller, ip, routeKey, integrationStatus
    | sort refused desc
    ```
 
@@ -459,18 +500,80 @@ the deployment configuration (10,000 to 1,000,000,000):
 
    ```
    filter routeKey in ["GET /v1/assets", "GET /iam/v1/assets"]
-   | stats count(*) as requests by ip
+   | stats count(*) as requests by personId, iamCaller, ip
    | sort requests desc
    | limit 20
    ```
 
    A signed-in person in no group still uses up the gateway allowance: each of their requests is
-   refused with a 403, quickly, and counts in the second query.
-3. The log shows an address, not a person, and many people can share one address (a NAT gateway
-   or a proxy). Disable a person only when something else ties them to the traffic, such as your
-   own network or VPN records, or the person's own word.
-4. To disable someone, see [Managing people](#managing-people). Their access token keeps working for
-   up to 15 minutes afterwards.
+   refused with a 403, quickly, and they are named in the second query.
+3. Who it was:
+   - `personId` is a person. Find them as in
+     [What Muster records about people](#what-muster-records-about-people).
+   - `iamCaller` is an IAM caller. `AROA…:<session name>` is a role, with the session after the
+     colon; `AIDA…` is an IAM user. Their names:
+     ```bash
+     aws iam list-roles --query "Roles[?RoleId=='AROA…'].RoleName"   # the part before the colon
+     aws iam list-users --query "Users[?UserId=='AIDA…'].UserName"
+     ```
+     `<account>:<name>` is a federated user, created with `GetFederationToken` by an IAM user or by
+     the root user; CloudTrail's `GetFederationToken` event names which. The account id alone is
+     the root user.
+   - `-` in both: the request was turned away before a caller was established: a missing or bad
+     token or signature, or a people token sent to an `/iam` route. For these lines only the
+     address is known, and many people can share one address (a NAT gateway or a proxy). Act on an
+     address only when something else ties it to a person, such as your own network or VPN records.
+
+   Refusals for load still name the caller. In a dev test on 2026-10-29, one person's 150 searches
+   over 5 seconds saw 43 refused by the gateway and 81 by Lambda, and every line carried their
+   `personId`. AWS does not document the order of the gateway's checks, so take this as what dev
+   showed, not a promise.
+
+   Heavy reading can be legitimate work. Unless it is slowing everyone else, talk to the person
+   first.
+4. To stop them:
+   - **A person:** see [Managing people](#managing-people). Their access token keeps working for up
+     to 15 minutes afterwards.
+   - **An IAM caller:** Cognito cannot stop them, and removing their access alone can leave
+     credentials already issued working for hours.
+     1. Stop them now with an explicit Deny for that caller. Do not overwrite a policy already
+        there:
+        - **A role or an IAM user** (for a federated user, the IAM user that created it; if the
+          root user created it, treat it as the root user, below): add it as a new inline policy
+          with a name of its own. `put-role-policy` and `put-user-policy`
+          replace any policy of the same name.
+        - **IAM Identity Center:** add the statement to the permission set's existing inline
+          policy and keep the statements already in it; saving replaces the whole document. Then
+          provision the permission set to the account and wait for that to finish.
+
+        IAM checks it on every request, so it applies to credentials already issued, after a short
+        propagation delay. `<api-id>` is the first part of the API's address (the ingestion
+        stack's `ApiUrl` output), and `<iamCaller>` is the value from the log, whole:
+        ```json
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Deny",
+              "Action": "execute-api:Invoke",
+              "Resource": "arn:<partition>:execute-api:<region>:<account>:<api-id>/*/*/iam/*",
+              "Condition": { "StringEquals": { "aws:userid": "<iamCaller>" } }
+            }
+          ]
+        }
+        ```
+     2. Then close the way back. The Deny matches that session name only, and a caller who can
+        assume the role again under another name gets back in. Remove their permission to assume
+        the role (or the role's trust in them), the IAM user's policy, or the Identity Center
+        assignment. Deactivate an IAM user's access keys.
+     3. Keep the Deny until every credential issued before step 2 has expired (a role session
+        lasts at most 12 hours, a federated user's at most 36), or leave it in place.
+
+     A caller who can change IAM can remove a Deny from their own role or user: for them, use a
+     service control policy from AWS Organizations, or the switch below. The same goes for the root
+     user: no identity policy can be attached to it, but a service control policy applies to the
+     root user of a member account. As a last resort for the whole deployment, set
+     `adminApi.iamRoutes` to false and deploy.
 5. If the load is legitimate and growing, raise it as an issue: the 5 slots and the route
    allowances are fixed in code.
 
@@ -478,7 +581,7 @@ the deployment configuration (10,000 to 1,000,000,000):
 
 1. Check whether a rebuild, an evidence restore, or a run of CSV exports was going on. Exports are
    logged as `audit` lines in `/muster/<env>/export`.
-2. If not, look at the API access log as above, with the same caution about addresses.
+2. If not, look at the API access log as above: the second query names the busiest callers.
 3. If the reading is normal for your deployment, raise `alarms.inventoryReadUnitsPerHour`.
 
 ## Pausing ingestion and configuration
