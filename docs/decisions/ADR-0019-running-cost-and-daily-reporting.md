@@ -157,7 +157,10 @@ tables, no customer-managed key, and ten people signing in:
 
 - **The floor**, with nothing reporting, is about $3 a month: CloudWatch metrics and alarms, and
   the hourly archive sweep. The re-merge pass (2026-10-27) adds about $0.80, for its alarms and
-  metrics. Cognito Plus adds $0.02 for each person who signs in that month.
+  metrics. The to-do sweep (2026-10-31) adds about $0.90: two alarms and two metrics ($0.80), and
+  about 2,900 runs a month of small reads and writes and a second or two of Lambda each ($0.10).
+  It finds nothing while the stream is healthy, so it costs the same at any size; a report it
+  does decide costs what the stream would have spent on it. Cognito Plus adds $0.02 for each person who signs in that month.
 - **Collector tokens** are billed separately, at about $0.00225 for each token a collector
   requests (Cognito's client-credentials pricing): collectors × runs a day × tokens per run × 30
   × $0.00225 a month. A token lasts fifteen minutes; the collector guide says to reuse it until
