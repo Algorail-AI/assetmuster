@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { RegionInfo } from 'aws-cdk-lib/region-info';
 
 /**
  * Deployment configuration for one Muster environment.
@@ -166,13 +167,20 @@ export interface DeploymentConfig {
     /** Minutes one sweep run may spend confirming, 1 to 12 (inside Lambda's 15-minute limit). */
     sweepTimeBudgetMinutes: number;
   };
-  /** Alarm thresholds that depend on the deployment's size. */
+  /** Alarm thresholds that depend on the deployment's size, and where alarms are sent. */
   alarms: {
     /**
      * Read units the live inventory table may use in any 60 minutes before the read-use alarm
      * fires, 10,000 to 1,000,000,000. The default, 500,000, is about 6 cents of reads.
      */
     inventoryReadUnitsPerHour: number;
+    /**
+     * An SNS topic that every Muster alarm sends its ALARM and OK changes to (#93). The operator's
+     * own topic, in the deployment's region and encrypted with a customer managed key that
+     * CloudWatch may use (docs/operations/deployment.md, Alarm notifications). Unset: alarms
+     * notify no one.
+     */
+    topicArn?: string;
   };
 }
 
@@ -325,6 +333,30 @@ function requireUrls(
       );
     return v;
   });
+}
+
+/**
+ * The alarm topic's ARN (#93): `arn:<partition>:sns:<region>:<account>:<name>`, a topic name of
+ * at most 256 letters, digits, hyphens and underscores, optionally ending `.fifo`. CloudWatch
+ * alarms publish to a topic in their own region, so the configuration must name its region and
+ * the ARN must match it, and its partition must be the region's as CDK's region table knows it.
+ * Another account's topic is allowed; its access policy must let CloudWatch publish.
+ */
+function topicArn(value: unknown, region: unknown): string {
+  const name = 'alarms.topicArn';
+  if (typeof value !== 'string') fail(`${name} must be an SNS topic ARN`);
+  const m = /^arn:([a-z][a-z0-9-]*):sns:([a-z0-9-]+):([0-9]{12}):([A-Za-z0-9_-]+(\.fifo)?)$/.exec(
+    value,
+  );
+  if (!m || m[4]!.length > 256)
+    fail(`${name} must be an SNS topic ARN: arn:<partition>:sns:<region>:<account>:<topic name>`);
+  if (region === undefined)
+    fail(`${name} needs region to be set in the configuration: the topic must be in that region`);
+  if (m[2] !== region) fail(`${name} must be in the deployment's region, ${String(region)}`);
+  const partition = RegionInfo.get(String(region)).partition;
+  if (partition !== undefined && m[1] !== partition)
+    fail(`${name} must be in the region's partition, ${partition}`);
+  return value;
 }
 
 function requireBoolean(value: unknown, name: string): boolean {
@@ -500,7 +532,8 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     if (typeof r.alarms !== 'object' || r.alarms === null || Array.isArray(r.alarms))
       fail('alarms must be an object');
     for (const key of Object.keys(r.alarms))
-      if (key !== 'inventoryReadUnitsPerHour') fail(`alarms.${key} is not a setting`);
+      if (key !== 'inventoryReadUnitsPerHour' && key !== 'topicArn')
+        fail(`alarms.${key} is not a setting`);
   }
   const alm = (r.alarms ?? {}) as Record<string, unknown>;
   const devOrTest = ['dev', 'test'].includes(r.environment);
@@ -594,6 +627,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       inventoryReadUnitsPerHour: opt(alm.inventoryReadUnitsPerHour, 500_000, (v) =>
         requireRange(v, 'alarms.inventoryReadUnitsPerHour', 10_000, 1_000_000_000),
       ),
+      ...(alm.topicArn === undefined ? {} : { topicArn: topicArn(alm.topicArn, r.region) }),
     },
   };
   // The test sign-in client exists only where nothing real lives (ADR-0016 decision 7).

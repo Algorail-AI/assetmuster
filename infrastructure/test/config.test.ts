@@ -207,6 +207,54 @@ describe('deployment config', () => {
       expect(() => alarms(bad), JSON.stringify(bad)).toThrow(/alarms must be an object/);
   });
 
+  it('validates the alarm topic: an SNS topic in the deployment region and partition (#93)', () => {
+    const topic = (arn: unknown, region: string | null = 'us-east-1') =>
+      parseConfig({ ...valid, ...(region ? { region } : {}), alarms: { topicArn: arn } });
+    const sns = (name: string, account = '123456789012') =>
+      `arn:aws:sns:us-east-1:${account}:${name}`;
+    expect(parseConfig(valid).alarms.topicArn).toBeUndefined();
+    for (const ok of [
+      sns('muster-alarms'),
+      sns('Muster_Alarms-2.fifo'),
+      sns('a'.repeat(256)),
+      sns('b'.repeat(251) + '.fifo'),
+      sns('ops-alarms', '210987654321'), // another account's topic, if its policy allows CloudWatch
+    ])
+      expect(topic(ok).alarms.topicArn, ok).toBe(ok);
+    expect(
+      topic('arn:aws-us-gov:sns:us-gov-west-1:123456789012:alarms', 'us-gov-west-1').alarms
+        .topicArn,
+    ).toBe('arn:aws-us-gov:sns:us-gov-west-1:123456789012:alarms');
+    // A region CDK doesn't know yet has no partition to compare; the smoke's probe catches it.
+    expect(topic('arn:aws:sns:zz-north-9:123456789012:alarms', 'zz-north-9').alarms.topicArn).toBe(
+      'arn:aws:sns:zz-north-9:123456789012:alarms',
+    );
+    const shape = /alarms.topicArn must be an SNS topic ARN/;
+    for (const bad of [
+      'arn:aws:sqs:us-east-1:123456789012:alarms',
+      'arn:aws:sns:us-east-1:12345678901:alarms',
+      sns('a'.repeat(257)),
+      sns('b'.repeat(252) + '.fifo'),
+      sns('alarms.prod'),
+      sns('ops alarms'),
+      sns(''),
+      `${sns('alarms')}:subscription-id`,
+      '',
+      5,
+      null,
+    ])
+      expect(() => topic(bad), String(bad)).toThrow(shape);
+    expect(() => topic('arn:aws:sns:us-west-2:123456789012:alarms')).toThrow(
+      /alarms.topicArn must be in the deployment's region, us-east-1/,
+    );
+    expect(() => topic('arn:aws-cn:sns:us-east-1:123456789012:alarms')).toThrow(
+      /alarms.topicArn must be in the region's partition, aws$/,
+    );
+    expect(() => topic(sns('alarms'), null)).toThrow(
+      /alarms.topicArn needs region to be set in the configuration/,
+    );
+  });
+
   it('defaults the archive settings and validates them', () => {
     expect(parseConfig(valid).archive).toEqual({
       sweepIntervalMinutes: 60,
