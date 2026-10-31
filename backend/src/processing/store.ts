@@ -108,7 +108,19 @@ export class DynamoProcessingStore implements ProcessingStore {
     private readonly doc: DynamoDBDocumentClient,
     private readonly s3: S3Client,
     private readonly t: ProcessingTables,
+    private readonly options: {
+      /**
+       * Bound each S3 read as a whole, every attempt and the body included (the to-do sweep).
+       * Unset, reads are as the SDK's own settings allow.
+       */
+      objectReadTimeoutMs?: number;
+    } = {},
   ) {}
+
+  private readOptions() {
+    const ms = this.options.objectReadTimeoutMs;
+    return ms === undefined ? {} : { abortSignal: AbortSignal.timeout(ms) };
+  }
 
   private async get(table: string, key: { pk: string; sk: string }) {
     // Only the key attributes: callers may pass a richer key object (the review key carries its
@@ -521,13 +533,14 @@ export class DynamoProcessingStore implements ProcessingStore {
   }
 
   readObject(key: string) {
-    return readBoundedObject(this.s3, this.t.evidenceBucket, key);
+    return readBoundedObject(this.s3, this.t.evidenceBucket, key, this.options.objectReadTimeoutMs);
   }
 
   async readDecisionObject(key: string) {
     try {
       const r = await this.s3.send(
         new GetObjectCommand({ Bucket: this.t.evidenceBucket, Key: key }),
+        this.readOptions(),
       );
       const bytes = (await r.Body?.transformToByteArray()) ?? new Uint8Array();
       try {

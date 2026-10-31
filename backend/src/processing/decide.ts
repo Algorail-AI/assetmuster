@@ -43,13 +43,28 @@ export interface DecideDeps {
   observationHotDays: number;
   newAssetId?: () => string;
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Projection's deadline (the to-do sweep, inside Lambda's time limit): projection stops between
+   * fold chunks once it passes, its progress kept. The stream consumer sets none.
+   */
+  deadline?: { at: number; now: () => number };
 }
 
 export type TodoOutcome =
   /** Decided now, or found already decided; archived and projected. */
   | 'done'
-  /** Left for later (the sweep, or a stream retry): it may succeed next time. */
+  /**
+   * Failed with no decision in hand; left for later (a stream retry, or the to-do sweep). Usually
+   * the to-do is still there; if a commit's response was lost it may already be decided, and the
+   * next attempt then continues from that decision.
+   */
   | 'retry'
+  /**
+   * Decided, but archiving or projection failed: the to-do is gone. A stream redelivery continues
+   * from the decision; the to-do sweep cannot see it again (the decision-archive and projection
+   * sweeps pick it up).
+   */
+  | 'unfinished'
   /** Stopped for an operator: corruption or a validation failure. Never retried automatically. */
   | 'stopped';
 
@@ -60,9 +75,11 @@ export class CorruptionError extends Error {}
 
 export async function processTodo(deps: DecideDeps, occ: OccurrenceId): Promise<TodoOutcome> {
   const log = deps.log.child({ ...occ });
+  let decided = false;
   try {
     const decision = await decideOrRecover(deps, occ, log);
     if (decision === 'retry') return 'retry';
+    decided = true; // committed now, or found with its to-do gone
     await archiveDecision(deps, decision, log);
     if (decision.kind === 'assigned') await project(deps, decision.assetId);
     return 'done';
@@ -78,11 +95,11 @@ export async function processTodo(deps: DecideDeps, occ: OccurrenceId): Promise<
       return 'stopped';
     }
     count(deps.metrics, ProcessingMetric.failures);
-    log.error('processing failed; will retry', {
+    log.error(decided ? 'processing failed after its decision' : 'processing failed; will retry', {
       error: (err as Error).message,
       errorName: (err as Error).name,
     });
-    return 'retry';
+    return decided ? 'unfinished' : 'retry';
   }
 }
 

@@ -534,16 +534,74 @@ function isConditionFailure(err: unknown): boolean {
 }
 
 /**
+ * Reads of the sparse `byArchivePending` index: one shard's entries received before a cutoff,
+ * oldest first, and its oldest entry. Each role may query only its own shard letters: the
+ * archiver `P`, the to-do sweep `T` (ADR-0017 section 11).
+ */
+export class DynamoPendingIndex {
+  constructor(
+    protected readonly doc: DynamoDBDocumentClient,
+    protected readonly table: string,
+  ) {}
+
+  async listPending(
+    shard: string,
+    cutoff: string,
+    limit: number,
+    startKey?: Record<string, unknown>,
+  ): Promise<PendingPage> {
+    const r = await this.doc.send(
+      new QueryCommand({
+        TableName: this.table,
+        IndexName: ARCHIVE_PENDING_INDEX,
+        KeyConditionExpression: '#pending = :shard AND #receivedAt < :cutoff',
+        ExpressionAttributeNames: { '#pending': 'archivePending', '#receivedAt': 'receivedAt' },
+        ExpressionAttributeValues: { ':shard': shard, ':cutoff': cutoff },
+        Limit: limit,
+        ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+      }),
+    );
+    const entries = (r.Items ?? []).map((i) => ({
+      key: { pk: String(i.pk), sk: String(i.sk) },
+      receivedAt: String(i.receivedAt),
+      ...(typeof i.instance === 'string' ? { instance: i.instance } : {}),
+    }));
+    return { entries, ...(r.LastEvaluatedKey ? { next: r.LastEvaluatedKey } : {}) };
+  }
+
+  /** A GSI start key is the index keys plus the table keys of the last item read. */
+  resumeAfter(shard: string, entry: { key: ItemKey; receivedAt: string }): Record<string, unknown> {
+    return {
+      archivePending: shard,
+      receivedAt: entry.receivedAt,
+      pk: entry.key.pk,
+      sk: entry.key.sk,
+    };
+  }
+
+  async oldestPending(shard: string): Promise<string | undefined> {
+    const r = await this.doc.send(
+      new QueryCommand({
+        TableName: this.table,
+        IndexName: ARCHIVE_PENDING_INDEX,
+        KeyConditionExpression: '#pending = :shard',
+        ExpressionAttributeNames: { '#pending': 'archivePending' },
+        ExpressionAttributeValues: { ':shard': shard },
+        ScanIndexForward: true,
+        Limit: 1,
+      }),
+    );
+    const first = r.Items?.[0];
+    return first ? String(first.receivedAt) : undefined;
+  }
+}
+
+/**
  * The archiver's access to the observations table. Every call stays inside what its IAM role
  * allows: GetItem, Query on the pending index, and the one housekeeping UpdateItem, which names
  * only `pk`, `sk`, `instance`, `ttl`, `archivedAt`, and `archivePending` and returns nothing.
  */
-export class DynamoArchiveStore implements ArchiveObservationStore {
-  constructor(
-    private readonly doc: DynamoDBDocumentClient,
-    private readonly table: string,
-  ) {}
-
+export class DynamoArchiveStore extends DynamoPendingIndex implements ArchiveObservationStore {
   async getForArchive(key: ItemKey): Promise<ArchiveItem | undefined> {
     const r = await this.doc.send(
       new GetCommand({ TableName: this.table, Key: key, ConsistentRead: true }),
@@ -604,57 +662,6 @@ export class DynamoArchiveStore implements ArchiveObservationStore {
     }
   }
 
-  async listPending(
-    shard: string,
-    cutoff: string,
-    limit: number,
-    startKey?: Record<string, unknown>,
-  ): Promise<PendingPage> {
-    const r = await this.doc.send(
-      new QueryCommand({
-        TableName: this.table,
-        IndexName: ARCHIVE_PENDING_INDEX,
-        KeyConditionExpression: '#pending = :shard AND #receivedAt < :cutoff',
-        ExpressionAttributeNames: { '#pending': 'archivePending', '#receivedAt': 'receivedAt' },
-        ExpressionAttributeValues: { ':shard': shard, ':cutoff': cutoff },
-        Limit: limit,
-        ...(startKey ? { ExclusiveStartKey: startKey } : {}),
-      }),
-    );
-    const entries = (r.Items ?? []).map((i) => ({
-      key: { pk: String(i.pk), sk: String(i.sk) },
-      receivedAt: String(i.receivedAt),
-      ...(typeof i.instance === 'string' ? { instance: i.instance } : {}),
-    }));
-    return { entries, ...(r.LastEvaluatedKey ? { next: r.LastEvaluatedKey } : {}) };
-  }
-
-  /** A GSI start key is the index keys plus the table keys of the last item read. */
-  resumeAfter(shard: string, entry: { key: ItemKey; receivedAt: string }): Record<string, unknown> {
-    return {
-      archivePending: shard,
-      receivedAt: entry.receivedAt,
-      pk: entry.key.pk,
-      sk: entry.key.sk,
-    };
-  }
-
-  async oldestPending(shard: string): Promise<string | undefined> {
-    const r = await this.doc.send(
-      new QueryCommand({
-        TableName: this.table,
-        IndexName: ARCHIVE_PENDING_INDEX,
-        KeyConditionExpression: '#pending = :shard',
-        ExpressionAttributeNames: { '#pending': 'archivePending' },
-        ExpressionAttributeValues: { ':shard': shard },
-        ScanIndexForward: true,
-        Limit: 1,
-      }),
-    );
-    const first = r.Items?.[0];
-    return first ? String(first.receivedAt) : undefined;
-  }
-
   async countPending(
     shard: string,
     stopAtMs?: number,
@@ -681,24 +688,37 @@ export class DynamoArchiveStore implements ArchiveObservationStore {
   }
 }
 
-/** Sweep checkpoints: one item per shard under `SWEEP#archive` in the control table. */
+/**
+ * Sweep checkpoints: one item per shard, `SHARD#<shard>`, and the rotation, `ROTATION`, under the
+ * sweep's own partition in the control table: `SWEEP#archive` by default, `SWEEP#process-todo`
+ * for the to-do sweep. Each sweep's role may touch only its own partition.
+ */
 export class DynamoSweepCheckpoints implements SweepCheckpointStore {
   constructor(
     private readonly doc: DynamoDBDocumentClient,
     private readonly table: string,
+    private readonly partition: string = SWEEP_PARTITION,
+    /** Strongly consistent reads (the to-do sweep); the archiver reads eventually consistent. */
+    private readonly consistentRead = false,
   ) {}
 
-  async getCheckpoint(shard: string): Promise<SweepCheckpoint | undefined> {
-    const r = await this.doc.send(
-      new GetCommand({ TableName: this.table, Key: { pk: SWEEP_PARTITION, sk: `SHARD#${shard}` } }),
+  private get(sk: string) {
+    return this.doc.send(
+      new GetCommand({
+        TableName: this.table,
+        Key: { pk: this.partition, sk },
+        ...(this.consistentRead ? { ConsistentRead: true } : {}),
+      }),
     );
+  }
+
+  async getCheckpoint(shard: string): Promise<SweepCheckpoint | undefined> {
+    const r = await this.get(`SHARD#${shard}`);
     return (r.Item as { checkpoint?: SweepCheckpoint } | undefined)?.checkpoint;
   }
 
   async getStartShard(): Promise<number> {
-    const r = await this.doc.send(
-      new GetCommand({ TableName: this.table, Key: { pk: SWEEP_PARTITION, sk: 'ROTATION' } }),
-    );
+    const r = await this.get('ROTATION');
     const n = (r.Item as { startShard?: unknown } | undefined)?.startShard;
     return typeof n === 'number' && Number.isInteger(n) && n >= 0 ? n : 0;
   }
@@ -707,7 +727,7 @@ export class DynamoSweepCheckpoints implements SweepCheckpointStore {
     await this.doc.send(
       new PutCommand({
         TableName: this.table,
-        Item: { pk: SWEEP_PARTITION, sk: 'ROTATION', startShard: index },
+        Item: { pk: this.partition, sk: 'ROTATION', startShard: index },
       }),
     );
   }
@@ -716,7 +736,7 @@ export class DynamoSweepCheckpoints implements SweepCheckpointStore {
     await this.doc.send(
       new PutCommand({
         TableName: this.table,
-        Item: { pk: SWEEP_PARTITION, sk: `SHARD#${shard}`, checkpoint },
+        Item: { pk: this.partition, sk: `SHARD#${shard}`, checkpoint },
       }),
     );
   }

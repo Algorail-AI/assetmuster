@@ -575,15 +575,18 @@ describe('projection failures are loud', () => {
     // Pretend a second decision committed but its marker vanished.
     store.heads.get(assetId)!.assignGen = 2;
     const again = ingest(observe('cmdb'));
-    expect(await processTodo(deps, again)).toBe('retry');
+    // Decided, then projection failed: the to-do is gone, so the outcome is unfinished.
+    expect(await processTodo(deps, again)).toBe('unfinished');
+    expect(store.todos.size).toBe(0);
     expect(deps.metrics).toMatchObject({ MissingMarkers: expect.any(Number) });
   });
 
   it('retries while the registry or schema pointer is missing, then projects', async () => {
     const occ = ingest(observe('cmdb'));
     store.pointers = undefined;
-    expect(await processTodo(deps, occ)).toBe('retry');
+    expect(await processTodo(deps, occ)).toBe('unfinished');
     store.pointers = { schemaRevision: '1', registryVersion: '01J00000000000000000000000' };
+    // A redelivery continues from the decision it finds.
     expect(await processTodo(deps, occ)).toBe('done');
     expect(store.current.size).toBe(1);
   });

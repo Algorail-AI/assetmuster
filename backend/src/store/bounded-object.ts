@@ -24,9 +24,18 @@ export async function readBoundedObject(
   s3: S3Client,
   bucket: string,
   key: string,
+  /**
+   * Bound the whole read, every attempt and the body included (the to-do sweep). The SDK keeps
+   * its abort listener until the request closes, so this also covers a body that stalls after
+   * the headers arrive, which `requestTimeout` does not.
+   */
+  timeoutMs?: number,
 ): Promise<BoundedObject> {
   try {
-    const r = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    const r = await s3.send(
+      new GetObjectCommand({ Bucket: bucket, Key: key }),
+      timeoutMs === undefined ? {} : { abortSignal: AbortSignal.timeout(timeoutMs) },
+    );
     if (r.ContentLength === undefined || r.ContentLength > MAX_OBJECT_BYTES) {
       (r.Body as { destroy?: () => void } | undefined)?.destroy?.();
       return { kind: 'oversized' };

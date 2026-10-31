@@ -35,6 +35,27 @@ export interface OccurrenceId {
 
 export const occurrenceIdentity = (o: OccurrenceId) => [o.sourceId, o.observationId, o.instance];
 
+/** Undo `encodeKeyComponent`: `%23` is `#`, `%25` is `%`. */
+function decodeKeyComponent(v: string): string {
+  return v.replace(/%23/g, '#').replace(/%25/g, '%');
+}
+
+/**
+ * The occurrence a to-do's key names (`TODO#<sourceId>#<observationId>` / `<instance>`, ADR-0017
+ * section 2), or undefined when the key is not a to-do's. Used by the stream consumer and the
+ * to-do sweep alike.
+ */
+export function todoOccurrenceOfKey(pk: string | undefined, sk: string | undefined) {
+  if (!pk?.startsWith('TODO#') || !sk) return undefined;
+  const parts = pk.slice('TODO#'.length).split('#');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return undefined;
+  return {
+    sourceId: decodeKeyComponent(parts[0]),
+    observationId: decodeKeyComponent(parts[1]),
+    instance: sk,
+  } satisfies OccurrenceId;
+}
+
 /** The `ID#…` partition of an identifier value: type, encoded namespace, normalized value. */
 export function identifierPk(i: Pick<NormalizedIdentifier, 'type' | 'namespace' | 'normalized'>) {
   return `ID#${enc(i.type)}#${enc(i.namespace)}#${enc(i.normalized)}`;
