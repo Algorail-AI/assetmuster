@@ -1067,7 +1067,16 @@ puts each to-do through `processTodo`, the stream consumer's own code. In detail
   same time through the deadline the re-merge pass uses; stopping between any two requests is safe
   by the compare-and-swap design. Every request is bounded (`connectionTimeout` 3 s,
   `requestTimeout` 10 s that throws, `socketTimeout` 5 s for a stalled body), and each S3 read as a
-  whole within 15 s. Checkpoints use a separate client without the hard stop.
+  whole within 15 s. Checkpoints use a separate client without the hard stop. A request already in
+  flight at the hard stop still finishes, so a run normally ends by about 10.6 minutes; one that
+  meets requests timing out for minutes can still reach Lambda's limit and save nothing, which the
+  next run redoes and the heartbeat alarm counts.
+- **Retries cannot starve the walk.** A shard's retries get at most half its items and half its
+  time slice, and its index walk then gets at least half a slice after them, so a slow retry that
+  keeps failing cannot stop the shard reaching new to-dos.
+- **A failed read is not "not deployed".** The quiesce scripts refuse when they cannot read the
+  sweep's or the re-merge pass's name (restore treats only a missing stack as absent), and re-read
+  each one's concurrency and resource after the wait.
 - **Metrics and alarms.** `TodoSweepRuns` (the heartbeat, emitted only when every shard walk and
   the oldest-to-do read finished) and `OldestTodoAgeSeconds` (stuck to-dos included).
   `processing-todo-heartbeat` fires on no run in three 15-minute periods, missing data breaching;

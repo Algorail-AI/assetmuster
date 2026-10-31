@@ -203,10 +203,21 @@ output() {
   aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-$1" \
     --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
 }
-REMERGE=$(output processing RemergeFunctionName 2>/dev/null) || REMERGE=""
-[[ "$REMERGE" == None ]] && REMERGE=""
-TODOSWEEP=$(output processing TodoSweepFunctionName 2>/dev/null) || TODOSWEEP=""
-[[ "$TODOSWEEP" == None ]] && TODOSWEEP=""
+# optional_output STACK KEY: the output, or nothing when the stack or the output does not exist.
+# Any other failure is a failure: a failed read must not pass for "not deployed", or the wait for
+# that function would be skipped and the recovery boundary set while it may still be writing.
+optional_output() {
+  local out
+  if out=$(output "$1" "$2" 2>&1); then
+    [[ "$out" == None ]] || printf '%s\n' "$out"
+    return 0
+  fi
+  [[ "$out" == *"does not exist"* ]] && return 0
+  echo "restore: cannot read $2: ${out:0:300}" >&2
+  return 1
+}
+REMERGE=$(optional_output processing RemergeFunctionName) || die "cannot read the processing stack's outputs; try again"
+TODOSWEEP=$(optional_output processing TodoSweepFunctionName) || die "cannot read the processing stack's outputs; try again"
 idle() { # idle FUNCTION: 0 when it has not run for five minutes
   local busy
   busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/Lambda \
@@ -220,22 +231,35 @@ idle() { # idle FUNCTION: 0 when it has not run for five minutes
 # no run starts after it; one that started before has ended 15 minutes after that change, and the
 # function's CloudFormation resource records when it last changed, no earlier than that. The
 # concurrency metric is only a second look: it arrives late, and a missing datapoint reads as zero.
-long_runner_quiet() { # long_runner_quiet FUNCTION LABEL
-  local fn=$1 label=$2 reserved changed status since wait_for waited=0
+# long_runner_state FUNCTION LABEL: dies unless its reserved concurrency is 0 and its CloudFormation
+# resource is complete; then sets LONG_RUN_STATE to the resource's "STATUS TIMESTAMP".
+LONG_RUN_STATE=""
+long_runner_state() {
+  local fn=$1 label=$2 reserved status
   reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$fn" \
     --query ReservedConcurrentExecutions --output text) || die "cannot read the $label's concurrency"
   [[ "$reserved" == 0 ]] || die "the $label's reserved concurrency is $reserved after the freeze, not 0; run this again once the freeze deploy has finished"
-  changed=$(aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+  LONG_RUN_STATE=$(aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
     --query "StackResources[?PhysicalResourceId=='$fn' && ResourceType=='AWS::Lambda::Function'].[ResourceStatus, Timestamp]" \
     --output text) || die "cannot read when the $label last changed"
-  read -r status since <<<"$changed"
+  read -r status _ <<<"$LONG_RUN_STATE"
   [[ "$status" == *_COMPLETE ]] || die "the $label's resource is ${status:-not found}, not complete; run this again once the freeze deploy has finished"
+}
+long_runner_quiet() { # long_runner_quiet FUNCTION LABEL
+  local fn=$1 label=$2 first since wait_for busy waited=0
+  long_runner_state "$fn" "$label"
+  first=$LONG_RUN_STATE
+  read -r _ since <<<"$first"
   [[ "$since" =~ ^[0-9.]+$ ]] && since="@${since%%.*}"
-  since=$(date -u -d "$since" +%s 2>/dev/null) || die "cannot read when the $label last changed ($changed)"
+  since=$(date -u -d "$since" +%s 2>/dev/null) || die "cannot read when the $label last changed ($first)"
   wait_for=$((since + LONG_RUN_SECONDS - $(date -u +%s)))
   if [[ $wait_for -gt 0 ]]; then
     echo "restore: waiting $(((wait_for + 59) / 60)) minutes, until 16 minutes after the freeze paused the $label, for a run that started before it to end"
     sleep "$wait_for"
+    # Still paused, and not changed by another deploy or a rollback meanwhile; the metric below
+    # could not tell, since it reads a missing datapoint as zero.
+    long_runner_state "$fn" "$label"
+    [[ "$LONG_RUN_STATE" == "$first" ]] || die "the $label changed during the wait (another deploy?); run this again"
   fi
   until idle "$fn"; do
     ((waited >= REMERGE_WAIT_SECONDS)) &&

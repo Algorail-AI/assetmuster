@@ -607,6 +607,39 @@ esm_stub() {
 ) && ok "the to-do sweep test changes nothing outside dev and test, or unless one mapping is enabled and unpaused" ||
   bad "todo_sweep_check refusals (case $?)"
 
+(
+  lib
+  REGION=example-region-1; OBS_TABLE=obs
+  aws() { case "${STUB_GET:-}" in fail) return 254 ;; empty) return 0 ;; item) echo '{"Item":{"receivedAt":{"S":"2026-10-31T12:00:00.000000000Z"}}}' ;; bad) echo 'not json' ;; esac; }
+  [[ $(STUB_GET=fail todo_state s o i) == error ]] || exit 1
+  [[ $(STUB_GET=empty todo_state s o i) == absent ]] || exit 2
+  [[ $(STUB_GET=item todo_state s o i) == 2026-10-31T12:00:00.000000000Z ]] || exit 3
+  [[ $(STUB_GET=bad todo_state s o i) == error ]]
+) && ok "a failed or unreadable to-do read is an error, never 'gone'" || bad "todo_state (case $?)"
+(
+  lib
+  PASS=0; FAIL=0
+  todo_sweep_unavailable >/dev/null; [[ $FAIL -eq 0 ]] || exit 1
+  SMOKE_TODO_SWEEP=1 todo_sweep_unavailable >/dev/null; [[ $FAIL -eq 1 ]] || exit 2
+  # The skip branch for a missing processing stack calls it.
+  awk '/skip processing: stack/ { s = 1 } s && /todo_sweep_unavailable/ { found = 1; exit } /^else$/ && s { exit } END { exit !found }' "$SMOKE"
+) && ok "the to-do sweep test, asked for without a processing stack, fails instead of passing quietly" ||
+  bad "todo_sweep_unavailable (case $?)"
+(
+  lib
+  TMP=""
+  # A second Ctrl-C arrives while cleanup is still putting the stream mapping back.
+  cleanup() { kill -INT "$BASHPID"; echo done > "$TMPD/cleanup.done"; return 0; }
+  rm -f "$TMPD/cleanup.done"
+  trap 'exit 130' INT TERM
+  on_exit
+) >/dev/null 2>&1; [[ -f "$TMPD/cleanup.done" ]] && ok "cleanup finishes even when a second Ctrl-C arrives during it" ||
+  bad "a signal during cleanup cut it short"
+(
+  # The token is renewed after the to-do sweep test, which outlasts its 15-minute lifetime.
+  awk '/^    todo_sweep_check$/ { s = 1; next } s && /TOKEN=\$\(token_for/ { found = 1 } s && /^  else$/ { exit } END { exit !found }' "$SMOKE"
+) && ok "a fresh collector token follows the to-do sweep test" || bad "token refresh after the sweep test"
+
 # ---- Cleanup: deletes a pending collector, disables the sources, and reports failure.
 (
   lib

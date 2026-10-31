@@ -332,6 +332,26 @@ describe('runSweep', () => {
     expect(r.pendingCountComplete).toBe(false);
   });
 
+  it('gives the backlog count two minutes past a budget counted from after the rotation read', async () => {
+    arrive(30);
+    const stops: (number | undefined)[] = [];
+    const count = table.countPending.bind(table);
+    table.countPending = async (shard: string, stopAtMs?: number) => {
+      stops.push(stopAtMs);
+      return count(shard);
+    };
+    checkpoints.getStartShard = async () => {
+      clock += MIN; // a slow rotation read must not shorten the count's allowance
+      return 0;
+    };
+    const afterRotation = clock + MIN;
+    await runSweep(deps());
+    expect(stops).toEqual([
+      afterRotation + DEFAULT_SWEEP_BUDGET.timeBudgetMs + 2 * MIN,
+      afterRotation + DEFAULT_SWEEP_BUDGET.timeBudgetMs + 2 * MIN,
+    ]);
+  });
+
   it('covers all sixteen shards by default', async () => {
     const d = deps();
     delete d.shards;

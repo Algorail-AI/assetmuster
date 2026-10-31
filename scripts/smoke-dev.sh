@@ -277,6 +277,8 @@ cleanup() {
 
 on_exit() {
   local rc=$?
+  # A second Ctrl-C must not cut cleanup short: putting the stream mapping back can take minutes.
+  trap '' INT TERM HUP
   trap - EXIT
   if ! cleanup; then
     [[ $rc -eq 0 ]] && rc=1
@@ -472,15 +474,25 @@ sweep_run() { # sweep_run FUNCTION: one to-do sweep run, waiting out a scheduled
     sleep 15
   done
 }
-todo_item() { # todo_item SOURCE OBSERVATION-ID INSTANCE: the to-do's receivedAt, or nothing
-  aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
-    --key "$(jq -cn --arg p "TODO#$1#$2" --arg s "$3" '{pk: {S: $p}, sk: {S: $s}}')" --output json 2>/dev/null |
-    jq -r '.Item.receivedAt.S // empty'
+todo_state() { # todo_state SOURCE OBSERVATION-ID INSTANCE: the to-do's receivedAt, "absent", or "error"
+  local r
+  # A missing item is a successful read with no output; a failed read is never taken for one.
+  r=$(aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
+    --key "$(jq -cn --arg p "TODO#$1#$2" --arg s "$3" '{pk: {S: $p}, sk: {S: $s}}')" --output json 2>/dev/null) ||
+    { echo error; return 0; }
+  [[ -z "$r" ]] && { echo absent; return 0; }
+  jq -er 'if has("Item") then .Item.receivedAt.S else "absent" end' <<<"$r" 2>/dev/null || echo error
 }
 sweep_last_run() { # sweep_last_run: the latest lastRunAt in the to-do sweep's checkpoints
   aws dynamodb query --region "$REGION" --table-name "$CONTROL_TABLE" --consistent-read \
     --key-condition-expression 'pk = :p' --expression-attribute-values '{":p":{"S":"SWEEP#process-todo"}}' \
     --output json 2>/dev/null | jq -r '[.Items[].checkpoint.M.lastRunAt.S // empty] | max // empty'
+}
+# todo_sweep_unavailable: asked for by name (make smoke-todo-sweep) where there is no processing
+# stack, the to-do sweep test is a failure, not a quiet pass.
+todo_sweep_unavailable() {
+  [[ "${SMOKE_TODO_SWEEP:-}" == 1 ]] || return 0
+  check "the to-do sweep test (SMOKE_TODO_SWEEP=1) has a processing stack to test" deployed "not deployed"
 }
 # todo_sweep_check: stall the stream, submit one report, and show the sweep deciding it once it is
 # past the sweep's 15-minute cutoff; then let the stream deliver the old record and show that it
@@ -504,19 +516,21 @@ todo_sweep_check() {
     return 0
   fi
   since=$(($(date +%s) * 1000 - 60000))
+  # On screen before anything can go wrong, so it is there even if this run is killed outright.
+  echo "     (stalling the stream; if this run is killed, re-enable it: aws lambda update-event-source-mapping --region $REGION --uuid $uuid --enabled)"
   stall_stream "$uuid"
   expect $? "the stream consumer's mapping is disabled" "$(mapping_state "$uuid") $(head -c 300 "$TMP/esm.err" 2>/dev/null)"
   [[ "$(mapping_state "$uuid")" == Disabled ]] || { restore_stream; return 0; }
 
   oid="smoke-$RUN-todo"
   i=$(submit "$oid" ".identifiers[\"vm-id\"] = \"vm-smoke-$RUN-todo\" | .attributes.deviceName = \"smoke-todo\"") || i=""
-  received=$([[ -n "$i" ]] && todo_item "$SRC_A" "$oid" "$i")
-  [[ -n "$received" ]]
+  received=$([[ -n "$i" ]] && todo_state "$SRC_A" "$oid" "$i")
+  [[ "$received" =~ ^[0-9]{4}- ]]
   expect $? "a report is accepted while the stream is stalled, with its to-do" "instance ${i:-none}"
-  [[ -n "$received" ]] || { restore_stream; return 0; }
+  [[ "$received" =~ ^[0-9]{4}- ]] || { restore_stream; return 0; }
   sleep 60
   d=$(SMOKE_PROCESS_SECONDS=0 decision_of "$SRC_A" "$oid" "$i") || d=""
-  [[ -z "$d" && -n "$(todo_item "$SRC_A" "$oid" "$i")" ]] &&
+  [[ -z "$d" && "$(todo_state "$SRC_A" "$oid" "$i")" == "$received" ]] &&
     [[ "$(handled "/muster/$ENVIRONMENT/processworker" stream "$oid" done "$since")" == missing ]]
   expect $? "a minute later the stream has not decided it: no decision, the to-do is there" "${d:0:200}"
 
@@ -534,7 +548,7 @@ todo_sweep_check() {
   jq -e '.kind == "assigned" and .created == true' <<<"${d:-null}" >/dev/null 2>&1
   expect $? "the sweep decided it: a new asset" "${d:0:300}"
   decided=$(jq -r '.decidedAt // empty' <<<"${d:-null}" 2>/dev/null)
-  [[ -z "$(todo_item "$SRC_A" "$oid" "$i")" ]]
+  [[ "$(todo_state "$SRC_A" "$oid" "$i")" == absent ]]
   expect $? "its to-do is gone"
   settle "the sweep's log has it, done" found "" -- handled "/muster/$ENVIRONMENT/todosweep" sweep "$oid" done "$since"
   i_asset=$(jq -r '.assetId // empty' <<<"${d:-null}" 2>/dev/null)
@@ -555,7 +569,8 @@ todo_sweep_check() {
   done
   check "the stream delivered the old record late, and it was handled" found "$code"
   d2=$(SMOKE_PROCESS_SECONDS=0 decision_of "$SRC_A" "$oid" "$i") || d2=""
-  [[ -n "$decided" && "$(jq -r '.decidedAt // empty' <<<"${d2:-null}" 2>/dev/null)" == "$decided" && -z "$(todo_item "$SRC_A" "$oid" "$i")" ]]
+  [[ -n "$decided" && "$(jq -r '.decidedAt // empty' <<<"${d2:-null}" 2>/dev/null)" == "$decided" &&
+    "$(todo_state "$SRC_A" "$oid" "$i")" == absent ]]
   expect $? "the late record changed nothing: same decision, no to-do" "${d2:0:200}"
 }
 
@@ -1209,6 +1224,7 @@ expect $? "response reports duplicate"
 PROCESSING=$(output processing WorkerFunctionName 2>/dev/null || true)
 if [[ -z "$PROCESSING" || "$PROCESSING" == None ]]; then
   echo "skip processing: stack $PREFIX-$ENVIRONMENT-processing is not deployed"
+  todo_sweep_unavailable
 else
   echo "--- processing: observations become assets (ADR-0017)"
   D=$(decision_of "$SRC_A" "$OID" "$INSTANCE") || D=""
@@ -1371,6 +1387,11 @@ else
 
   if [[ "${SMOKE_TODO_SWEEP:-}" == 1 ]]; then
     todo_sweep_check
+    # The test waits past the collector token's 15-minute lifetime; the checks after it need a
+    # live one.
+    TOKEN=$(token_for "$CLIENT_ID" "$CLIENT_SECRET")
+    [[ -n "$TOKEN" ]]
+    expect $? "a fresh collector token after the to-do sweep test"
   else
     echo "     (the to-do sweep's live test runs with make smoke-todo-sweep)"
   fi

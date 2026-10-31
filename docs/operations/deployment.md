@@ -645,8 +645,12 @@ before the run started, which the stream has not decided: a record the stream lo
 than the stream's 24 hours, or one whose retries ran out. Each goes through exactly the code the
 stream uses, so a dropped report is decided within about 15 to 30 minutes. A report the stream
 and the sweep both reach is still decided once. A report that fails before its decision is tried
-again by the next run; it stops starting new work 7 minutes into a run and stops altogether at
-10, so it always records where it got to. Each run logs one `to-do handled` line per report.
+again by the next run. A run starts no new work after 7 minutes, and from 10 minutes its new
+requests to AWS are refused (one already in flight still finishes, within about 35 seconds), so
+it normally ends with minutes to spare to record where it got to. If AWS stops answering
+altogether, a run can still reach Lambda's 15-minute limit and record nothing; the next run then
+redoes its work, and the `todo-heartbeat` alarm counts the missed run. Each run logs one
+`to-do handled` line per report.
 
 Not built yet, so expect these gaps in dev:
 

@@ -51,19 +51,19 @@ export interface SweepReport {
 }
 
 export async function runSweep(deps: SweepDeps): Promise<SweepReport> {
-  const deadline = deps.now().getTime() + deps.budget.timeBudgetMs;
-  const reports: ShardReport[] = (
-    await sweepShards<ConfirmOutcome>({
-      index: deps.observations,
-      checkpoints: deps.checkpoints,
-      work: deps.confirm,
-      log: deps.log,
-      now: deps.now,
-      budget: deps.budget,
-      shards: deps.shards ?? ARCHIVE_SHARDS,
-      workFailedMessage: 'sweep confirmation failed',
-    })
-  ).map(({ walkFailed: _walkFailed, ...r }) => r);
+  const walked = await sweepShards<ConfirmOutcome>({
+    index: deps.observations,
+    checkpoints: deps.checkpoints,
+    work: deps.confirm,
+    log: deps.log,
+    now: deps.now,
+    budget: deps.budget,
+    shards: deps.shards ?? ARCHIVE_SHARDS,
+    workFailedMessage: 'sweep confirmation failed',
+  });
+  // The confirmation budget's end, counted from after the rotation read, as it always was.
+  const deadline = walked.deadline;
+  const reports: ShardReport[] = walked.reports.map(({ walkFailed: _walkFailed, ...r }) => r);
   const shards = reports.map((r) => r.shard);
 
   // Backlog measured on its own, independent of any checkpoint. Keys-only reads, so cheap.

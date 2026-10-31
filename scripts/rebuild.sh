@@ -97,9 +97,11 @@ FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || FUNCTION=""
 [[ -n "$FUNCTION" && "$FUNCTION" != None ]] ||
   die "the rebuild runner is not deployed; deploy $CONFIG (rebuild.enabled) first"
 WORKER=$(output processing WorkerFunctionName) || die "cannot read WorkerFunctionName"
-REMERGE=$(output processing RemergeFunctionName 2>/dev/null) || REMERGE=""
+# A missing output reads as None; a failed read must not pass for "not deployed", or the wait
+# for that function would be skipped.
+REMERGE=$(output processing RemergeFunctionName) || die "cannot read RemergeFunctionName"
 [[ "$REMERGE" == None ]] && REMERGE=""
-TODOSWEEP=$(output processing TodoSweepFunctionName 2>/dev/null) || TODOSWEEP=""
+TODOSWEEP=$(output processing TodoSweepFunctionName) || die "cannot read TodoSweepFunctionName"
 [[ "$TODOSWEEP" == None ]] && TODOSWEEP=""
 TARGET=$(output processing RebuildTargetTable) || die "cannot read RebuildTargetTable"
 # The runner checks every invocation against its deployed shard count; invoking another number
@@ -155,22 +157,35 @@ busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/L
 # before has ended 15 minutes after that change. Its CloudFormation resource records when it last
 # changed, no earlier than when its concurrency became zero, so the wait counts from there. The
 # concurrency metric is only a second look: it arrives late, and a missing datapoint reads as zero.
-long_runner_quiet() { # long_runner_quiet FUNCTION LABEL
-  local fn=$1 label=$2 reserved changed status since wait_for busy
+# long_runner_state FUNCTION LABEL: dies unless its reserved concurrency is 0 and its CloudFormation
+# resource is complete; then sets LONG_RUN_STATE to the resource's "STATUS TIMESTAMP".
+LONG_RUN_STATE=""
+long_runner_state() {
+  local fn=$1 label=$2 reserved status
   reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$fn" \
     --query ReservedConcurrentExecutions --output text) || die "cannot read the $label's concurrency"
   [[ "$reserved" == 0 ]] || die "the $label's reserved concurrency is $reserved, not 0; deploy with processing.paused"
-  changed=$(aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+  LONG_RUN_STATE=$(aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
     --query "StackResources[?PhysicalResourceId=='$fn' && ResourceType=='AWS::Lambda::Function'].[ResourceStatus, Timestamp]" \
     --output text) || die "cannot read when the $label last changed"
-  read -r status since <<<"$changed"
+  read -r status _ <<<"$LONG_RUN_STATE"
   [[ "$status" == *_COMPLETE ]] || die "the $label's resource is ${status:-not found}, not complete; wait for the deploy to finish"
+}
+long_runner_quiet() { # long_runner_quiet FUNCTION LABEL
+  local fn=$1 label=$2 first since wait_for busy waited=0
+  long_runner_state "$fn" "$label"
+  first=$LONG_RUN_STATE
+  read -r _ since <<<"$first"
   [[ "$since" =~ ^[0-9.]+$ ]] && since="@${since%%.*}"
-  since=$(date -u -d "$since" +%s 2>/dev/null) || die "cannot read when the $label last changed ($changed)"
+  since=$(date -u -d "$since" +%s 2>/dev/null) || die "cannot read when the $label last changed ($first)"
   wait_for=$((since + LONG_RUN_SECONDS - $(date -u +%s)))
   if [[ $wait_for -gt 0 ]]; then
     echo "rebuild: waiting $(((wait_for + 59) / 60)) minutes, until 16 minutes after the $label was paused, for a run that started before to end"
     sleep "$wait_for"
+    # Still paused, and not changed by another deploy or a rollback meanwhile; the metric below
+    # could not tell, since it reads a missing datapoint as zero.
+    long_runner_state "$fn" "$label"
+    [[ "$LONG_RUN_STATE" == "$first" ]] || die "the $label changed during the wait (another deploy?); run this again"
   fi
   busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/Lambda \
     --metric-name ConcurrentExecutions --dimensions "Name=FunctionName,Value=$fn" \

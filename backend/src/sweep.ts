@@ -89,10 +89,13 @@ export interface ShardReport<O extends string = string> {
 
 const keyId = (k: ItemKey) => `${k.pk}\u0000${k.sk}`;
 
-/** Walk every shard once, within the budget, and move the rotation on. */
+/**
+ * Walk every shard once, within the budget, and move the rotation on. Returns each shard's report,
+ * and the run's deadline for starting work, counted from after the rotation read.
+ */
 export async function sweepShards<O extends string>(
   deps: ShardSweepDeps<O>,
-): Promise<ShardReport<O>[]> {
+): Promise<{ reports: ShardReport<O>[]; deadline: number }> {
   const all = deps.shards;
   // Start where the last run said to: a shard that got no turn last time goes first, so even if
   // the work is slow enough to overrun its slices, no shard is skipped run after run.
@@ -112,20 +115,18 @@ export async function sweepShards<O extends string>(
   );
 
   const reports = await mapLimit(shards, deps.budget.shardsInParallel, (shard) =>
-    sweepShard(deps, shard, Math.min(deadline, deps.now().getTime() + slice), perShard).catch(
-      (err: unknown): ShardReport<O> => {
-        deps.log.error('sweep shard failed', { shard, error: (err as Error).message });
-        // It failed, but it did get its turn; rotation must move past it, not stick on it.
-        return {
-          shard,
-          hadTurn: true,
-          completed: false,
-          walkFailed: true,
-          attempted: 0,
-          outcomes: { error: 1 } as ShardReport<O>['outcomes'],
-        };
-      },
-    ),
+    sweepShard(deps, shard, deadline, slice, perShard).catch((err: unknown): ShardReport<O> => {
+      deps.log.error('sweep shard failed', { shard, error: (err as Error).message });
+      // It failed, but it did get its turn; rotation must move past it, not stick on it.
+      return {
+        shard,
+        hadTurn: true,
+        completed: false,
+        walkFailed: true,
+        attempted: 0,
+        outcomes: { error: 1 } as ShardReport<O>['outcomes'],
+      };
+    }),
   );
 
   // The next run starts at the first shard that got no turn at all (time ran out before it could
@@ -134,15 +135,19 @@ export async function sweepShards<O extends string>(
   const starved = reports.findIndex((r) => !r.hadTurn);
   const nextStart = (start + (starved === -1 ? 1 : starved)) % all.length;
   if (nextStart !== start) await deps.checkpoints.putStartShard(nextStart);
-  return reports;
+  return { reports, deadline };
 }
 
 async function sweepShard<O extends string>(
   deps: ShardSweepDeps<O>,
   shard: string,
-  deadline: number,
+  runDeadline: number,
+  slice: number,
   itemBudget: number,
 ): Promise<ShardReport<O>> {
+  const shardStart = deps.now().getTime();
+  // Without a retry list, the walk has the shard's slice, as it always has.
+  let deadline = Math.min(runDeadline, shardStart + slice);
   const saved = await deps.checkpoints.getCheckpoint(shard);
   // Resume a pass part-way through with its own cutoff; otherwise start a new pass.
   const resuming = saved?.cursor !== undefined && saved.cutoff !== undefined;
@@ -199,14 +204,24 @@ async function sweepShard<O extends string>(
   };
 
   if (retry && saved?.retry?.length) {
-    const due = saved.retry.slice(0, Math.max(0, itemsLeft));
-    for (const key of saved.retry.slice(due.length)) keep(key); // over this turn's item budget
+    // Retries are bounded on their own, to half the shard's items and half its slice, and the walk
+    // still gets at least half a slice after them: a slow, ever-failing retry cannot stop the
+    // shard's index from being walked, run after run.
+    const retryDeadline = Math.min(runDeadline, shardStart + Math.floor(slice / 2));
+    const due = saved.retry.slice(0, Math.max(0, Math.ceil(itemsLeft / 2)));
+    for (const key of saved.retry.slice(due.length)) keep(key); // over the retries' item share
     itemsLeft -= due.length;
     await mapLimit(due, deps.budget.perShardInFlight, async (key) => {
-      if (pastDeadline()) return keep(key); // the deadline came first: it waits for the next run
+      // The retries' time came first: it waits for the next run.
+      if (deps.now().getTime() >= retryDeadline) return keep(key);
       report.hadTurn = true;
       await attempt(key);
     });
+    const walkStart = deps.now().getTime();
+    deadline = Math.min(
+      runDeadline,
+      Math.max(shardStart + slice, walkStart + Math.floor(slice / 2)),
+    );
   }
 
   for (;;) {

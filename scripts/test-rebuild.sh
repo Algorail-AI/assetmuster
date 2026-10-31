@@ -28,10 +28,19 @@ case "$*" in
   *"OutputKey=='Paused'"*) echo "${STUB_PAUSED:-true}" ;;
   *list-event-source-mappings*) printf '%s\t%s\n' "${STUB_STATE:-Disabled}" "${STUB_MODIFIED:-2020-01-01T00:00:00.000+00:00}" ;;
   *RemergeFunctionName*) echo "${STUB_REMERGE:-muster-dev-remerge}" ;;
-  *TodoSweepFunctionName*) echo "${STUB_TODOSWEEP-muster-dev-todosweep}" ;;
+  *TodoSweepFunctionName*)
+    [[ -n "${STUB_TODOSWEEP_FAIL:-}" ]] && { echo "An error occurred (Throttling) when calling the DescribeStacks operation: Rate exceeded" >&2; exit 254; }
+    echo "${STUB_TODOSWEEP-muster-dev-todosweep}" ;;
   *get-function-concurrency*remerge*) echo "${STUB_REMERGE_RESERVED:-0}" ;;
-  *get-function-concurrency*todosweep*) echo "${STUB_TODOSWEEP_RESERVED:-0}" ;;
-  *describe-stack-resources*todosweep*) printf '%s\t%s\n' "${STUB_TODOSWEEP_STATUS:-UPDATE_COMPLETE}" "${STUB_TODOSWEEP_CHANGED:-2020-01-01T00:00:00.000+00:00}" ;;
+  *get-function-concurrency*todosweep*)
+    # STUB_TODOSWEEP_RESERVED_AFTER: what a second read (after the wait) says.
+    n=$(($(cat "$TMPD_STUB/conc" 2>/dev/null || echo 0) + 1)); echo "$n" > "$TMPD_STUB/conc"
+    [[ $n -gt 1 && -n "${STUB_TODOSWEEP_RESERVED_AFTER:-}" ]] && echo "$STUB_TODOSWEEP_RESERVED_AFTER" || echo "${STUB_TODOSWEEP_RESERVED:-0}" ;;
+  *describe-stack-resources*todosweep*)
+    n=$(($(cat "$TMPD_STUB/res" 2>/dev/null || echo 0) + 1)); echo "$n" > "$TMPD_STUB/res"
+    changed=${STUB_TODOSWEEP_CHANGED:-2020-01-01T00:00:00.000+00:00}
+    [[ $n -gt 1 && -n "${STUB_TODOSWEEP_CHANGED_AFTER:-}" ]] && changed=$STUB_TODOSWEEP_CHANGED_AFTER
+    printf '%s\t%s\n' "${STUB_TODOSWEEP_STATUS:-UPDATE_COMPLETE}" "$changed" ;;
   *describe-stack-resources*) printf 'UPDATE_COMPLETE\t2020-01-01T00:00:00.000+00:00\n' ;;
   *get-function-concurrency*) echo "${STUB_RESERVED:-0}" ;;
   *NumberOfObjects*) echo "${STUB_OBJECTS:-10.0}" ;;
@@ -70,13 +79,14 @@ EOF
 printf '#!/usr/bin/env bash\necho "PNPM $*" >> "$AWS_LOG"\nexit 0\n' > "$TMPD/bin/pnpm"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TMPD/bin/sleep"
 chmod +x "$TMPD/bin/aws" "$TMPD/bin/pnpm" "$TMPD/bin/sleep"
-export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" INVOKES="$TMPD/invokes"
+mkdir -p "$TMPD/stubstate"
+export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" INVOKES="$TMPD/invokes" TMPD_STUB="$TMPD/stubstate"
 cfg() { # cfg ENVIRONMENT [jq-edit]
   jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012",
     removalPolicy: "destroy", processing: {enabled: true, paused: true}, rebuild: {enabled: true, targetGeneration: 2, shards: 1}}' |
     jq "${2:-.}" > "$TMPD/cfg.json"
 }
-run() { rm -f "$INVOKES"; : > "$AWS_LOG"; out=$(bash "$SCRIPT" "$@" 2>&1); rc=$?; }
+run() { rm -f "$INVOKES" "$TMPD_STUB"/*; : > "$AWS_LOG"; out=$(bash "$SCRIPT" "$@" 2>&1); rc=$?; }
 
 bash -n "$SCRIPT" && ok "rebuild.sh parses" || bad "rebuild.sh syntax error"
 bash -n "$SMOKE" && ok "smoke-rebuild.sh parses" || bad "smoke-rebuild.sh syntax error"
@@ -111,6 +121,15 @@ STUB_TODOSWEEP_STATUS=UPDATE_IN_PROGRESS run "$TMPD/cfg.json"
 STUB_TODOSWEEP_CHANGED=$(date -u +%s) run "$TMPD/cfg.json"
 [[ $rc -eq 0 && "$out" == *"waiting 16 minutes, until 16 minutes after the to-do sweep was paused"* ]] &&
   ok "waits until 16 minutes after the to-do sweep was paused, not just for its metric" || bad "sweep wait ($rc): $out"
+STUB_TODOSWEEP_FAIL=1 run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"cannot read TodoSweepFunctionName"* && ! -f "$INVOKES" ]] &&
+  ok "a failed read of the to-do sweep's name is refused, not taken for 'not deployed'" || bad "sweep read failure ($rc)"
+STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_RESERVED_AFTER=1 run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"to-do sweep's reserved concurrency is 1"* && ! -f "$INVOKES" ]] &&
+  ok "a to-do sweep unpaused during the wait is refused" || bad "sweep unpaused during wait ($rc)"
+STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_CHANGED_AFTER=$(($(date -u +%s) + 5)) run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"to-do sweep changed during the wait"* && ! -f "$INVOKES" ]] &&
+  ok "a to-do sweep changed by a deploy during the wait is refused" || bad "sweep changed during wait ($rc)"
 STUB_TODOSWEEP=None run "$TMPD/cfg.json"
 [[ $rc -eq 0 ]] && ! grep -q 'todosweep' "$AWS_LOG" && ok "a deployment without the to-do sweep skips its checks" || bad "no sweep ($rc)"
 STUB_TARGET_COUNT=1 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"is not empty"* && ! -f "$INVOKES" ]] && ok "a non-empty target is refused for a new run" || bad "target ($rc)"

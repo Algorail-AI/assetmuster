@@ -304,6 +304,32 @@ describe('the to-do sweep (ADR-0017 section 12)', () => {
     expect(decisionOf(stuck)).toBeDefined();
   });
 
+  it('a slow retry that keeps failing cannot stop the shard reaching new to-dos, run after run', async () => {
+    index = new FakeTodoIndex(store, () => 'T00');
+    const stuck = ingest(40 * MIN);
+    // Every attempt at it fails, and takes three minutes: longer than a shard's two-minute slice
+    // (an eight-minute budget over four shards, one at a time).
+    const real = store.getObservationItem.bind(store);
+    store.getObservationItem = async (x: OccurrenceId) => {
+      if (x.observationId === stuck.observationId) {
+        clock += 3 * MIN;
+        throw new Error('throttled, slowly');
+      }
+      return real(x);
+    };
+    const budget = { timeBudgetMs: 8 * MIN, shardsInParallel: 1, perShardInFlight: 1 };
+    const shards = ['T00', 'T01', 'T02', 'T03'];
+    await runTodoSweep(deps({ shards, budget }));
+    expect((await checkpoints.getCheckpoint('T00'))!.retry).toHaveLength(1);
+    for (let run = 0; run < 3; run++) {
+      clock += 15 * MIN;
+      const fresh = ingest(16 * MIN);
+      const r = await runTodoSweep(deps({ shards, budget }));
+      expect(r.outcomes, `run ${run}`).toMatchObject({ retry: 1, done: 1 });
+      expect(decisionOf(fresh), `run ${run}`).toBeDefined();
+    }
+  });
+
   it('keeps at most the configured number of keys on a retry list', async () => {
     index = new FakeTodoIndex(store, () => 'T00');
     const failing = [ingest(30 * MIN), ingest(29 * MIN), ingest(28 * MIN)];

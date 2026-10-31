@@ -121,7 +121,7 @@ export async function runTodoSweep(deps: TodoSweepDeps): Promise<TodoSweepReport
   let reports: ShardReport<SweepOutcome>[] = [];
   let rotationFailed = false;
   try {
-    reports = await sweepShards<SweepOutcome>({
+    ({ reports } = await sweepShards<SweepOutcome>({
       index: deps.index,
       checkpoints: deps.checkpoints,
       work,
@@ -133,7 +133,7 @@ export async function runTodoSweep(deps: TodoSweepDeps): Promise<TodoSweepReport
       runCutoff: new Date(started - budget.minAgeMs).toISOString(),
       // Only a failure with no decision in hand: after a decision, the to-do is gone.
       retry: { max: budget.retryListMax, again: (o) => o === 'retry' },
-    });
+    }));
   } catch (err) {
     // The rotation's read or write failed.
     rotationFailed = true;
