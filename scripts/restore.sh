@@ -14,7 +14,9 @@
 # that cannot finish. This script builds every stage's configuration from it, shows each deploy's change
 # preview, and asks before each deploy. The steps (each is skipped once done, so re-running with
 # the same --run-id resumes):
-#   1. Freeze: pause ingestion, administration and the worker, and wait out their timeouts. If
+#   1. Freeze: pause ingestion, administration and processing, and wait out their timeouts: 16
+#      minutes for the re-merge pass and the to-do sweep, counted from when the freeze changed
+#      each one's CloudFormation resource, then until their concurrency metrics are quiet. If
 #      the observations table survived, wait (up to 30 minutes) for the archiver to confirm the
 #      observations, and count the decisions the worker committed but never copied to S3: the
 #      restore decides those occurrences again (ADR-0018 section 4).
@@ -70,8 +72,10 @@ DRAIN_SECONDS=${MUSTER_RESTORE_DRAIN_SECONDS:-1800}
 # The worker's timeout (2 minutes) and a margin: after this, no request or worker that started
 # before the freeze can still be writing.
 QUIET_SECONDS=150
-# The re-merge pass runs for up to 15 minutes; after the freeze it is waited for by its own
-# concurrency metric, for at most this long.
+# The re-merge pass and the to-do sweep run for up to 15 minutes. After the freeze each is waited
+# for until 16 minutes after its CloudFormation resource last changed (its timeout and a minute's
+# margin), then by its own concurrency metric, for at most REMERGE_WAIT_SECONDS more.
+LONG_RUN_SECONDS=960
 REMERGE_WAIT_SECONDS=1200
 
 die() {
@@ -201,14 +205,45 @@ output() {
 }
 REMERGE=$(output processing RemergeFunctionName 2>/dev/null) || REMERGE=""
 [[ "$REMERGE" == None ]] && REMERGE=""
-remerge_idle() { # 0 when the re-merge pass is not deployed, or has not run for five minutes
-  [[ -z "$REMERGE" ]] && return 0
+TODOSWEEP=$(output processing TodoSweepFunctionName 2>/dev/null) || TODOSWEEP=""
+[[ "$TODOSWEEP" == None ]] && TODOSWEEP=""
+idle() { # idle FUNCTION: 0 when it has not run for five minutes
   local busy
   busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/Lambda \
-    --metric-name ConcurrentExecutions --dimensions "Name=FunctionName,Value=$REMERGE" \
+    --metric-name ConcurrentExecutions --dimensions "Name=FunctionName,Value=$1" \
     --start-time "$(date -u -d '-300 seconds' +%Y-%m-%dT%H:%M:%SZ)" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --period 60 --statistics Maximum --query 'max(Datapoints[].Maximum) || `0`' --output text) || return 1
   [[ "${busy%.*}" == 0 ]]
+}
+# The re-merge pass and the to-do sweep write the live tables, and a run started before the freeze
+# may still be writing for up to 15 minutes. The freeze sets their reserved concurrency to zero, so
+# no run starts after it; one that started before has ended 15 minutes after that change, and the
+# function's CloudFormation resource records when it last changed, no earlier than that. The
+# concurrency metric is only a second look: it arrives late, and a missing datapoint reads as zero.
+long_runner_quiet() { # long_runner_quiet FUNCTION LABEL
+  local fn=$1 label=$2 reserved changed status since wait_for waited=0
+  reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$fn" \
+    --query ReservedConcurrentExecutions --output text) || die "cannot read the $label's concurrency"
+  [[ "$reserved" == 0 ]] || die "the $label's reserved concurrency is $reserved after the freeze, not 0; run this again once the freeze deploy has finished"
+  changed=$(aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+    --query "StackResources[?PhysicalResourceId=='$fn' && ResourceType=='AWS::Lambda::Function'].[ResourceStatus, Timestamp]" \
+    --output text) || die "cannot read when the $label last changed"
+  read -r status since <<<"$changed"
+  [[ "$status" == *_COMPLETE ]] || die "the $label's resource is ${status:-not found}, not complete; run this again once the freeze deploy has finished"
+  [[ "$since" =~ ^[0-9.]+$ ]] && since="@${since%%.*}"
+  since=$(date -u -d "$since" +%s 2>/dev/null) || die "cannot read when the $label last changed ($changed)"
+  wait_for=$((since + LONG_RUN_SECONDS - $(date -u +%s)))
+  if [[ $wait_for -gt 0 ]]; then
+    echo "restore: waiting $(((wait_for + 59) / 60)) minutes, until 16 minutes after the freeze paused the $label, for a run that started before it to end"
+    sleep "$wait_for"
+  fi
+  until idle "$fn"; do
+    ((waited >= REMERGE_WAIT_SECONDS)) &&
+      die "the $label is still running $((REMERGE_WAIT_SECONDS / 60)) minutes after the freeze; run this again to continue"
+    echo "restore: waiting for a $label run that started before the freeze to finish"
+    sleep 60
+    waited=$((waited + 60))
+  done
 }
 ask() { # ask QUESTION: 0 for yes
   [[ $YES -eq 1 ]] && return 0
@@ -276,16 +311,8 @@ if ! done_step freeze; then
   # Requests and workers that started before the freeze finish within their timeouts. Only then
   # is the recovery boundary set: every change made before it is in the copy.
   sleep "$QUIET_SECONDS"
-  # The re-merge pass is paused by the freeze too, but a run started before it may still be
-  # writing for up to 15 minutes.
-  waited=0
-  until remerge_idle; do
-    ((waited >= REMERGE_WAIT_SECONDS)) &&
-      die "the re-merge pass is still running $((REMERGE_WAIT_SECONDS / 60)) minutes after the freeze; run this again to continue"
-    echo "restore: waiting for a re-merge run that started before the freeze to finish"
-    sleep 60
-    waited=$((waited + 60))
-  done
+  if [[ -n "$REMERGE" ]]; then long_runner_quiet "$REMERGE" "re-merge pass"; fi
+  if [[ -n "$TODOSWEEP" ]]; then long_runner_quiet "$TODOSWEEP" "to-do sweep"; fi
   date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/frozen-at"
   mark freeze
 fi

@@ -61,6 +61,17 @@
 # limited to the read-throttles and read-gateway-refusals alarms), sns:GetTopicAttributes on the
 # topic, and kms:DescribeKey on its key. SMOKE_PROBE_SECONDS (default 120) bounds each wait.
 #
+# The to-do sweep (ADR-0017 section 12): with SMOKE_TODO_SWEEP=1 (make smoke-todo-sweep), in dev
+# and test only (SMOKE_CONFIRM doesn't extend it), the run also proves a report the stream never
+# delivered is decided by the sweep. It disables the processing worker's stream mapping, outside
+# CloudFormation, submits one report (one more new asset), waits until the report is past the
+# sweep's 15-minute cutoff, runs the sweep once, checks the decision, the asset and the sweep's
+# log, then re-enables the mapping and checks the late stream record changes nothing. About 20
+# extra minutes. Cleanup re-enables the mapping on success, failure and Ctrl-C; if it cannot, the
+# run fails and prints the aws lambda update-event-source-mapping command to run. Your
+# credentials need lambda:UpdateEventSourceMapping, lambda:InvokeFunction on the sweep, and
+# logs:FilterLogEvents. SMOKE_MAPPING_SECONDS (default 300) bounds each wait for the mapping.
+#
 # Not exercised here (unit-tested in backend/test/ingest.test.ts instead):
 #   - 404 "source not registered": unreachable live, because a collector can only be scoped
 #     to registered sources and sources cannot be deleted.
@@ -221,6 +232,7 @@ settle() {
 # Returns non-zero, with instructions, if anything could not be cleaned up.
 cleanup() {
   local ok=0 code="" try user
+  restore_stream || ok=1
   for user in "${PEOPLE_USERS[@]}"; do
     for try in 1 2 3; do
       code=$(delete_person "$user")
@@ -399,6 +411,154 @@ submit() { # submit OBSERVATION-ID [jq-edit]: one observation for SRC_A; prints 
   instance_of "$SRC_A" "$1"
 }
 
+# ---- The to-do sweep's live test (ADR-0017 section 12; make smoke-todo-sweep). It stalls the
+# stream consumer by disabling its event source mapping, outside CloudFormation, so the mapping
+# must always be put back: cleanup re-enables a mapping this run disabled, on success, failure
+# and Ctrl-C, and says how to do it by hand if it cannot.
+MAPPING_UUID="" # set just before this run disables the mapping; cleared once it is enabled again
+mapping_state() { # mapping_state UUID: Enabled, Disabled, Enabling, Disabling, ..., or unknown
+  aws lambda get-event-source-mapping --region "$REGION" --uuid "$1" --query State --output text 2>/dev/null ||
+    echo unknown
+}
+wait_mapping() { # wait_mapping UUID STATE: 0 once it reports STATE; 1 after SMOKE_MAPPING_SECONDS (300)
+  local deadline=$((SECONDS + ${SMOKE_MAPPING_SECONDS:-300}))
+  until [[ "$(mapping_state "$1")" == "$2" ]]; do
+    ((SECONDS >= deadline)) && return 1
+    sleep 5
+  done
+}
+stall_stream() { # stall_stream UUID: disable the stream consumer's mapping; 0 once it is Disabled
+  MAPPING_UUID=$1 # registered before the change, so cleanup puts it back from here on
+  aws lambda update-event-source-mapping --region "$REGION" --uuid "$1" --no-enabled --output json \
+    >/dev/null 2>"$TMP/esm.err" || return 1
+  wait_mapping "$1" Disabled
+}
+restore_stream() { # restore_stream: re-enable a mapping this run disabled; 1, with the command, if it cannot
+  [[ -z "$MAPPING_UUID" ]] && return 0
+  local try
+  for try in 1 2 3; do
+    if aws lambda update-event-source-mapping --region "$REGION" --uuid "$MAPPING_UUID" --enabled --output json \
+      >/dev/null 2>&1 && wait_mapping "$MAPPING_UUID" Enabled; then
+      MAPPING_UUID=""
+      return 0
+    fi
+    sleep 5
+  done
+  echo "smoke: CLEANUP FAILED: the processing worker's stream mapping may still be disabled, so new reports wait for the to-do sweep. Enable it: aws lambda update-event-source-mapping --region $REGION --uuid $MAPPING_UUID --enabled" >&2
+  return 1
+}
+handled_in() { # handled_in TRIGGER OBSERVATION-ID OUTCOME < filter-log-events JSON: found or missing
+  jq -e --arg t "$1" --arg o "$2" --arg out "$3" '[.events[]?.message | fromjson? | objects
+    | select(.message == "to-do handled" and .trigger == $t and .observationId == $o and .outcome == $out)]
+    | length > 0' >/dev/null 2>&1 && echo found || echo missing
+}
+handled() { # handled LOG-GROUP TRIGGER OBSERVATION-ID OUTCOME SINCE-MS: whether a function logged it
+  # JSON output: the CLI merges every page (text output with --query would print None per page).
+  aws logs filter-log-events --region "$REGION" --log-group-name "$1" --start-time "$5" \
+    --filter-pattern "\"to-do handled\" \"$3\"" --output json 2>/dev/null | handled_in "$2" "$3" "$4"
+}
+sweep_run() { # sweep_run FUNCTION: one to-do sweep run, waiting out a scheduled one; prints its report
+  local deadline=$((SECONDS + 900))
+  while :; do
+    if aws lambda invoke --region "$REGION" --function-name "$1" --cli-read-timeout 960 \
+      --cli-binary-format raw-in-base64-out --payload '{"kind":"smoke"}' --output json \
+      "$TMP/sweep.json" >"$TMP/sweep.meta" 2>"$TMP/sweep.err"; then
+      jq -e '.FunctionError | not' "$TMP/sweep.meta" >/dev/null || return 1
+      cat "$TMP/sweep.json"
+      return 0
+    fi
+    # Reserved concurrency 1: a scheduled run holds the slot until it ends.
+    grep -q TooManyRequestsException "$TMP/sweep.err" && ((SECONDS < deadline)) || return 1
+    sleep 15
+  done
+}
+todo_item() { # todo_item SOURCE OBSERVATION-ID INSTANCE: the to-do's receivedAt, or nothing
+  aws dynamodb get-item --region "$REGION" --table-name "$OBS_TABLE" --consistent-read \
+    --key "$(jq -cn --arg p "TODO#$1#$2" --arg s "$3" '{pk: {S: $p}, sk: {S: $s}}')" --output json 2>/dev/null |
+    jq -r '.Item.receivedAt.S // empty'
+}
+sweep_last_run() { # sweep_last_run: the latest lastRunAt in the to-do sweep's checkpoints
+  aws dynamodb query --region "$REGION" --table-name "$CONTROL_TABLE" --consistent-read \
+    --key-condition-expression 'pk = :p' --expression-attribute-values '{":p":{"S":"SWEEP#process-todo"}}' \
+    --output json 2>/dev/null | jq -r '[.Items[].checkpoint.M.lastRunAt.S // empty] | max // empty'
+}
+# todo_sweep_check: stall the stream, submit one report, and show the sweep deciding it once it is
+# past the sweep's 15-minute cutoff; then let the stream deliver the old record and show that it
+# changes nothing. About 20 minutes.
+todo_sweep_check() {
+  local sweep paused mappings uuid state oid i received since due now r d decided d2 last code i_asset
+  echo "--- the to-do sweep decides a report the stream never delivered (ADR-0017 section 12)"
+  if ! probe_allowed "$ENVIRONMENT"; then
+    echo "SKIPPED: the to-do sweep test stalls the stream, so it runs only in dev or test"
+    return 0
+  fi
+  sweep=$(output processing TodoSweepFunctionName 2>/dev/null || true)
+  paused=$(output processing Paused 2>/dev/null || true)
+  mappings=$(aws lambda list-event-source-mappings --region "$REGION" --function-name "$PROCESSING" \
+    --query 'EventSourceMappings[].[UUID, State]' --output text 2>/dev/null) || mappings=""
+  read -r uuid state <<<"$mappings"
+  if [[ -z "$sweep" || "$sweep" == None || "$paused" != false || $(grep -c . <<<"$mappings") -ne 1 || "$state" != Enabled ]]; then
+    check "the to-do sweep is deployed, the pipeline is not paused, and the worker's one mapping is enabled" \
+      "sweep, paused false, one Enabled mapping" \
+      "sweep ${sweep:-none}, paused ${paused:-unknown}, mappings [$(tr '\t' ' ' <<<"$mappings" | paste -sd ';' -)]"
+    return 0
+  fi
+  since=$(($(date +%s) * 1000 - 60000))
+  stall_stream "$uuid"
+  expect $? "the stream consumer's mapping is disabled" "$(mapping_state "$uuid") $(head -c 300 "$TMP/esm.err" 2>/dev/null)"
+  [[ "$(mapping_state "$uuid")" == Disabled ]] || { restore_stream; return 0; }
+
+  oid="smoke-$RUN-todo"
+  i=$(submit "$oid" ".identifiers[\"vm-id\"] = \"vm-smoke-$RUN-todo\" | .attributes.deviceName = \"smoke-todo\"") || i=""
+  received=$([[ -n "$i" ]] && todo_item "$SRC_A" "$oid" "$i")
+  [[ -n "$received" ]]
+  expect $? "a report is accepted while the stream is stalled, with its to-do" "instance ${i:-none}"
+  [[ -n "$received" ]] || { restore_stream; return 0; }
+  sleep 60
+  d=$(SMOKE_PROCESS_SECONDS=0 decision_of "$SRC_A" "$oid" "$i") || d=""
+  [[ -z "$d" && -n "$(todo_item "$SRC_A" "$oid" "$i")" ]] &&
+    [[ "$(handled "/muster/$ENVIRONMENT/processworker" stream "$oid" done "$since")" == missing ]]
+  expect $? "a minute later the stream has not decided it: no decision, the to-do is there" "${d:0:200}"
+
+  due=$(($(date -u -d "$received" +%s) + 930))
+  now=$(date -u +%s)
+  if ((due > now)); then
+    echo "     waiting $(((due - now + 59) / 60)) minutes for the report to pass the sweep's 15-minute cutoff"
+    sleep $((due - now))
+  fi
+  r=$(sweep_run "$sweep") || r=""
+  [[ -n "$r" ]] && echo "     to-do sweep: $(jq -c '{completed, attempted, outcomes, walkFailures}' <<<"$r" 2>/dev/null)"
+  jq -e '.completed == true and .walkFailures == 0' <<<"${r:-null}" >/dev/null 2>&1
+  expect $? "a to-do sweep run completes" "${r:0:300}$(head -c 300 "$TMP/sweep.err" 2>/dev/null)"
+  d=$(SMOKE_PROCESS_SECONDS=120 decision_of "$SRC_A" "$oid" "$i") || d=""
+  jq -e '.kind == "assigned" and .created == true' <<<"${d:-null}" >/dev/null 2>&1
+  expect $? "the sweep decided it: a new asset" "${d:0:300}"
+  decided=$(jq -r '.decidedAt // empty' <<<"${d:-null}" 2>/dev/null)
+  [[ -z "$(todo_item "$SRC_A" "$oid" "$i")" ]]
+  expect $? "its to-do is gone"
+  settle "the sweep's log has it, done" found "" -- handled "/muster/$ENVIRONMENT/todosweep" sweep "$oid" done "$since"
+  i_asset=$(jq -r '.assetId // empty' <<<"${d:-null}" 2>/dev/null)
+  check "the asset reads back with the report's values" ok \
+    "$(asset_where "${i_asset:-none}" '.asset.attributes.deviceName.value == "smoke-todo"')" "$(body)"
+  last=$(sweep_last_run)
+  [[ -n "$last" && "$last" > "$received" ]]
+  expect $? "the sweep's checkpoint was written after the report arrived" "lastRunAt ${last:-none}, received $received"
+
+  # The stream catches up: it delivers the old record, which finds the decision and changes nothing.
+  restore_stream
+  expect $? "the stream consumer's mapping is enabled again" "$(mapping_state "$uuid")"
+  code=missing
+  for _ in $(seq 1 30); do
+    code=$(handled "/muster/$ENVIRONMENT/processworker" stream "$oid" done "$since")
+    [[ "$code" == found ]] && break
+    sleep 10
+  done
+  check "the stream delivered the old record late, and it was handled" found "$code"
+  d2=$(SMOKE_PROCESS_SECONDS=0 decision_of "$SRC_A" "$oid" "$i") || d2=""
+  [[ -n "$decided" && "$(jq -r '.decidedAt // empty' <<<"${d2:-null}" 2>/dev/null)" == "$decided" && -z "$(todo_item "$SRC_A" "$oid" "$i")" ]]
+  expect $? "the late record changed nothing: same decision, no to-do" "${d2:0:200}"
+}
+
 # ---- People sign-in helpers (ADR-0016).
 PEOPLE_USERS=()
 # idp OPERATION JSON: one cognito-idp call whose input (which may hold a password, session, or
@@ -540,7 +700,7 @@ ALWAYS_ALARMS=(archive-backlog-age archive-content-mismatch archive-heartbeat ar
   read-gateway-refusals read-inventory-units read-throttles)
 PROCESSING_ALARMS=(processing-archive-mismatches processing-corruption processing-failures
   processing-missing-markers processing-remerge-heartbeat processing-remerge-incomplete
-  processing-validation-failures)
+  processing-todo-age processing-todo-heartbeat processing-validation-failures)
 
 # stack_state STACK-SUFFIX: deployed, absent, or failed. Only CloudFormation's own "does not
 # exist" answer means absent; any other error is a failure, never read as "not deployed".
@@ -1207,6 +1367,12 @@ else
     else
       echo "SKIPPED: the live schema has no confidential or restricted virtual-system field"
     fi
+  fi
+
+  if [[ "${SMOKE_TODO_SWEEP:-}" == 1 ]]; then
+    todo_sweep_check
+  else
+    echo "     (the to-do sweep's live test runs with make smoke-todo-sweep)"
   fi
 fi
 

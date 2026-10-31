@@ -53,6 +53,8 @@ case "$*" in
   *ReadRoleName*) echo "None" ;;
   *ExportRoleName*) echo "${STUB_EXPORT_ROLE:-None}" ;;
   *WorkerRoleName*) echo "${STUB_WORKER_ROLE:-None}" ;;
+  *TodoSweepRoleName*) echo "${STUB_TODOSWEEP_ROLE:-None}" ;;
+  *LatestStreamArn*) echo "arn:aws:dynamodb:example-region-1:123456789012:table/muster-dev-observations/stream/2026-01-01T00:00:00.000" ;;
   *RemergeRoleName*) echo "${STUB_REMERGE_ROLE:-None}" ;;
   *RebuildRoleName*) echo "${STUB_REBUILD_ROLE:-None}" ;;
   *RebuildFunctionName*) echo "${STUB_REBUILD_ROLE:+muster-dev-rebuild}" ;;
@@ -261,6 +263,29 @@ grep -q "^ok   remerge: a head shard of the byHead index" <<<"$out" &&
   grep -q 'delete-item .*--table-name muster-dev-control .*"SWEEP#process-remerge"},"sk":{"S":"IAMPROBE-' "$AWS_LOG" &&
   ok "the re-merge role is probed, and its checkpoint probe is cleaned up" ||
   bad "remerge probes: $(grep -c 'remerge' <<<"$out") lines"
+
+# The to-do sweep runs every worker probe on a temporary role of its own, with its own write-once
+# S3 key, then its own: the T shards, its checkpoint (cleaned up), and no stream.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_TODOSWEEP_ROLE=muster-dev-todosweeprole STUB_INVENTORY=muster-dev-inventory-g1 \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^ok   to-do sweep: decision put and to-do delete in one transaction" <<<"$out" &&
+  grep -q "^ok   to-do sweep: a to-do shard (T00) of the pending index" <<<"$out" &&
+  grep -q "^FAIL to-do sweep: reading the observations stream .*got allowed, want denied" <<<"$out" &&
+  grep -q "iam create-role --role-name muster-dev-iam-check-todosweep" "$AWS_LOG" &&
+  grep -q "dynamodbstreams describe-stream .*--stream-arn arn:aws:dynamodb:.*/stream/" "$AWS_LOG" &&
+  grep -qE -- "--key decisions/auto/[^ ]+/todosweep.json --if-none-match" "$AWS_LOG" &&
+  grep -q 'delete-item .*--table-name muster-dev-control .*"SWEEP#process-todo"},"sk":{"S":"IAMPROBE-' "$AWS_LOG" &&
+  grep -q 'delete-item .*--table-name muster-dev-control .*"SWEEP#archive"},"sk":{"S":"IAMPROBE-' "$AWS_LOG" &&
+  ok "the to-do sweep is probed on its own role, and its checkpoint probes are cleaned up" ||
+  bad "to-do sweep probes: $(grep -c 'to-do sweep' <<<"$out") lines"
+# The worker is probed for the sweep's extras too, as refusals.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_WORKER_ROLE=muster-dev-workerrole bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL worker: query of a to-do shard (T00) of the pending index .*want denied" <<<"$out" &&
+  grep -q "^FAIL worker: the to-do sweep's checkpoint (SWEEP#process-todo) .*want denied" <<<"$out" &&
+  grep -q 'delete-item .*--table-name muster-dev-control .*"SWEEP#process-todo"},"sk":{"S":"IAMPROBE-[^"]*-worker"' "$AWS_LOG" &&
+  ok "the worker is probed for the to-do shards and the sweep's checkpoint" || bad "worker extras"
 
 # A temporary role that never came into being (a Ctrl-C during its creation) is not a failed
 # cleanup; one this run could not create is never deleted, since it may be another run's.

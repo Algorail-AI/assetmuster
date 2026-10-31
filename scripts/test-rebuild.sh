@@ -28,11 +28,16 @@ case "$*" in
   *"OutputKey=='Paused'"*) echo "${STUB_PAUSED:-true}" ;;
   *list-event-source-mappings*) printf '%s\t%s\n' "${STUB_STATE:-Disabled}" "${STUB_MODIFIED:-2020-01-01T00:00:00.000+00:00}" ;;
   *RemergeFunctionName*) echo "${STUB_REMERGE:-muster-dev-remerge}" ;;
+  *TodoSweepFunctionName*) echo "${STUB_TODOSWEEP-muster-dev-todosweep}" ;;
   *get-function-concurrency*remerge*) echo "${STUB_REMERGE_RESERVED:-0}" ;;
+  *get-function-concurrency*todosweep*) echo "${STUB_TODOSWEEP_RESERVED:-0}" ;;
+  *describe-stack-resources*todosweep*) printf '%s\t%s\n' "${STUB_TODOSWEEP_STATUS:-UPDATE_COMPLETE}" "${STUB_TODOSWEEP_CHANGED:-2020-01-01T00:00:00.000+00:00}" ;;
+  *describe-stack-resources*) printf 'UPDATE_COMPLETE\t2020-01-01T00:00:00.000+00:00\n' ;;
   *get-function-concurrency*) echo "${STUB_RESERVED:-0}" ;;
   *NumberOfObjects*) echo "${STUB_OBJECTS:-10.0}" ;;
   *"s3api list-objects-v2"*) printf '%b\n' "${STUB_LISTED:-7}" ;;
   *get-metric-statistics*remerge*) echo "${STUB_REMERGE_BUSY:-0.0}" ;;
+  *get-metric-statistics*todosweep*) echo "${STUB_TODOSWEEP_BUSY:-0.0}" ;;
   *get-metric-statistics*) echo "${STUB_BUSY:-0.0}" ;;
   *"dynamodb get-item"*) [[ -n "${STUB_RUN_EXISTS:-}" ]] && echo "{\"Item\":{\"phase\":{\"S\":\"views\"},\"shards\":{\"N\":\"${STUB_RUN_SHARDS:-1}\"}}}" || echo '{}' ;;
   *"dynamodb scan"*) echo "${STUB_TARGET_COUNT:-0}" ;;
@@ -97,6 +102,17 @@ STUB_REMERGE_BUSY=1.0 run "$TMPD/cfg.json"
 [[ $rc -eq 2 && "$out" == *"re-merge pass ran in the last"* ]] && ok "a recently busy re-merge pass is refused" || bad "remerge busy ($rc)"
 STUB_MODIFIED=$(date -u +%s) run "$TMPD/cfg.json"
 [[ "$out" == *"waiting 15 minutes"* ]] && ok "waits out 15 minutes after a fresh pause (epoch time)" || bad "quiesce wait: $out"
+STUB_TODOSWEEP_RESERVED=1 run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"to-do sweep's reserved concurrency is 1"* && ! -f "$INVOKES" ]] && ok "a to-do sweep that may still run is refused" || bad "sweep reserved ($rc)"
+STUB_TODOSWEEP_BUSY=1.0 run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"to-do sweep ran in the last"* && ! -f "$INVOKES" ]] && ok "a recently busy to-do sweep is refused" || bad "sweep busy ($rc)"
+STUB_TODOSWEEP_STATUS=UPDATE_IN_PROGRESS run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"UPDATE_IN_PROGRESS, not complete"* && ! -f "$INVOKES" ]] && ok "a to-do sweep a deploy is still changing is refused" || bad "sweep in progress ($rc)"
+STUB_TODOSWEEP_CHANGED=$(date -u +%s) run "$TMPD/cfg.json"
+[[ $rc -eq 0 && "$out" == *"waiting 16 minutes, until 16 minutes after the to-do sweep was paused"* ]] &&
+  ok "waits until 16 minutes after the to-do sweep was paused, not just for its metric" || bad "sweep wait ($rc): $out"
+STUB_TODOSWEEP=None run "$TMPD/cfg.json"
+[[ $rc -eq 0 ]] && ! grep -q 'todosweep' "$AWS_LOG" && ok "a deployment without the to-do sweep skips its checks" || bad "no sweep ($rc)"
 STUB_TARGET_COUNT=1 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"is not empty"* && ! -f "$INVOKES" ]] && ok "a non-empty target is refused for a new run" || bad "target ($rc)"
 STUB_ITEMS=50000000 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"--confirm"* && ! -f "$INVOKES" ]] && ok "an estimate above the limit needs --confirm" || bad "estimate ($rc)"
 STUB_ITEMS=50000000 run "$TMPD/cfg.json" --confirm; [[ $rc -eq 0 ]] && ok "--confirm proceeds" || bad "--confirm ($rc)"

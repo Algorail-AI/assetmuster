@@ -163,6 +163,13 @@ restore() {
     --query ReservedConcurrentExecutions --output text 2>/dev/null)
   [[ -n "$reserved" && "$reserved" != 0 && "$reserved" != None ]] && check "the worker may run again (reserved concurrency $reserved)" ok ||
     check "the worker may run again" failed "reserved concurrency ${reserved:-unknown}"
+  # The to-do sweep was paused with the worker: one run at a time again, on its schedule.
+  local sweep="$PREFIX-$ENVIRONMENT-todosweep" rule
+  reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$sweep" \
+    --query ReservedConcurrentExecutions --output text 2>/dev/null)
+  rule=$(aws events describe-rule --region "$REGION" --name "$PREFIX-$ENVIRONMENT-todo-sweep" --query State --output text 2>/dev/null)
+  [[ "$reserved" == 1 && "$rule" == ENABLED ]] && check "the to-do sweep may run again (reserved concurrency 1, schedule enabled)" ok ||
+    check "the to-do sweep may run again" failed "reserved concurrency ${reserved:-unknown}, schedule ${rule:-unknown}"
   return 0
 }
 
