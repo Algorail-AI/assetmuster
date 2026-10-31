@@ -64,7 +64,9 @@
 # The to-do sweep (ADR-0017 section 12): with SMOKE_TODO_SWEEP=1 (make smoke-todo-sweep), in dev
 # and test only (SMOKE_CONFIRM doesn't extend it), the run also proves a report the stream never
 # delivered is decided by the sweep. It disables the processing worker's stream mapping, outside
-# CloudFormation, submits one report (one more new asset), waits until the report is past the
+# CloudFormation, waits a minute for its pollers to stop (they can go on delivering for a few
+# seconds after it reports Disabled), submits one report (one more new asset; a second one, after
+# a longer wait, if the stream still took the first), waits until the report is past the
 # sweep's 15-minute cutoff, runs the sweep once, checks the decision, the asset and the sweep's
 # log, then re-enables the mapping and checks the late stream record changes nothing. About 20
 # extra minutes. Cleanup re-enables the mapping on success, failure and Ctrl-C; if it cannot, the
@@ -499,6 +501,7 @@ todo_sweep_unavailable() {
 # changes nothing. About 20 minutes.
 todo_sweep_check() {
   local sweep paused mappings uuid state oid i received since due now r d decided d2 last code i_asset
+  local settle attempt stalled reenabled
   echo "--- the to-do sweep decides a report the stream never delivered (ADR-0017 section 12)"
   if ! probe_allowed "$ENVIRONMENT"; then
     echo "SKIPPED: the to-do sweep test stalls the stream, so it runs only in dev or test"
@@ -522,17 +525,34 @@ todo_sweep_check() {
   expect $? "the stream consumer's mapping is disabled" "$(mapping_state "$uuid") $(head -c 300 "$TMP/esm.err" 2>/dev/null)"
   [[ "$(mapping_state "$uuid")" == Disabled ]] || { restore_stream; return 0; }
 
-  oid="smoke-$RUN-todo"
-  i=$(submit "$oid" ".identifiers[\"vm-id\"] = \"vm-smoke-$RUN-todo\" | .attributes.deviceName = \"smoke-todo\"") || i=""
-  received=$([[ -n "$i" ]] && todo_state "$SRC_A" "$oid" "$i")
-  [[ "$received" =~ ^[0-9]{4}- ]]
-  expect $? "a report is accepted while the stream is stalled, with its to-do" "instance ${i:-none}"
-  [[ "$received" =~ ^[0-9]{4}- ]] || { restore_stream; return 0; }
-  sleep 60
-  d=$(SMOKE_PROCESS_SECONDS=0 decision_of "$SRC_A" "$oid" "$i") || d=""
-  [[ -z "$d" && "$(todo_state "$SRC_A" "$oid" "$i")" == "$received" ]] &&
-    [[ "$(handled "/muster/$ENVIRONMENT/processworker" stream "$oid" done "$since")" == missing ]]
-  expect $? "a minute later the stream has not decided it: no decision, the to-do is there" "${d:0:200}"
+  # Lambda's pollers can go on delivering for a while after the mapping reports Disabled (in dev on
+  # 2026-10-31 a report sent 2 seconds after it was handled 1 second later), and AWS does not say
+  # for how long. So the run waits before submitting, checks a minute later that the stream did not
+  # take it, and tries once more with a longer wait if it did.
+  stalled=0
+  for attempt in 1 2; do
+    settle=$((attempt == 1 ? ${SMOKE_STALL_SETTLE_SECONDS:-60} : 3 * ${SMOKE_STALL_SETTLE_SECONDS:-60}))
+    echo "     waiting ${settle}s for the stream's pollers to stop"
+    sleep "$settle"
+    oid="smoke-$RUN-todo-$attempt"
+    i=$(submit "$oid" ".identifiers[\"vm-id\"] = \"vm-smoke-$RUN-todo-$attempt\" | .attributes.deviceName = \"smoke-todo\"") || i=""
+    received=$([[ -n "$i" ]] && todo_state "$SRC_A" "$oid" "$i")
+    [[ "$received" =~ ^[0-9]{4}- ]]
+    expect $? "a report is accepted while the stream is stalled, with its to-do" "instance ${i:-none}"
+    [[ "$received" =~ ^[0-9]{4}- ]] || { restore_stream; return 0; }
+    sleep 60
+    d=$(SMOKE_PROCESS_SECONDS=0 decision_of "$SRC_A" "$oid" "$i") || d=""
+    if [[ -z "$d" && "$(todo_state "$SRC_A" "$oid" "$i")" == "$received" ]] &&
+      [[ "$(handled "/muster/$ENVIRONMENT/processworker" stream "$oid" done "$since")" == missing ]]; then
+      stalled=1
+      break
+    fi
+    echo "     the stream still took report $attempt ${settle}s after its mapping reported Disabled${d:+ (decided)}"
+  done
+  ((stalled == 1))
+  expect $? "a minute later the stream has not decided it: no decision, the to-do is there" \
+    "the stream kept delivering after its mapping reported Disabled; ${d:0:200}"
+  ((stalled == 1)) || { restore_stream; return 0; }
 
   due=$(($(date -u -d "$received" +%s) + 930))
   now=$(date -u +%s)
@@ -559,11 +579,13 @@ todo_sweep_check() {
   expect $? "the sweep's checkpoint was written after the report arrived" "lastRunAt ${last:-none}, received $received"
 
   # The stream catches up: it delivers the old record, which finds the decision and changes nothing.
+  # Only a line written after the mapping is enabled again counts as that late delivery.
+  reenabled=$(($(date +%s) * 1000))
   restore_stream
   expect $? "the stream consumer's mapping is enabled again" "$(mapping_state "$uuid")"
   code=missing
   for _ in $(seq 1 30); do
-    code=$(handled "/muster/$ENVIRONMENT/processworker" stream "$oid" done "$since")
+    code=$(handled "/muster/$ENVIRONMENT/processworker" stream "$oid" done "$reenabled")
     [[ "$code" == found ]] && break
     sleep 10
   done

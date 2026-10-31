@@ -304,7 +304,9 @@ never appear on a command line.
 **The to-do sweep's live test.** `make smoke-todo-sweep` runs the same smoke test plus one more
 check, in dev and test only, and takes about 20 minutes longer. It switches off the processing
 worker's stream delivery (it disables the worker's event source mapping, outside CloudFormation),
-submits one report, and waits until the report is older than the to-do sweep's 15-minute cutoff.
+waits a minute, because Lambda can go on delivering for a few seconds after the mapping reports
+Disabled, submits one report, and waits until the report is older than the to-do sweep's
+15-minute cutoff. If the stream still took the report, it tries once more after a longer wait.
 It then runs the sweep once and checks that the sweep decided the report, the to-do is gone, the
 asset reads back, and the sweep logged it. Finally it switches delivery back on and checks that
 the stream's late copy of the report was handled and changed nothing. The script always switches
