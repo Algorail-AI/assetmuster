@@ -158,9 +158,14 @@ describe('upgrading from before ADR-0018', () => {
 });
 
 describe('pause switches (ADR-0018 section 5)', () => {
+  // One synth per configuration: each bundles every function, so building again per lookup is slow.
+  const built = new Map<string, ReturnType<typeof buildApp>>();
   const env = (config: Record<string, unknown>, fn: 'Ingest' | 'Admin') => {
-    const built = buildApp(parseConfig({ ...base, ...config }));
-    const functions = Template.fromStack(built.ingestion).findResources('AWS::Lambda::Function');
+    const key = JSON.stringify(config);
+    if (!built.has(key)) built.set(key, buildApp(parseConfig({ ...base, ...config })));
+    const functions = Template.fromStack(built.get(key)!.ingestion).findResources(
+      'AWS::Lambda::Function',
+    );
     const [, f] = Object.entries(functions).find(([id]) => id.startsWith(fn))!;
     return (f.Properties.Environment as { Variables: Record<string, unknown> }).Variables;
   };
