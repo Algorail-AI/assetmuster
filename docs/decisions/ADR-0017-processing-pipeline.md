@@ -1092,6 +1092,69 @@ puts each to-do through `processTodo`, the stream consumer's own code. In detail
   isolation test above) is moved to the release batch (#87); isolation rests on the sweep's own
   function and reserved concurrency, which the infrastructure tests check.
 
+**As built (2026-11-02, #75): the decision-archive and projection sweeps.** Both run the to-do
+sweep's shard walk and bookkeeping (`backend/src/processing/sweep-run.ts`, shared by all three:
+the run-level cutoff, the retry list of at most 25 keys per shard, the hard stop on the work's
+clients, bounded requests, failures outside an item added to `Failures`, the heartbeat only when
+every walk and the age read finished). In detail:
+- **Decision-archive sweep** (`backend/src/processing/decision-archive-sweep.ts`, function
+  `<prefix>-<env>-decisionarchive`): every 5 minutes, over the `D` shards of `byArchivePending`.
+  - *Cutoff against arrival.* That index's sort key is the occurrence's `receivedAt`, so the
+    5-minute cutoff is measured against arrival, not commit. During a stream backlog the sweep
+    may reach a decision the stream is archiving that moment; the race is safe (write-once copy,
+    then the conditional housekeeping update, section 10).
+  - *The work.* Each decision is read strongly. Absent or already archived is done (the index
+    lags archives and TTL expiry, and a restore can copy a retry key into a fresh table). It is
+    validated structurally (`validateDecision`) and its `archivePending` must be its identity's
+    shard; then `archiveDecision`, the stream's own code, copies it and marks it. The evidence
+    digest is not checked: that needs observation reads, which this role deliberately lacks. A
+    copy that differs is counted (`ArchiveMismatches`) and left; it is met again every pass.
+  - *Age from commit.* `OldestUnarchivedDecisionAgeSeconds` counts from each decision's
+    `decidedAt`, so a backlog of old reports decided now does not raise it. Each shard is read
+    oldest-arrival first; since a decision is never decided before it arrives, the read stops once
+    an entry's arrival age is no larger than the oldest commit age found. A shard needing more
+    than 100 item reads, or a read past 4 minutes, is a failed read (no heartbeat, one
+    `Failures`), never a smaller age.
+  - *Time.* No work starts after 2 minutes; hard stop at 3; Lambda timeout 5. Asynchronous with
+    two retries and a **maximum event age of 5 minutes**, not 15: a queued run older than one
+    interval is replaced by the next.
+  - *Pause.* It keeps running while processing is paused (sections 11 and 13), except in an
+    evidence restore: with `rebuild.mode` `restore` (both stages) its reserved concurrency is 0
+    and its schedule disabled, because a copy landing part-way through would make the restore's
+    readings of the evidence disagree. `scripts/restore.sh` lets it drain first, then waits 6
+    minutes after the observations-stage deploy stops it; the switch starts it again.
+  - *Role.* Exactly section 11's list; the housekeeping statement is built by the code that
+    builds the resolver roles' one.
+  - *Alarms.* `processing-decision-archive-heartbeat` (no completed run in three 5-minute
+    periods, missing data breaching) and `processing-decision-archive-age` (over 600 seconds).
+- **Projection sweep** (`backend/src/processing/projection-sweep.ts`, function
+  `<prefix>-<env>-projectionsweep`): every 15 minutes, over the `Q` shards of `byProjectPending`
+  (keys only, on every inventory generation), cutoff 15 minutes against `projectPendingAt`.
+  - *The work.* The head is read strongly first: no head, or no `projectPendingAt`, is done (the
+    index was behind a merge, or a retry key names an asset a fresh generation never had).
+    Otherwise `project()` as the stream calls it, with the hard stop as its deadline. Its log
+    line carries `project()`'s result.
+  - *Missing markers checked first.* `fold` now rereads the head strongly before reporting a
+    missing marker: another projector that folded and deleted the markers between `fold`'s head
+    read and its marker query advanced the head first, so the fold starts again from it. Only a
+    marker still needed and still missing is counted, as `MissingMarkerError`. This applies to
+    every caller.
+  - *Time and pause.* The to-do sweep's limits (7, 10 and 15 minutes); paused with the pipeline.
+    Four projections at once, as the re-merge pass.
+  - *Role.* The re-merge pass's grants come from one method (`projectionGrants`), each function
+    adding its own index shards and checkpoint (`Q*` of `byProjectPending` and
+    `SWEEP#process-project` here); the re-merge role's statements are unchanged.
+  - *Alarms.* `processing-projection-heartbeat` (three 15-minute periods) and
+    `processing-projection-age` (over an hour).
+- **Checkpoints.** `SWEEP#process-archive` and `SWEEP#process-project`, each `SHARD#<shard>` and
+  `ROTATION`, read strongly. Section 11's role lists already name them.
+- **Drain.** `scripts/rebuild.sh` (repair mode only) starts the runner once the `D` shards are
+  empty, waiting up to 30 minutes, and refuses otherwise (step 3 above). `scripts/restore.sh`
+  waits for decisions as well as observations in its freeze, then warns and goes on.
+- **Live test.** `make smoke-unfinished` denies both resolver roles their decision copies,
+  shows each sweep finishing its half of a report left undone, and replays the report's stream
+  record to show it changes nothing.
+
 ### 13. Rebuild
 
 `rebuild` regenerates every projection from evidence (INV-D2) while the tables are intact. It ships

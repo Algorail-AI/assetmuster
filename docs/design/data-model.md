@@ -365,7 +365,8 @@ GSI `byAsset` on assignment items gives an asset's history (A5, A8). Sparse GSI 
 (`archivePending`, `receivedAt`; keys plus `instance`) lists observations whose archive is not yet
 confirmed, so the archiver's sweep costs follow the backlog, not the table (ADR-0011). Its shard
 letter says whose entry it is: `P` observations (the archiver), `T` to-dos (the processing to-do
-sweep), `D` decisions awaiting archive (ADR-0017); IAM limits each role to its own letter.
+sweep), `D` decisions awaiting archive (the decision-archive sweep, ADR-0017); IAM limits each
+role to its own letter.
 
 **inventory**
 
@@ -384,7 +385,10 @@ sweep), `D` decisions awaiting archive (ADR-0017); IAM limits each role to its o
 | Type listing | `TYPE#<assetType>` | `ASSET#<assetId>` | Cheap "all assets of type X" |
 
 GSIs: `byFreshness` (`freshnessStatus`, `lastObservedAt`) for the stale/expiring lists; `byCuration`
-(`curationState`, `updatedAt`).
+(`curationState`, `updatedAt`); sparse `byHead` (`headShard` `H00`..`H15`, `assetId`; keys plus
+the merge states) on asset heads, for the re-merge pass (ADR-0017 section 7); and sparse, keys-only
+`byProjectPending` (`projectPendingShard` `Q00`..`Q15`, `projectPendingAt`) on heads with a
+decision not yet merged, for the projection sweep (ADR-0017 section 12).
 
 **control**
 
