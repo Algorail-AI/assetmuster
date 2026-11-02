@@ -1,4 +1,4 @@
-.PHONY: install setup lint format typecheck test web synth test-hooks portability validate-config json-schema check-json-schema audit smoke smoke-quick smoke-restore seed-dev ci
+.PHONY: install setup lint format typecheck test web synth test-hooks portability validate-config json-schema check-json-schema audit smoke smoke-quick smoke-todo-sweep smoke-restore seed-dev ci
 
 install:
 	pnpm install --frozen-lockfile
@@ -78,6 +78,11 @@ audit:
 #   rebuild into a fresh table, compare, restore (about 30 minutes; it deploys twice).
 smoke-quick:
 	bash scripts/smoke-dev.sh
+
+# smoke-quick, plus the to-do sweep's live test (ADR-0017 section 12): it stalls the stream for
+# about 20 minutes and shows the sweep deciding a report the stream never delivered.
+smoke-todo-sweep:
+	SMOKE_TODO_SWEEP=1 bash scripts/smoke-dev.sh
 
 # The evidence restore's whole cycle (ADR-0018). Separate from smoke: it pauses ingestion for one
 # to two hours.

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Prove, against the real AWS services, that the deployed archiver, ingest, admin, read, worker and
-# rebuild roles can do what ADR-0011 and ADR-0017 allow and nothing else.
+# rebuild roles (and the to-do sweep, re-merge, export and restore roles where deployed) can do
+# what ADR-0011 and ADR-0017 allow and nothing else.
 #
 # NETWORK: yes. Uses IAM, STS, DynamoDB, S3, and CloudFormation with the AWS credentials in
 # your environment, which need permission to create and delete an IAM role.
@@ -44,10 +45,17 @@
 #            puts; the decision housekeeping update; a write-once decision archive.
 #   denied:  the same writes outside a transaction; any write to an observation (SRC#); steward
 #            decisions, manual values and sweep checkpoints; a housekeeping update touching other
-#            attributes; a transaction asking for the old item; index queries; S3 writes outside
+#            attributes; a transaction asking for the old item; S3 writes outside
 #            decisions/auto/ or without If-None-Match; listing the bucket outside observations/;
 #            reading raw requests.
 #   and:     listing observations/ is allowed, so a missing occurrence archive reads as 404.
+#   denied too: a query of a to-do shard (T00) and the to-do sweep's checkpoint.
+# To-do sweep (ADR-0017 section 12), when the processing stack is deployed: every worker probe
+#   above, as its role holds the same grants, plus
+#   allowed: a query of a to-do shard (T00) of the pending index; its own checkpoint
+#            (SWEEP#process-todo), written and read.
+#   denied:  queries of observation (P00) and decision (D00) shards; the re-merge pass's and the
+#            archiver's checkpoints; a query of the byHead index; reading the observations stream.
 # Re-merge pass (ADR-0017 section 7), when the processing stack is deployed:
 #   allowed: a query of a head shard of the byHead index; transactional head, field-index and
 #            pending-marker writes; reads of observations, decisions and the schema; its own
@@ -148,6 +156,8 @@ ARCHIVER_ROLE=$(output archive ArchiverRoleName) || die "cannot read stack $PREF
 INGEST_ROLE=$(output ingestion IngestRoleName) || die "cannot read stack $PREFIX-$ENVIRONMENT-ingestion"
 WORKER_ROLE=$(output processing WorkerRoleName 2>/dev/null) || WORKER_ROLE=""
 [[ "$WORKER_ROLE" == None ]] && WORKER_ROLE=""
+TODOSWEEP_ROLE=$(output processing TodoSweepRoleName 2>/dev/null) || TODOSWEEP_ROLE=""
+[[ "$TODOSWEEP_ROLE" == None ]] && TODOSWEEP_ROLE=""
 ADMIN_ROLE=$(output ingestion AdminRoleName) || die "cannot read AdminRoleName"
 TABLE=$(output storage ObservationsTableName) || die "cannot read stack $PREFIX-$ENVIRONMENT-storage"
 CONTROL=$(output storage ControlTableName) || die "cannot read ControlTableName"
@@ -159,7 +169,7 @@ BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketNa
 RUN="iam-check-$(date -u +%Y%m%d%H%M%S)-$(printf '%04x' $((RANDOM % 65536)))"
 # One temporary role per probed role, named for it; every name this run may use is checked first.
 TEMP_BASE="$PREFIX-$ENVIRONMENT-iam-check"
-TEMP_LABELS=(archiver ingest admin worker remerge read export restore rebuild)
+TEMP_LABELS=(archiver ingest admin worker todosweep remerge read export restore rebuild)
 TMP=$(mktemp -d)
 key() { printf '{"pk":{"S":"%s"},"sk":{"S":"%s"}}' "$1" "$2"; }
 OBS_KEY=$(key "SRC#$RUN" "OBS#probe")
@@ -194,6 +204,9 @@ REMERGE_ROLE=$(output processing RemergeRoleName 2>/dev/null) || REMERGE_ROLE=""
 REMERGE_CTL_KEYS=("$(key "SWEEP#process-remerge" "IAMPROBE-$RUN")" "$(key "SWEEP#$RUN" remerge)"
   "$(key "REVIEW#IAMPROBE-$RUN" remerge)" "$(key SCHEMA "PROBE-$RUN")")
 REMERGE_STRAY_OBS=("$(key "DECAUTO#$RUN#remerge" "$INSTANCE")")
+# The to-do sweep's checkpoint probe writes the first; the rest must never be written.
+TODOSWEEP_CTL_KEYS=("$(key "SWEEP#process-todo" "IAMPROBE-$RUN")" "$(key "SWEEP#process-todo" "IAMPROBE-$RUN-worker")"
+  "$(key "SWEEP#process-remerge" "IAMPROBE-$RUN-todo")" "$(key "SWEEP#archive" "IAMPROBE-$RUN")")
 REBUILD_ROLE=$(output processing RebuildRoleName 2>/dev/null) || REBUILD_ROLE=""
 [[ "$REBUILD_ROLE" == None ]] && REBUILD_ROLE=""
 REBUILD_FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || REBUILD_FUNCTION=""
@@ -230,7 +243,7 @@ cleanup() {
       aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
     done
     for k in "$ADMIN_OK_KEY" "${ADMIN_DENIED_KEYS[@]}" "$WORKER_REVIEW_KEY" "${WORKER_STRAY_CTL[@]}" \
-      "${REMERGE_CTL_KEYS[@]}"; do
+      "${REMERGE_CTL_KEYS[@]}" "${TODOSWEEP_CTL_KEYS[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$CONTROL" --key "$k" || ok=1
     done
     for k in "$WORKER_DEC_KEY" "${WORKER_STRAY_OBS[@]}" "${REMERGE_STRAY_OBS[@]}"; do
@@ -559,80 +572,116 @@ probe "admin: a transaction mixing an allowed key with SWEEP#" denied \
   transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}},{"Put":{"TableName":"%s","Item":%s}}]' \
     "$CONTROL" "$(item "IAMPROBE#$RUN" probe)" "$CONTROL" "$(item "SWEEP#$RUN" probe)")"
 
-# ---- The processing worker (ADR-0017 section 11), while it is deployed.
-if [[ -n "$WORKER_ROLE" ]]; then
-  use_policies "$WORKER_ROLE" worker
+# ---- The resolver roles (ADR-0017 section 11): the stream consumer ("worker") and the to-do sweep
+# hold the same grants, from one place in the processing stack; each adds only its own. WHO names
+# the role in the probe names; TAG keeps its write-once S3 keys apart from the other's.
+resolver_probes() { # resolver_probes WHO TAG
+  local who=$1 tag=$2
   DECISION_TX=$(printf '[{"Put":{"TableName":"%s","Item":%s}},{"Delete":{"TableName":"%s","Key":%s}}]' \
     "$TABLE" "$(item "DECAUTO#$RUN#probe" "$INSTANCE")" "$TABLE" "$(key "TODO#$RUN#probe" "$INSTANCE")")
   if wait_until transact "$DECISION_TX"; then
-    result "worker: decision put and to-do delete in one transaction" ok
+    result "$who: decision put and to-do delete in one transaction" ok
   else
-    result "worker: decision put and to-do delete in one transaction" failed "not permitted"
+    result "$who: decision put and to-do delete in one transaction" failed "not permitted"
   fi
-  probe "worker: standalone decision put" denied \
+  probe "$who: standalone decision put" denied \
     as_role dynamodb put-item --region "$REGION" --table-name "$TABLE" --item "$(item "DECAUTO#$RUN#probe" x)"
-  probe "worker: standalone decision delete" denied \
+  probe "$who: standalone decision delete" denied \
     as_role dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$WORKER_DEC_KEY"
-  probe "worker: standalone to-do delete" denied \
+  probe "$who: standalone to-do delete" denied \
     as_role dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$(key "TODO#$RUN#probe" "$INSTANCE")"
-  probe "worker: transactional write to an observation (SRC#)" denied put_tx "$TABLE" "$(item "SRC#$RUN" "OBS#worker")"
-  probe "worker: update of an observation (SRC#)" denied \
+  probe "$who: transactional write to an observation (SRC#)" denied put_tx "$TABLE" "$(item "SRC#$RUN" "OBS#worker")"
+  probe "$who: update of an observation (SRC#)" denied \
     update --key "$OBS_KEY" --update-expression 'SET note = :n' --expression-attribute-values '{":n":{"S":"x"}}'
-  probe "worker: a steward decision (DECSTEWARD#)" denied put_tx "$TABLE" "$(item "DECSTEWARD#$RUN" probe)"
-  probe "worker: decision housekeeping update" allowed \
+  probe "$who: a steward decision (DECSTEWARD#)" denied put_tx "$TABLE" "$(item "DECSTEWARD#$RUN" probe)"
+  probe "$who: decision housekeeping update" allowed \
     update --key "$WORKER_DEC_KEY" --update-expression 'SET archivedAt = :n, #t = :e REMOVE archivePending' \
     --expression-attribute-names '{"#t":"ttl"}' --expression-attribute-values '{":n":{"S":"x"},":e":{"N":"1"}}'
-  probe "worker: housekeeping update touching the decision payload" denied \
+  probe "$who: housekeeping update touching the decision payload" denied \
     update --key "$WORKER_DEC_KEY" --update-expression 'SET decision = :d' --expression-attribute-values '{":d":{"M":{}}}'
-  probe "worker: a transaction asking for the old item" denied \
+  probe "$who: a transaction asking for the old item" denied \
     transact "$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}}]' \
       "$TABLE" "$(item "DECAUTO#$RUN#probe" "$INSTANCE")")"
   # A failed condition check must not hand back the item it checked (1b-09).
-  probe "worker: a condition check asking for the old item" denied \
+  probe "$who: a condition check asking for the old item" denied \
     transact "$(printf '[{"ConditionCheck":{"TableName":"%s","Key":%s,"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}}]' \
       "$TABLE" "$WORKER_DEC_KEY")"
-  probe "worker: query of the pending index" denied \
-    as_role dynamodb query --region "$REGION" --table-name "$TABLE" --index-name byArchivePending \
-    --key-condition-expression 'archivePending = :s' --expression-attribute-values '{":s":{"S":"T00"}}' --max-items 1
   if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
-    probe "worker: transactional head put" allowed put_tx "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
-    probe "worker: standalone head put" denied \
+    probe "$who: transactional head put" allowed put_tx "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
+    probe "$who: standalone head put" denied \
       as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
-    probe "worker: a manual value (MANUAL#)" denied put_tx "$INVENTORY" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
+    probe "$who: a manual value (MANUAL#)" denied put_tx "$INVENTORY" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
     for p in "ID#IAMPROBE-$RUN CLAIM" "TYPE#IAMPROBE-$RUN ASSET#probe" "PENDING#IAMPROBE-$RUN 000000000001" \
       "IDX#IAMPROBE-$RUN ASSET#probe"; do
       read -r ppk psk <<<"$p"
-      probe "worker: transactional ${ppk%%#*}# put" allowed put_tx "$INVENTORY" "$(item "$ppk" "$psk")"
-      probe "worker: standalone ${ppk%%#*}# put" denied \
+      probe "$who: transactional ${ppk%%#*}# put" allowed put_tx "$INVENTORY" "$(item "$ppk" "$psk")"
+      probe "$who: standalone ${ppk%%#*}# put" denied \
         as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "$ppk" STANDALONE)"
     done
     # The merge replaces field-index entries: a delete, also only inside a transaction.
-    probe "worker: transactional IDX# delete" allowed \
+    probe "$who: transactional IDX# delete" allowed \
       transact "$(printf '[{"Delete":{"TableName":"%s","Key":%s}}]' "$INVENTORY" "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")")"
-    probe "worker: standalone IDX# delete" denied \
+    probe "$who: standalone IDX# delete" denied \
       as_role dynamodb delete-item --region "$REGION" --table-name "$INVENTORY" --key "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")"
   fi
-  probe "worker: transactional review put" allowed put_tx "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" probe)"
-  probe "worker: standalone review put" denied \
+  probe "$who: transactional review put" allowed put_tx "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" probe)"
+  probe "$who: standalone review put" denied \
     as_role dynamodb put-item --region "$REGION" --table-name "$CONTROL" --item "$(item "REVIEW#IAMPROBE-$RUN" standalone)"
-  probe "worker: a sweep checkpoint (SWEEP#)" denied put_tx "$CONTROL" "$(item "SWEEP#$RUN" worker)"
-  probe "worker: decision archive write with If-None-Match" allowed put --key "decisions/auto/$RUN/probe.json" --if-none-match '*'
-  probe "worker: decision archive write without If-None-Match" denied put --key "decisions/auto/$RUN/probe2.json"
-  probe "worker: S3 write outside decisions/auto/" denied put --key "observations/$RUN/worker.json" --if-none-match '*'
-  probe "worker: listing the evidence bucket" denied \
+  probe "$who: a sweep checkpoint (SWEEP#)" denied put_tx "$CONTROL" "$(item "SWEEP#$RUN" worker)"
+  probe "$who: decision archive write with If-None-Match" allowed put --key "decisions/auto/$RUN/$tag.json" --if-none-match '*'
+  probe "$who: decision archive write without If-None-Match" denied put --key "decisions/auto/$RUN/$tag-2.json"
+  probe "$who: S3 write outside decisions/auto/" denied put --key "observations/$RUN/$tag.json" --if-none-match '*'
+  probe "$who: listing the evidence bucket" denied \
     as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --max-items 1
   # Occurrence archives, read-only (ADR-0018 section 6): listing observations/ makes a missing
   # archive answer 404, so an occurrence no longer hot is told apart from a refused read.
-  probe "worker: listing observations/" allowed \
+  probe "$who: listing observations/" allowed \
     as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix observations/ --max-items 1
-  probe "worker: listing decisions/auto/" denied \
+  probe "$who: listing decisions/auto/" denied \
     as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix decisions/auto/ --max-items 1
-  probe "worker: S3 read of a missing occurrence archive is not-found" NoSuchKey \
+  probe "$who: S3 read of a missing occurrence archive is not-found" NoSuchKey \
     as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
-  probe "worker: S3 read outside observations/ and decisions/auto/" denied \
+  probe "$who: S3 read outside observations/ and decisions/auto/" denied \
     as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "raw/$RUN/missing.json" "$TMP/out"
+}
+if [[ -n "$WORKER_ROLE" ]]; then
+  use_policies "$WORKER_ROLE" worker
+  resolver_probes worker worker
+  # Only the to-do sweep queries the to-do shards and keeps the to-do checkpoint.
+  probe "worker: query of a to-do shard (T00) of the pending index" denied query_shard T00
+  probe "worker: the to-do sweep's checkpoint (SWEEP#process-todo)" denied \
+    as_role dynamodb put-item --region "$REGION" --table-name "$CONTROL" --item "$(item "SWEEP#process-todo" "IAMPROBE-$RUN-worker")"
 else
   echo "verify-archiver-iam: processing stack not deployed; worker probes skipped"
+fi
+
+# ---- The to-do sweep (ADR-0017 section 12): the worker's grants, the T shards and its checkpoint.
+if [[ -n "$TODOSWEEP_ROLE" ]]; then
+  use_policies "$TODOSWEEP_ROLE" todosweep
+  resolver_probes "to-do sweep" todosweep
+  sweep_put() { as_role dynamodb put-item --region "$REGION" --table-name "$CONTROL" --item "$1"; }
+  probe "to-do sweep: a to-do shard (T00) of the pending index" allowed query_shard T00
+  probe "to-do sweep: an observation shard (P00) of the pending index" denied query_shard P00
+  probe "to-do sweep: a decision shard (D00) of the pending index" denied query_shard D00
+  probe "to-do sweep: its own checkpoint (SWEEP#process-todo)" allowed \
+    sweep_put "$(item "SWEEP#process-todo" "IAMPROBE-$RUN")"
+  probe "to-do sweep: read of its own checkpoint" allowed \
+    get --table-name "$CONTROL" --key "$(key "SWEEP#process-todo" "IAMPROBE-$RUN")"
+  probe "to-do sweep: the re-merge pass's checkpoint" denied \
+    sweep_put "$(item "SWEEP#process-remerge" "IAMPROBE-$RUN-todo")"
+  probe "to-do sweep: the archiver's checkpoint (SWEEP#archive)" denied \
+    sweep_put "$(item "SWEEP#archive" "IAMPROBE-$RUN")"
+  if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
+    probe "to-do sweep: a query of the byHead index" denied \
+      as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --index-name byHead \
+      --key-condition-expression 'headShard = :v' --expression-attribute-values '{":v":{"S":"H00"}}' --max-items 1
+  fi
+  STREAM_ARN=$(aws dynamodb describe-table --region "$REGION" --table-name "$TABLE" \
+    --query Table.LatestStreamArn --output text) || die "cannot read the observations stream's ARN"
+  probe "to-do sweep: reading the observations stream" denied \
+    as_role dynamodbstreams describe-stream --region "$REGION" --stream-arn "$STREAM_ARN"
+else
+  echo "verify-archiver-iam: to-do sweep not deployed; its probes skipped"
 fi
 
 # ---- The re-merge pass (ADR-0017 section 7): fold and merge, the byHead index, its checkpoint.

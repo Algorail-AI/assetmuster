@@ -31,7 +31,19 @@ case "$*" in
   *RestoreStage*) echo "${STUB_DEPLOYED_STAGE:-None}" ;;
   *InventoryTableName*) echo "${STUB_LIVE_INVENTORY:-muster-dev-inventory-g1}" ;;
   *RemergeFunctionName*) echo "${STUB_REMERGE:-None}" ;;
+  *TodoSweepFunctionName*)
+    case "${STUB_TODOSWEEP:-None}" in
+      FAIL) echo "An error occurred (Throttling) when calling the DescribeStacks operation: Rate exceeded" >&2; exit 254 ;;
+      GONE) echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id muster-dev-processing does not exist" >&2; exit 254 ;;
+      *) echo "${STUB_TODOSWEEP:-None}" ;;
+    esac ;;
   *get-metric-statistics*remerge*) [[ $(count remerge) -le ${STUB_REMERGE_BUSY_ROUNDS:-0} ]] && echo 1.0 || echo 0.0 ;;
+  *get-metric-statistics*todosweep*) [[ $(count todosweep) -le ${STUB_TODOSWEEP_BUSY_ROUNDS:-0} ]] && echo 1.0 || echo 0.0 ;;
+  *get-function-concurrency*todosweep*)
+    [[ $(count conc) -gt 1 && -n "${STUB_TODOSWEEP_RESERVED_AFTER:-}" ]] && echo "$STUB_TODOSWEEP_RESERVED_AFTER" || echo "${STUB_TODOSWEEP_RESERVED:-0}" ;;
+  *get-function-concurrency*) echo 0 ;;
+  *describe-stack-resources*todosweep*) printf '%s\t%s\n' "${STUB_TODOSWEEP_STATUS:-UPDATE_COMPLETE}" "${STUB_TODOSWEEP_CHANGED:-2020-01-01T00:00:00.000Z}" ;;
+  *describe-stack-resources*) printf 'UPDATE_COMPLETE\t2020-01-01T00:00:00.000Z\n' ;;
   *"describe-table"*"control-pitr"*)
     if [[ $(count scratch) -le 1 ]]; then echo "An error occurred (ResourceNotFoundException)" >&2; exit 254; fi
     echo ACTIVE ;;
@@ -75,7 +87,7 @@ cfg() { # cfg [jq-edit]
     removalPolicy: "destroy", processing: {enabled: true}, rebuild: {enabled: false, shards: 4}}' | jq "${1:-.}" > "$TMPD/cfg.json"
 }
 run() { rm -rf "$STUBS"; mkdir -p "$STUBS"; : > "$AWS_LOG"; out=$(bash "$SCRIPT" "$@" < /dev/null 2>&1); rc=$?; }
-fresh_state() { rm -rf "$MUSTER_RESTORE_STATE"; }
+fresh_state() { rm -rf "$MUSTER_RESTORE_STATE" "$STUBS"; mkdir -p "$STUBS"; }
 state() { echo "$MUSTER_RESTORE_STATE/muster-dev-$1"; }
 deploys() { grep -oE 'PNPM [a-z]+\.json -s cdk deploy' "$AWS_LOG" | awk '{ print $2 }' | tr '\n' ' '; }
 
@@ -283,6 +295,41 @@ fresh_state
 STUB_REMERGE=muster-dev-remerge STUB_REMERGE_BUSY_ROUNDS=99 run "$TMPD/cfg.json" --run-id rr --yes
 [[ $rc -eq 2 && "$out" == *"re-merge pass is still running 20 minutes after the freeze"* && ! -f "$(state rr)/frozen-at" ]] &&
   ok "a re-merge pass that never goes quiet stops the restore before the boundary" || bad "re-merge never quiet ($rc)"
+
+# The to-do sweep is waited for the same way, and first for 16 minutes after the freeze changed
+# its resource: the metric alone arrives late, and a missing datapoint reads as zero.
+fresh_state
+STUB_TODOSWEEP=muster-dev-todosweep STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_BUSY_ROUNDS=1 run "$TMPD/cfg.json" --run-id rt --yes
+[[ $rc -eq 0 && "$out" == *"until 16 minutes after the freeze paused the to-do sweep"* && -f "$(state rt)/frozen-at" ]] &&
+  grep -Eq '^SLEEP (9[0-9][0-9])$' "$AWS_LOG" && [[ $(grep -c 'get-metric-statistics .*Value=muster-dev-todosweep' "$AWS_LOG") -eq 2 ]] &&
+  awk '/^SLEEP 9[0-9][0-9]$/ { s = NR } /^SLEEP 60$/ && s { w = NR } END { exit !(s && w) }' "$AWS_LOG" &&
+  ok "waits 16 minutes after the freeze changed the to-do sweep, then for its metric" || bad "to-do sweep wait ($rc): $out"
+fresh_state
+STUB_TODOSWEEP=muster-dev-todosweep STUB_TODOSWEEP_RESERVED=1 run "$TMPD/cfg.json" --run-id ru --yes
+[[ $rc -eq 2 && "$out" == *"to-do sweep's reserved concurrency is 1 after the freeze"* && ! -f "$(state ru)/frozen-at" ]] &&
+  ok "a to-do sweep the freeze did not pause stops the restore before the boundary" || bad "to-do sweep reserved ($rc)"
+fresh_state
+STUB_TODOSWEEP=muster-dev-todosweep STUB_TODOSWEEP_STATUS=UPDATE_IN_PROGRESS run "$TMPD/cfg.json" --run-id rv --yes
+[[ $rc -eq 2 && "$out" == *"UPDATE_IN_PROGRESS, not complete"* && ! -f "$(state rv)/frozen-at" ]] &&
+  ok "a to-do sweep still being changed by a deploy stops the restore before the boundary" || bad "to-do sweep in progress ($rc)"
+fresh_state
+STUB_TODOSWEEP=muster-dev-todosweep STUB_TODOSWEEP_BUSY_ROUNDS=99 run "$TMPD/cfg.json" --run-id rw --yes
+[[ $rc -eq 2 && "$out" == *"to-do sweep is still running 20 minutes after the freeze"* && ! -f "$(state rw)/frozen-at" ]] &&
+  ok "a to-do sweep that never goes quiet stops the restore before the boundary" || bad "to-do sweep never quiet ($rc)"
+
+fresh_state
+STUB_TODOSWEEP=FAIL run "$TMPD/cfg.json" --run-id rx --yes
+[[ $rc -eq 2 && "$out" == *"cannot read the processing stack's outputs"* && ! -f "$(state rx)/frozen-at" ]] &&
+  ! grep -q 'PNPM [a-z]*\.json -s cdk deploy' "$AWS_LOG" &&
+  ok "a failed read of the to-do sweep's name stops the restore before anything changes" || bad "sweep read failure ($rc): $out"
+fresh_state
+STUB_TODOSWEEP=GONE run "$TMPD/cfg.json" --run-id ry --yes
+[[ $rc -eq 0 && -f "$(state ry)/frozen-at" ]] && ! grep -q 'todosweep' "$AWS_LOG" &&
+  ok "a processing stack that does not exist has no to-do sweep to wait for" || bad "sweep stack gone ($rc): $out"
+fresh_state
+STUB_TODOSWEEP=muster-dev-todosweep STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_RESERVED_AFTER=1 run "$TMPD/cfg.json" --run-id rz --yes
+[[ $rc -eq 2 && "$out" == *"to-do sweep's reserved concurrency is 1 after the freeze"* && ! -f "$(state rz)/frozen-at" ]] &&
+  ok "a to-do sweep unpaused during the wait stops the restore before the boundary" || bad "sweep unpaused during wait ($rc)"
 
 # ---- smoke-restore.sh: refusals happen before any deploy.
 srun() { : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }

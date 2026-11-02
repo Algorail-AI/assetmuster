@@ -265,13 +265,18 @@ export interface ArchiveEvidence {
   writeObservationOnce(objectKey: string, body: string): Promise<ArchiveWrite>;
 }
 
-/** Per-shard sweep state, kept in the control table under `SWEEP#archive`. */
+/**
+ * Per-shard sweep state, kept in the control table under the sweep's own partition
+ * (`SWEEP#archive`, `SWEEP#process-todo`).
+ */
 export interface SweepCheckpoint {
   /** Set while a pass is part-way through: the pass's fixed cutoff and where to resume. */
   cutoff?: string;
   cursor?: Record<string, unknown>;
   lastPassCompletedAt?: string;
   lastRunAt: string;
+  /** Entries to try first on the shard's next turn (the to-do sweep's retry list). */
+  retry?: ItemKey[];
 }
 
 export interface SweepCheckpointStore {

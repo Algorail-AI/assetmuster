@@ -290,6 +290,32 @@ describe('DynamoSweepCheckpoints', () => {
     );
     expect(await junk.getStartShard()).toBe(0);
   });
+
+  it("keeps another sweep's checkpoints under its own partition, read strongly when asked", async () => {
+    const { doc, sent } = stubDoc(() => ({}));
+    const store = new DynamoSweepCheckpoints(doc, 'control', 'SWEEP#process-todo', true);
+    await store.getCheckpoint('T03');
+    await store.getStartShard();
+    await store.putCheckpoint('T03', { lastRunAt: 't', retry: [{ pk: 'TODO#a#b', sk: 'i' }] });
+    await store.putStartShard(2);
+    expect((sent[0] as GetCommand).input).toEqual({
+      TableName: 'control',
+      Key: { pk: 'SWEEP#process-todo', sk: 'SHARD#T03' },
+      ConsistentRead: true,
+    });
+    expect((sent[1] as GetCommand).input.Key).toEqual({ pk: 'SWEEP#process-todo', sk: 'ROTATION' });
+    expect((sent[1] as GetCommand).input.ConsistentRead).toBe(true);
+    expect((sent[2] as PutCommand).input.Item).toEqual({
+      pk: 'SWEEP#process-todo',
+      sk: 'SHARD#T03',
+      checkpoint: { lastRunAt: 't', retry: [{ pk: 'TODO#a#b', sk: 'i' }] },
+    });
+    expect((sent[3] as PutCommand).input.Item!.pk).toBe('SWEEP#process-todo');
+    // The archiver's reads stay eventually consistent.
+    const archive = stubDoc(() => ({}));
+    await new DynamoSweepCheckpoints(archive.doc, 'control').getCheckpoint('P01');
+    expect((archive.sent[0] as GetCommand).input.ConsistentRead).toBeUndefined();
+  });
 });
 
 describe('S3ArchiveEvidence', () => {

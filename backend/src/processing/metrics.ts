@@ -1,7 +1,7 @@
 /**
  * Processing metrics as CloudWatch embedded metric format (ADR-0017 section 12): a log line that
- * CloudWatch turns into metrics, one total per deployment per name. The worker and the re-merge
- * pass emit these; the other sweeps' series arrive with the sweeps.
+ * CloudWatch turns into metrics, one total per deployment per name. The worker, the to-do sweep
+ * and the re-merge pass emit these; the other sweeps' series arrive with the sweeps.
  */
 export const PROCESSING_METRIC_NAMESPACE = 'Muster/Processing';
 
@@ -21,6 +21,10 @@ export const ProcessingMetric = {
   remergeRuns: 'RemergeRuns',
   /** Seconds since a full re-merge pass last found every asset current under its rules. */
   remergeBacklogAgeSeconds: 'RemergeBacklogAgeSeconds',
+  /** One per completed to-do sweep run: the sweep's heartbeat (ADR-0017 section 12). */
+  todoSweepRuns: 'TodoSweepRuns',
+  /** Age of the oldest to-do in any shard, stuck ones included; 0 when there is none. */
+  oldestTodoAgeSeconds: 'OldestTodoAgeSeconds',
 } as const;
 
 export type ProcessingMetricName = (typeof ProcessingMetric)[keyof typeof ProcessingMetric];

@@ -382,6 +382,9 @@ ingestion, so it is separate from `make smoke`.
   to copy them from a point-in-time recovery of the inventory table is decided with the change log.
 - **The decision-archive sweep** must exist before the 15-minute recovery point holds outside dev.
 - **The to-do sweep** must exist before a restore whose inventory stage takes longer than a day.
+  Done on 2026-10-31 (#74): it decides restored to-dos whose stream records are gone, and
+  `scripts/restore.sh` waits out a sweep run started before the freeze, as it does the re-merge
+  pass's.
 - **The decision listing** (section 5) is split across shards when a deployment holds about 30
   million decision archives, where it passes an hour (ADR-0019 section 4).
 - **Pre-warming** (section 8) becomes the operator's choice rather than automatic, so a small

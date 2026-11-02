@@ -521,6 +521,125 @@ T=arn:aws:sns:example-region-1:123456789012:m-dev-alarms
   bad "alarm_notifications (case $?)"
 
 
+# ---- The to-do sweep's live test: the stream mapping is always put back.
+# esm_stub STATE-FILE CALLS-FILE [FAIL-ENABLE]: an aws function whose mapping moves through
+# Disabling and Enabling, one state per read, as Lambda's does.
+esm_stub() {
+  ESM_STATE=$1 ESM_CALLS=$2 ESM_FAIL_ENABLE=${3:-}
+  aws() {
+    echo "$*" >> "$ESM_CALLS"
+    local s
+    case "$*" in
+      *"update-event-source-mapping"*--no-enabled*) echo Disabling > "$ESM_STATE" ;;
+      *"update-event-source-mapping"*--enabled*)
+        [[ -n "$ESM_FAIL_ENABLE" ]] && { echo "An error occurred (ServiceException)" >&2; return 254; }
+        echo Enabling > "$ESM_STATE" ;;
+      *get-event-source-mapping*)
+        s=$(cat "$ESM_STATE"); echo "$s"
+        case "$s" in Disabling) echo Disabled > "$ESM_STATE" ;; Enabling) echo Enabled > "$ESM_STATE" ;; esac ;;
+    esac
+  }
+}
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; sleep() { :; }
+  echo Enabled > "$TMPD/esm.state"; : > "$TMPD/esm.calls"; esm_stub "$TMPD/esm.state" "$TMPD/esm.calls"
+  stall_stream u-1 || exit 1
+  [[ "$MAPPING_UUID" == u-1 && "$(cat "$TMPD/esm.state")" == Disabled ]] || exit 2
+  restore_stream || exit 3
+  [[ -z "$MAPPING_UUID" && "$(cat "$TMPD/esm.state")" == Enabled ]] || exit 4
+  grep -q -- '--uuid u-1 --no-enabled' "$TMPD/esm.calls" && grep -q -- '--uuid u-1 --enabled' "$TMPD/esm.calls"
+) && ok "the stream mapping is disabled through Disabling, and enabled again through Enabling" ||
+  bad "mapping round trip (case $?)"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; sleep() { :; }
+  # Stuck in Disabling: the wait gives up, but the mapping is already registered for cleanup.
+  echo Disabling > "$TMPD/esm.state"; : > "$TMPD/esm.calls"
+  aws() { echo "$*" >> "$TMPD/esm.calls"; [[ "$*" == *get-event-source-mapping* ]] && echo Disabling; return 0; }
+  SMOKE_MAPPING_SECONDS=0 stall_stream u-2 && exit 1
+  [[ "$MAPPING_UUID" == u-2 ]]
+) && ok "a mapping stuck in Disabling fails the wait, still registered for cleanup" || bad "stuck disabling (case $?)"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; sleep() { :; }
+  # Interrupted (Ctrl-C) after the disable: on_exit runs cleanup, which puts the mapping back.
+  echo Disabled > "$TMPD/esm.state"; : > "$TMPD/esm.calls"; esm_stub "$TMPD/esm.state" "$TMPD/esm.calls"
+  MAPPING_UUID=u-3; PEOPLE_USERS=(); COLLECTOR_PENDING=0; SOURCES_TOUCHED=0
+  cleanup 2>/dev/null || exit 1
+  [[ -z "$MAPPING_UUID" && "$(cat "$TMPD/esm.state")" == Enabled ]] && grep -q -- '--uuid u-3 --enabled' "$TMPD/esm.calls"
+) && ok "cleanup re-enables a mapping the run disabled, as on Ctrl-C" || bad "cleanup restores the mapping (case $?)"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; sleep() { :; }
+  echo Disabled > "$TMPD/esm.state"; : > "$TMPD/esm.calls"; esm_stub "$TMPD/esm.state" "$TMPD/esm.calls" fail
+  MAPPING_UUID=u-4; PEOPLE_USERS=(); COLLECTOR_PENDING=0; SOURCES_TOUCHED=0
+  err=$(cleanup 2>&1 >/dev/null); rc=$?
+  [[ $rc -ne 0 && "$err" == *"aws lambda update-event-source-mapping --region example-region-1 --uuid u-4 --enabled"* ]] &&
+    [[ $(grep -c -- '--uuid u-4 --enabled' "$TMPD/esm.calls") -eq 3 ]]
+) && ok "a mapping that cannot be re-enabled fails cleanup and prints the command" || bad "restore failure (case $?)"
+(
+  lib
+  ev() { jq -cn --argjson m "$1" '{events: [{message: "START RequestId: x"}, {message: ($m | tojson)}]}'; }
+  [[ $(ev '{"message":"to-do handled","trigger":"sweep","observationId":"o-1","outcome":"done"}' | handled_in sweep o-1 done) == found ]] || exit 1
+  [[ $(ev '{"message":"to-do handled","trigger":"stream","observationId":"o-1","outcome":"done"}' | handled_in sweep o-1 done) == missing ]] || exit 2
+  [[ $(ev '{"message":"to-do handled","trigger":"sweep","observationId":"o-12","outcome":"done"}' | handled_in sweep o-1 done) == missing ]] || exit 3
+  [[ $(ev '{"message":"to-do handled","trigger":"sweep","observationId":"o-1","outcome":"retry"}' | handled_in sweep o-1 done) == missing ]] || exit 4
+  [[ $(echo '{"events":[]}' | handled_in sweep o-1 done) == missing ]] || exit 5
+  [[ $(echo 'not json' | handled_in sweep o-1 done) == missing ]]
+) && ok "the log matcher needs the trigger, the exact observation and the outcome" || bad "handled_in (case $?)"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; PREFIX=muster; PROCESSING=muster-dev-processworker; sleep() { :; }
+  : > "$TMPD/esm.calls"
+  output() { case "$2" in TodoSweepFunctionName) echo muster-dev-todosweep ;; Paused) echo "${STUB_PAUSED:-false}" ;; esac; }
+  aws() {
+    echo "$*" >> "$TMPD/esm.calls"
+    [[ "$*" == *list-event-source-mappings* ]] && printf '%b\n' "${STUB_MAPPINGS:-u-5\tEnabled}"
+    return 0
+  }
+  ENVIRONMENT=prod; out=$(todo_sweep_check 2>&1); [[ "$out" == *"SKIPPED"*"only in dev or test"* ]] || exit 1
+  ENVIRONMENT=dev
+  out=$(STUB_PAUSED=true todo_sweep_check 2>&1); [[ "$out" == *FAIL*"paused true"* ]] || exit 2
+  out=$(STUB_MAPPINGS='u-5\tDisabled' todo_sweep_check 2>&1); [[ "$out" == *FAIL*"u-5 Disabled"* ]] || exit 3
+  out=$(STUB_MAPPINGS='u-5\tEnabled\nu-6\tEnabled' todo_sweep_check 2>&1); [[ "$out" == *FAIL*"u-6 Enabled"* ]] || exit 4
+  ! grep -q update-event-source-mapping "$TMPD/esm.calls"
+) && ok "the to-do sweep test changes nothing outside dev and test, or unless one mapping is enabled and unpaused" ||
+  bad "todo_sweep_check refusals (case $?)"
+
+(
+  lib
+  REGION=example-region-1; OBS_TABLE=obs
+  aws() { case "${STUB_GET:-}" in fail) return 254 ;; empty) return 0 ;; item) echo '{"Item":{"receivedAt":{"S":"2026-10-31T12:00:00.000000000Z"}}}' ;; bad) echo 'not json' ;; esac; }
+  [[ $(STUB_GET=fail todo_state s o i) == error ]] || exit 1
+  [[ $(STUB_GET=empty todo_state s o i) == absent ]] || exit 2
+  [[ $(STUB_GET=item todo_state s o i) == 2026-10-31T12:00:00.000000000Z ]] || exit 3
+  [[ $(STUB_GET=bad todo_state s o i) == error ]]
+) && ok "a failed or unreadable to-do read is an error, never 'gone'" || bad "todo_state (case $?)"
+(
+  lib
+  PASS=0; FAIL=0
+  todo_sweep_unavailable >/dev/null; [[ $FAIL -eq 0 ]] || exit 1
+  SMOKE_TODO_SWEEP=1 todo_sweep_unavailable >/dev/null; [[ $FAIL -eq 1 ]] || exit 2
+  # The skip branch for a missing processing stack calls it.
+  awk '/skip processing: stack/ { s = 1 } s && /todo_sweep_unavailable/ { found = 1; exit } /^else$/ && s { exit } END { exit !found }' "$SMOKE"
+) && ok "the to-do sweep test, asked for without a processing stack, fails instead of passing quietly" ||
+  bad "todo_sweep_unavailable (case $?)"
+(
+  lib
+  TMP=""
+  # A second Ctrl-C arrives while cleanup is still putting the stream mapping back.
+  cleanup() { kill -INT "$BASHPID"; echo done > "$TMPD/cleanup.done"; return 0; }
+  rm -f "$TMPD/cleanup.done"
+  trap 'exit 130' INT TERM
+  on_exit
+) >/dev/null 2>&1; [[ -f "$TMPD/cleanup.done" ]] && ok "cleanup finishes even when a second Ctrl-C arrives during it" ||
+  bad "a signal during cleanup cut it short"
+(
+  # The token is renewed after the to-do sweep test, which outlasts its 15-minute lifetime.
+  awk '/^    todo_sweep_check$/ { s = 1; next } s && /TOKEN=\$\(token_for/ { found = 1 } s && /^  else$/ { exit } END { exit !found }' "$SMOKE"
+) && ok "a fresh collector token follows the to-do sweep test" || bad "token refresh after the sweep test"
+
 # ---- Cleanup: deletes a pending collector, disables the sources, and reports failure.
 (
   lib

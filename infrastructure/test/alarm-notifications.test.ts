@@ -75,29 +75,29 @@ describe('alarm notifications', () => {
     expect(findings).toEqual([]);
   });
 
-  it('sends all 14 alarms to the topic when processing is on', () => {
+  it('sends all 16 alarms to the topic when processing is on', () => {
     const { alarms, findings } = build({
       alarms: { topicArn: TOPIC },
       processing: { enabled: true },
     });
-    expectAllNotify(alarms, 14);
+    expectAllNotify(alarms, 16);
     expect(findings).toEqual([]);
   });
 
-  it('still covers all 14 while processing is paused for a rebuild (the runner adds none)', () => {
+  it('still covers all 16 while processing is paused for a rebuild (the runner adds none)', () => {
     const { built, alarms, findings } = build({
       alarms: { topicArn: TOPIC },
       processing: { enabled: true, paused: true },
       rebuild: { enabled: true, targetGeneration: 2 },
     });
     expect(built.processing?.rebuildFunction).toBeDefined();
-    expectAllNotify(alarms, 14);
+    expectAllNotify(alarms, 16);
     expect(findings).toEqual([]);
   });
 
   it('gives no alarm an action when the setting is off', () => {
     const { alarms } = build({ processing: { enabled: true } });
-    expect(alarms).toHaveLength(14);
+    expect(alarms).toHaveLength(16);
     for (const a of alarms) {
       expect(a.AlarmActions, a.AlarmName).toBeUndefined();
       expect(a.OKActions, a.AlarmName).toBeUndefined();

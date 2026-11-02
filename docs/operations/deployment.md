@@ -29,7 +29,7 @@ already taken in your region. The `web` and `adminApi` settings are described un
 ## What it costs
 
 Muster has no servers. With nothing reporting it costs about $4 a month (CloudWatch metrics and
-alarms, the three [read alarms](#read-alarms) among them at $0.30 to $0.60, and the hourly archive sweep and re-merge pass), plus $0.02 for each person who signs in that month, and $1 to $3 for the [alarm topic's](#alarm-notifications) key if you create one. The
+alarms, the three [read alarms](#read-alarms) among them at $0.30 to $0.60, the hourly archive sweep and re-merge pass, and, with processing on, about $0.90 for the [to-do sweep](#the-processing-pipeline)), plus $0.02 for each person who signs in that month, and $1 to $3 for the [alarm topic's](#alarm-notifications) key if you create one. The
 rest scales with **how many reports arrive**, because every report is stored and processed in
 full, even when nothing in it changed. Estimates at us-east-1 list prices, for a deployment 400
 days old (ADR-0019 section 2):
@@ -301,6 +301,19 @@ Exit 2 means a setup or safety refusal, and nothing was changed. A failed check 
 got, what it expected, and the response body with any secret-looking values redacted. Secrets
 never appear on a command line.
 
+**The to-do sweep's live test.** `make smoke-todo-sweep` runs the same smoke test plus one more
+check, in dev and test only, and takes about 20 minutes longer. It switches off the processing
+worker's stream delivery (it disables the worker's event source mapping, outside CloudFormation),
+waits a minute, because Lambda can go on delivering for a few seconds after the mapping reports
+Disabled, submits one report, and waits until the report is older than the to-do sweep's
+15-minute cutoff. If the stream still took the report, it tries once more after a longer wait.
+It then runs the sweep once and checks that the sweep decided the report, the to-do is gone, the
+asset reads back, and the sweep logged it. Finally it switches delivery back on and checks that
+the stream's late copy of the report was handled and changed nothing. The script always switches
+delivery back on, also on failure and Ctrl-C; if it cannot, the run fails and prints the
+`aws lambda update-event-source-mapping ... --enabled` command to run. Your credentials need
+`lambda:UpdateEventSourceMapping`, `lambda:InvokeFunction` and `logs:FilterLogEvents` for it.
+
 The script always deletes its collector. If cleanup can't finish, the run fails and says what to
 delete by hand. It leaves two disabled sources (`smoke-test-a`, `smoke-test-b`; there is no source
 delete route) and a few immutable observations, which age out of the table
@@ -322,8 +335,9 @@ scripts/verify-archiver-iam.sh               # uses infrastructure/config/dev.js
 
 It copies the deployed archiver role's policies onto a temporary role, checks that the one
 housekeeping update is allowed and every other kind of write is refused, and deletes the role.
-It does the same for the ingest, admin, read, export, worker, re-merge and (when deployed) rebuild
-roles, each on a temporary role of its own, so no answer can come from a role probed earlier.
+It does the same for the ingest, admin, read, export, worker, to-do sweep, re-merge and (when
+deployed) rebuild roles, each on a temporary role of its own, so no answer can come from a role
+probed earlier.
 IAM takes a while to settle after a policy is copied, so a probe refused where it should be
 allowed is retried for up to a minute before it counts as a failure; its line then says how long
 it waited. A probe allowed where it should be refused fails at once, and every refusal is asked
@@ -331,7 +345,7 @@ twice, so one out-of-date answer cannot make a grant look refused.
 
 ## Alarm notifications
 
-Muster has 14 alarms: four for the [archiver](#the-archiver), seven for the
+Muster has 16 alarms: four for the [archiver](#the-archiver), nine for the
 [processing pipeline](#the-processing-pipeline), and three [read alarms](#read-alarms). On their
 own they only change state in the CloudWatch console. Set `alarms.topicArn` to an SNS topic and
 every one of them sends its ALARM and OK changes to it. Subscribe email addresses to the topic, or
@@ -545,7 +559,8 @@ for that reason. From ADR-0017 on, every change ships a real upgrade path.
 
 The processing pipeline (ADR-0017) turns observations into assets. It is switched on by
 `processing.enabled` and, for now, **only in environment `dev`**: the configuration refuses it
-anywhere else until the to-do sweep and the change log are built.
+anywhere else until the change log, the decision-archive and projection sweeps, and the release
+checks are built.
 
 What it does, for each accepted observation:
 
@@ -620,26 +635,43 @@ Alarms (`<prefix>-<env>-processing-*`), each meaning a person should look:
 | `missing-markers` | An asset is missing a pending marker; repair it with a rebuild (below). |
 | `validation-failures` | A stored observation or decision failed validation; work on it stopped. |
 | `archive-mismatches` | A decision's S3 copy differs from it; the decision will not expire. |
-| `failures` | Processing failed and waits for a retry. Before the decision commits, the stream retries it, then the to-do sweep (when built). After it commits, a failed archive or projection is retried by the stream, then by the decision-archive and projection sweeps (when built). |
+| `failures` | Processing failed and waits for a retry. Before the decision commits, the stream retries it, and the to-do sweep tries it again every 15 minutes. After it commits, a failed archive or projection is retried by the stream, then by the decision-archive and projection sweeps (when built). |
 | `remerge-heartbeat` | The re-merge pass has not completed a run in three hours: its schedule stopped, the pipeline is paused, or it is failing (see the log group `/muster/<env>/remerge`). |
 | `remerge-incomplete` | No re-merge pass has found every asset current for over a day: an asset keeps failing to merge. Its log names the asset and the error. |
+| `todo-heartbeat` | The to-do sweep has completed no run in three 15-minute intervals, so roughly 45 to 60 minutes: its schedule stopped, the pipeline is paused, or it is failing (see the log group `/muster/<env>/todosweep`). Reports the stream drops are not being decided meanwhile. On a brand-new deployment it may go to ALARM at once, before its first run, and back to OK after it. |
+| `todo-age` | A report has waited more than an hour to be decided. Either the stream and the sweep are both failing on it (see `failures` and the logs), it is stopped for an operator (see `corruption` and `validation-failures`), or a large backlog is being worked through, as after a long pause. |
+
+**The to-do sweep** (ADR-0017 section 12) is the guarantee that every report is decided; the
+stream is only the fast path. Every 15 minutes it looks for to-dos received more than 15 minutes
+before the run started, which the stream has not decided: a record the stream lost, one older
+than the stream's 24 hours, or one whose retries ran out. Each goes through exactly the code the
+stream uses, so a dropped report is decided within about 15 to 30 minutes. A report the stream
+and the sweep both reach is still decided once. A report that fails before its decision is tried
+again by the next run. A run starts no new work after 7 minutes, and from 10 minutes its new
+requests to AWS are refused (one already in flight still finishes, within about 35 seconds), so
+it normally ends with minutes to spare to record where it got to. If AWS stops answering
+altogether, a run can still reach Lambda's 15-minute limit and record nothing; the next run then
+redoes its work, and the `todo-heartbeat` alarm counts the missed run. Each run logs one
+`to-do handled` line per report.
 
 Not built yet, so expect these gaps in dev:
 
-- **Undecided work:** a to-do whose stream record is lost, or whose retries run out, waits for the
-  to-do sweep.
 - **Decided but unfinished work:** if archiving a decision or projecting its asset fails after the
   decision committed, the stream retries it; once those retries run out, it waits for the
-  decision-archive sweep and the projection sweep. Until they ship, the next observation of the
-  same asset projects it again (or, for an asset never merged at all, the re-merge pass), but an
-  unarchived decision stays in DynamoDB.
+  decision-archive sweep and the projection sweep. The to-do sweep cannot see it, because the
+  decision removed its to-do. Until they ship, the next observation of the same asset projects it
+  again (or, for an asset never merged at all, the re-merge pass), but an unarchived decision
+  stays in DynamoDB.
 - No change history on assets.
 
 **Pausing it.** `"processing": {"enabled": true, "paused": true}` keeps the pipeline deployed but
 quiet: the worker's stream mapping is disabled and its reserved concurrency set to zero, and so
-are the re-merge pass's schedule and concurrency (its heartbeat alarm fires after three hours
-paused). Ingestion and the archiver keep running, and to-dos wait. Stream records are kept for 24 hours;
-a to-do paused longer than that waits for the to-do sweep (not built yet), so keep pauses short.
+are the to-do sweep's and the re-merge pass's schedules and concurrency. Their heartbeat alarms
+fire after roughly 45 to 60 minutes paused (`todo-heartbeat`) and three hours (`remerge-heartbeat`),
+and `todo-age` once a waiting report is an hour old; all three are expected during a pause, a
+rebuild or a restore. Ingestion and the archiver keep running, and to-dos wait. Stream records
+are kept for 24 hours; a to-do paused longer than that is decided by the to-do sweep once the
+pause ends.
 
 **Turning it off.** Setting `processing.enabled` to false stops deploying the processing stack,
 but CDK does not delete a stack that is already deployed. Delete it explicitly:
@@ -838,8 +870,8 @@ moment. So remove the two stacks that hold them, which keep no data, and deploy 
 The storage stack keeps the old exports while generation 1 exists, so the ingestion stack moves
 off them in place. The new stream connections start from the oldest record the stream still
 holds (24 hours), so to-dos and observations that arrived in between are picked up; the
-archiver's sweep confirms anything else. Run steps 3 and 4 right after step 2: a to-do older than the
-stream's 24 hours when the worker reconnects waits for the to-do sweep (not built yet).
+archiver's sweep confirms anything else. A to-do older than the stream's 24 hours when the worker
+reconnects is decided by the to-do sweep.
 
 ## Rebuilding the inventory
 
@@ -875,7 +907,10 @@ deployed runner's (and, when resuming, the run's).
    ```
 2. **Run it.** `scripts/rebuild.sh config/dev.json --run-id my-run`. It checks the pipeline is
    quiet, waits until 15 minutes have passed since the pause (the Lambda maximum, so no worker
-   or re-merge run started before it can still be running), checks the target is empty, and prints a cost
+   run started before it can still be running) and until 16 minutes have passed since the pause
+   changed the to-do sweep and the re-merge pass (each runs for up to 15 minutes; the time comes
+   from their CloudFormation resources, because their concurrency metric arrives late), checks
+   the target is empty, and prints a cost
    estimate (about $3.50 per million decisions; above `rebuild.confirmAboveUsd`, default $100, it
    needs `--confirm`). It then starts the run and invokes every shard at once, round after round,
    until the run is done; each round's line shows the phase and how many shards have finished
@@ -938,9 +973,10 @@ anything it checks every stage's configuration with the deployment's own validat
 control table has point-in-time recovery. Before each deploy it shows the change preview and asks. Its steps, each skipped once done, so re-running with
 the same `--run-id` resumes:
 
-1. **Freeze.** Pauses ingestion (collectors get `503` and retry), administration, the worker and
-   the re-merge pass, and waits out their timeouts (for a re-merge run already going, up to 15
-   minutes, by its concurrency metric). If the observations table survived, it waits up to 30 minutes
+1. **Freeze.** Pauses ingestion (collectors get `503` and retry), administration, the worker,
+   the to-do sweep and the re-merge pass, and waits out their timeouts. For the to-do sweep and
+   the re-merge pass that is until 16 minutes after the freeze changed each one (from its
+   CloudFormation resource), then until its concurrency metric is quiet. If the observations table survived, it waits up to 30 minutes
    for the archiver to confirm the observations (their copies are already in the bucket), and
    counts the decisions the worker committed but never copied to the bucket: the restore decides
    those occurrences again, and the result may differ (ADR-0018 section 4).

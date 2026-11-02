@@ -13,7 +13,7 @@
  * merged nothing and failed nothing is clean ("complete, as indexed"); the backlog age is the time
  * since the last clean pass, and alarms past 24 hours.
  */
-import { mapLimit } from '../archive/sweep.js';
+import { mapLimit } from '../sweep.js';
 import type { Logger } from '../logging.js';
 import { HEAD_SHARDS } from './keys.js';
 import { newerEngine, targetKeyOf } from './merge.js';

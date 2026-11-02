@@ -283,13 +283,142 @@ describe('processing stack', () => {
   });
 });
 
+describe('the to-do sweep (ADR-0017 sections 2 and 12)', () => {
+  let template: Template;
+  let worker: Statement[];
+  let sweep: Statement[];
+  const policyOf = (prefix: string) =>
+    Object.values(template.findResources('AWS::IAM::Policy')).find((p) =>
+      String(p.Properties.PolicyName).startsWith(prefix),
+    )!.Properties.PolicyDocument.Statement as Statement[];
+  const keys = (p: string[]) => ({
+    'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': p },
+    Null: { 'dynamodb:LeadingKeys': 'false' },
+  });
+  const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
+
+  beforeAll(() => {
+    const built = buildApp(parseConfig({ ...base, processing: { enabled: true } }));
+    template = Template.fromStack(built.processing!);
+    worker = policyOf('ProcessWorkerRoleDefaultPolicy');
+    sweep = policyOf('TodoSweepRoleDefaultPolicy');
+  }, 120_000);
+
+  it("holds the stream consumer's resolver grants plus exactly its index shards and checkpoint", () => {
+    const named = (ss: Statement[]) =>
+      ss.filter((s) => s.Sid).sort((a, b) => (a.Sid! < b.Sid! ? -1 : 1));
+    const own = ['CtlCheckpoint', 'ObsTodoIndex'];
+    expect(named(sweep).filter((s) => !own.includes(s.Sid!))).toEqual(named(worker));
+    // The stream consumer's named grants, exactly as before the sweep existed.
+    expect(named(worker).map((s) => s.Sid)).toEqual(
+      [
+        'CtlChecks',
+        'CtlReads',
+        'CtlRegistrations',
+        'CtlReviewPut',
+        'DecisionArchiveRead',
+        'DecisionArchiveWrite',
+        'InvChecks',
+        'InvFieldIndex',
+        'InvIdentityWrites',
+        'InvPendingMarkers',
+        'InvReads',
+        'InvTypeListing',
+        'ObsDecisionCheck',
+        'ObsDecisionHousekeeping',
+        'ObsDecisionPut',
+        'ObsReads',
+        'ObsTodoDelete',
+        'OccurrenceArchiveList',
+        'OccurrenceArchiveRead',
+      ].sort(),
+    );
+    const index = sweep.find((s) => s.Sid === 'ObsTodoIndex')!;
+    expect(acts(index)).toEqual(['dynamodb:Query']);
+    expect(index.Condition).toEqual(keys(['T*']));
+    expect(JSON.stringify(index.Resource)).toMatch(/\/index\/byArchivePending"/);
+    const checkpoint = sweep.find((s) => s.Sid === 'CtlCheckpoint')!;
+    expect([...acts(checkpoint)].sort()).toEqual(['dynamodb:GetItem', 'dynamodb:PutItem']);
+    expect(checkpoint.Condition).toEqual({ ...keys(['SWEEP#process-todo']), ...noReturn });
+  });
+
+  it('cannot read the stream, and the stream consumer cannot query to-do shards or write the checkpoint', () => {
+    for (const s of sweep)
+      expect(
+        acts(s).filter((a) => /Stream/.test(a)),
+        s.Sid,
+      ).toEqual([]);
+    const json = JSON.stringify(worker);
+    expect(json).not.toContain('byArchivePending');
+    expect(json).not.toContain('SWEEP#');
+    expect(JSON.stringify(sweep)).not.toMatch(
+      /byHead|byProjectPending|SWEEP#process-remerge|SWEEP#archive/,
+    );
+  });
+
+  it('runs every 15 minutes, one run at a time, retried twice within one interval', () => {
+    const fn = template.findResources('AWS::Lambda::Function', {
+      Properties: { FunctionName: 'muster-dev-todosweep' },
+    });
+    const [logicalId, resource] = Object.entries(fn)[0]!;
+    expect(resource.Properties).toMatchObject({ ReservedConcurrentExecutions: 1, Timeout: 900 });
+    expect(resource.Properties.Environment.Variables).toMatchObject({
+      MUSTER_OBSERVATION_HOT_DAYS: '400',
+    });
+    template.hasResourceProperties('AWS::Events::Rule', {
+      Name: 'muster-dev-todo-sweep',
+      ScheduleExpression: 'rate(15 minutes)',
+      State: 'ENABLED',
+      Targets: [
+        {
+          Input: JSON.stringify({ kind: 'todo-sweep' }),
+          RetryPolicy: { MaximumRetryAttempts: 2, MaximumEventAgeInSeconds: 900 },
+        },
+      ],
+    });
+    template.hasResourceProperties('AWS::Lambda::EventInvokeConfig', {
+      FunctionName: { Ref: logicalId },
+      MaximumRetryAttempts: 2,
+      MaximumEventAgeInSeconds: 900,
+    });
+    template.hasOutput('TodoSweepFunctionName', {});
+    template.hasOutput('TodoSweepRoleName', {});
+  });
+
+  it('alarms after three 15-minute intervals without a completed run, and on a to-do over an hour old', () => {
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'muster-dev-processing-todo-heartbeat',
+      Namespace: 'Muster/Processing',
+      MetricName: 'TodoSweepRuns',
+      Dimensions: [{ Name: 'Environment', Value: 'dev' }],
+      Statistic: 'SampleCount',
+      Period: 900,
+      Threshold: 1,
+      ComparisonOperator: 'LessThanThreshold',
+      EvaluationPeriods: 3,
+      DatapointsToAlarm: 3,
+      TreatMissingData: 'breaching',
+    });
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'muster-dev-processing-todo-age',
+      MetricName: 'OldestTodoAgeSeconds',
+      Statistic: 'Maximum',
+      Period: 900,
+      Threshold: 3600,
+      ComparisonOperator: 'GreaterThanThreshold',
+      EvaluationPeriods: 1,
+      TreatMissingData: 'notBreaching',
+    });
+  });
+});
+
 describe('processing gate', () => {
   it('is off by default, so no processing stack exists', () => {
     expect(parseConfig(base).processing.enabled).toBe(false);
     expect(buildApp(parseConfig(base)).processing).toBeUndefined();
   });
 
-  it('is refused outside dev until the sweep, change log and rebuild land', () => {
+  it('is refused outside dev until the change log, remaining sweeps and release checks land', () => {
     for (const environment of ['test', 'staging', 'prod'])
       expect(() => parseConfig({ ...base, environment, processing: { enabled: true } })).toThrow(
         /processing.enabled may be true only when environment is 'dev'/,
@@ -342,6 +471,17 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
     });
     template.hasResourceProperties('AWS::Events::Rule', {
       Name: 'muster-dev-remerge',
+      State: 'DISABLED',
+    });
+  });
+
+  it('quiesces the to-do sweep too: schedule disabled, reserved concurrency zero', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'muster-dev-todosweep',
+      ReservedConcurrentExecutions: 0,
+    });
+    template.hasResourceProperties('AWS::Events::Rule', {
+      Name: 'muster-dev-todo-sweep',
       State: 'DISABLED',
     });
   });
@@ -471,11 +611,15 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
           /Rebuild/,
         );
     }
-    // The processing stack's only invoke permission: the re-merge pass's schedule.
+    // The processing stack's only invoke permissions: the re-merge pass's and the to-do sweep's
+    // schedules.
     const perms = Object.values(template.findResources('AWS::Lambda::Permission'));
-    expect(perms).toHaveLength(1);
-    expect(perms[0]!.Properties.Principal).toBe('events.amazonaws.com');
-    expect(JSON.stringify(perms[0]!.Properties.FunctionName)).toMatch(/Remerge/);
+    expect(perms).toHaveLength(2);
+    for (const p of perms) expect(p.Properties.Principal).toBe('events.amazonaws.com');
+    expect(perms.map((p) => JSON.stringify(p.Properties.FunctionName)).sort()).toEqual([
+      expect.stringMatching(/Remerge/),
+      expect.stringMatching(/TodoSweep/),
+    ]);
   });
 
   it('exists only while rebuild.enabled is set', () => {

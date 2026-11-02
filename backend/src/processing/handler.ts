@@ -2,8 +2,8 @@
  * The processing stream consumer (ADR-0017 section 12): one invocation per batch of to-do inserts
  * from the observations table's stream. Each to-do is decided, archived and projected. A record
  * that may succeed later is reported as a batch item failure, so Lambda retries it; one stopped
- * for an operator is not, because retrying cannot help. Until the to-do sweep ships, a record that
- * exhausts its retries waits for it (dev only; see the processing gate in deployment config).
+ * for an operator is not, because retrying cannot help. A to-do whose record exhausts its retries,
+ * or is lost, is decided by the to-do sweep (todo-sweep.ts).
  */
 import { S3Client } from '@aws-sdk/client-s3';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
@@ -11,9 +11,9 @@ import type { DynamoDBBatchResponse, DynamoDBRecord, DynamoDBStreamEvent } from 
 import { loadConfig } from '../config.js';
 import { createLogger, type Logger } from '../logging.js';
 import { documentClient } from '../store/dynamo.js';
-import { mapLimit } from '../archive/sweep.js';
+import { mapLimit } from '../sweep.js';
 import { processTodo, type DecideDeps } from './decide.js';
-import type { OccurrenceId } from './keys.js';
+import { todoOccurrenceOfKey, type OccurrenceId } from './keys.js';
 import {
   processingEmfWriter,
   type ProcessingMetrics,
@@ -22,24 +22,10 @@ import {
 import type { ProcessingStore } from './ports.js';
 import { DynamoProcessingStore } from './store.js';
 
-/** Undo `encodeKeyComponent`: `%23` is `#`, `%25` is `%`. */
-function decodeKeyComponent(v: string): string {
-  return v.replace(/%23/g, '#').replace(/%25/g, '%');
-}
-
 /** The occurrence a to-do insert names, or undefined when the record is not a to-do insert. */
 export function todoOccurrence(record: DynamoDBRecord): OccurrenceId | undefined {
   if (record.eventName !== 'INSERT') return undefined;
-  const pk = record.dynamodb?.Keys?.pk?.S;
-  const sk = record.dynamodb?.Keys?.sk?.S;
-  if (!pk?.startsWith('TODO#') || !sk) return undefined;
-  const parts = pk.slice('TODO#'.length).split('#');
-  if (parts.length !== 2 || !parts[0] || !parts[1]) return undefined;
-  return {
-    sourceId: decodeKeyComponent(parts[0]),
-    observationId: decodeKeyComponent(parts[1]),
-    instance: sk,
-  };
+  return todoOccurrenceOfKey(record.dynamodb?.Keys?.pk?.S, record.dynamodb?.Keys?.sk?.S);
 }
 
 export interface ProcessingDeps {
@@ -68,7 +54,10 @@ export function createHandler(deps: ProcessingDeps) {
       const occ = todoOccurrence(record);
       if (!occ) return;
       const outcome = await processTodo(decide, occ);
-      if (outcome === 'retry' && record.dynamodb?.SequenceNumber)
+      log.info('to-do handled', { trigger: 'stream', ...occ, outcome });
+      // Unfinished work (decided, but archiving or projection failed) is retried by the stream
+      // as well: a redelivery continues from the decision it finds.
+      if ((outcome === 'retry' || outcome === 'unfinished') && record.dynamodb?.SequenceNumber)
         failures.push(record.dynamodb.SequenceNumber);
     });
     deps.metrics(tally);

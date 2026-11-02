@@ -1037,6 +1037,61 @@ series:
 **Gate.** Processing is deployed only when `processing.enabled` is true. It defaults to false.
 Enabling it sets the observation sweep's timing (section 10).
 
+**As built (2026-10-31, #74): the to-do sweep** is `backend/src/processing/todo-sweep.ts`, its own
+function (`<prefix>-<env>-todosweep`) and role, run every 15 minutes by an EventBridge schedule,
+one run at a time (reserved concurrency 1; 0 and the schedule disabled while
+`processing.paused`), asynchronously with two retries and a maximum event age of 15 minutes. It
+puts each to-do through `processTodo`, the stream consumer's own code. In detail:
+- **Role.** The stream consumer's grants of section 11 come from one method that builds both
+  roles, so they cannot drift. The sweep adds exactly `Query` on `index/byArchivePending` with
+  leading keys `T*`, and `GetItem` and `PutItem` on `SWEEP#process-todo` with `ReturnValues`
+  `NONE`. It has no stream grant; the stream consumer has neither addition.
+- **Shared core.** The shard walk (cutoff per pass, per-shard item and time slices, resume after
+  the last entry tried, rotation) is `backend/src/sweep.ts`, taken out of the archiver's sweep,
+  whose behaviour is unchanged. Two options serve the to-do sweep only: one cutoff, 15 minutes
+  before the run starts, for every pass the run starts; and a retry list.
+- **Checkpoint layout.** `SWEEP#process-todo` / `SHARD#Txx` (the pass's cutoff and cursor, the
+  retry list, `lastPassCompletedAt`, `lastRunAt`) and `ROTATION`, read strongly.
+- **"Revisited by the next" run, not pass.** A to-do that fails with no decision in hand goes on
+  its shard's retry list (at most 25 keys) and is tried first, by key, on the shard's next turn,
+  so it is retried by the next run even part-way through a pass that spans several runs; a key is
+  never worked on twice in one run. A commit whose response was lost also lands here; retrying it
+  continues from the decision it finds (section 3). A to-do stopped for an operator is not
+  listed; it is met again on the next pass and counted again.
+- **Work left unfinished after its decision** (`processTodo` outcome `unfinished`: archiving or
+  projection failed, and the decision removed the to-do) is counted and left for the
+  decision-archive and projection sweeps, which this sweep cannot stand in for. The stream
+  consumer retries it as before.
+- **Time.** No to-do starts after 7 minutes. At 10 minutes every AWS request the work makes is
+  refused before it is sent (SDK middleware at the `initialize` step), and projection stops at the
+  same time through the deadline the re-merge pass uses; stopping between any two requests is safe
+  by the compare-and-swap design. Every request is bounded (`connectionTimeout` 3 s,
+  `requestTimeout` 10 s that throws, `socketTimeout` 5 s for a stalled body), and each S3 read as a
+  whole within 15 s. Checkpoints use a separate client without the hard stop. A request already in
+  flight at the hard stop still finishes, so a run normally ends by about 10.6 minutes; one that
+  meets requests timing out for minutes can still reach Lambda's limit and save nothing, which the
+  next run redoes and the heartbeat alarm counts.
+- **Retries cannot starve the walk.** A shard's retries get at most half its items and half its
+  time slice, and its index walk then gets at least half a slice after them, so a slow retry that
+  keeps failing cannot stop the shard reaching new to-dos.
+- **A failed read is not "not deployed".** The quiesce scripts refuse when they cannot read the
+  sweep's or the re-merge pass's name (restore treats only a missing stack as absent), and re-read
+  each one's concurrency and resource after the wait.
+- **Metrics and alarms.** `TodoSweepRuns` (the heartbeat, emitted only when every shard walk and
+  the oldest-to-do read finished) and `OldestTodoAgeSeconds` (stuck to-dos included).
+  `processing-todo-heartbeat` fires on no run in three 15-minute periods, missing data breaching;
+  `processing-todo-age` on a to-do over an hour old. A failed shard walk, the rotation, or the
+  oldest read each add one to `Failures`.
+- **Quiesce.** `scripts/rebuild.sh` and `scripts/restore.sh` require the sweep's and the re-merge
+  pass's reserved concurrency to be 0, then wait until 16 minutes after each one's CloudFormation
+  resource last changed, before the concurrency metric check: the metric arrives late, and a
+  missing datapoint reads as zero.
+- **Live tests.** `make smoke-todo-sweep` stalls the stream (disables the consumer's mapping),
+  shows the sweep deciding a report past its cutoff, and shows the late stream record changing
+  nothing. The test of a *saturated* stream consumer while the sweep's checkpoint advances (the
+  isolation test above) is moved to the release batch (#87); isolation rests on the sweep's own
+  function and reserved concurrency, which the infrastructure tests check.
+
 ### 13. Rebuild
 
 `rebuild` regenerates every projection from evidence (INV-D2) while the tables are intact. It ships

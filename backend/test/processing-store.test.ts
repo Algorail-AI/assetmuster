@@ -664,6 +664,44 @@ describe("an asset's source views, page by page", () => {
   });
 });
 
+describe('S3 reads under a whole-read limit (the to-do sweep)', () => {
+  function s3Stub(objectReadTimeoutMs?: number) {
+    const options: unknown[] = [];
+    const s3 = {
+      async send(_cmd: Sent, opts?: unknown) {
+        options.push(opts);
+        return {
+          ContentLength: 2,
+          Body: { transformToByteArray: async () => new Uint8Array([0x7b, 0x7d]) },
+        };
+      },
+    };
+    const store = new DynamoProcessingStore(
+      {} as DynamoDBDocumentClient,
+      s3 as unknown as S3Client,
+      { observations: 'obs', inventory: 'inv', control: 'ctl', evidenceBucket: 'bucket' },
+      objectReadTimeoutMs === undefined ? {} : { objectReadTimeoutMs },
+    );
+    return { store, options };
+  }
+
+  it('sends every occurrence and decision archive read with an abort signal', async () => {
+    const { store, options } = s3Stub(15_000);
+    await store.readObject('observations/k');
+    await store.readDecisionObject('decisions/auto/k');
+    expect(options).toHaveLength(2);
+    for (const o of options)
+      expect((o as { abortSignal?: AbortSignal }).abortSignal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('reads as before when no limit is set (the stream consumer and the rebuild)', async () => {
+    const { store, options } = s3Stub();
+    await store.readObject('observations/k');
+    await store.readDecisionObject('decisions/auto/k');
+    expect(options).toEqual([{}, {}]);
+  });
+});
+
 describe('the re-merge store (ADR-0017 section 7)', () => {
   function remergeStub(answer: (cmd: Sent) => unknown = () => ({})) {
     const sent: Sent[] = [];

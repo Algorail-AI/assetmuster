@@ -15,7 +15,11 @@
 # What it does:
 #   1. Checks the pipeline is quiesced: the worker's stream mapping is disabled and its reserved
 #      concurrency is zero. Waits until 15 minutes (the Lambda maximum) have passed since the
-#      mapping was disabled, then confirms no worker has run in the last 5 minutes.
+#      mapping was disabled, then confirms no worker has run in the last 5 minutes. The re-merge
+#      pass and the to-do sweep, which also write the live tables and run for up to 15 minutes,
+#      must have reserved concurrency zero too; it waits until 16 minutes after each one's
+#      CloudFormation resource last changed (when its concurrency became zero), then confirms it
+#      has not run in the last 5 minutes either.
 #   2. Checks the target table is empty, unless it is resuming this run id.
 #   3. Estimates the cost (about $3.50 per million decisions, section 14), from an upper bound on
 #      the archived decisions (the evidence bucket's object count). Above
@@ -43,6 +47,8 @@ set -uo pipefail
 
 QUIESCE_SECONDS=900
 IDLE_SECONDS=300
+# A 15-minute function's timeout, and a minute's margin.
+LONG_RUN_SECONDS=960
 DOLLARS_PER_MILLION=3.50
 
 die() {
@@ -91,8 +97,12 @@ FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || FUNCTION=""
 [[ -n "$FUNCTION" && "$FUNCTION" != None ]] ||
   die "the rebuild runner is not deployed; deploy $CONFIG (rebuild.enabled) first"
 WORKER=$(output processing WorkerFunctionName) || die "cannot read WorkerFunctionName"
-REMERGE=$(output processing RemergeFunctionName 2>/dev/null) || REMERGE=""
+# A missing output reads as None; a failed read must not pass for "not deployed", or the wait
+# for that function would be skipped.
+REMERGE=$(output processing RemergeFunctionName) || die "cannot read RemergeFunctionName"
 [[ "$REMERGE" == None ]] && REMERGE=""
+TODOSWEEP=$(output processing TodoSweepFunctionName) || die "cannot read TodoSweepFunctionName"
+[[ "$TODOSWEEP" == None ]] && TODOSWEEP=""
 TARGET=$(output processing RebuildTargetTable) || die "cannot read RebuildTargetTable"
 # The runner checks every invocation against its deployed shard count; invoking another number
 # would leave shards waiting for ever, so the two must agree before anything starts.
@@ -142,19 +152,50 @@ busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/L
   --period 60 --statistics Maximum --query 'max(Datapoints[].Maximum) || `0`' --output text) ||
   die "cannot read the worker's concurrency metric"
 [[ "${busy%.*}" == 0 ]] || die "a worker ran in the last $((IDLE_SECONDS / 60)) minutes; the pipeline is not quiet"
-# The re-merge pass writes the live tables too. It is paused with the worker, and a run started
-# before the pause has hit its 15-minute timeout by the end of the wait above.
-if [[ -n "$REMERGE" ]]; then
-  reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$REMERGE" \
-    --query ReservedConcurrentExecutions --output text) || die "cannot read the re-merge pass's concurrency"
-  [[ "$reserved" == 0 ]] || die "the re-merge pass's reserved concurrency is $reserved, not 0; deploy with processing.paused"
+# The re-merge pass and the to-do sweep write the live tables too, and each runs for up to 15
+# minutes. Paused, each has reserved concurrency zero, so no run can start; a run that started
+# before has ended 15 minutes after that change. Its CloudFormation resource records when it last
+# changed, no earlier than when its concurrency became zero, so the wait counts from there. The
+# concurrency metric is only a second look: it arrives late, and a missing datapoint reads as zero.
+# long_runner_state FUNCTION LABEL: dies unless its reserved concurrency is 0 and its CloudFormation
+# resource is complete; then sets LONG_RUN_STATE to the resource's "STATUS TIMESTAMP".
+LONG_RUN_STATE=""
+long_runner_state() {
+  local fn=$1 label=$2 reserved status
+  reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$fn" \
+    --query ReservedConcurrentExecutions --output text) || die "cannot read the $label's concurrency"
+  [[ "$reserved" == 0 ]] || die "the $label's reserved concurrency is $reserved, not 0; deploy with processing.paused"
+  LONG_RUN_STATE=$(aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+    --query "StackResources[?PhysicalResourceId=='$fn' && ResourceType=='AWS::Lambda::Function'].[ResourceStatus, Timestamp]" \
+    --output text) || die "cannot read when the $label last changed"
+  read -r status _ <<<"$LONG_RUN_STATE"
+  [[ "$status" == *_COMPLETE ]] || die "the $label's resource is ${status:-not found}, not complete; wait for the deploy to finish"
+}
+long_runner_quiet() { # long_runner_quiet FUNCTION LABEL
+  local fn=$1 label=$2 first since wait_for busy waited=0
+  long_runner_state "$fn" "$label"
+  first=$LONG_RUN_STATE
+  read -r _ since <<<"$first"
+  [[ "$since" =~ ^[0-9.]+$ ]] && since="@${since%%.*}"
+  since=$(date -u -d "$since" +%s 2>/dev/null) || die "cannot read when the $label last changed ($first)"
+  wait_for=$((since + LONG_RUN_SECONDS - $(date -u +%s)))
+  if [[ $wait_for -gt 0 ]]; then
+    echo "rebuild: waiting $(((wait_for + 59) / 60)) minutes, until 16 minutes after the $label was paused, for a run that started before to end"
+    sleep "$wait_for"
+    # Still paused, and not changed by another deploy or a rollback meanwhile; the metric below
+    # could not tell, since it reads a missing datapoint as zero.
+    long_runner_state "$fn" "$label"
+    [[ "$LONG_RUN_STATE" == "$first" ]] || die "the $label changed during the wait (another deploy?); run this again"
+  fi
   busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/Lambda \
-    --metric-name ConcurrentExecutions --dimensions "Name=FunctionName,Value=$REMERGE" \
+    --metric-name ConcurrentExecutions --dimensions "Name=FunctionName,Value=$fn" \
     --start-time "$(date -u -d "-$IDLE_SECONDS seconds" +%Y-%m-%dT%H:%M:%SZ)" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --period 60 --statistics Maximum --query 'max(Datapoints[].Maximum) || `0`' --output text) ||
-    die "cannot read the re-merge pass's concurrency metric"
-  [[ "${busy%.*}" == 0 ]] || die "the re-merge pass ran in the last $((IDLE_SECONDS / 60)) minutes; the pipeline is not quiet"
-fi
+    die "cannot read the $label's concurrency metric"
+  [[ "${busy%.*}" == 0 ]] || die "the $label ran in the last $((IDLE_SECONDS / 60)) minutes; the pipeline is not quiet"
+}
+if [[ -n "$REMERGE" ]]; then long_runner_quiet "$REMERGE" "re-merge pass"; fi
+if [[ -n "$TODOSWEEP" ]]; then long_runner_quiet "$TODOSWEEP" "to-do sweep"; fi
 echo "rebuild: the pipeline is quiesced"
 
 # ---- 2. A fresh target, unless this run is being resumed.

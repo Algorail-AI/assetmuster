@@ -41,13 +41,15 @@ export const DECISION_HOUSEKEEPING_ATTRIBUTES = ['pk', 'sk', 'archivePending', '
  * pairs of action and key prefix, with transactional writes only where the ADR says so.
  *
  * Deployed only when `processing.enabled` is set, which configuration allows in dev alone until
- * the to-do sweep, the change log and rebuild land.
+ * the change log and the rest of the release work land.
  */
 /** What the rebuild's observations scan may return (ADR-0017 section 13): keys, and decisions. */
 export const REBUILD_SCAN_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'decision'];
 
 export class ProcessingStack extends Stack {
   readonly workerFunction: NodejsFunction;
+  /** The to-do sweep (ADR-0017 section 12): decides what the stream did not. */
+  readonly todoSweepFunction: NodejsFunction;
   /** The hourly re-merge pass (ADR-0017 section 7). */
   readonly remergeFunction: NodejsFunction;
   /** The rebuild runner; present only while rebuild.enabled is set. */
@@ -90,6 +92,105 @@ export class ProcessingStack extends Stack {
     );
     const fn = this.workerFunction;
 
+    this.resolverGrants(fn, props, tables, evidenceArn);
+
+    // ----- Stream: to-do inserts only (section 12). No dead-letter queue: the to-do is the
+    // durable work token, and a lost stream record costs latency, never correctness.
+    fn.addEventSource(
+      liveObservationsStream(this, config, {
+        // Disabled while paused: the mapping keeps its place in the stream, and records wait up
+        // to the stream's 24 hours. A to-do older than that is decided by the to-do sweep.
+        enabled: !paused,
+        startingPosition: lambda.StartingPosition.TRIM_HORIZON,
+        batchSize: 10,
+        maxBatchingWindow: Duration.seconds(1),
+        bisectBatchOnError: true,
+        reportBatchItemFailures: true,
+        retryAttempts: 10,
+        maxRecordAge: Duration.hours(24),
+        filters: [
+          lambda.FilterCriteria.filter({
+            eventName: lambda.FilterRule.isEqual('INSERT'),
+            dynamodb: { Keys: { pk: { S: lambda.FilterRule.beginsWith('TODO#') } } },
+          }),
+        ],
+      }),
+    );
+    Validations.of(fn.role as unknown as Construct).acknowledge({
+      id: 'AwsSolutions-IAM5[Resource::*]',
+      reason:
+        'Added by the stream event source: dynamodb:ListStreams cannot be scoped to a resource (a documented INV-S3 exception). Record reads are limited to the observations stream.',
+    });
+
+    // ----- Alarms: any non-zero count in an hour needs a person.
+    const alarm = (metricName: string, suffix: string, description: string) =>
+      new cloudwatch.Alarm(this, `Alarm${metricName}`, {
+        alarmName: name(`processing-${suffix}`),
+        alarmDescription: description,
+        metric: new cloudwatch.Metric({
+          namespace: PROCESSING_METRIC_NAMESPACE,
+          metricName,
+          dimensionsMap: { Environment: config.environment },
+          statistic: 'Sum',
+          period: Duration.hours(1),
+        }),
+        threshold: 0,
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+        evaluationPeriods: 1,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
+    alarm(
+      'Corruption',
+      'corruption',
+      'A decision, to-do or review is in a state only corruption explains (ADR-0017 section 3).',
+    );
+    alarm(
+      'MissingMarkers',
+      'missing-markers',
+      'An asset is missing a pending marker; repair it by rebuild (ADR-0017 section 6).',
+    );
+    alarm(
+      'ValidationFailures',
+      'validation-failures',
+      'A stored observation or decision failed validation (ADR-0017 section 1).',
+    );
+    alarm(
+      'ArchiveMismatches',
+      'archive-mismatches',
+      'A decision archive differs from its decision; it will not expire (ADR-0017 section 10).',
+    );
+    alarm('Failures', 'failures', 'A to-do failed processing and is waiting for a retry.');
+
+    new CfnOutput(this, 'WorkerFunctionName', { value: fn.functionName });
+    new CfnOutput(this, 'WorkerRoleName', { value: fn.role!.roleName });
+    new CfnOutput(this, 'Paused', { value: String(paused) });
+
+    this.todoSweepFunction = this.todoSweep(props, tables, evidenceArn);
+    this.remergeFunction = this.remergePass(props, tables, evidenceArn);
+
+    if (config.rebuild.enabled && config.rebuild.targetGeneration !== undefined)
+      this.rebuildFunction = this.rebuildRunner(
+        props,
+        tables,
+        tableArn,
+        liveInventory,
+        evidenceArn,
+      );
+  }
+
+  /**
+   * The resolver grants of ADR-0017 section 11, given to both resolver functions (the stream
+   * consumer and the to-do sweep) from this one place, so their roles cannot drift. Each adds only
+   * its own: the stream consumer its stream, the to-do sweep its index shards and checkpoint.
+   */
+  private resolverGrants(
+    fn: NodejsFunction,
+    props: ProcessingStackProps,
+    tables: Record<'observations' | 'control' | 'inventory', TableRef>,
+    evidenceArn: string,
+  ): void {
+    const { storage } = props;
+    const { observations, control, inventory } = tables;
     // Grants are exact pairs of action and prefix (section 11). Every grant except the stream's
     // carries a leading-key condition that fails closed when the key is absent.
     const keys = (prefixes: string[]) => ({
@@ -265,88 +366,119 @@ export class ProcessingStack extends Stack {
         }),
       );
     }
+  }
 
-    // ----- Stream: to-do inserts only (section 12). No dead-letter queue: the to-do is the
-    // durable work token, and a lost stream record costs latency, never correctness.
-    fn.addEventSource(
-      liveObservationsStream(this, config, {
-        // Disabled while paused: the mapping keeps its place in the stream, and records wait up
-        // to the stream's 24 hours. A to-do older than that waits for the to-do sweep.
-        enabled: !paused,
-        startingPosition: lambda.StartingPosition.TRIM_HORIZON,
-        batchSize: 10,
-        maxBatchingWindow: Duration.seconds(1),
-        bisectBatchOnError: true,
-        reportBatchItemFailures: true,
-        retryAttempts: 10,
-        maxRecordAge: Duration.hours(24),
-        filters: [
-          lambda.FilterCriteria.filter({
-            eventName: lambda.FilterRule.isEqual('INSERT'),
-            dynamodb: { Keys: { pk: { S: lambda.FilterRule.beginsWith('TODO#') } } },
-          }),
-        ],
+  /**
+   * The to-do sweep (ADR-0017 sections 2 and 12): every 15 minutes it decides each to-do older
+   * than its cutoff that the stream did not, through exactly the stream consumer's code. Its role
+   * is the stream consumer's resolver grants plus exactly two: a query of the `T` shards of
+   * `byArchivePending`, and its own checkpoint. It has no stream grant.
+   */
+  private todoSweep(
+    props: ProcessingStackProps,
+    tables: Record<'observations' | 'control' | 'inventory', TableRef>,
+    evidenceArn: string,
+  ): NodejsFunction {
+    const { config, storage } = props;
+    const { observations, control, inventory } = tables;
+    const paused = config.processing.paused;
+    const name = (suffix: string) => `${config.namePrefix}-${config.environment}-${suffix}`;
+    const fn = musterFunction(
+      this,
+      'TodoSweep',
+      'processing/todo-sweep-handler.ts',
+      config,
+      {
+        MUSTER_ENVIRONMENT: config.environment,
+        MUSTER_OBSERVATIONS_TABLE: observations.tableName,
+        MUSTER_INVENTORY_TABLE: inventory.tableName,
+        MUSTER_CONTROL_TABLE: control.tableName,
+        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        MUSTER_OBSERVATION_HOT_DAYS: String(config.retention.observationHotDays),
+        NODE_OPTIONS: '--enable-source-maps',
+        ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
+      },
+      // One run at a time. It starts work for 7 minutes and refuses its own requests after 10, so
+      // a run always ends with time to save its checkpoints. None at all while the pipeline is
+      // paused (section 13, quiesce): rebuild and restore wait out its timeout after that.
+      { timeout: Duration.minutes(15), reservedConcurrentExecutions: paused ? 0 : 1 },
+    );
+    this.resolverGrants(fn, props, tables, evidenceArn);
+    const keys = (prefixes: string[]) => ({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': prefixes },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+    });
+    // The to-do shards of the pending index, and no others: the archiver's are P, decisions' D.
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ObsTodoIndex',
+        actions: ['dynamodb:Query'],
+        resources: [`${observations.tableArn}/index/byArchivePending`],
+        conditions: keys(['T*']),
       }),
     );
-    Validations.of(fn.role as unknown as Construct).acknowledge({
-      id: 'AwsSolutions-IAM5[Resource::*]',
-      reason:
-        'Added by the stream event source: dynamodb:ListStreams cannot be scoped to a resource (a documented INV-S3 exception). Record reads are limited to the observations stream.',
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'CtlCheckpoint',
+        actions: ['dynamodb:GetItem', 'dynamodb:PutItem'],
+        resources: [control.tableArn],
+        conditions: {
+          ...keys(['SWEEP#process-todo']),
+          StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+        },
+      }),
+    );
+
+    // Asynchronous, as section 12 says: two retries, and an event no older than one interval.
+    fn.configureAsyncInvoke({ retryAttempts: 2, maxEventAge: Duration.minutes(15) });
+    new events.Rule(this, 'TodoSweepSchedule', {
+      ruleName: name('todo-sweep'),
+      description: 'Decides to-dos the stream did not (ADR-0017 section 12)',
+      schedule: events.Schedule.rate(Duration.minutes(15)),
+      enabled: !paused,
+      targets: [
+        new targets.LambdaFunction(fn, {
+          event: events.RuleTargetInput.fromObject({ kind: 'todo-sweep' }),
+          retryAttempts: 2,
+          maxEventAge: Duration.minutes(15),
+        }),
+      ],
     });
 
-    // ----- Alarms: any non-zero count in an hour needs a person.
-    const alarm = (metricName: string, suffix: string, description: string) =>
-      new cloudwatch.Alarm(this, `Alarm${metricName}`, {
-        alarmName: name(`processing-${suffix}`),
-        alarmDescription: description,
-        metric: new cloudwatch.Metric({
-          namespace: PROCESSING_METRIC_NAMESPACE,
-          metricName,
-          dimensionsMap: { Environment: config.environment },
-          statistic: 'Sum',
-          period: Duration.hours(1),
-        }),
-        threshold: 0,
-        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
-        evaluationPeriods: 1,
-        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    // ----- Alarms (section 12): no completed run in three intervals, and an old to-do.
+    const metric = (metricName: string, statistic: string) =>
+      new cloudwatch.Metric({
+        namespace: PROCESSING_METRIC_NAMESPACE,
+        metricName,
+        dimensionsMap: { Environment: config.environment },
+        statistic,
+        period: Duration.minutes(15),
       });
-    alarm(
-      'Corruption',
-      'corruption',
-      'A decision, to-do or review is in a state only corruption explains (ADR-0017 section 3).',
-    );
-    alarm(
-      'MissingMarkers',
-      'missing-markers',
-      'An asset is missing a pending marker; repair it by rebuild (ADR-0017 section 6).',
-    );
-    alarm(
-      'ValidationFailures',
-      'validation-failures',
-      'A stored observation or decision failed validation (ADR-0017 section 1).',
-    );
-    alarm(
-      'ArchiveMismatches',
-      'archive-mismatches',
-      'A decision archive differs from its decision; it will not expire (ADR-0017 section 10).',
-    );
-    alarm('Failures', 'failures', 'A to-do failed processing and is waiting for a retry.');
+    new cloudwatch.Alarm(this, 'AlarmTodoSweepHeartbeat', {
+      alarmName: name('processing-todo-heartbeat'),
+      alarmDescription:
+        'The to-do sweep has completed no run in three 15-minute intervals (stopped schedule, paused pipeline, permission failure, or crash). Reports the stream drops are not being decided. See the log group /muster/<env>/todosweep.',
+      metric: metric('TodoSweepRuns', 'SampleCount'),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'AlarmTodoAge', {
+      alarmName: name('processing-todo-age'),
+      alarmDescription:
+        'A report has waited more than an hour to be decided: both the stream and the to-do sweep are failing on it, it is stopped for an operator (see the corruption and validation alarms), or a large backlog is being worked through.',
+      metric: metric('OldestTodoAgeSeconds', 'Maximum'),
+      threshold: 3600,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING, // the heartbeat covers silence
+    });
 
-    new CfnOutput(this, 'WorkerFunctionName', { value: fn.functionName });
-    new CfnOutput(this, 'WorkerRoleName', { value: fn.role!.roleName });
-    new CfnOutput(this, 'Paused', { value: String(paused) });
-
-    this.remergeFunction = this.remergePass(props, tables, evidenceArn);
-
-    if (config.rebuild.enabled && config.rebuild.targetGeneration !== undefined)
-      this.rebuildFunction = this.rebuildRunner(
-        props,
-        tables,
-        tableArn,
-        liveInventory,
-        evidenceArn,
-      );
+    new CfnOutput(this, 'TodoSweepFunctionName', { value: fn.functionName });
+    new CfnOutput(this, 'TodoSweepRoleName', { value: fn.role!.roleName });
+    return fn;
   }
 
   /**
