@@ -271,7 +271,10 @@ export class FakeProcessingStore implements ProcessingStore {
 
   // ----- decision archive
 
-  async putDecisionObject(key: string, body: string) {
+  async putDecisionObject(
+    key: string,
+    body: string,
+  ): Promise<'written' | 'exists' | 'conflict' | 'forbidden'> {
     if (this.decisionObjects.has(key)) return 'exists' as const;
     this.decisionObjects.set(key, body);
     return 'written' as const;
