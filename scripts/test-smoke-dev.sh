@@ -640,6 +640,123 @@ esm_stub() {
   awk '/^    todo_sweep_check$/ { s = 1; next } s && /TOKEN=\$\(token_for/ { found = 1 } s && /^  else$/ { exit } END { exit !found }' "$SMOKE"
 ) && ok "a fresh collector token follows the to-do sweep test" || bad "token refresh after the sweep test"
 
+# ---- The decision-archive and projection sweeps' live test (make smoke-unfinished).
+(
+  lib
+  doc=$(deny_document aws-example muster-dev-evidence)
+  jq -e '.Statement | length == 1' <<<"$doc" >/dev/null || exit 1
+  jq -e '.Statement[0] == {Sid: "SmokeDenyDecisionCopies", Effect: "Deny", Action: "s3:PutObject",
+    Resource: "arn:aws-example:s3:::muster-dev-evidence/decisions/auto/*"}' <<<"$doc" >/dev/null
+) && ok "the deny refuses only decision copies to S3, in the evidence bucket" || bad "deny_document (case $?)"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; sleep() { :; }
+  : > "$TMPD/iam.calls"
+  aws() { echo "$*" >> "$TMPD/iam.calls"; return 0; }
+  deny_copies role-w '{}' && deny_copies role-t '{}' || exit 1
+  [[ "${DENIED_ROLES[*]}" == "role-w role-t" ]] || exit 2
+  # Interrupted (Ctrl-C) now: on_exit runs cleanup, which removes both.
+  MAPPING_UUID=""; PEOPLE_USERS=(); COLLECTOR_PENDING=0; SOURCES_TOUCHED=0
+  cleanup 2>/dev/null || exit 3
+  [[ ${#DENIED_ROLES[@]} -eq 0 ]] || exit 4
+  grep -q -- "delete-role-policy --role-name role-w --policy-name $DENY_POLICY" "$TMPD/iam.calls" &&
+    grep -q -- "delete-role-policy --role-name role-t --policy-name $DENY_POLICY" "$TMPD/iam.calls"
+) && ok "cleanup removes every deny the run attached, as on Ctrl-C" || bad "deny cleanup (case $?)"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; sleep() { :; }
+  : > "$TMPD/iam.calls"
+  # The first deny fails to attach: it is still registered, so cleanup tries it (NoSuchEntity is fine).
+  aws() {
+    echo "$*" >> "$TMPD/iam.calls"
+    case "$*" in
+      *put-role-policy*) return 1 ;;
+      *delete-role-policy*) echo "An error occurred (NoSuchEntity)" >&2; return 254 ;;
+    esac
+  }
+  deny_copies role-w '{}' && exit 1
+  allow_copies || exit 2
+  [[ ${#DENIED_ROLES[@]} -eq 0 && $(grep -c delete-role-policy "$TMPD/iam.calls") -eq 1 ]]
+) && ok "a deny that may not have attached is still removed, and an absent one counts as removed" || bad "deny not attached (case $?)"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; sleep() { :; }
+  : > "$TMPD/iam.calls"
+  aws() { echo "$*" >> "$TMPD/iam.calls"; [[ "$*" == *delete-role-policy*role-t* ]] && return 1; return 0; }
+  DENIED_ROLES=(role-w role-t)
+  err=$(allow_copies 2>&1); rc=$?
+  [[ $rc -ne 0 && "$err" == *"aws iam delete-role-policy --role-name role-t --policy-name $DENY_POLICY"* &&
+    "$err" != *"--role-name role-w"* ]] || exit 1
+  [[ $(grep -c 'delete-role-policy --role-name role-t' "$TMPD/iam.calls") -eq 3 ]]
+) && ok "a deny that cannot be removed fails cleanup and prints the command for that role" || bad "deny removal failure (case $?)"
+(
+  lib
+  ev() { jq -cn --argjson m "$1" '{events: [{message: "START RequestId: x"}, {message: ($m | tojson)}]}'; }
+  [[ $(ev '{"message":"asset projected","assetId":"A1","result":"merged"}' | logged_in "asset projected" assetId A1 result merged) == found ]] || exit 1
+  [[ $(ev '{"message":"asset projected","assetId":"A1","result":"current"}' | logged_in "asset projected" assetId A1 result merged) == missing ]] || exit 2
+  [[ $(ev '{"message":"asset projected","assetId":"A12","result":"merged"}' | logged_in "asset projected" assetId A1 result merged) == missing ]] || exit 3
+  [[ $(ev '{"message":"decision handled","observationId":"o-1","outcome":"done"}' | logged_in "decision handled" observationId o-1 outcome done) == found ]] || exit 4
+  [[ $(echo 'not json' | logged_in "decision handled" observationId o-1 outcome done) == missing ]]
+) && ok "the sweeps' log matcher needs the message, the exact key and the result (merged, not current)" || bad "logged_in (case $?)"
+(
+  lib
+  r=$(replay_record 'TODO#src#obs-1' 01JINST)
+  jq -e '.Records | length == 1' <<<"$r" >/dev/null || exit 1
+  jq -e '.Records[0] | .eventName == "INSERT" and .dynamodb.Keys == {pk: {S: "TODO#src#obs-1"}, sk: {S: "01JINST"}}
+    and (.dynamodb.SequenceNumber | type == "string")' <<<"$r" >/dev/null || exit 2
+  # The stream consumer reads exactly these fields.
+  grep -q "record.eventName !== 'INSERT'" "$HERE/../backend/src/processing/handler.ts" &&
+    grep -q 'record.dynamodb?.Keys?.pk?.S, record.dynamodb?.Keys?.sk?.S' "$HERE/../backend/src/processing/handler.ts"
+) && ok "the replayed stream record has the shape the stream consumer reads" || bad "replay_record (case $?)"
+(
+  lib
+  [[ $(plain_item <<<'{"Item":{"a":{"S":"x"},"n":{"N":"5"},"m":{"M":{"b":{"BOOL":true},"l":{"L":[{"N":"1"},{"S":"y"}]}}}}}') == \
+    '{"a":"x","n":5,"m":{"b":true,"l":[1,"y"]}}' ]] || exit 1
+  [[ $(plain_item <<<'{}') == '"absent"' ]] || exit 2
+  [[ $(plain_item <<<'not json') == error ]] || exit 3
+  REGION=example-region-1
+  aws() { return 254; }; [[ $(get_plain t p s) == error ]] || exit 4
+  aws() { return 0; }; [[ $(get_plain t p s) == absent ]]
+) && ok "items read back as plain JSON; a failed read is an error, never absent" || bad "plain_item (case $?)"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; PREFIX=muster; sleep() { :; }
+  : > "$TMPD/iam.calls"
+  output() {
+    case "$2" in
+      DecisionArchiveFunctionName) echo "${STUB_ARCHIVE:-muster-dev-decisionarchive}" ;;
+      ProjectionSweepFunctionName) echo muster-dev-projectionsweep ;;
+      WorkerRoleName) echo role-w ;; TodoSweepRoleName) echo role-t ;;
+      Paused) echo "${STUB_PAUSED:-false}" ;;
+    esac
+  }
+  aws() { echo "$*" >> "$TMPD/iam.calls"; return 0; }
+  ENVIRONMENT=prod; out=$(unfinished_check 2>&1); [[ "$out" == *"SKIPPED"*"only in dev or test"* ]] || exit 1
+  ENVIRONMENT=dev
+  out=$(STUB_PAUSED=true unfinished_check 2>&1); [[ "$out" == *FAIL*"paused true"* ]] || exit 2
+  out=$(STUB_ARCHIVE=None unfinished_check 2>&1); [[ "$out" == *FAIL*"decision archive None"* ]] || exit 3
+  ! grep -q 'iam ' "$TMPD/iam.calls"
+) && ok "the unfinished-work test changes nothing outside dev and test, paused, or without the sweeps" ||
+  bad "unfinished_check refusals (case $?)"
+(
+  lib
+  PASS=0; FAIL=0
+  unfinished_unavailable >/dev/null; [[ $FAIL -eq 0 ]] || exit 1
+  SMOKE_UNFINISHED=1 unfinished_unavailable >/dev/null; [[ $FAIL -eq 1 ]] || exit 2
+  awk '/skip processing: stack/ { s = 1 } s && /unfinished_unavailable/ { found = 1; exit } /^else$/ && s { exit } END { exit !found }' "$SMOKE"
+) && ok "the unfinished-work test, asked for without a processing stack, fails instead of passing quietly" ||
+  bad "unfinished_unavailable (case $?)"
+(
+  awk '/^    unfinished_check$/ { s = 1; next } s && /TOKEN=\$\(token_for/ { found = 1 } s && /^  else$/ { exit } END { exit !found }' "$SMOKE"
+) && ok "a fresh collector token follows the unfinished-work test" || bad "token refresh after the unfinished-work test"
+(
+  lib
+  for a in processing-decision-archive-age processing-decision-archive-heartbeat processing-projection-age processing-projection-heartbeat; do
+    [[ " ${PROCESSING_ALARMS[*]} " == *" $a "* ]] || exit 1
+  done
+  [[ ${#PROCESSING_ALARMS[@]} -eq 13 && ${#ALWAYS_ALARMS[@]} -eq 7 ]]
+) && ok "the wiring check knows all 20 alarms, the sweeps' four included" || bad "alarm list"
+
 # ---- Cleanup: deletes a pending collector, disables the sources, and reports failure.
 (
   lib

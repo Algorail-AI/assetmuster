@@ -31,6 +31,18 @@ case "$*" in
   *TodoSweepFunctionName*)
     [[ -n "${STUB_TODOSWEEP_FAIL:-}" ]] && { echo "An error occurred (Throttling) when calling the DescribeStacks operation: Rate exceeded" >&2; exit 254; }
     echo "${STUB_TODOSWEEP-muster-dev-todosweep}" ;;
+  *ProjectionSweepFunctionName*)
+    [[ -n "${STUB_PROJSWEEP_FAIL:-}" ]] && { echo "An error occurred (Throttling) when calling the DescribeStacks operation: Rate exceeded" >&2; exit 254; }
+    echo "${STUB_PROJSWEEP-muster-dev-projectionsweep}" ;;
+  *get-function-concurrency*projectionsweep*) echo "${STUB_PROJSWEEP_RESERVED:-0}" ;;
+  *describe-stack-resources*projectionsweep*) printf 'UPDATE_COMPLETE\t%s\n' "${STUB_PROJSWEEP_CHANGED:-2020-01-01T00:00:00.000+00:00}" ;;
+  *get-metric-statistics*projectionsweep*) echo "${STUB_PROJSWEEP_BUSY:-0.0}" ;;
+  *"dynamodb scan"*byArchivePending*)
+    # STUB_UNCOPIED: the D-shard count each read returns in turn (space-separated); the last repeats.
+    [[ -n "${STUB_UNCOPIED_FAIL:-}" ]] && { echo "An error occurred (ResourceNotFoundException)" >&2; exit 254; }
+    n=$(($(cat "$TMPD_STUB/uncopied" 2>/dev/null || echo 0) + 1)); echo "$n" > "$TMPD_STUB/uncopied"
+    read -r -a counts <<<"${STUB_UNCOPIED:-0}"
+    i=$((n - 1)); ((i < ${#counts[@]})) || i=$((${#counts[@]} - 1)); echo "${counts[$i]}" ;;
   *get-function-concurrency*remerge*) echo "${STUB_REMERGE_RESERVED:-0}" ;;
   *get-function-concurrency*todosweep*)
     # STUB_TODOSWEEP_RESERVED_AFTER: what a second read (after the wait) says.
@@ -132,6 +144,30 @@ STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_CHANGED_AFTER=$(($(date -u 
   ok "a to-do sweep changed by a deploy during the wait is refused" || bad "sweep changed during wait ($rc)"
 STUB_TODOSWEEP=None run "$TMPD/cfg.json"
 [[ $rc -eq 0 ]] && ! grep -q 'todosweep' "$AWS_LOG" && ok "a deployment without the to-do sweep skips its checks" || bad "no sweep ($rc)"
+# The projection sweep (#75) is quiesced like the to-do sweep.
+STUB_PROJSWEEP_RESERVED=1 run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"projection sweep's reserved concurrency is 1"* && ! -f "$INVOKES" ]] && ok "a projection sweep that may still run is refused" || bad "projection reserved ($rc)"
+STUB_PROJSWEEP_BUSY=1.0 run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"projection sweep ran in the last"* && ! -f "$INVOKES" ]] && ok "a recently busy projection sweep is refused" || bad "projection busy ($rc)"
+STUB_PROJSWEEP_CHANGED=$(date -u +%s) run "$TMPD/cfg.json"
+[[ $rc -eq 0 && "$out" == *"16 minutes after the projection sweep was paused"* ]] && ok "waits until 16 minutes after the projection sweep was paused" || bad "projection wait ($rc): $out"
+STUB_PROJSWEEP_FAIL=1 run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"cannot read ProjectionSweepFunctionName"* && ! -f "$INVOKES" ]] && ok "a failed read of the projection sweep's name is refused" || bad "projection read failure ($rc)"
+STUB_PROJSWEEP=None run "$TMPD/cfg.json"
+[[ $rc -eq 0 ]] && ! grep -q 'projectionsweep' "$AWS_LOG" && ok "a deployment without the projection sweep skips its checks" || bad "no projection sweep ($rc)"
+# The drain (ADR-0017 section 13, step 3): a repair rebuild starts only once every decision is in S3.
+run "$TMPD/cfg.json"
+[[ $rc -eq 0 && "$out" == *"every decision is in S3"* ]] && grep -q "scan.*--index-name byArchivePending.*begins_with(archivePending, :s)" "$AWS_LOG" &&
+  ok "a repair rebuild checks the decision shards are empty" || bad "drain empty ($rc)"
+STUB_UNCOPIED="3 1 0" run "$TMPD/cfg.json"
+[[ $rc -eq 0 && "$out" == *"3 decisions not yet copied"* && "$out" == *"1 decisions not yet copied"* && "$out" == *"every decision is in S3"* ]] &&
+  ok "waits while the decision-archive sweep drains the decision shards" || bad "drain wait ($rc): $out"
+MUSTER_REBUILD_DRAIN_SECONDS=0 STUB_UNCOPIED=2 run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"2 decisions are still not copied to S3"* && "$out" == *"decisionarchive"* && "$out" == *"archive-mismatches"* && ! -f "$INVOKES" ]] &&
+  ok "refuses, naming where to look, when decisions stay uncopied" || bad "drain timeout ($rc): $out"
+STUB_UNCOPIED_FAIL=1 run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"cannot count the decisions"* && ! -f "$INVOKES" ]] && ok "an unreadable decision count is refused" || bad "drain read failure ($rc)"
+MUSTER_REBUILD_DRAIN_SECONDS=soon run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"MUSTER_REBUILD_DRAIN_SECONDS"* ]] && ok "a bad drain time exits 2" || bad "drain setting ($rc)"
 STUB_TARGET_COUNT=1 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"is not empty"* && ! -f "$INVOKES" ]] && ok "a non-empty target is refused for a new run" || bad "target ($rc)"
 STUB_ITEMS=50000000 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"--confirm"* && ! -f "$INVOKES" ]] && ok "an estimate above the limit needs --confirm" || bad "estimate ($rc)"
 STUB_ITEMS=50000000 run "$TMPD/cfg.json" --confirm; [[ $rc -eq 0 ]] && ok "--confirm proceeds" || bad "--confirm ($rc)"
@@ -144,7 +180,7 @@ run "$TMPD/cfg.json" --run-id r1
 grep -q '"action":"start","runId":"r1","shard":0' "$AWS_LOG" && grep -q '"action":"continue","runId":"r1","shard":0' "$AWS_LOG" &&
   ok "starts, then continues the same run" || bad "actions"
 STUB_RUN_EXISTS=1 run "$TMPD/cfg.json" --run-id r1
-[[ $rc -eq 0 && "$out" == *"resuming run r1 at phase views"* ]] && ! grep -q '"action":"start"' "$AWS_LOG" && ! grep -q 'dynamodb scan' "$AWS_LOG" &&
+[[ $rc -eq 0 && "$out" == *"resuming run r1 at phase views"* ]] && ! grep -q '"action":"start"' "$AWS_LOG" && ! grep -q 'dynamodb scan.*--table-name muster-dev-inventory-g2' "$AWS_LOG" &&
   ok "resumes an existing run without the fresh-table check" || bad "resume ($rc)"
 STUB_INVOKE=stopped run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"STOPPED in phase identity: claimed twice"* ]] && ok "a stopped run exits 1 with its reason" || bad "stopped ($rc)"
 STUB_INVOKE=error run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"boom"* && "$out" == *"giving up"* && $(wc -l < "$INVOKES") == 4 ]] && ok "retries a failing start, then gives up" || bad "error ($rc)"
@@ -166,10 +202,14 @@ STUB_MODE=restore STUB_STAGE=observations STUB_ITEMS=50000000 STUB_INVOKE=awaiti
 grep -q 'get-item.*--table-name muster-dev-control-g2' "$AWS_LOG" && ! grep -q 'get-item.*--table-name muster-dev-control ' "$AWS_LOG" &&
   ok "a restore reads its checkpoint from the fresh control copy" || bad "restore checkpoint table"
 [[ "$out" != *"--confirm"* ]] && ! grep -q NumberOfObjects "$AWS_LOG" && ok "a restore leaves the estimate to restore.sh" || bad "restore estimate"
+STUB_MODE=restore STUB_STAGE=observations STUB_UNCOPIED=5 STUB_INVOKE=awaiting run "$TMPD/cfg.json" --run-id rs2
+[[ $rc -eq 3 ]] && ! grep -q 'index-name byArchivePending' "$AWS_LOG" && ok "a restore's observations stage does not drain (restore.sh owns that)" || bad "restore drain obs ($rc)"
 STUB_MODE=repair run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"in repair mode"* && ! -f "$INVOKES" ]] && ok "a mode that disagrees with the deployed runner exits 2" || bad "restore mode mismatch ($rc)"
 STUB_MODE=restore STUB_STAGE=inventory run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"in the inventory stage"* && ! -f "$INVOKES" ]] && ok "a stage that disagrees with the deployed runner exits 2" || bad "restore stage mismatch ($rc)"
 cfg dev '.rebuild.mode = "restore" | .rebuild.restore = {stage: "inventory"}'
 STUB_MODE=restore STUB_STAGE=inventory STUB_TARGET_COUNT=1 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"needs a fresh inventory generation"* && ! -f "$INVOKES" ]] && ok "a restore into a non-empty target is refused" || bad "restore target ($rc)"
+STUB_MODE=restore STUB_STAGE=inventory STUB_UNCOPIED=5 run "$TMPD/cfg.json" --run-id rs3
+[[ $rc -eq 0 ]] && ! grep -q 'index-name byArchivePending' "$AWS_LOG" && ok "a restore's inventory stage does not drain either" || bad "restore drain inv ($rc): $out"
 cfg dev
 
 # ---- smoke-rebuild.sh: refusals happen before any deploy.

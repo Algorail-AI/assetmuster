@@ -16,10 +16,14 @@
 #   1. Checks the pipeline is quiesced: the worker's stream mapping is disabled and its reserved
 #      concurrency is zero. Waits until 15 minutes (the Lambda maximum) have passed since the
 #      mapping was disabled, then confirms no worker has run in the last 5 minutes. The re-merge
-#      pass and the to-do sweep, which also write the live tables and run for up to 15 minutes,
-#      must have reserved concurrency zero too; it waits until 16 minutes after each one's
-#      CloudFormation resource last changed (when its concurrency became zero), then confirms it
-#      has not run in the last 5 minutes either.
+#      pass, the to-do sweep and the projection sweep, which also write the live tables and run
+#      for up to 15 minutes, must have reserved concurrency zero too; it waits until 16 minutes
+#      after each one's CloudFormation resource last changed (when its concurrency became zero),
+#      then confirms it has not run in the last 5 minutes either.
+#      In a repair rebuild it then waits, up to 30 minutes (MUSTER_REBUILD_DRAIN_SECONDS), until
+#      every decision is in S3: the decision-archive sweep keeps running while the pipeline is
+#      paused and copies what the stream did not (ADR-0017 section 13, step 3). It refuses if
+#      decisions are still uncopied then, rather than start a run that would stop on them.
 #   2. Checks the target table is empty, unless it is resuming this run id.
 #   3. Estimates the cost (about $3.50 per million decisions, section 14), from an upper bound on
 #      the archived decisions (the evidence bucket's object count). Above
@@ -49,6 +53,10 @@ QUIESCE_SECONDS=900
 IDLE_SECONDS=300
 # A 15-minute function's timeout, and a minute's margin.
 LONG_RUN_SECONDS=960
+# How long a repair rebuild waits for every decision to reach S3, and how often it looks.
+DRAIN_SECONDS=${MUSTER_REBUILD_DRAIN_SECONDS:-1800}
+[[ "$DRAIN_SECONDS" =~ ^[0-9]+$ ]] || { echo "rebuild: MUSTER_REBUILD_DRAIN_SECONDS must be a whole number of seconds" >&2; exit 2; }
+DRAIN_POLL_SECONDS=60
 DOLLARS_PER_MILLION=3.50
 
 die() {
@@ -103,6 +111,8 @@ REMERGE=$(output processing RemergeFunctionName) || die "cannot read RemergeFunc
 [[ "$REMERGE" == None ]] && REMERGE=""
 TODOSWEEP=$(output processing TodoSweepFunctionName) || die "cannot read TodoSweepFunctionName"
 [[ "$TODOSWEEP" == None ]] && TODOSWEEP=""
+PROJECTIONSWEEP=$(output processing ProjectionSweepFunctionName) || die "cannot read ProjectionSweepFunctionName"
+[[ "$PROJECTIONSWEEP" == None ]] && PROJECTIONSWEEP=""
 TARGET=$(output processing RebuildTargetTable) || die "cannot read RebuildTargetTable"
 # The runner checks every invocation against its deployed shard count; invoking another number
 # would leave shards waiting for ever, so the two must agree before anything starts.
@@ -152,8 +162,8 @@ busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/L
   --period 60 --statistics Maximum --query 'max(Datapoints[].Maximum) || `0`' --output text) ||
   die "cannot read the worker's concurrency metric"
 [[ "${busy%.*}" == 0 ]] || die "a worker ran in the last $((IDLE_SECONDS / 60)) minutes; the pipeline is not quiet"
-# The re-merge pass and the to-do sweep write the live tables too, and each runs for up to 15
-# minutes. Paused, each has reserved concurrency zero, so no run can start; a run that started
+# The re-merge pass, the to-do sweep and the projection sweep write the live tables too, and each
+# runs for up to 15 minutes. Paused, each has reserved concurrency zero, so no run can start; a run that started
 # before has ended 15 minutes after that change. Its CloudFormation resource records when it last
 # changed, no earlier than when its concurrency became zero, so the wait counts from there. The
 # concurrency metric is only a second look: it arrives late, and a missing datapoint reads as zero.
@@ -196,7 +206,32 @@ long_runner_quiet() { # long_runner_quiet FUNCTION LABEL
 }
 if [[ -n "$REMERGE" ]]; then long_runner_quiet "$REMERGE" "re-merge pass"; fi
 if [[ -n "$TODOSWEEP" ]]; then long_runner_quiet "$TODOSWEEP" "to-do sweep"; fi
+if [[ -n "$PROJECTIONSWEEP" ]]; then long_runner_quiet "$PROJECTIONSWEEP" "projection sweep"; fi
 echo "rebuild: the pipeline is quiesced"
+
+# ---- 1b. Drained (ADR-0017 section 13, step 3), in a repair rebuild. No decision commits while
+# the pipeline is paused, and the decision-archive sweep, which is not paused, copies to S3 any
+# the stream did not. The runner stops on a decision with no copy, so it starts only once there
+# are none. An evidence restore drains in scripts/restore.sh, which owns that choice.
+if [[ "$MODE" == repair ]]; then
+  decisions_uncopied() { # the decisions still in the D shards of byArchivePending
+    local n
+    n=$(aws dynamodb scan --region "$REGION" --table-name "$OBS_TABLE" --index-name byArchivePending \
+      --select COUNT --filter-expression 'begins_with(archivePending, :s)' \
+      --expression-attribute-values '{":s": {"S": "D"}}' --query Count --output text) || return 1
+    # The CLI prints one count per page.
+    awk '{ n += $1 } END { print n + 0 }' <<<"$n"
+  }
+  drain_deadline=$((SECONDS + DRAIN_SECONDS))
+  while :; do
+    uncopied=$(decisions_uncopied) || die "cannot count the decisions not yet copied to S3"
+    if [[ "$uncopied" == 0 ]]; then echo "rebuild: every decision is in S3"; break; fi
+    ((SECONDS < drain_deadline)) ||
+      die "$uncopied decisions are still not copied to S3 after $((DRAIN_SECONDS / 60)) minutes; see the decision-archive sweep's log group /muster/$ENVIRONMENT/decisionarchive and the processing-archive-mismatches alarm (a copy that differs never leaves its shard), then run this again"
+    echo "rebuild: waiting for the decision-archive sweep: $uncopied decisions not yet copied to S3"
+    sleep "$DRAIN_POLL_SECONDS"
+  done
+fi
 
 # ---- 2. A fresh target, unless this run is being resumed.
 run_key=$(jq -cn --arg p "REBUILD#$RUN_ID" '{pk: {S: $p}, sk: {S: "RUN"}}')

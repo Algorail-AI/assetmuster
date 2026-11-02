@@ -37,6 +37,14 @@ case "$*" in
       GONE) echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id muster-dev-processing does not exist" >&2; exit 254 ;;
       *) echo "${STUB_TODOSWEEP:-None}" ;;
     esac ;;
+  *ProjectionSweepFunctionName*) echo "${STUB_PROJSWEEP:-None}" ;;
+  *DecisionArchiveFunctionName*) echo "${STUB_ARCHIVE:-None}" ;;
+  *get-metric-statistics*decisionarchive*) [[ $(count archivebusy) -le ${STUB_ARCHIVE_BUSY_ROUNDS:-0} ]] && echo 1.0 || echo 0.0 ;;
+  *get-function-concurrency*decisionarchive*) echo "${STUB_ARCHIVE_RESERVED:-0}" ;;
+  *describe-stack-resources*decisionarchive*) printf 'UPDATE_COMPLETE\t%s\n' "${STUB_ARCHIVE_CHANGED:-2020-01-01T00:00:00.000Z}" ;;
+  *get-metric-statistics*projectionsweep*) echo 0.0 ;;
+  *get-function-concurrency*projectionsweep*) echo "${STUB_PROJSWEEP_RESERVED:-0}" ;;
+  *describe-stack-resources*projectionsweep*) printf 'UPDATE_COMPLETE\t%s\n' "${STUB_PROJSWEEP_CHANGED:-2020-01-01T00:00:00.000Z}" ;;
   *get-metric-statistics*remerge*) [[ $(count remerge) -le ${STUB_REMERGE_BUSY_ROUNDS:-0} ]] && echo 1.0 || echo 0.0 ;;
   *get-metric-statistics*todosweep*) [[ $(count todosweep) -le ${STUB_TODOSWEEP_BUSY_ROUNDS:-0} ]] && echo 1.0 || echo 0.0 ;;
   *get-function-concurrency*todosweep*)
@@ -52,7 +60,7 @@ case "$*" in
     echo ACTIVE ;;
   *"describe-table"*KMSMasterKeyArn*) echo None ;;
   *"describe-table"*WarmThroughput*) echo ACTIVE ;;
-  *"scan"*byArchivePending*'"S":"D"'*) echo "${STUB_UNCOPIED:-0}" ;;
+  *"scan"*byArchivePending*'"S":"D"'*) [[ $(count copying) -le ${STUB_COPYING_ROUNDS:-0} ]] && echo 4 || echo "${STUB_UNCOPIED:-0}" ;;
   *"scan"*byArchivePending*) [[ $(count drain) -le ${STUB_PENDING_ROUNDS:-0} ]] && echo 5 || echo 0 ;;
   *describe-continuous-backups*PointInTimeRecoveryStatus*) echo "${STUB_PITR:-ENABLED}" ;;
   *"s3api list-objects-v2"*) echo "${STUB_OCCURRENCES:-1000}" ;;
@@ -330,6 +338,48 @@ fresh_state
 STUB_TODOSWEEP=muster-dev-todosweep STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_RESERVED_AFTER=1 run "$TMPD/cfg.json" --run-id rz --yes
 [[ $rc -eq 2 && "$out" == *"to-do sweep's reserved concurrency is 1 after the freeze"* && ! -f "$(state rz)/frozen-at" ]] &&
   ok "a to-do sweep unpaused during the wait stops the restore before the boundary" || bad "sweep unpaused during wait ($rc)"
+
+# The projection sweep (#75) is waited for at the freeze like the to-do sweep.
+fresh_state
+STUB_PROJSWEEP=muster-dev-projectionsweep STUB_PROJSWEEP_CHANGED=$(date -u +%s) run "$TMPD/cfg.json" --run-id pa --yes
+[[ $rc -eq 0 && "$out" == *"until 16 minutes after the freeze paused the projection sweep"* && -f "$(state pa)/frozen-at" ]] &&
+  ok "waits 16 minutes after the freeze changed the projection sweep" || bad "projection sweep wait ($rc): $out"
+fresh_state
+STUB_PROJSWEEP=muster-dev-projectionsweep STUB_PROJSWEEP_RESERVED=1 run "$TMPD/cfg.json" --run-id pb --yes
+[[ $rc -eq 2 && "$out" == *"projection sweep's reserved concurrency is 1 after the freeze"* && ! -f "$(state pb)/frozen-at" ]] &&
+  ok "a projection sweep the freeze did not pause stops the restore before the boundary" || bad "projection sweep reserved ($rc)"
+
+# The drain waits for the decision-archive sweep, which the freeze does not pause, too.
+fresh_state
+STUB_COPYING_ROUNDS=2 run "$TMPD/cfg.json" --run-id pc --yes --until inventory
+[[ $rc -eq 0 && "$out" == *"0 observations and 4 decisions pending"* && "$out" == *"every decision is in S3"* && "$out" != *"WARNING"* ]] &&
+  ok "waits while the decision-archive sweep copies the decisions the stream did not" || bad "decision drain ($rc): $out"
+
+# The observations-stage deploy stops the decision-archive sweep: the restore waits out a run it
+# started before, after that deploy and before the control copy and the runner.
+fresh_state
+STUB_ARCHIVE=muster-dev-decisionarchive STUB_ARCHIVE_CHANGED=$(date -u +%s) STUB_ARCHIVE_BUSY_ROUNDS=1 run "$TMPD/cfg.json" --run-id pd --yes --until inventory
+[[ $rc -eq 0 && "$out" == *"until 6 minutes after the observations-stage deploy stopped the decision-archive sweep"* ]] &&
+  grep -Eq '^SLEEP (3[0-9][0-9])$' "$AWS_LOG" &&
+  awk '/observations\.json -s cdk deploy/ { d = NR } /^SLEEP 3[0-9][0-9]$/ && d { w = NR } /Value=muster-dev-decisionarchive/ && w { m = NR }
+       /restore-table-to-point-in-time/ && m { c = NR } /^REBUILD observations/ && c { r = NR } END { exit !(d && w && m && c && r) }' "$AWS_LOG" &&
+  ok "after the observations-stage deploy, waits for the decision-archive sweep before the control copy and the runner" || bad "archive stop wait ($rc): $out"
+fresh_state
+STUB_ARCHIVE=muster-dev-decisionarchive STUB_ARCHIVE_RESERVED=1 run "$TMPD/cfg.json" --run-id pe --yes --until inventory
+[[ $rc -eq 2 && "$out" == *"decision-archive sweep's reserved concurrency is 1 after the observations-stage deploy"* ]] &&
+  ! grep -q restore-table-to-point-in-time "$AWS_LOG" && ! grep -q '^REBUILD' "$AWS_LOG" &&
+  ok "a decision-archive sweep still running after the observations-stage deploy stops the restore before the copy" || bad "archive not stopped ($rc): $out"
+fresh_state
+STUB_ARCHIVE=muster-dev-decisionarchive STUB_ARCHIVE_BUSY_ROUNDS=99 run "$TMPD/cfg.json" --run-id pf --yes --until inventory
+[[ $rc -eq 2 && "$out" == *"decision-archive sweep is still running 20 minutes after the observations-stage deploy"* ]] &&
+  ! grep -q restore-table-to-point-in-time "$AWS_LOG" &&
+  ok "a decision-archive sweep that never goes quiet stops the restore before the copy" || bad "archive never quiet ($rc)"
+STUB_ARCHIVE=muster-dev-decisionarchive run "$TMPD/cfg.json" --run-id pf --yes --until inventory
+[[ $rc -eq 0 ]] && grep -q 'Value=muster-dev-decisionarchive' "$AWS_LOG" && grep -q restore-table-to-point-in-time "$AWS_LOG" &&
+  ok "re-running waits for it again, then goes on" || bad "archive wait resumed ($rc): $out"
+fresh_state
+run "$TMPD/cfg.json" --run-id pg --yes --until inventory
+[[ $rc -eq 0 ]] && ! grep -q decisionarchive "$AWS_LOG" && ok "a deployment without the decision-archive sweep skips its wait" || bad "no archive sweep ($rc)"
 
 # ---- smoke-restore.sh: refusals happen before any deploy.
 srun() { : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }

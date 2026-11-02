@@ -155,7 +155,19 @@ cleanup() {
     --query 'Environment.Variables' --output json 2>/dev/null)
   [[ -n "$env" ]] && ! jq -e 'has("MUSTER_MAINTENANCE_INGESTION")' <<<"$env" >/dev/null &&
     check "ingestion is open again" ok || check "ingestion is open again" failed "the ingest function is still paused, or unreadable"
+  sweep_state "decisionarchive" "decision-archive" 1 ENABLED "the decision-archive sweep runs again"
+  sweep_state "projectionsweep" "projection-sweep" 1 ENABLED "the projection sweep runs again"
   return 0
+}
+
+# sweep_state FUNCTION-SUFFIX RULE-SUFFIX RESERVED RULE-STATE CHECK
+sweep_state() {
+  local reserved rule
+  reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-$1" \
+    --query ReservedConcurrentExecutions --output text 2>/dev/null)
+  rule=$(aws events describe-rule --region "$REGION" --name "$PREFIX-$ENVIRONMENT-$2" --query State --output text 2>/dev/null)
+  [[ "$reserved" == "$3" && "$rule" == "$4" ]] && check "$5 (reserved concurrency $3, schedule $4)" ok ||
+    check "$5" failed "reserved concurrency ${reserved:-unknown}, schedule ${rule:-unknown}"
 }
 
 on_exit() {
@@ -181,6 +193,12 @@ bash "$ROOT/scripts/restore.sh" "$TMP/base.json" --run-id "$RUN_ID" --yes --hold
 rc=${PIPESTATUS[0]}
 if [[ $rc -eq 0 ]]; then
   check "the restore ran to the end of its inventory stage" ok
+  # Stopped from the observations-stage deploy until the switch, so no decision copy lands while
+  # the runner reads the evidence; restore.sh waited for it before the control copy.
+  sweep_state "decisionarchive" "decision-archive" 0 DISABLED "the decision-archive sweep is stopped during the restore"
+  grep -q "decision-archive sweep" "$TMP/restore.log" && grep -q "every decision is in S3" "$TMP/restore.log" &&
+    check "the restore drained the decision shards, then waited for the stopped decision-archive sweep" ok ||
+    check "the restore drained the decision shards, then waited for the stopped decision-archive sweep" failed "see the restore output above"
 else
   check "the restore ran to the end of its inventory stage" failed "exit $rc: $(grep -E 'restore:|STOPPED' "$TMP/restore.log" | tail -2 | cut -d' ' -f2- | tr '\n' ' ')"
   exit 1

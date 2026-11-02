@@ -163,14 +163,22 @@ restore() {
     --query ReservedConcurrentExecutions --output text 2>/dev/null)
   [[ -n "$reserved" && "$reserved" != 0 && "$reserved" != None ]] && check "the worker may run again (reserved concurrency $reserved)" ok ||
     check "the worker may run again" failed "reserved concurrency ${reserved:-unknown}"
-  # The to-do sweep was paused with the worker: one run at a time again, on its schedule.
-  local sweep="$PREFIX-$ENVIRONMENT-todosweep" rule
-  reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$sweep" \
-    --query ReservedConcurrentExecutions --output text 2>/dev/null)
-  rule=$(aws events describe-rule --region "$REGION" --name "$PREFIX-$ENVIRONMENT-todo-sweep" --query State --output text 2>/dev/null)
-  [[ "$reserved" == 1 && "$rule" == ENABLED ]] && check "the to-do sweep may run again (reserved concurrency 1, schedule enabled)" ok ||
-    check "the to-do sweep may run again" failed "reserved concurrency ${reserved:-unknown}, schedule ${rule:-unknown}"
+  # The to-do and projection sweeps were paused with the worker: one run at a time again, on
+  # their schedules. The decision-archive sweep was never paused.
+  sweep_runs "todosweep" "todo-sweep" "the to-do sweep may run again"
+  sweep_runs "projectionsweep" "projection-sweep" "the projection sweep may run again"
+  sweep_runs "decisionarchive" "decision-archive" "the decision-archive sweep is still running"
   return 0
+}
+
+# sweep_runs FUNCTION-SUFFIX RULE-SUFFIX CHECK: one run at a time, on its schedule.
+sweep_runs() {
+  local reserved rule
+  reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-$1" \
+    --query ReservedConcurrentExecutions --output text 2>/dev/null)
+  rule=$(aws events describe-rule --region "$REGION" --name "$PREFIX-$ENVIRONMENT-$2" --query State --output text 2>/dev/null)
+  [[ "$reserved" == 1 && "$rule" == ENABLED ]] && check "$3 (reserved concurrency 1, schedule enabled)" ok ||
+    check "$3" failed "reserved concurrency ${reserved:-unknown}, schedule ${rule:-unknown}"
 }
 
 on_exit() {
@@ -198,6 +206,9 @@ echo "--- pause processing and enable the rebuild runner"
 PAUSED=1
 if deploy "$TMP/paused.json"; then
   check "deployed paused, with the runner and $TARGET" ok
+  # Paused, the decision-archive sweep keeps running: the rebuild waits for it to drain the
+  # decision shards (ADR-0017 section 13, step 3).
+  sweep_runs "decisionarchive" "decision-archive" "the decision-archive sweep keeps running while paused"
   REBUILD_ROLE=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
     --query "Stacks[0].Outputs[?OutputKey=='RebuildRoleName'].OutputValue" --output text 2>/dev/null)
   [[ "$REBUILD_ROLE" == None ]] && REBUILD_ROLE=""
