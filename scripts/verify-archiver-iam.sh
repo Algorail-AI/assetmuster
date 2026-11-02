@@ -284,7 +284,8 @@ cleanup() {
       aws dynamodb delete-item --region "$REGION" --table-name "$TABLE" --key "$k" || ok=1
     done
     for k in "$ADMIN_OK_KEY" "${ADMIN_DENIED_KEYS[@]}" "$WORKER_REVIEW_KEY" "${WORKER_STRAY_CTL[@]}" \
-      "${REMERGE_CTL_KEYS[@]}" "${TODOSWEEP_CTL_KEYS[@]}" "${DECARCHIVE_CTL_KEYS[@]}" "${PROJSWEEP_CTL_KEYS[@]}"; do
+      "${REMERGE_CTL_KEYS[@]}" "${TODOSWEEP_CTL_KEYS[@]}" "${DECARCHIVE_CTL_KEYS[@]}" "${PROJSWEEP_CTL_KEYS[@]}" \
+      "${CHECKPOINT_PROBE_KEYS[@]}"; do
       aws dynamodb delete-item --region "$REGION" --table-name "$CONTROL" --key "$k" || ok=1
     done
     for k in "$WORKER_DEC_KEY" "${WORKER_STRAY_OBS[@]}" "${REMERGE_STRAY_OBS[@]}" "$DECARCHIVE_DEC_KEY" \
@@ -499,15 +500,24 @@ index_query() { # index_query INDEX KEY-ATTRIBUTE VALUE: one query of an invento
     --key-condition-expression '#k = :v' --expression-attribute-names "{\"#k\":\"$2\"}" \
     --expression-attribute-values "{\":v\":{\"S\":\"$3\"}}" --max-items 1
 }
-# checkpoint_denials WHO CHECKPOINT...: the role being probed cannot read these sweeps'
-# checkpoints. Each sweep's grant is one statement for both read and write on one partition, so a
-# read proves the partition is refused without writing anything.
+# checkpoint_denials WHO CHECKPOINT...: the role being probed can neither read nor write these
+# sweeps' checkpoints. The write is probed too (ADR-0017 section 11: no other role may write a
+# sweep's checkpoint): a refused read alone does not prove a role holds no write grant. Each write
+# probe's key is recorded first, so cleanup removes it if a wrong grant let it through.
+CHECKPOINT_PROBE_KEYS=()
+checkpoint_put() { # checkpoint_put PK SK: a standalone write of one checkpoint item, as the role
+  as_role dynamodb put-item --region "$REGION" --table-name "$CONTROL" \
+    --item "$(printf '{"pk":{"S":"%s"},"sk":{"S":"%s"},"note":{"S":"synthetic IAM probe"}}' "$1" "$2")"
+}
 checkpoint_denials() {
-  local who=$1 c
+  local who=$1 c sk
   shift
+  sk="IAMPROBE-$RUN-${who// /-}"
   for c in "$@"; do
     probe "$who: read of another sweep's checkpoint ($c)" denied \
       get --table-name "$CONTROL" --key "$(key "$c" "IAMPROBE-$RUN")"
+    CHECKPOINT_PROBE_KEYS+=("$(key "$c" "$sk")")
+    probe "$who: write of another sweep's checkpoint ($c)" denied checkpoint_put "$c" "$sk"
   done
 }
 # stream_probe WHO: the role being probed cannot read the observations stream.

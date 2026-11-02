@@ -88,7 +88,8 @@
 # report's stream record through the stream consumer, which must handle it without changing
 # anything. About 20 extra minutes. Cleanup removes the denies on success, failure and Ctrl-C; if
 # it cannot, the run fails and prints the aws iam delete-role-policy command for each role (the
-# sweeps keep everything correct meanwhile, with their own roles). Your credentials need
+# sweeps keep everything correct meanwhile, with their own roles); the deny also lapses by itself
+# an hour after it was attached, even if the run was killed outright. Your credentials need
 # iam:PutRolePolicy and iam:DeleteRolePolicy on the two roles, lambda:InvokeFunction on the
 # stream consumer and both sweeps, and logs:FilterLogEvents. SMOKE_IAM_SETTLE_SECONDS (default
 # 90) is the wait for IAM to apply the deny.
@@ -622,9 +623,12 @@ todo_sweep_check() {
 # on success, failure and Ctrl-C, and says how to do it by hand if it cannot.
 DENY_POLICY=muster-smoke-deny-decision-copies
 DENIED_ROLES=() # each role is registered just before its deny is attached; removed ones leave
-deny_document() { # deny_document PARTITION BUCKET: refuse only decision copies, and nothing else
-  jq -cn --arg r "arn:$1:s3:::$2/decisions/auto/*" \
-    '{Version: "2012-10-17", Statement: [{Sid: "SmokeDenyDecisionCopies", Effect: "Deny", Action: "s3:PutObject", Resource: $r}]}'
+# deny_document PARTITION BUCKET UNTIL: refuse only decision copies, and nothing else, until the
+# UTC time UNTIL. Cleanup removes it; the expiry turns it off even if this run is killed outright.
+deny_document() {
+  jq -cn --arg r "arn:$1:s3:::$2/decisions/auto/*" --arg until "$3" \
+    '{Version: "2012-10-17", Statement: [{Sid: "SmokeDenyDecisionCopies", Effect: "Deny", Action: "s3:PutObject",
+      Resource: $r, Condition: {DateLessThan: {"aws:CurrentTime": $until}}}]}'
 }
 deny_copies() { # deny_copies ROLE DOCUMENT: attach the deny; registered first, so cleanup removes it
   DENIED_ROLES+=("$1")
@@ -721,7 +725,8 @@ unfinished_check() {
   [[ -n "$asset" ]] && jq -e 'type == "object"' <<<"$h0" >/dev/null 2>&1 || return 0
 
   partition=$(aws sts get-caller-identity --region "$REGION" --query Arn --output text 2>/dev/null | cut -d: -f2)
-  doc=$(deny_document "${partition:-unknown}" "$BUCKET")
+  # The test needs about 20 minutes; an hour leaves room, and bounds a deny cleanup never removed.
+  doc=$(deny_document "${partition:-unknown}" "$BUCKET" "$(date -u -d '+60 minutes' +%Y-%m-%dT%H:%M:%SZ)")
   # On screen before anything can go wrong, so it is there even if this run is killed outright.
   echo "     (denying decision copies; if this run is killed, remove the denies: aws iam delete-role-policy --role-name $worker_role --policy-name $DENY_POLICY; and the same with --role-name $todo_role)"
   deny_copies "$worker_role" "$doc" && deny_copies "$todo_role" "$doc"

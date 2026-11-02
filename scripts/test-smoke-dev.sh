@@ -643,11 +643,14 @@ esm_stub() {
 # ---- The decision-archive and projection sweeps' live test (make smoke-unfinished).
 (
   lib
-  doc=$(deny_document aws-example muster-dev-evidence)
+  doc=$(deny_document aws-example muster-dev-evidence 2026-11-02T13:00:00Z)
   jq -e '.Statement | length == 1' <<<"$doc" >/dev/null || exit 1
   jq -e '.Statement[0] == {Sid: "SmokeDenyDecisionCopies", Effect: "Deny", Action: "s3:PutObject",
-    Resource: "arn:aws-example:s3:::muster-dev-evidence/decisions/auto/*"}' <<<"$doc" >/dev/null
-) && ok "the deny refuses only decision copies to S3, in the evidence bucket" || bad "deny_document (case $?)"
+    Resource: "arn:aws-example:s3:::muster-dev-evidence/decisions/auto/*",
+    Condition: {DateLessThan: {"aws:CurrentTime": "2026-11-02T13:00:00Z"}}}' <<<"$doc" >/dev/null || exit 2
+  # The live test gives it an hour from now.
+  grep -q "deny_document \"\${partition:-unknown}\" \"\$BUCKET\" \"\$(date -u -d '+60 minutes' +%Y-%m-%dT%H:%M:%SZ)\")" "$SMOKE"
+) && ok "the deny refuses only decision copies to S3, in the evidence bucket, and lapses after an hour" || bad "deny_document (case $?)"
 (
   lib
   TMP=$TMPD; REGION=example-region-1; sleep() { :; }

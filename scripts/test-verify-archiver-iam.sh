@@ -353,6 +353,18 @@ for absent in "outputs None" "stack missing"; do
     ok "processing roles absent ($absent): skipped, no temporary roles" || bad "processing absent ($absent)"
 done
 
+# Another sweep's checkpoint is probed by a write as well as a read, and the written key, should a
+# wrong grant let it through, is removed by cleanup.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DECARCHIVE_ROLE=muster-dev-decisionarchiverole STUB_INVENTORY=muster-dev-inventory-g1 \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+# (The stub allows every call, so these probes report "got allowed"; what is checked is that they run.)
+grep -q "decision archive: write of another sweep's checkpoint (SWEEP#process-todo)" <<<"$out" &&
+  grep -q "archiver: write of another sweep's checkpoint (SWEEP#process-archive)" <<<"$out" &&
+  grep -q 'put-item .*SWEEP#process-todo.*IAMPROBE-iam-check-[^"]*-decision-archive' "$AWS_LOG" &&
+  grep -q 'delete-item .*SWEEP#process-todo.*IAMPROBE-iam-check-[^"]*-decision-archive' "$AWS_LOG" &&
+  ok "other sweeps' checkpoints are probed with a write too, and its key is cleaned up" || bad "checkpoint write probes"
+
 # A failed read of the processing stack's outputs (throttling, say) is not "not deployed": the run
 # stops before it makes anything, rather than pass without probing those roles.
 fresh
