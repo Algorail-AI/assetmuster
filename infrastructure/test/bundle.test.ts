@@ -32,8 +32,9 @@ describe('function bundles', () => {
   it.each([
     // ingest, admin, read, authorizer, archiver.
     ['without processing', base, 5],
-    // ... plus the stream consumer, the to-do sweep and the re-merge pass.
-    ['with processing', { ...base, environment: 'dev', processing: { enabled: true } }, 8],
+    // ... plus the stream consumer, the to-do, decision-archive and projection sweeps, and the
+    // re-merge pass.
+    ['with processing', { ...base, environment: 'dev', processing: { enabled: true } }, 10],
   ] as const)(
     'load as ES modules and export a handler (%s)',
     async (_label, cfg, count) => {

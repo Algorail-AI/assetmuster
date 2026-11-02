@@ -36,6 +36,25 @@ export const PROCESSING_METRIC_NAMESPACE = 'Muster/Processing';
 export const DECISION_HOUSEKEEPING_ATTRIBUTES = ['pk', 'sk', 'archivePending', 'archivedAt', 'ttl'];
 
 /**
+ * The decision housekeeping update (ADR-0017 section 10): `UpdateItem` on `DECAUTO#*`, limited to
+ * the housekeeping attributes and returning nothing. One builder for the resolver roles and the
+ * decision-archive sweep, so the two grants cannot drift.
+ */
+function decisionHousekeeping(observationsTableArn: string): iam.PolicyStatement {
+  return new iam.PolicyStatement({
+    sid: 'ObsDecisionHousekeeping',
+    actions: ['dynamodb:UpdateItem'],
+    resources: [observationsTableArn],
+    conditions: {
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['DECAUTO#*'] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': DECISION_HOUSEKEEPING_ATTRIBUTES },
+      StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+    },
+  });
+}
+
+/**
  * The processing pipeline's stream consumer (ADR-0017): decides each to-do, archives the
  * decision, and projects the asset. Its role holds exactly the worker grants of section 11, as
  * pairs of action and key prefix, with transactional writes only where the ADR says so.
@@ -52,6 +71,10 @@ export class ProcessingStack extends Stack {
   readonly todoSweepFunction: NodejsFunction;
   /** The hourly re-merge pass (ADR-0017 section 7). */
   readonly remergeFunction: NodejsFunction;
+  /** The decision-archive sweep (ADR-0017 sections 10 and 12): copies what the stream did not. */
+  readonly decisionArchiveFunction: NodejsFunction;
+  /** The projection sweep (ADR-0017 section 12): projects what the stream did not. */
+  readonly projectionSweepFunction: NodejsFunction;
   /** The rebuild runner; present only while rebuild.enabled is set. */
   readonly rebuildFunction?: NodejsFunction;
 
@@ -159,7 +182,11 @@ export class ProcessingStack extends Stack {
       'archive-mismatches',
       'A decision archive differs from its decision; it will not expire (ADR-0017 section 10).',
     );
-    alarm('Failures', 'failures', 'A to-do failed processing and is waiting for a retry.');
+    alarm(
+      'Failures',
+      'failures',
+      'Processing failed and is waiting for a retry: a to-do (stream, to-do sweep), a decision copy (decision-archive sweep) or an asset projection (projection sweep). See the logs.',
+    );
 
     new CfnOutput(this, 'WorkerFunctionName', { value: fn.functionName });
     new CfnOutput(this, 'WorkerRoleName', { value: fn.role!.roleName });
@@ -167,6 +194,8 @@ export class ProcessingStack extends Stack {
 
     this.todoSweepFunction = this.todoSweep(props, tables, evidenceArn);
     this.remergeFunction = this.remergePass(props, tables, evidenceArn);
+    this.decisionArchiveFunction = this.decisionArchive(props, tables, evidenceArn);
+    this.projectionSweepFunction = this.projectionSweep(props, tables, evidenceArn);
 
     if (config.rebuild.enabled && config.rebuild.targetGeneration !== undefined)
       this.rebuildFunction = this.rebuildRunner(
@@ -246,16 +275,7 @@ export class ProcessingStack extends Stack {
       ['DECAUTO#*'],
       noReturn,
     );
-    grant(
-      'ObsDecisionHousekeeping',
-      ['dynamodb:UpdateItem'],
-      observations.tableArn,
-      ['DECAUTO#*'],
-      {
-        'ForAllValues:StringEquals': { 'dynamodb:Attributes': DECISION_HOUSEKEEPING_ATTRIBUTES },
-        StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
-      },
-    );
+    fn.addToRolePolicy(decisionHousekeeping(observations.tableArn));
 
     // ----- Inventory table
     grant('InvReads', ['dynamodb:GetItem', 'dynamodb:Query'], inventory.tableArn, [
@@ -514,121 +534,12 @@ export class ProcessingStack extends Stack {
       // while the pipeline is paused (section 13, quiesce).
       { timeout: Duration.minutes(15), reservedConcurrentExecutions: paused ? 0 : 1 },
     );
-    const keys = (prefixes: string[]) => ({
-      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': prefixes },
-      Null: { 'dynamodb:LeadingKeys': 'false' },
+    this.projectionGrants(fn, props, tables, evidenceArn, {
+      indexSid: 'InvHeadIndex',
+      index: 'byHead',
+      shards: 'H*',
+      checkpoint: 'SWEEP#process-remerge',
     });
-    const transactionOnly = {
-      StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
-      StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
-    };
-    const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
-    const grant = (
-      sid: string,
-      actions: string[],
-      resource: string,
-      prefixes: string[],
-      extra: Record<string, unknown> = {},
-    ) =>
-      fn.addToRolePolicy(
-        new iam.PolicyStatement({
-          sid,
-          actions,
-          resources: [resource],
-          conditions: { ...keys(prefixes), ...extra },
-        }),
-      );
-
-    // ----- Observations table: read-only. Fold loads each occurrence and its decision; the
-    // decision is read with its to-do in one consistent read.
-    grant('ObsReads', ['dynamodb:GetItem'], observations.tableArn, [
-      'SRC#*',
-      'DECAUTO#*',
-      'TODO#*',
-    ]);
-
-    // ----- Inventory table: heads, views, current records, pending markers and the field index,
-    // written only inside fold's and merge's transactions; and the byHead index's head shards.
-    grant('InvReads', ['dynamodb:GetItem', 'dynamodb:Query'], inventory.tableArn, [
-      'ASSET#*',
-      'PENDING#*',
-    ]);
-    grant('InvHeadIndex', ['dynamodb:Query'], `${inventory.tableArn}/index/byHead`, ['H*']);
-    grant(
-      'InvProjectionWrites',
-      ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
-      inventory.tableArn,
-      ['ASSET#*'],
-      transactionOnly,
-    );
-    grant(
-      'InvPendingDelete',
-      ['dynamodb:DeleteItem'],
-      inventory.tableArn,
-      ['PENDING#*'],
-      transactionOnly,
-    );
-    grant(
-      'InvFieldIndex',
-      ['dynamodb:PutItem', 'dynamodb:DeleteItem'],
-      inventory.tableArn,
-      ['IDX#*'],
-      transactionOnly,
-    );
-    grant('InvChecks', ['dynamodb:ConditionCheckItem'], inventory.tableArn, ['ASSET#*'], noReturn);
-
-    // ----- Control table: the rules merge reads and checks, and exactly its own checkpoint.
-    grant('CtlReads', ['dynamodb:GetItem'], control.tableArn, ['SCHEMA', 'SOURCEREGISTRY']);
-    grant('CtlRegistrations', ['dynamodb:GetItem', 'dynamodb:Query'], control.tableArn, [
-      'SOURCE#*',
-    ]);
-    grant(
-      'CtlChecks',
-      ['dynamodb:ConditionCheckItem'],
-      control.tableArn,
-      ['SCHEMA', 'SOURCEREGISTRY'],
-      noReturn,
-    );
-    grant(
-      'CtlCheckpoint',
-      ['dynamodb:GetItem', 'dynamodb:PutItem'],
-      control.tableArn,
-      ['SWEEP#process-remerge'],
-      noReturn,
-    );
-
-    // ----- Evidence bucket: read decision and occurrence archives, by exact key. No writes.
-    fn.addToRolePolicy(
-      new iam.PolicyStatement({
-        sid: 'EvidenceRead',
-        actions: ['s3:GetObject'],
-        resources: [`${evidenceArn}/decisions/auto/*`, `${evidenceArn}/observations/*`],
-      }),
-    );
-    fn.addToRolePolicy(
-      new iam.PolicyStatement({
-        sid: 'EvidenceList',
-        actions: ['s3:ListBucket'],
-        resources: [evidenceArn],
-        // Listing makes a read of a missing object answer 404 rather than 403.
-        conditions: { StringLike: { 's3:prefix': ['decisions/auto/*', 'observations/*'] } },
-      }),
-    );
-    for (const prefix of ['decisions/auto/*', 'observations/*'])
-      Validations.of(fn.role as unknown as Construct).acknowledge({
-        id: `AwsSolutions-IAM5[Resource::${storage.evidenceBucketArnExportName}/${prefix}]`,
-        reason:
-          'Object reads need an object-level wildcard; the re-merge pass reads decision and occurrence archives, by exact key, and writes nothing to S3.',
-      });
-    if (storage.key) {
-      fn.addToRolePolicy(
-        new iam.PolicyStatement({
-          sid: 'DataKey',
-          actions: ['kms:Encrypt', 'kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey'],
-          resources: [storage.key.keyArn],
-        }),
-      );
-    }
 
     // The next scheduled run is the retry, not Lambda's own retries of an asynchronous invoke.
     fn.configureAsyncInvoke({ retryAttempts: 0 });
@@ -680,6 +591,376 @@ export class ProcessingStack extends Stack {
     new CfnOutput(this, 'RemergeFunctionName', { value: fn.functionName });
     new CfnOutput(this, 'RemergeRoleName', { value: fn.role!.roleName });
     return fn;
+  }
+
+  /**
+   * The decision-archive sweep (ADR-0017 sections 10 to 13): every 5 minutes it copies to S3 each
+   * decision older than its cutoff that the stream committed but never copied, and marks it
+   * archived. Its role is exactly section 11's list: the `D` shards of `byArchivePending`, reads of
+   * decision items, the housekeeping update, write-once decision copies and their reads, and its
+   * own checkpoint. Nothing on the inventory table, no other control item, no stream, no listing.
+   *
+   * It keeps running while the pipeline is paused, so rebuild and restore can wait for it to drain
+   * the `D` shards. An evidence restore (rebuild.mode `restore`, both stages) stops it once its
+   * drain is over: a copy landing part-way through would make the restore's readings disagree.
+   * The deploy that leaves restore mode starts it again.
+   */
+  private decisionArchive(
+    props: ProcessingStackProps,
+    tables: Record<'observations' | 'control' | 'inventory', TableRef>,
+    evidenceArn: string,
+  ): NodejsFunction {
+    const { config, storage } = props;
+    const { observations, control } = tables;
+    const restoring = config.rebuild.enabled && config.rebuild.mode === 'restore';
+    const name = (suffix: string) => `${config.namePrefix}-${config.environment}-${suffix}`;
+    const fn = musterFunction(
+      this,
+      'DecisionArchive',
+      'processing/decision-archive-handler.ts',
+      config,
+      {
+        MUSTER_ENVIRONMENT: config.environment,
+        MUSTER_OBSERVATIONS_TABLE: observations.tableName,
+        MUSTER_CONTROL_TABLE: control.tableName,
+        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        NODE_OPTIONS: '--enable-source-maps',
+        ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
+      },
+      // One run at a time. It starts work for 2 minutes and refuses its own requests after 3, so
+      // a run ends well inside its 5 minutes. Not paused with the pipeline; stopped in a restore.
+      { timeout: Duration.minutes(5), reservedConcurrentExecutions: restoring ? 0 : 1 },
+    );
+    const keys = (prefixes: string[]) => ({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': prefixes },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+    });
+    const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
+    const add = (sid: string, actions: string[], resource: string, conditions: object) =>
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({ sid, actions, resources: [resource], conditions }),
+      );
+
+    // ----- Observations table: the decision shards, decision items, and the housekeeping update.
+    add(
+      'ObsDecisionIndex',
+      ['dynamodb:Query'],
+      `${observations.tableArn}/index/byArchivePending`,
+      keys(['D*']),
+    );
+    add('ObsDecisionReads', ['dynamodb:GetItem'], observations.tableArn, keys(['DECAUTO#*']));
+    fn.addToRolePolicy(decisionHousekeeping(observations.tableArn));
+    // ----- Control table: exactly its own checkpoint.
+    add('CtlCheckpoint', ['dynamodb:GetItem', 'dynamodb:PutItem'], control.tableArn, {
+      ...keys(['SWEEP#process-archive']),
+      ...noReturn,
+    });
+    // ----- Evidence bucket: decision copies, write-once, and their reads for the 412 comparison.
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'DecisionArchiveWrite',
+        actions: ['s3:PutObject'],
+        resources: [`${evidenceArn}/decisions/auto/*`],
+        conditions: { StringEquals: { 's3:if-none-match': '*' } },
+      }),
+    );
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'DecisionArchiveRead',
+        actions: ['s3:GetObject'],
+        resources: [`${evidenceArn}/decisions/auto/*`],
+      }),
+    );
+    Validations.of(fn.role as unknown as Construct).acknowledge({
+      id: `AwsSolutions-IAM5[Resource::${storage.evidenceBucketArnExportName}/decisions/auto/*]`,
+      reason:
+        'Object reads and write-once writes need an object-level wildcard; it is limited to the decisions/auto/ prefix, and writes require If-None-Match.',
+    });
+    if (storage.key) {
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: 'DataKey',
+          actions: ['kms:Encrypt', 'kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey'],
+          resources: [storage.key.keyArn],
+        }),
+      );
+    }
+
+    // Asynchronous with two retries. An event older than one 5-minute interval is replaced by the
+    // next scheduled one anyway (ADR-0017 section 12 says 15 minutes for the 15-minute sweeps).
+    fn.configureAsyncInvoke({ retryAttempts: 2, maxEventAge: Duration.minutes(5) });
+    new events.Rule(this, 'DecisionArchiveSchedule', {
+      ruleName: name('decision-archive'),
+      description: 'Copies to S3 decisions the stream did not (ADR-0017 section 12)',
+      schedule: events.Schedule.rate(Duration.minutes(5)),
+      enabled: !restoring,
+      targets: [
+        new targets.LambdaFunction(fn, {
+          event: events.RuleTargetInput.fromObject({ kind: 'decision-archive' }),
+          retryAttempts: 2,
+          maxEventAge: Duration.minutes(5),
+        }),
+      ],
+    });
+
+    // ----- Alarms (section 12): no completed run in three intervals, and an old uncopied decision.
+    const metric = (metricName: string, statistic: string) =>
+      new cloudwatch.Metric({
+        namespace: PROCESSING_METRIC_NAMESPACE,
+        metricName,
+        dimensionsMap: { Environment: config.environment },
+        statistic,
+        period: Duration.minutes(5),
+      });
+    new cloudwatch.Alarm(this, 'AlarmDecisionArchiveHeartbeat', {
+      alarmName: name('processing-decision-archive-heartbeat'),
+      alarmDescription:
+        'The decision-archive sweep has completed no run in three 5-minute intervals (stopped schedule, an evidence restore in progress, permission failure, or crash). Decisions the stream did not copy to S3 are not being copied. See the log group /muster/<env>/decisionarchive.',
+      metric: metric('DecisionArchiveSweepRuns', 'SampleCount'),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'AlarmDecisionArchiveAge', {
+      alarmName: name('processing-decision-archive-age'),
+      alarmDescription:
+        'A decision committed more than 10 minutes ago is still not copied to S3, so the 15-minute recovery point (ADR-0017 section 10) is at risk: the copy keeps failing (see failures), differs from the decision (see archive-mismatches), or the decision is stopped for an operator.',
+      metric: metric('OldestUnarchivedDecisionAgeSeconds', 'Maximum'),
+      threshold: 600,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING, // the heartbeat covers silence
+    });
+
+    new CfnOutput(this, 'DecisionArchiveFunctionName', { value: fn.functionName });
+    new CfnOutput(this, 'DecisionArchiveRoleName', { value: fn.role!.roleName });
+    return fn;
+  }
+
+  /**
+   * The projection sweep (ADR-0017 section 12): every 15 minutes it projects each asset out of
+   * date for longer than its cutoff that the stream did not. Its role is section 11's projection
+   * role, with the `Q` shards of `byProjectPending` and its own checkpoint.
+   */
+  private projectionSweep(
+    props: ProcessingStackProps,
+    tables: Record<'observations' | 'control' | 'inventory', TableRef>,
+    evidenceArn: string,
+  ): NodejsFunction {
+    const { config, storage } = props;
+    const { observations, control, inventory } = tables;
+    const paused = config.processing.paused;
+    const name = (suffix: string) => `${config.namePrefix}-${config.environment}-${suffix}`;
+    const fn = musterFunction(
+      this,
+      'ProjectionSweep',
+      'processing/projection-sweep-handler.ts',
+      config,
+      {
+        MUSTER_ENVIRONMENT: config.environment,
+        MUSTER_OBSERVATIONS_TABLE: observations.tableName,
+        MUSTER_INVENTORY_TABLE: inventory.tableName,
+        MUSTER_CONTROL_TABLE: control.tableName,
+        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        NODE_OPTIONS: '--enable-source-maps',
+        ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
+      },
+      // One run at a time. It starts work for 7 minutes and refuses its own requests after 10. None
+      // at all while the pipeline is paused (section 13, quiesce).
+      { timeout: Duration.minutes(15), reservedConcurrentExecutions: paused ? 0 : 1 },
+    );
+    this.projectionGrants(fn, props, tables, evidenceArn, {
+      indexSid: 'InvProjectPendingIndex',
+      index: 'byProjectPending',
+      shards: 'Q*',
+      checkpoint: 'SWEEP#process-project',
+    });
+
+    // Asynchronous, as section 12 says: two retries, and an event no older than one interval.
+    fn.configureAsyncInvoke({ retryAttempts: 2, maxEventAge: Duration.minutes(15) });
+    new events.Rule(this, 'ProjectionSweepSchedule', {
+      ruleName: name('projection-sweep'),
+      description: 'Projects assets the stream did not (ADR-0017 section 12)',
+      schedule: events.Schedule.rate(Duration.minutes(15)),
+      enabled: !paused,
+      targets: [
+        new targets.LambdaFunction(fn, {
+          event: events.RuleTargetInput.fromObject({ kind: 'projection-sweep' }),
+          retryAttempts: 2,
+          maxEventAge: Duration.minutes(15),
+        }),
+      ],
+    });
+
+    const metric = (metricName: string, statistic: string) =>
+      new cloudwatch.Metric({
+        namespace: PROCESSING_METRIC_NAMESPACE,
+        metricName,
+        dimensionsMap: { Environment: config.environment },
+        statistic,
+        period: Duration.minutes(15),
+      });
+    new cloudwatch.Alarm(this, 'AlarmProjectionSweepHeartbeat', {
+      alarmName: name('processing-projection-heartbeat'),
+      alarmDescription:
+        'The projection sweep has completed no run in three 15-minute intervals (stopped schedule, paused pipeline, permission failure, or crash). Assets the stream did not project stay out of date. See the log group /muster/<env>/projectionsweep.',
+      metric: metric('ProjectionSweepRuns', 'SampleCount'),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'AlarmProjectionAge', {
+      alarmName: name('processing-projection-age'),
+      alarmDescription:
+        'An asset has been out of date for more than an hour: its projection keeps failing (see failures), it is stopped for an operator (see missing-markers and validation-failures), or a large backlog is being worked through.',
+      metric: metric('OldestProjectPendingAgeSeconds', 'Maximum'),
+      threshold: 3600,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING, // the heartbeat covers silence
+    });
+
+    new CfnOutput(this, 'ProjectionSweepFunctionName', { value: fn.functionName });
+    new CfnOutput(this, 'ProjectionSweepRoleName', { value: fn.role!.roleName });
+    return fn;
+  }
+
+  /**
+   * Section 11's projection grants, given to both projection functions (the re-merge pass and the
+   * projection sweep) from this one place, so their roles cannot drift: what fold and merge use,
+   * plus each function's own index shards and checkpoint. They cannot decide, park, claim, list
+   * types, delete to-dos, write evidence or read the stream.
+   */
+  private projectionGrants(
+    fn: NodejsFunction,
+    props: ProcessingStackProps,
+    tables: Record<'observations' | 'control' | 'inventory', TableRef>,
+    evidenceArn: string,
+    own: { indexSid: string; index: string; shards: string; checkpoint: string },
+  ): void {
+    const { storage } = props;
+    const { observations, control, inventory } = tables;
+    const keys = (prefixes: string[]) => ({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': prefixes },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+    });
+    const transactionOnly = {
+      StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
+      StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+    };
+    const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
+    const grant = (
+      sid: string,
+      actions: string[],
+      resource: string,
+      prefixes: string[],
+      extra: Record<string, unknown> = {},
+    ) =>
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid,
+          actions,
+          resources: [resource],
+          conditions: { ...keys(prefixes), ...extra },
+        }),
+      );
+
+    // ----- Observations table: read-only. Fold loads each occurrence and its decision; the
+    // decision is read with its to-do in one consistent read.
+    grant('ObsReads', ['dynamodb:GetItem'], observations.tableArn, [
+      'SRC#*',
+      'DECAUTO#*',
+      'TODO#*',
+    ]);
+
+    // ----- Inventory table: heads, views, current records, pending markers and the field index,
+    // written only inside fold's and merge's transactions; and the function's own index shards.
+    grant('InvReads', ['dynamodb:GetItem', 'dynamodb:Query'], inventory.tableArn, [
+      'ASSET#*',
+      'PENDING#*',
+    ]);
+    grant(own.indexSid, ['dynamodb:Query'], `${inventory.tableArn}/index/${own.index}`, [
+      own.shards,
+    ]);
+    grant(
+      'InvProjectionWrites',
+      ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
+      inventory.tableArn,
+      ['ASSET#*'],
+      transactionOnly,
+    );
+    grant(
+      'InvPendingDelete',
+      ['dynamodb:DeleteItem'],
+      inventory.tableArn,
+      ['PENDING#*'],
+      transactionOnly,
+    );
+    grant(
+      'InvFieldIndex',
+      ['dynamodb:PutItem', 'dynamodb:DeleteItem'],
+      inventory.tableArn,
+      ['IDX#*'],
+      transactionOnly,
+    );
+    grant('InvChecks', ['dynamodb:ConditionCheckItem'], inventory.tableArn, ['ASSET#*'], noReturn);
+
+    // ----- Control table: the rules merge reads and checks, and exactly its own checkpoint.
+    grant('CtlReads', ['dynamodb:GetItem'], control.tableArn, ['SCHEMA', 'SOURCEREGISTRY']);
+    grant('CtlRegistrations', ['dynamodb:GetItem', 'dynamodb:Query'], control.tableArn, [
+      'SOURCE#*',
+    ]);
+    grant(
+      'CtlChecks',
+      ['dynamodb:ConditionCheckItem'],
+      control.tableArn,
+      ['SCHEMA', 'SOURCEREGISTRY'],
+      noReturn,
+    );
+    grant(
+      'CtlCheckpoint',
+      ['dynamodb:GetItem', 'dynamodb:PutItem'],
+      control.tableArn,
+      [own.checkpoint],
+      noReturn,
+    );
+
+    // ----- Evidence bucket: read decision and occurrence archives, by exact key. No writes.
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'EvidenceRead',
+        actions: ['s3:GetObject'],
+        resources: [`${evidenceArn}/decisions/auto/*`, `${evidenceArn}/observations/*`],
+      }),
+    );
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'EvidenceList',
+        actions: ['s3:ListBucket'],
+        resources: [evidenceArn],
+        // Listing makes a read of a missing object answer 404 rather than 403.
+        conditions: { StringLike: { 's3:prefix': ['decisions/auto/*', 'observations/*'] } },
+      }),
+    );
+    for (const prefix of ['decisions/auto/*', 'observations/*'])
+      Validations.of(fn.role as unknown as Construct).acknowledge({
+        id: `AwsSolutions-IAM5[Resource::${storage.evidenceBucketArnExportName}/${prefix}]`,
+        reason:
+          'Object reads need an object-level wildcard; the projection functions read decision and occurrence archives, by exact key, and write nothing to S3.',
+      });
+    if (storage.key) {
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: 'DataKey',
+          actions: ['kms:Encrypt', 'kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey'],
+          resources: [storage.key.keyArn],
+        }),
+      );
+    }
   }
 
   /**

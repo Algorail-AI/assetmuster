@@ -412,13 +412,238 @@ describe('the to-do sweep (ADR-0017 sections 2 and 12)', () => {
   });
 });
 
+describe('the decision-archive and projection sweeps (ADR-0017 sections 10 to 12)', () => {
+  let template: Template;
+  let findings: string[];
+  const policyOf = (t: Template, prefix: string) =>
+    Object.values(t.findResources('AWS::IAM::Policy')).find((p) =>
+      String(p.Properties.PolicyName).startsWith(prefix),
+    )!.Properties.PolicyDocument.Statement as Statement[];
+  const keys = (p: string[]) => ({
+    'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': p },
+    Null: { 'dynamodb:LeadingKeys': 'false' },
+  });
+  const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
+  const fnProps = (t: Template, name: string) =>
+    Object.entries(
+      t.findResources('AWS::Lambda::Function', { Properties: { FunctionName: name } }),
+    )[0]!;
+
+  beforeAll(() => {
+    const built = buildApp(parseConfig({ ...base, processing: { enabled: true } }));
+    template = Template.fromStack(built.processing!);
+    findings = nagFindings(built.nag, built.processing!);
+  }, 120_000);
+
+  it('passes every cdk-nag AwsSolutions rule', () => {
+    expect(findings).toEqual([]);
+  });
+
+  it("gives the decision-archive sweep exactly section 11's list, and nothing more", () => {
+    const archive = policyOf(template, 'DecisionArchiveRoleDefaultPolicy');
+    const bySid = Object.fromEntries(archive.map((s) => [s.Sid, s]));
+    expect(Object.keys(bySid).sort()).toEqual(
+      [
+        'CtlCheckpoint',
+        'DecisionArchiveRead',
+        'DecisionArchiveWrite',
+        'ObsDecisionHousekeeping',
+        'ObsDecisionIndex',
+        'ObsDecisionReads',
+      ].sort(),
+    );
+    expect(acts(bySid.ObsDecisionIndex!)).toEqual(['dynamodb:Query']);
+    expect(bySid.ObsDecisionIndex!.Condition).toEqual(keys(['D*']));
+    expect(JSON.stringify(bySid.ObsDecisionIndex!.Resource)).toMatch(/\/index\/byArchivePending"/);
+    expect(acts(bySid.ObsDecisionReads!)).toEqual(['dynamodb:GetItem']);
+    expect(bySid.ObsDecisionReads!.Condition).toEqual(keys(['DECAUTO#*']));
+    // The very same housekeeping statement the resolver roles hold.
+    const worker = policyOf(template, 'ProcessWorkerRoleDefaultPolicy');
+    expect(bySid.ObsDecisionHousekeeping).toEqual(
+      worker.find((s) => s.Sid === 'ObsDecisionHousekeeping'),
+    );
+    expect(bySid.ObsDecisionHousekeeping!.Condition).toMatchObject({
+      'ForAllValues:StringEquals': {
+        'dynamodb:Attributes': ['pk', 'sk', 'archivePending', 'archivedAt', 'ttl'],
+      },
+      ...noReturn,
+    });
+    expect([...acts(bySid.CtlCheckpoint!)].sort()).toEqual([
+      'dynamodb:GetItem',
+      'dynamodb:PutItem',
+    ]);
+    expect(bySid.CtlCheckpoint!.Condition).toEqual({
+      ...keys(['SWEEP#process-archive']),
+      ...noReturn,
+    });
+    expect(acts(bySid.DecisionArchiveWrite!)).toEqual(['s3:PutObject']);
+    expect(bySid.DecisionArchiveWrite!.Condition).toEqual({
+      StringEquals: { 's3:if-none-match': '*' },
+    });
+    expect(acts(bySid.DecisionArchiveRead!)).toEqual(['s3:GetObject']);
+    for (const s of [bySid.DecisionArchiveWrite!, bySid.DecisionArchiveRead!])
+      expect(JSON.stringify(s.Resource)).toMatch(/\/decisions\/auto\/\*"/);
+    const json = JSON.stringify(archive);
+    for (const forbidden of [
+      'inventory',
+      'ListBucket',
+      'Stream',
+      'SRC#',
+      'TODO#',
+      'SCHEMA',
+      'observations/*',
+    ])
+      expect(json, forbidden).not.toContain(forbidden);
+  });
+
+  it('runs the decision-archive sweep every 5 minutes, one run at a time', () => {
+    const [logicalId, fn] = fnProps(template, 'muster-dev-decisionarchive');
+    expect(fn.Properties).toMatchObject({ ReservedConcurrentExecutions: 1, Timeout: 300 });
+    expect(Object.keys(fn.Properties.Environment.Variables)).not.toContain(
+      'MUSTER_INVENTORY_TABLE',
+    );
+    template.hasResourceProperties('AWS::Events::Rule', {
+      Name: 'muster-dev-decision-archive',
+      ScheduleExpression: 'rate(5 minutes)',
+      State: 'ENABLED',
+      Targets: [
+        {
+          Input: JSON.stringify({ kind: 'decision-archive' }),
+          RetryPolicy: { MaximumRetryAttempts: 2, MaximumEventAgeInSeconds: 300 },
+        },
+      ],
+    });
+    template.hasResourceProperties('AWS::Lambda::EventInvokeConfig', {
+      FunctionName: { Ref: logicalId },
+      MaximumRetryAttempts: 2,
+      MaximumEventAgeInSeconds: 300,
+    });
+    template.hasOutput('DecisionArchiveFunctionName', {});
+    template.hasOutput('DecisionArchiveRoleName', {});
+  });
+
+  it('alarms on no completed decision-archive run in three 5-minute intervals, and on a decision uncopied for 10 minutes', () => {
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'muster-dev-processing-decision-archive-heartbeat',
+      MetricName: 'DecisionArchiveSweepRuns',
+      Dimensions: [{ Name: 'Environment', Value: 'dev' }],
+      Statistic: 'SampleCount',
+      Period: 300,
+      Threshold: 1,
+      ComparisonOperator: 'LessThanThreshold',
+      EvaluationPeriods: 3,
+      DatapointsToAlarm: 3,
+      TreatMissingData: 'breaching',
+    });
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'muster-dev-processing-decision-archive-age',
+      MetricName: 'OldestUnarchivedDecisionAgeSeconds',
+      Statistic: 'Maximum',
+      Period: 300,
+      Threshold: 600,
+      ComparisonOperator: 'GreaterThanThreshold',
+      EvaluationPeriods: 1,
+      TreatMissingData: 'notBreaching',
+    });
+  });
+
+  it("gives the projection sweep the re-merge pass's projection grants, with its own index shards and checkpoint", () => {
+    const named = (ss: Statement[]) =>
+      ss.filter((s) => s.Sid).sort((a, b) => (a.Sid! < b.Sid! ? -1 : 1));
+    const sweep = policyOf(template, 'ProjectionSweepRoleDefaultPolicy');
+    const remerge = policyOf(template, 'RemergeRoleDefaultPolicy');
+    const shared = (ss: Statement[]) =>
+      named(ss).filter(
+        (s) => !['CtlCheckpoint', 'InvHeadIndex', 'InvProjectPendingIndex'].includes(s.Sid!),
+      );
+    expect(shared(sweep)).toEqual(shared(remerge));
+    const index = sweep.find((s) => s.Sid === 'InvProjectPendingIndex')!;
+    expect(acts(index)).toEqual(['dynamodb:Query']);
+    expect(index.Condition).toEqual(keys(['Q*']));
+    expect(JSON.stringify(index.Resource)).toMatch(/\/index\/byProjectPending"/);
+    const checkpoint = sweep.find((s) => s.Sid === 'CtlCheckpoint')!;
+    expect(checkpoint.Condition).toEqual({ ...keys(['SWEEP#process-project']), ...noReturn });
+    expect(JSON.stringify(sweep)).not.toMatch(
+      /byHead|byArchivePending|SWEEP#process-remerge|Stream/,
+    );
+    expect(JSON.stringify(remerge)).not.toMatch(/byProjectPending|SWEEP#process-project/);
+    // Nothing else can query the new index.
+    for (const prefix of ['ProcessWorkerRole', 'TodoSweepRole', 'DecisionArchiveRole'])
+      expect(JSON.stringify(policyOf(template, prefix)), prefix).not.toContain('byProjectPending');
+  });
+
+  it('runs the projection sweep every 15 minutes, one run at a time', () => {
+    const [logicalId, fn] = fnProps(template, 'muster-dev-projectionsweep');
+    expect(fn.Properties).toMatchObject({ ReservedConcurrentExecutions: 1, Timeout: 900 });
+    template.hasResourceProperties('AWS::Events::Rule', {
+      Name: 'muster-dev-projection-sweep',
+      ScheduleExpression: 'rate(15 minutes)',
+      State: 'ENABLED',
+      Targets: [
+        {
+          Input: JSON.stringify({ kind: 'projection-sweep' }),
+          RetryPolicy: { MaximumRetryAttempts: 2, MaximumEventAgeInSeconds: 900 },
+        },
+      ],
+    });
+    template.hasResourceProperties('AWS::Lambda::EventInvokeConfig', {
+      FunctionName: { Ref: logicalId },
+      MaximumRetryAttempts: 2,
+      MaximumEventAgeInSeconds: 900,
+    });
+    template.hasOutput('ProjectionSweepFunctionName', {});
+    template.hasOutput('ProjectionSweepRoleName', {});
+  });
+
+  it('alarms on no completed projection run in three 15-minute intervals, and on an asset out of date for an hour', () => {
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'muster-dev-processing-projection-heartbeat',
+      MetricName: 'ProjectionSweepRuns',
+      Statistic: 'SampleCount',
+      Period: 900,
+      EvaluationPeriods: 3,
+      DatapointsToAlarm: 3,
+      TreatMissingData: 'breaching',
+    });
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'muster-dev-processing-projection-age',
+      MetricName: 'OldestProjectPendingAgeSeconds',
+      Statistic: 'Maximum',
+      Period: 900,
+      Threshold: 3600,
+      ComparisonOperator: 'GreaterThanThreshold',
+      TreatMissingData: 'notBreaching',
+    });
+  });
+
+  it('keeps the decision-archive sweep running while paused, and pauses the projection sweep', () => {
+    const paused = Template.fromStack(
+      buildApp(parseConfig({ ...base, processing: { enabled: true, paused: true } })).processing!,
+    );
+    expect(
+      fnProps(paused, 'muster-dev-decisionarchive')[1].Properties.ReservedConcurrentExecutions,
+    ).toBe(1);
+    paused.hasResourceProperties('AWS::Events::Rule', {
+      Name: 'muster-dev-decision-archive',
+      State: 'ENABLED',
+    });
+    expect(
+      fnProps(paused, 'muster-dev-projectionsweep')[1].Properties.ReservedConcurrentExecutions,
+    ).toBe(0);
+    paused.hasResourceProperties('AWS::Events::Rule', {
+      Name: 'muster-dev-projection-sweep',
+      State: 'DISABLED',
+    });
+  });
+});
+
 describe('processing gate', () => {
   it('is off by default, so no processing stack exists', () => {
     expect(parseConfig(base).processing.enabled).toBe(false);
     expect(buildApp(parseConfig(base)).processing).toBeUndefined();
   });
 
-  it('is refused outside dev until the change log, remaining sweeps and release checks land', () => {
+  it('is refused outside dev until the change log and release checks land', () => {
     for (const environment of ['test', 'staging', 'prod'])
       expect(() => parseConfig({ ...base, environment, processing: { enabled: true } })).toThrow(
         /processing.enabled may be true only when environment is 'dev'/,
@@ -611,12 +836,14 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
           /Rebuild/,
         );
     }
-    // The processing stack's only invoke permissions: the re-merge pass's and the to-do sweep's
-    // schedules.
+    // The processing stack's only invoke permissions: the schedules of the re-merge pass and the
+    // three sweeps.
     const perms = Object.values(template.findResources('AWS::Lambda::Permission'));
-    expect(perms).toHaveLength(2);
+    expect(perms).toHaveLength(4);
     for (const p of perms) expect(p.Properties.Principal).toBe('events.amazonaws.com');
     expect(perms.map((p) => JSON.stringify(p.Properties.FunctionName)).sort()).toEqual([
+      expect.stringMatching(/DecisionArchive/),
+      expect.stringMatching(/ProjectionSweep/),
       expect.stringMatching(/Remerge/),
       expect.stringMatching(/TodoSweep/),
     ]);

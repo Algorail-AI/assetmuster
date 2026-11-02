@@ -154,6 +154,16 @@ export class StorageStack extends Stack {
         projectionType: dynamodb.ProjectionType.INCLUDE,
         nonKeyAttributes: ['mergedState', 'mergeBlocked'],
       });
+      // Sparse: a head carries `projectPendingShard` and `projectPendingAt` from its first
+      // decision after a merge until the merge that covers it. The projection sweep pages it for
+      // assets the stream left out of date (ADR-0017 section 12). Keys only, so a decision on an
+      // asset already waiting writes nothing to the index.
+      t.addGlobalSecondaryIndex({
+        indexName: 'byProjectPending',
+        partitionKey: { name: 'projectPendingShard', type: dynamodb.AttributeType.STRING },
+        sortKey: { name: 'projectPendingAt', type: dynamodb.AttributeType.STRING },
+        projectionType: dynamodb.ProjectionType.KEYS_ONLY,
+      });
       return t;
     };
     this.inventoryTable = inventory(config.inventory.tableGeneration);
