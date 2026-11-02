@@ -363,6 +363,37 @@ describe('the oldest unarchived decision, measured from its commit', () => {
     expect((await run({ ageReadMax: 101 })).oldestUnarchivedDecisionAgeSeconds).toBe(100 * 60);
   });
 
+  it('treats a last read that ends past its four minutes as a failed read', async () => {
+    // The last shard's query starts in time and returns nothing, but late.
+    const slowIndex = {
+      listPending: async (...a: Parameters<FakeDecisionIndex['listPending']>) => {
+        const page = await index.listPending(...a);
+        if (a[1] === '\uffff') w.clock += DEFAULT_DECISION_ARCHIVE_BUDGET.ageStopMs;
+        return page;
+      },
+      resumeAfter: index.resumeAfter.bind(index),
+    };
+    const r1 = await runDecisionArchiveSweep(deps({ index: slowIndex, ageStore, shards: ['D00'] }));
+    expect(r1.oldestUnarchivedDecisionAgeSeconds).toBeUndefined();
+    expect(r1.completed).toBe(false);
+    expect(emitted[0]).toMatchObject({ Failures: 1 });
+
+    // The last decision read starts in time and ends late.
+    emitted = [];
+    entry(1, 60, { decidedMinutesAgo: 30 });
+    const lateStore = {
+      async getDecisionForArchive(o: OccurrenceId) {
+        const item = await ageStore.getDecisionForArchive(o);
+        w.clock += DEFAULT_DECISION_ARCHIVE_BUDGET.ageStopMs;
+        return item;
+      },
+    };
+    const r2 = await runDecisionArchiveSweep(deps({ ageStore: lateStore, shards: ['D00'] }));
+    expect(r2.oldestUnarchivedDecisionAgeSeconds).toBeUndefined();
+    expect(r2.completed).toBe(false);
+    expect(emitted[0]!.DecisionArchiveSweepRuns).toBeUndefined();
+  });
+
   it('withholds the heartbeat when the read fails', async () => {
     entry(1, 60, { decidedMinutesAgo: 30 });
     const failing = {

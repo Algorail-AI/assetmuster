@@ -222,28 +222,35 @@ async function oldestUnarchivedAge(
 ): Promise<number> {
   const stopAt = started + deps.budget.ageStopMs;
   const nowMs = () => deps.now().getTime();
+  // Checked before and after every read: a read that ends past the stop is a failed read too.
+  const inTime = () => {
+    if (nowMs() >= stopAt) throw new Error('the oldest-decision read ran out of time');
+  };
   let max = 0;
   for (const shard of shards) {
     let read = 0;
     let cursor: Record<string, unknown> | undefined;
     shard: for (;;) {
-      if (nowMs() >= stopAt) throw new Error('the oldest-decision read ran out of time');
+      inTime();
       const page: PendingPage = await deps.index.listPending(
         shard,
         NO_CUTOFF,
         deps.budget.ageReadMax,
         cursor,
       );
+      inTime();
       for (const entry of page.entries) {
         const arrivalAge = Math.floor((nowMs() - Date.parse(entry.receivedAt)) / 1000);
         if (arrivalAge <= max) break shard; // nothing later in this shard can be older
         if (read >= deps.budget.ageReadMax)
           throw new Error(`the oldest-decision read of ${shard} passed ${read} entries`);
-        if (nowMs() >= stopAt) throw new Error('the oldest-decision read ran out of time');
+        inTime();
         read++;
         const occ = decisionOccurrenceOfKey(entry.key.pk, entry.key.sk);
         if (!occ) continue; // counted as corruption by the walk
-        const age = commitAge(await deps.ageStore.getDecisionForArchive(occ), nowMs(), arrivalAge);
+        const item = await deps.ageStore.getDecisionForArchive(occ);
+        inTime();
+        const age = commitAge(item, nowMs(), arrivalAge);
         if (age !== undefined && age > max) max = age;
       }
       if (!page.next) break;

@@ -171,16 +171,25 @@ output() {
   aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-$1" \
     --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
 }
+# optional_output STACK KEY: the output, or nothing when the stack or the output does not exist.
+# Any other failure is a failure: a failed read (throttling, say) must not pass for "not
+# deployed", or that role's probes would be skipped and the run could pass without checking it.
+optional_output() {
+  local out
+  if out=$(output "$1" "$2" 2>&1); then
+    [[ "$out" == None ]] || printf '%s\n' "$out"
+    return 0
+  fi
+  [[ "$out" == *"does not exist"* ]] && return 0
+  echo "verify-archiver-iam: cannot read $2: ${out:0:300}" >&2
+  return 1
+}
 ARCHIVER_ROLE=$(output archive ArchiverRoleName) || die "cannot read stack $PREFIX-$ENVIRONMENT-archive"
 INGEST_ROLE=$(output ingestion IngestRoleName) || die "cannot read stack $PREFIX-$ENVIRONMENT-ingestion"
-WORKER_ROLE=$(output processing WorkerRoleName 2>/dev/null) || WORKER_ROLE=""
-[[ "$WORKER_ROLE" == None ]] && WORKER_ROLE=""
-TODOSWEEP_ROLE=$(output processing TodoSweepRoleName 2>/dev/null) || TODOSWEEP_ROLE=""
-[[ "$TODOSWEEP_ROLE" == None ]] && TODOSWEEP_ROLE=""
-DECARCHIVE_ROLE=$(output processing DecisionArchiveRoleName 2>/dev/null) || DECARCHIVE_ROLE=""
-[[ "$DECARCHIVE_ROLE" == None ]] && DECARCHIVE_ROLE=""
-PROJSWEEP_ROLE=$(output processing ProjectionSweepRoleName 2>/dev/null) || PROJSWEEP_ROLE=""
-[[ "$PROJSWEEP_ROLE" == None ]] && PROJSWEEP_ROLE=""
+WORKER_ROLE=$(optional_output processing WorkerRoleName) || die "cannot read the processing stack's outputs; try again"
+TODOSWEEP_ROLE=$(optional_output processing TodoSweepRoleName) || die "cannot read the processing stack's outputs; try again"
+DECARCHIVE_ROLE=$(optional_output processing DecisionArchiveRoleName) || die "cannot read the processing stack's outputs; try again"
+PROJSWEEP_ROLE=$(optional_output processing ProjectionSweepRoleName) || die "cannot read the processing stack's outputs; try again"
 ADMIN_ROLE=$(output ingestion AdminRoleName) || die "cannot read AdminRoleName"
 TABLE=$(output storage ObservationsTableName) || die "cannot read stack $PREFIX-$ENVIRONMENT-storage"
 CONTROL=$(output storage ControlTableName) || die "cannot read ControlTableName"
@@ -205,7 +214,7 @@ INGEST_TODO_KEY=$(key "TODO#$RUN#ingest" "$INSTANCE")
 INGEST_BATCH_KEY=$(key "BATCH#$RUN" "ingest")
 STRAY_KEYS=("$(key "SRC#$RUN" "OBS#standalone")" "$(key "DECAUTO#$RUN" "probe")" "$(key "TODO#$RUN#x" "x")")
 ADMIN_OK_KEY=$(key "IAMPROBE#$RUN" "probe")
-INVENTORY=$(output storage InventoryTableName 2>/dev/null) || INVENTORY=""
+INVENTORY=$(optional_output storage InventoryTableName) || die "cannot read the storage stack's outputs; try again"
 WORKER_DEC_KEY=$(key "DECAUTO#$RUN#probe" "$INSTANCE")
 WORKER_HEAD_KEY=$(key "ASSET#IAMPROBE-$RUN" "HEAD")
 WORKER_REVIEW_KEY=$(key "REVIEW#IAMPROBE-$RUN" "probe")
@@ -216,13 +225,10 @@ WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$
   "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "TYPE#IAMPROBE-$RUN" STANDALONE)"
   "$(key "PENDING#IAMPROBE-$RUN" 000000000001)" "$(key "PENDING#IAMPROBE-$RUN" STANDALONE)"
   "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" "$(key "IDX#IAMPROBE-$RUN" STANDALONE)")
-READ_ROLE=$(output ingestion ReadRoleName 2>/dev/null) || READ_ROLE=""
-[[ "$READ_ROLE" == None ]] && READ_ROLE=""
-EXPORT_ROLE=$(output ingestion ExportRoleName 2>/dev/null) || EXPORT_ROLE=""
-[[ "$EXPORT_ROLE" == None ]] && EXPORT_ROLE=""
+READ_ROLE=$(optional_output ingestion ReadRoleName) || die "cannot read the ingestion stack's outputs; try again"
+EXPORT_ROLE=$(optional_output ingestion ExportRoleName) || die "cannot read the ingestion stack's outputs; try again"
 WORKER_STRAY_CTL=("$(key "SWEEP#$RUN" worker)" "$(key "REVIEW#IAMPROBE-$RUN" "standalone")")
-REMERGE_ROLE=$(output processing RemergeRoleName 2>/dev/null) || REMERGE_ROLE=""
-[[ "$REMERGE_ROLE" == None ]] && REMERGE_ROLE=""
+REMERGE_ROLE=$(optional_output processing RemergeRoleName) || die "cannot read the processing stack's outputs; try again"
 # The re-merge probes write, or must never write, these; its inventory keys are the worker's.
 REMERGE_CTL_KEYS=("$(key "SWEEP#process-remerge" "IAMPROBE-$RUN")" "$(key "SWEEP#$RUN" remerge)"
   "$(key "REVIEW#IAMPROBE-$RUN" remerge)" "$(key SCHEMA "PROBE-$RUN")")
@@ -244,20 +250,18 @@ DECARCHIVE_CTL_KEYS=("$(key "SWEEP#process-archive" "IAMPROBE-$RUN")")
 PROJSWEEP_CTL_KEYS=("$(key "SWEEP#process-project" "IAMPROBE-$RUN")" "$(key "SWEEP#$RUN" projection)"
   "$(key "REVIEW#IAMPROBE-$RUN" projection)")
 PROJSWEEP_STRAY_OBS=("$(key "DECAUTO#$RUN#projection" "$INSTANCE")")
-REBUILD_ROLE=$(output processing RebuildRoleName 2>/dev/null) || REBUILD_ROLE=""
-[[ "$REBUILD_ROLE" == None ]] && REBUILD_ROLE=""
-REBUILD_FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || REBUILD_FUNCTION=""
-REBUILD_TARGET=$(output processing RebuildTargetTable 2>/dev/null) || REBUILD_TARGET=""
+REBUILD_ROLE=$(optional_output processing RebuildRoleName) || die "cannot read the processing stack's outputs; try again"
+REBUILD_FUNCTION=$(optional_output processing RebuildFunctionName) || die "cannot read the processing stack's outputs; try again"
+REBUILD_TARGET=$(optional_output processing RebuildTargetTable) || die "cannot read the processing stack's outputs; try again"
 # Keys rebuild probes write, or must never write; cleanup removes any that exist.
 REBUILD_TARGET_KEYS=("$(key "ASSET#IAMPROBE-$RUN" HEAD)" "$(key "ID#IAMPROBE-$RUN" CLAIM)"
   "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "PENDING#IAMPROBE-$RUN" 000000000001)"
   "$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" OLD)"
   "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" "$(key "IDX#IAMPROBE-$RUN" STANDALONE)")
 REBUILD_CTL_KEYS=("$(key "REBUILD#$RUN" RUN)" "$(key "REVIEW#IAMPROBE-$RUN" rebuild)" "$(key "SCHEMA" "PROBE-$RUN")")
-RESTORE_STAGE=$(output processing RestoreStage 2>/dev/null) || RESTORE_STAGE=""
-[[ "$RESTORE_STAGE" == None ]] && RESTORE_STAGE=""
-RESTORE_OBS=$(output processing RestoreObservationsTable 2>/dev/null) || RESTORE_OBS=""
-RESTORE_CTL=$(output processing RestoreControlTable 2>/dev/null) || RESTORE_CTL=""
+RESTORE_STAGE=$(optional_output processing RestoreStage) || die "cannot read the processing stack's outputs; try again"
+RESTORE_OBS=$(optional_output processing RestoreObservationsTable) || die "cannot read the processing stack's outputs; try again"
+RESTORE_CTL=$(optional_output processing RestoreControlTable) || die "cannot read the processing stack's outputs; try again"
 # Keys restore probes write, or must never write, in the fresh tables and the live ones.
 RESTORE_OBS_KEYS=("$(key "SRC#$RUN" "OBS#restore")" "$(key "TODO#$RUN#restore" "$INSTANCE")"
   "$(key "DECAUTO#$RUN#restore" "$INSTANCE")" "$(key "BATCH#$RUN" restore)" "$(key "SRC#$RUN" "OBS#txn")"

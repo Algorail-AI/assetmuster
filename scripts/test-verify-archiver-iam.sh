@@ -17,7 +17,7 @@ echo "$*" >> "$AWS_LOG"
 if [[ -n "${STUB_DENY:-}" && "$*" == *"$STUB_DENY"* ]]; then
   n=$(($(cat "$DENY_COUNT" 2>/dev/null || echo 0) + 1)); echo "$n" > "$DENY_COUNT"
   if [[ -z "${STUB_DENY_TIMES:-}" || $n -le $STUB_DENY_TIMES ]]; then
-    echo "An error occurred (${STUB_DENY_CODE:-AccessDeniedException}) when calling the operation: refused" >&2
+    echo "An error occurred (${STUB_DENY_CODE:-AccessDeniedException}) when calling the operation: ${STUB_DENY_MESSAGE:-refused}" >&2
     exit 254
   fi
   # STUB_DENY_THEN: after those refusals, fail with this error instead of succeeding.
@@ -339,6 +339,7 @@ for absent in "outputs None" "stack missing"; do
   fresh
   if [[ "$absent" == "stack missing" ]]; then
     out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="--stack-name muster-dev-processing" STUB_DENY_CODE=ValidationError \
+      STUB_DENY_MESSAGE="Stack with id muster-dev-processing does not exist" \
       STUB_INVENTORY=muster-dev-inventory-g1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
   else
     out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_INVENTORY=muster-dev-inventory-g1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
@@ -351,6 +352,16 @@ for absent in "outputs None" "stack missing"; do
     grep -q "passed, .* failed, .* skipped" <<<"$out" &&
     ok "processing roles absent ($absent): skipped, no temporary roles" || bad "processing absent ($absent)"
 done
+
+# A failed read of the processing stack's outputs (throttling, say) is not "not deployed": the run
+# stops before it makes anything, rather than pass without probing those roles.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="--stack-name muster-dev-processing" STUB_DENY_CODE=Throttling \
+  STUB_DENY_TIMES=1 STUB_DECARCHIVE_ROLE=muster-dev-decisionarchiverole STUB_INVENTORY=muster-dev-inventory-g1 \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"cannot read the processing stack's outputs"* && "$out" != *"not deployed; its probes skipped"* ]] &&
+  ! grep -q "iam create-role" "$AWS_LOG" &&
+  ok "a failed read of a processing output stops the run, never skips that role's probes" || bad "transient output failure ($rc): ${out:0:300}"
 
 # The to-do sweep runs every worker probe on a temporary role of its own, with its own write-once
 # S3 key, then its own: the T shards, its checkpoint (cleaned up), and no stream.
