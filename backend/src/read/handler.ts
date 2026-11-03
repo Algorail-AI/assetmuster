@@ -3,7 +3,7 @@
  * authenticates (a people-pool access token on /v1, IAM on /iam/v1); checkAccess authorizes
  * against the same permission table as the administration routes (ADR-0016). This function has
  * read-only access to current records, the schema, review items, reports at their observation
- * keys, and the field index's keys (search), nothing else.
+ * keys, the field index's keys (search), and the change log (history), nothing else.
  */
 import {
   BatchGetCommand,
@@ -29,6 +29,8 @@ import {
   type StoredReview,
 } from './review.js';
 import { acceptsGzip, csvResponse, exportAssets, type ExportResult } from './export.js';
+import { gen12 } from '../processing/keys.js';
+import { getChanges, type ChangeCursor, type ChangeItem, type ChangeStore } from './changes.js';
 import { isSearch, searchAssets, type IndexEntry, type SearchStore } from './search.js';
 import { getAsset, listAssets, ReadDeadline, type Deadline } from './service.js';
 
@@ -50,6 +52,32 @@ export const CURRENT_ATTRIBUTES = [
   'schemaVersion',
   'registryVersion',
   'mergeEngineVersion',
+];
+
+/**
+ * Attributes of a change-log item (processing/change-log.ts): the only ones the read role may
+ * fetch from `CHANGE#` keys. Must match CHANGE_ITEM_ATTRIBUTES in the ingestion stack.
+ */
+export const CHANGE_ATTRIBUTES = [
+  'pk',
+  'sk',
+  'assetId',
+  'mergeGen',
+  'part',
+  'parts',
+  'kind',
+  'at',
+  'runId',
+  'assetType',
+  'created',
+  'blocked',
+  'curationState',
+  'sources',
+  'artifacts',
+  'rules',
+  'fields',
+  'truncated',
+  'changedFields',
 ];
 
 /**
@@ -105,7 +133,7 @@ export interface ReadTables {
   observations: string;
 }
 
-export class DynamoReadStore implements SearchStore, ReviewStore {
+export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
   private readonly schemas = new Map<number, CompiledSchema>();
   private readonly inventory: string;
   private readonly control: string;
@@ -180,6 +208,33 @@ export class DynamoReadStore implements SearchStore, ReviewStore {
       start = r.LastEvaluatedKey;
     }
     throw new Error('the field index returned empty pages; retry');
+  }
+
+  /** Newest first. `below` is a generation: the sort key is `<generation, 12 digits>#<part>`. */
+  async queryChanges(
+    assetId: string,
+    below: number | undefined,
+    start: ChangeCursor | undefined,
+    limit: number,
+  ) {
+    const r = await this.doc.send(
+      new QueryCommand({
+        TableName: this.inventory,
+        KeyConditionExpression: below === undefined ? 'pk = :pk' : 'pk = :pk AND sk < :below',
+        ExpressionAttributeValues: {
+          ':pk': `CHANGE#${assetId}`,
+          ...(below === undefined ? {} : { ':below': `${gen12(below)}#` }),
+        },
+        ...projection(CHANGE_ATTRIBUTES),
+        ScanIndexForward: false,
+        Limit: limit,
+        ...(start ? { ExclusiveStartKey: start } : {}),
+      }),
+    );
+    return {
+      items: (r.Items ?? []) as ChangeItem[],
+      ...(r.LastEvaluatedKey ? { next: r.LastEvaluatedKey } : {}),
+    };
   }
 
   async getCurrent(assetIds: string[], deadline?: Deadline) {
@@ -293,7 +348,7 @@ export class DynamoReadStore implements SearchStore, ReviewStore {
 }
 
 export interface ReadHandlerDeps {
-  store: SearchStore & ReviewStore;
+  store: SearchStore & ReviewStore & ChangeStore;
   access: AccessConfig;
   log?: Logger;
   now?: () => Date;
@@ -352,6 +407,12 @@ export function createHandler(deps: ReadHandlerDeps) {
           : await listAssets(deps.store, page);
       } else if (access.route === 'GET /v1/assets/{assetId}') {
         result = await getAsset(deps.store, decoded(event.pathParameters?.assetId));
+      } else if (access.route === 'GET /v1/assets/{assetId}/changes') {
+        const q = event.queryStringParameters ?? {};
+        result = await getChanges(deps.store, decoded(event.pathParameters?.assetId), {
+          ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
+          ...(q.limit !== undefined ? { limit: q.limit } : {}),
+        });
       } else if (access.route === 'GET /v1/review') {
         const q = event.queryStringParameters ?? {};
         result = await listReviews(deps.store, {

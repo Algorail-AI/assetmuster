@@ -820,14 +820,15 @@ esm_stub() {
   rows=$(role_matrix)
   grep -q '^DELETE|/v1/collectors/smoke-1-absent-beef||administrator|404$' <<<"$rows" || exit 1
   ! grep -q 'no-such-collector' <<<"$rows" || exit 1
-  [[ $(wc -l <<<"$rows") -eq 14 ]] && [[ $(grep -c '|administrator|' <<<"$rows") -eq 5 ]] &&
+  [[ $(wc -l <<<"$rows") -eq 15 ]] && [[ $(grep -c '|administrator|' <<<"$rows") -eq 5 ]] &&
     grep -q '^GET|/v1/schema||administrator steward operator auditor reader|200$' <<<"$rows" &&
     grep -q '^GET|/v1/assets?type=virtual-system||administrator steward operator auditor reader|200$' <<<"$rows" &&
     grep -q '^GET|/v1/assets/01ZZZZZZZZZZZZZZZZZZZZZZZZ||administrator steward operator auditor reader|404$' <<<"$rows" &&
+    grep -q '^GET|/v1/assets/01ZZZZZZZZZZZZZZZZZZZZZZZZ/changes||administrator steward operator auditor reader|404$' <<<"$rows" &&
     grep -q '^GET|/v1/assets.csv?type=virtual-system&columns=||administrator steward operator auditor reader|200$' <<<"$rows" &&
     grep -q '^GET|/v1/review||administrator steward auditor|200$' <<<"$rows" &&
     grep -q '^GET|/v1/review/2000-01-01T00%3A00%3A00.000Z~R0\{32\}||administrator steward auditor|404$' <<<"$rows"
-) && ok "the role matrix covers all fourteen routes" || bad "role matrix"
+) && ok "the role matrix covers all fifteen routes" || bad "role matrix"
 (
   lib
   cleanup() { return 1; }

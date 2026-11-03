@@ -867,12 +867,31 @@ export class DynamoProcessingStore implements ProcessingStore {
         Put: { TableName: this.t.inventory, Item: item },
       })),
     ];
+    // The change-log parts last, each only where its key is absent: history is never rewritten.
+    const firstChange = items.length;
+    for (const part of m.changes)
+      items.push({
+        Put: {
+          TableName: this.t.inventory,
+          Item: measured(part),
+          ConditionExpression: 'attribute_not_exists(pk)',
+        },
+      });
     try {
       await this.doc.send(new TransactWriteCommand({ TransactItems: items }));
       return 'ok' as const;
     } catch (err) {
-      if (isCancel(err)) return 'conflict' as const;
-      throw err;
+      if (!isCancel(err)) throw err;
+      // The head's conditions held but an entry already exists at the generation it commits:
+      // corruption, not a race. Retrying would only fail the same way.
+      const codes = (
+        (err as { CancellationReasons?: { Code?: string }[] }).CancellationReasons ?? []
+      ).map((r) => r.Code);
+      if (codes[0] === 'None' && codes.slice(firstChange).includes('ConditionalCheckFailed'))
+        throw new Error(
+          `asset ${m.assetId} already has a change-log entry at generation ${m.read.mergeGen + 1}`,
+        );
+      return 'conflict' as const;
     }
   }
 }

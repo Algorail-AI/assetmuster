@@ -463,9 +463,16 @@ describe('evidence restore: acceptance', () => {
     expect(s.mode).toBe('restore');
 
     // ----- Projections: equal to the original's, without the asset only a lost decision made.
-    const cmp = compareInventories(original.inventory, rs.targetItems());
+    const cmp = compareInventories(original.inventory, rs.targetItems(), { restore: true });
     expect(cmp.differences).toEqual([]);
     expect(cmp.equal).toBe(true);
+    // History is not evidence: none is carried over, and each asset's history starts at the
+    // restore, with what it holds now.
+    expect(cmp.history.notCarried).toBeGreaterThan(0);
+    expect(cmp.history.copied).toBe(0);
+    const own = rs.targetItems().filter((i) => i.pk.startsWith('CHANGE#'));
+    expect(own.every((i) => i.kind === 'restore' && i.mergeGen === 1 && !i.created)).toBe(true);
+    expect(own.some((i) => (i.fields as unknown[]).length > 0)).toBe(true);
     expect(cmp.items.new).toBeGreaterThan(40);
 
     // ----- Hot items: exactly the original's, each written as ingestion wrote it, archived.
@@ -545,7 +552,7 @@ describe('evidence restore: acceptance', () => {
     await copy(rs, controlSnapshot(store));
     const s = await restore(rs, { shards: 3, callsPerInvocation: 4 });
     expect(s.done).toBe(true);
-    expect(compareInventories(inventory, rs.targetItems()).equal).toBe(true);
+    expect(compareInventories(inventory, rs.targetItems(), { restore: true }).equal).toBe(true);
   });
 
   it('decides a lost decision again after the restore; an asset only it made gets a new id', async () => {
@@ -558,9 +565,11 @@ describe('evidence restore: acceptance', () => {
     // After the switch the worker runs on the fresh tables. The fake keeps the inventory beside
     // the other tables, so it takes the original's inventory without the lost asset, which the
     // restored inventory was just shown to equal.
-    expect(compareInventories(without(inventoryItems(store), lostId), rs.targetItems()).equal).toBe(
-      true,
-    );
+    expect(
+      compareInventories(without(inventoryItems(store), lostId), rs.targetItems(), {
+        restore: true,
+      }).equal,
+    ).toBe(true);
     for (const name of [
       'heads',
       'ledger',

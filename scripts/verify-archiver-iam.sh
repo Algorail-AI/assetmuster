@@ -224,7 +224,8 @@ WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$
   "$(key "ID#IAMPROBE-$RUN" CLAIM)" "$(key "ID#IAMPROBE-$RUN" STANDALONE)"
   "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "TYPE#IAMPROBE-$RUN" STANDALONE)"
   "$(key "PENDING#IAMPROBE-$RUN" 000000000001)" "$(key "PENDING#IAMPROBE-$RUN" STANDALONE)"
-  "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" "$(key "IDX#IAMPROBE-$RUN" STANDALONE)")
+  "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" "$(key "IDX#IAMPROBE-$RUN" STANDALONE)"
+  "$(key "CHANGE#IAMPROBE-$RUN" "000000000001#0")" "$(key "CHANGE#IAMPROBE-$RUN" STANDALONE)")
 READ_ROLE=$(optional_output ingestion ReadRoleName) || die "cannot read the ingestion stack's outputs; try again"
 EXPORT_ROLE=$(optional_output ingestion ExportRoleName) || die "cannot read the ingestion stack's outputs; try again"
 WORKER_STRAY_CTL=("$(key "SWEEP#$RUN" worker)" "$(key "REVIEW#IAMPROBE-$RUN" "standalone")")
@@ -257,7 +258,8 @@ REBUILD_TARGET=$(optional_output processing RebuildTargetTable) || die "cannot r
 REBUILD_TARGET_KEYS=("$(key "ASSET#IAMPROBE-$RUN" HEAD)" "$(key "ID#IAMPROBE-$RUN" CLAIM)"
   "$(key "TYPE#IAMPROBE-$RUN" "ASSET#probe")" "$(key "PENDING#IAMPROBE-$RUN" 000000000001)"
   "$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$RUN" OLD)"
-  "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" "$(key "IDX#IAMPROBE-$RUN" STANDALONE)")
+  "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" "$(key "IDX#IAMPROBE-$RUN" STANDALONE)"
+  "$(key "CHANGE#IAMPROBE-$RUN" "000000000001#0")" "$(key "CHANGE#IAMPROBE-$RUN" "000000000002#0")")
 REBUILD_CTL_KEYS=("$(key "REBUILD#$RUN" RUN)" "$(key "REVIEW#IAMPROBE-$RUN" rebuild)" "$(key "SCHEMA" "PROBE-$RUN")")
 RESTORE_STAGE=$(optional_output processing RestoreStage) || die "cannot read the processing stack's outputs; try again"
 RESTORE_OBS=$(optional_output processing RestoreObservationsTable) || die "cannot read the processing stack's outputs; try again"
@@ -695,7 +697,7 @@ resolver_probes() { # resolver_probes WHO TAG
       as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
     probe "$who: a manual value (MANUAL#)" denied put_tx "$INVENTORY" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
     for p in "ID#IAMPROBE-$RUN CLAIM" "TYPE#IAMPROBE-$RUN ASSET#probe" "PENDING#IAMPROBE-$RUN 000000000001" \
-      "IDX#IAMPROBE-$RUN ASSET#probe"; do
+      "IDX#IAMPROBE-$RUN ASSET#probe" "CHANGE#IAMPROBE-$RUN 000000000001#0"; do
       read -r ppk psk <<<"$p"
       probe "$who: transactional ${ppk%%#*}# put" allowed put_tx "$INVENTORY" "$(item "$ppk" "$psk")"
       probe "$who: standalone ${ppk%%#*}# put" denied \
@@ -706,6 +708,12 @@ resolver_probes() { # resolver_probes WHO TAG
       transact "$(printf '[{"Delete":{"TableName":"%s","Key":%s}}]' "$INVENTORY" "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")")"
     probe "$who: standalone IDX# delete" denied \
       as_role dynamodb delete-item --region "$REGION" --table-name "$INVENTORY" --key "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")"
+    # The change log is only ever appended (INV-D8): no delete or update, even in a transaction.
+    probe "$who: transactional CHANGE# delete" denied \
+      transact "$(printf '[{"Delete":{"TableName":"%s","Key":%s}}]' "$INVENTORY" "$(key "CHANGE#IAMPROBE-$RUN" "000000000001#0")")"
+    probe "$who: transactional CHANGE# update" denied \
+      transact "$(printf '[{"Update":{"TableName":"%s","Key":%s,"UpdateExpression":"SET note = :n","ExpressionAttributeValues":{":n":{"S":"x"}}}}]' \
+        "$INVENTORY" "$(key "CHANGE#IAMPROBE-$RUN" "000000000001#0")")"
     # The projection sweep's index is its own (ADR-0017 section 12).
     probe "$who: a projection shard (Q00) of the byProjectPending index" denied \
       index_query byProjectPending projectPendingShard Q00
@@ -850,6 +858,9 @@ projection_probes() { # projection_probes WHO TAG OWN
   probe "$who: standalone head put" denied standalone "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
   probe "$who: transactional IDX# put" allowed put_tx "$INVENTORY" "$(item "IDX#IAMPROBE-$RUN" "ASSET#probe")"
   probe "$who: transactional IDX# delete" allowed tx_delete "$INVENTORY" "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")"
+  probe "$who: transactional CHANGE# put" allowed put_tx "$INVENTORY" "$(item "CHANGE#IAMPROBE-$RUN" "000000000001#0")"
+  probe "$who: standalone CHANGE# put" denied standalone "$INVENTORY" "$(item "CHANGE#IAMPROBE-$RUN" STANDALONE)"
+  probe "$who: transactional CHANGE# delete" denied tx_delete "$INVENTORY" "$(key "CHANGE#IAMPROBE-$RUN" "000000000001#0")"
   probe "$who: transactional pending-marker delete" allowed \
     tx_delete "$INVENTORY" "$(key "PENDING#IAMPROBE-$RUN" 000000000001)"
   probe "$who: a pending-marker put" denied put_tx "$INVENTORY" "$(item "PENDING#IAMPROBE-$RUN" 000000000001)"
@@ -949,6 +960,24 @@ if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   probe "read: a field-index entry by key" denied \
     as_role dynamodb get-item --region "$REGION" --table-name "$INVENTORY" \
     --key "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" --projection-expression 'pk, sk, assetId'
+  # History: one asset's change-log partition, only with a projection of its own attributes.
+  # Every attribute by placeholder, as the read function asks, since several are reserved words.
+  CHANGE_ATTRS="" CHANGE_NAMES="" ci=0
+  for ca in pk sk assetId mergeGen part parts kind at runId assetType created blocked curationState \
+    sources artifacts rules fields truncated changedFields; do
+    CHANGE_ATTRS+="${CHANGE_ATTRS:+, }#a$ci" CHANGE_NAMES+="${CHANGE_NAMES:+,}\"#a$ci\":\"$ca\"" ci=$((ci + 1))
+  done
+  CHANGE_NAMES="{$CHANGE_NAMES}"
+  probe "read: a change-log partition, projected" allowed \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"CHANGE#IAMPROBE-$RUN\"}}" \
+    --projection-expression "$CHANGE_ATTRS" --expression-attribute-names "$CHANGE_NAMES"
+  probe "read: a change-log partition without a projection (everything)" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"CHANGE#IAMPROBE-$RUN\"}}"
+  probe "read: a change-log partition with another attribute" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"CHANGE#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk, origins'
   probe "read: a query of an asset's items" denied \
     as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
     --expression-attribute-values "{\":p\":{\"S\":\"ASSET#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk'
@@ -1150,9 +1179,28 @@ elif [[ -n "$REBUILD_ROLE" && -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None 
     as_role dynamodb delete-item --region "$REGION" --table-name "$REBUILD_TARGET" --key "$(key "ASSET#IAMPROBE-$RUN" HEAD)"
   probe "rebuild: a pending marker (PENDING#)" denied tput_ "$REBUILD_TARGET" "$(item "PENDING#IAMPROBE-$RUN" 000000000001)"
   probe "rebuild: a manual value (MANUAL#)" denied tput_ "$REBUILD_TARGET" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
+  # Belief history: copied into the target with standalone puts, the run's own entry in the publish.
+  probe "rebuild: standalone change-log put in the target" allowed \
+    tput_ "$REBUILD_TARGET" "$(item "CHANGE#IAMPROBE-$RUN" "000000000001#0")"
+  probe "rebuild: transactional change-log put in the target" allowed \
+    transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$REBUILD_TARGET" "$(item "CHANGE#IAMPROBE-$RUN" "000000000002#0")")"
+  probe "rebuild: update of a change-log entry in the target" denied \
+    as_role dynamodb update-item --region "$REGION" --table-name "$REBUILD_TARGET" --key "$(key "CHANGE#IAMPROBE-$RUN" "000000000001#0")" \
+    --update-expression 'SET note = :n' --expression-attribute-values '{":n":{"S":"x"}}'
   if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
     probe "rebuild: any write to the live inventory table" denied tput_ "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
-    probe "rebuild: a read of the live inventory table" denied get --table-name "$INVENTORY" --key "$WORKER_HEAD_KEY"
+    probe "rebuild: a write to the live change log" denied tput_ "$INVENTORY" "$(item "CHANGE#IAMPROBE-$RUN" STANDALONE)"
+    probe "rebuild: an unprojected read of the live inventory table" denied get --table-name "$INVENTORY" --key "$WORKER_HEAD_KEY"
+    probe "rebuild: a live source view's values" denied \
+      get --table-name "$INVENTORY" --key "$(key "ASSET#IAMPROBE-$RUN" "SRC#x#VALUES")" --projection-expression 'pk, sk, origins'
+    # A repair reads the live history and current records; a restore's inventory stage reads none.
+    live_reads=allowed
+    [[ "$RESTORE_STAGE" == inventory ]] && live_reads=denied
+    probe "rebuild: the live change log" "$live_reads" \
+      as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --consistent-read \
+      --key-condition-expression 'pk = :p' --expression-attribute-values "{\":p\":{\"S\":\"CHANGE#IAMPROBE-$RUN\"}}"
+    probe "rebuild: a live current record's own attributes" "$live_reads" \
+      get --table-name "$INVENTORY" --key "$(key "ASSET#IAMPROBE-$RUN" CURRENT)" --projection-expression 'pk, sk, assetId, attributes'
   fi
   scan_() { as_role dynamodb scan --region "$REGION" --table-name "$TABLE" --consistent-read --max-items 1 "$@"; }
   probe "rebuild: observations scan projected to keys and decisions" allowed \

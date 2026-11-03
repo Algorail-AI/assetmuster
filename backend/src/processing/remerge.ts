@@ -272,6 +272,7 @@ async function remergeShard(run: Run, shard: string): Promise<void> {
                 store: deps.processing,
                 log,
                 metrics: run.tally,
+                now: deps.now,
                 deadline: { at: run.hardStop, now: () => deps.now().getTime() },
                 keepNewerEngine: true,
                 // Full jitter: a lost race waits a random time, up to 50 ms doubling to 2 s.

@@ -125,9 +125,9 @@ export interface DeploymentConfig {
   processing: {
     /**
      * Deploy the processing pipeline (ADR-0017): the worker that turns observations into assets.
-     * Allowed only in environment `dev` for now: the change log and the release checks are still
-     * missing, so nothing real may run on it
-     * (maintainer decision, 2026-10-17; lifted by the release batch).
+     * Allowed only in environment `dev` for now: the release checks are still missing, so nothing
+     * real may run on it (maintainer decision, 2026-10-17; lifted by the release batch). The
+     * change log, the other original reason, was built on 2026-11-03 (#76).
      */
     enabled: boolean;
     /**
@@ -637,10 +637,10 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       "adminApi.testSignIn may be true only when environment is 'dev' or 'test' and removalPolicy is 'destroy'",
     );
   }
-  // Until the change log and the release checks land, dev only.
+  // Until the release checks land, dev only.
   if (config.processing.enabled && config.environment !== 'dev') {
     fail(
-      "processing.enabled may be true only when environment is 'dev' until the change log and the release checks are built (ADR-0017)",
+      "processing.enabled may be true only when environment is 'dev' until the release checks are built (ADR-0017)",
     );
   }
   const { tableGeneration, retainedGenerations } = config.inventory;

@@ -4,6 +4,7 @@ import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { describe, expect, it } from 'vitest';
 import { createHandler, DynamoReadStore } from '../src/read/handler.js';
 import type { ReviewStore } from '../src/read/review.js';
+import type { ChangeStore } from '../src/read/changes.js';
 import type { SearchStore } from '../src/read/search.js';
 import { getAsset, listAssets } from '../src/read/service.js';
 import { silentLog } from './fakes.js';
@@ -59,13 +60,14 @@ const noReviews: ReviewStore = {
 function fakeStore(
   count: number,
   merged = (n: number) => n % 5 !== 0,
-): SearchStore & ReviewStore & { calls: unknown[] } {
+): SearchStore & ReviewStore & ChangeStore & { calls: unknown[] } {
   const all = Array.from({ length: count }, (_, i) => id(i + 1));
   const calls: unknown[] = [];
   return {
     ...noReviews,
     calls,
     queryIndex: async () => ({ entries: [], done: true }),
+    queryChanges: async () => ({ items: [] }),
     async listType(type, startAfter, limit) {
       calls.push({ type, startAfter, limit });
       const from = startAfter ? all.indexOf(startAfter) + 1 : 0;

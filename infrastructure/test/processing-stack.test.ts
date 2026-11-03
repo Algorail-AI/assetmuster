@@ -4,6 +4,7 @@ import type { AwsSolutionsChecks } from 'cdk-nag';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/app.js';
 import { parseConfig } from '../lib/config.js';
+import { CURRENT_RECORD_ATTRIBUTES } from '../lib/ingestion-stack.js';
 
 function nagFindings(nag: AwsSolutionsChecks, stack: Stack): string[] {
   return nag
@@ -106,6 +107,8 @@ describe('processing stack', () => {
       ],
       // The field index: replaced only inside the merge's transaction.
       InvFieldIndex: [['dynamodb:DeleteItem', 'dynamodb:PutItem'], { ...keys(['IDX#*']), ...tx }],
+      // The change log: appended inside the merge's transaction; never updated or deleted.
+      InvChangeLog: [['dynamodb:PutItem'], { ...keys(['CHANGE#*']), ...tx }],
       InvChecks: [['dynamodb:ConditionCheckItem'], { ...keys(['ASSET#*', 'ID#*']), ...noReturn }],
       CtlReads: [['dynamodb:GetItem'], keys(['SCHEMA', 'SOURCEREGISTRY', 'REVIEW#*'])],
       CtlRegistrations: [['dynamodb:GetItem', 'dynamodb:Query'], keys(['SOURCE#*'])],
@@ -204,6 +207,7 @@ describe('processing stack', () => {
         ],
         InvPendingDelete: [['dynamodb:DeleteItem'], { ...keys(['PENDING#*']), ...tx }],
         InvFieldIndex: [['dynamodb:DeleteItem', 'dynamodb:PutItem'], { ...keys(['IDX#*']), ...tx }],
+        InvChangeLog: [['dynamodb:PutItem'], { ...keys(['CHANGE#*']), ...tx }],
         InvChecks: [['dynamodb:ConditionCheckItem'], { ...keys(['ASSET#*']), ...noReturn }],
         CtlReads: [['dynamodb:GetItem'], keys(['SCHEMA', 'SOURCEREGISTRY'])],
         CtlRegistrations: [['dynamodb:GetItem', 'dynamodb:Query'], keys(['SOURCE#*'])],
@@ -318,6 +322,7 @@ describe('the to-do sweep (ADR-0017 sections 2 and 12)', () => {
         'CtlReviewPut',
         'DecisionArchiveRead',
         'DecisionArchiveWrite',
+        'InvChangeLog',
         'InvChecks',
         'InvFieldIndex',
         'InvIdentityWrites',
@@ -643,7 +648,7 @@ describe('processing gate', () => {
     expect(buildApp(parseConfig(base)).processing).toBeUndefined();
   });
 
-  it('is refused outside dev until the change log and release checks land', () => {
+  it('is refused outside dev until the release checks land', () => {
     for (const environment of ['test', 'staging', 'prod'])
       expect(() => parseConfig({ ...base, environment, processing: { enabled: true } })).toThrow(
         /processing.enabled may be true only when environment is 'dev'/,
@@ -777,6 +782,18 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
         },
       ],
       TargetChecks: [['dynamodb:ConditionCheckItem'], { ...keys(['ASSET#*']), ...noReturn }],
+      // Belief history: copied and appended, never updated or deleted.
+      TargetChangeLog: [['dynamodb:PutItem'], { ...keys(['CHANGE#*']), ...noReturn }],
+      // The live table, read-only: its change log, and current records' own attributes.
+      LiveHistoryReads: [['dynamodb:Query'], keys(['CHANGE#*'])],
+      LiveCurrentReads: [
+        ['dynamodb:GetItem'],
+        {
+          ...keys(['ASSET#*']),
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': CURRENT_RECORD_ATTRIBUTES },
+          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+        },
+      ],
       ObsScan: [
         ['dynamodb:Scan'],
         {
@@ -813,7 +830,16 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
       'dynamodb:BatchWriteItem',
     ])
       expect(all).not.toContain(a);
-    expect(JSON.stringify(statements)).not.toContain('inventory-g1');
+    // The live table: only the two read-only history grants name it.
+    expect(
+      statements.filter((s) => JSON.stringify(s).includes('inventory-g1')).map((s) => s.Sid),
+    ).toEqual(['LiveHistoryReads', 'LiveCurrentReads']);
+    for (const name of ['LiveHistoryReads', 'LiveCurrentReads']) {
+      expect(JSON.stringify(sid(name).Resource), name).toContain('table/muster-dev-inventory-g1"');
+      expect(JSON.stringify(sid(name).Resource), name).not.toContain('inventory-g2');
+    }
+    expect(CURRENT_RECORD_ATTRIBUTES).not.toContain('values');
+    expect(CURRENT_RECORD_ATTRIBUTES).not.toContain('origins');
     expect(sid('EvidenceList').Condition).toEqual({
       StringLike: { 's3:prefix': ['decisions/auto/*', 'observations/*'] },
     });

@@ -404,6 +404,89 @@ describe('the field index (data-model 6.5)', () => {
   });
 });
 
+describe('the change log (ADR-0017 section 8)', () => {
+  const history = (assetId: string) =>
+    [...store.changes.values()]
+      .filter((c) => c.pk === `CHANGE#${assetId}`)
+      .sort((a, b) => (a.sk < b.sk ? -1 : 1));
+  const base = { deviceName: 'web-01', hypervisor: 'hv-a', cpuCount: 2, environment: 'test' };
+  const report = (sourceId: string, attributes: Record<string, unknown>) =>
+    processTodo(deps, ingest(observe(sourceId, { attributes })));
+
+  it('appends an entry when belief changes, in the merge that publishes it, and none for a repeat', async () => {
+    const occ = ingest(observe('cmdb'));
+    expect(await processTodo(deps, occ)).toBe('done');
+    const assetId = (decisionOf(occ) as { assetId: string }).assetId;
+    const [created] = history(assetId);
+    expect(created).toMatchObject({
+      sk: '000000000001#0',
+      mergeGen: 1,
+      kind: 'merge',
+      created: true,
+      at: '2026-10-17T12:00:00.000Z',
+    });
+    expect((created!.fields as { field: string }[]).map((f) => f.field)).toEqual(
+      Object.keys(base).sort(),
+    );
+
+    // The same values again: the record is merged (it now cites the newer report), no entry.
+    expect(await report('cmdb', base)).toBe('done');
+    expect((await store.getHead(assetId))!.mergeGen).toBe(2);
+    expect(history(assetId)).toHaveLength(1);
+
+    // One value changes: one entry at the generation that published it, naming the report.
+    const changed = ingest(observe('cmdb', { attributes: { ...base, cpuCount: 4 } }));
+    expect(await processTodo(deps, changed)).toBe('done');
+    const last = history(assetId).at(-1)!;
+    expect(last).toMatchObject({ sk: '000000000003#0', mergeGen: 3 });
+    expect(last.fields).toEqual([
+      {
+        field: 'cpuCount',
+        before: expect.objectContaining({ value: 2 }),
+        after: {
+          value: 4,
+          provenance: expect.objectContaining({
+            sourceId: 'cmdb',
+            observationId: changed.observationId,
+            rule: 'manual_then_precedence:cpuCount',
+          }),
+        },
+      },
+    ]);
+  });
+
+  it('records a second source starting to report, and the values it now supplies', async () => {
+    const occ = ingest(observe('cmdb'));
+    await processTodo(deps, occ);
+    const assetId = (decisionOf(occ) as { assetId: string }).assetId;
+    expect(await report('hv', { ...base, cpuCount: 4 })).toBe('done');
+    const last = history(assetId).at(-1)!;
+    expect(last.sources).toEqual({ added: ['hv'], removed: [] });
+    // Equal priority, so the later report wins every field: the basis of each belief changed.
+    expect((last.fields as { field: string }[]).map((f) => f.field)).toEqual(
+      Object.keys(base).sort(),
+    );
+  });
+
+  it('a merge that loses its race writes no entry; the winner writes the one for that generation', async () => {
+    const occ = ingest(observe('cmdb'));
+    await processTodo(deps, occ);
+    const assetId = (decisionOf(occ) as { assetId: string }).assetId;
+    const commit = store.commitMerge.bind(store);
+    let lost = false;
+    store.commitMerge = async (m) => {
+      if (!lost) {
+        lost = true;
+        return 'conflict';
+      }
+      return commit(m);
+    };
+    expect(await report('cmdb', { ...base, cpuCount: 8 })).toBe('done');
+    expect(lost).toBe(true);
+    expect(history(assetId).map((c) => c.sk)).toEqual(['000000000001#0', '000000000002#0']);
+  });
+});
+
 describe('cancellations, redelivery and corruption', () => {
   it('a redelivered to-do finds its decision and changes nothing', async () => {
     const occ = ingest(observe('cmdb'));
@@ -605,7 +688,9 @@ describe('projection failures are loud', () => {
     const { project } = await import('../src/processing/project.js');
     const assetId = (decisionOf(occ) as { assetId: string }).assetId;
     const merges = store.merges;
-    expect(await project({ store, log: silentLog, metrics: {} }, assetId)).toBe('current');
+    expect(
+      await project({ store, log: silentLog, metrics: {}, now: () => new Date() }, assetId),
+    ).toBe('current');
     expect(store.merges).toBe(merges);
   });
 
@@ -671,7 +756,7 @@ describe('review regressions (Codex round 1, security review)', () => {
         raced = true;
         const { fold } = await import('../src/processing/project.js');
         const inner = Object.assign(Object.create(store) as typeof store, { writeView: realWrite });
-        await fold({ store: inner, log: silentLog, metrics: {} }, id);
+        await fold({ store: inner, log: silentLog, metrics: {}, now: () => new Date() }, id);
       }
       return realWrite(id, view, folded);
     };

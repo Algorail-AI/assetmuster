@@ -158,7 +158,7 @@ decision, not a cost optimization.
 | Normalized observation in DynamoDB | 400 days from receipt, then expired, but only once its S3 archive is confirmed | Hot copy for API reads, history views, rebuilds |
 | Archived observation in S3 | Retained indefinitely | Permanent evidence; input to rebuilds beyond the hot window. Objects of 128 KB or more move to the cold tier; smaller ones stay in Standard, because S3 does not transition them by default and the cold tiers bill a 128 KB minimum per object |
 | Raw request payload in S3 | Retained indefinitely, cold tier after 90 days | Exact bytes received, for disputes and forensics |
-| Change log in the inventory table | Indefinite | Answers "why did we believe X in January" without reading observations |
+| Change log in the inventory table | Indefinite; copied by a repair rebuild, not carried by an evidence restore yet (#102) | Answers "why did we believe X in January" without reading observations |
 | Assignment history (DynamoDB and S3 archive) | Indefinite | Answers "which asset did this observation belong to, and who changed it" |
 | Manual override events (DynamoDB item plus S3 archive of every change) | Indefinite | Steward decisions are evidence, not projection |
 
@@ -376,7 +376,7 @@ role to its own letter.
 | Identifier | `ASSET#<assetId>` | `IDENT#<type>#<namespace>#<normalized>` | One per identifier, with strength and validity window |
 | Source view | `ASSET#<assetId>` | `SRC#<sourceId>` | Latest effective report from that source, after snapshot/patch semantics; merge input |
 | Manual override | `ASSET#<assetId>` | `MANUAL#<field>` | Actor, timestamps, lifetime semantics |
-| Change log | `ASSET#<assetId>` | `CHANGE#<ts>#<seq>` | Field-level diffs produced by each merge, with the selecting observation and rule; the history the UI shows |
+| Change log | `CHANGE#<assetId>` | `<mergeGen, 12 digits>#<part>` | Field-level diffs produced by each merge that changed belief, with the selecting observation and rule; the history the UI shows. Its own partition (ADR-0017 section 8, as built 2026-11-03), so reading history cannot list the asset's views; append-only (INV-D8) |
 | Relationship (reserved) | `ASSET#<assetId>` | `REL#<kind>#<otherAssetId>` | Not used in v1 |
 | Strong identifier claim | `ID#<type>#<namespace>#<normalized>` | `CLAIM` | Exactly one item per value; `assetId` is an attribute; created with a not-exists condition (4.3) |
 | Weak identifier lookup | `ID#<type>#<namespace>#<normalized>` | `ASSET#<assetId>` | One item per asset holding the value; >1 live item = ambiguous |
@@ -503,7 +503,7 @@ record, so such an entry costs a read, never a wrong answer, and a rebuild remov
 | A2 | List assets of a type, paged | inventory `TYPE#type` |
 | A3 | Search/sort by a configured field, single or multi-field | inventory `IDX#field` via planner |
 | A4 | Which asset has identifier X | inventory `ID#type#norm` |
-| A5 | History of an asset | inventory `ASSET#id` / `CHANGE#`; observations GSI `byAsset` |
+| A5 | History of an asset | inventory `CHANGE#id`, newest first; observations GSI `byAsset` |
 | A6 | All observations from a source in a time range | observations GSI `bySourceTime` |
 | A7 | Did we already receive observation X from source S | observations `SRC#s` / `OBS#x` conditional put |
 | A8 | Which asset does observation X from source S belong to, and did that change | observations `OBS#s#x` / `ASSIGN#` |

@@ -252,11 +252,17 @@ describe('fold, when another projector folds between its reads', () => {
       if (!raced) {
         raced = true;
         // The other projector folds, merges and deletes the markers after this fold read the head.
-        await project({ store: w.store, log: recordingLog().log, metrics: {} }, a);
+        await project(
+          { store: w.store, log: recordingLog().log, metrics: {}, now: () => new Date() },
+          a,
+        );
       }
       return queryPending(...args);
     };
-    const result = await project({ store: w.store, log: recordingLog().log, metrics }, a);
+    const result = await project(
+      { store: w.store, log: recordingLog().log, metrics, now: () => new Date() },
+      a,
+    );
     expect(raced).toBe(true);
     expect(result).toBe('current');
     expect(metrics.MissingMarkers).toBeUndefined();

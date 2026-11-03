@@ -345,9 +345,32 @@ export class FakeRebuildStore implements RebuildStore {
       sources: [...((it.sources as Set<string>) ?? [])].sort(),
       assignGen: Number(it.assignGen ?? 0),
       viewsVersion: Number(it.viewsVersion ?? 0),
+      mergeGen: Number(it.mergeGen ?? 0),
       ...(typeof it.rebuiltBy === 'string' ? { rebuiltBy: it.rebuiltBy } : {}),
     };
   }
+
+  // ----- The live inventory table's history: the processing fake's change log
+  liveHistoryReads = 0;
+  async queryLiveChanges(assetId: string, cursor?: Cursor) {
+    this.liveHistoryReads++;
+    const all = [...this.src.changes.values()].filter((i) => i.pk === `CHANGE#${assetId}`);
+    const p = page(all, 2, cursor);
+    return { items: structuredClone(p.items), ...(p.cursor ? { cursor: p.cursor } : {}) };
+  }
+  async getLiveCurrent(assetId: string) {
+    const r = this.src.current.get(assetId);
+    return r ? structuredClone(r) : undefined;
+  }
+  async putChange(item: Item) {
+    this.putItem(item);
+  }
+  async setMergeGen(assetId: string, mergeGen: number) {
+    const head = this.getItem(processingKeys.head(assetId));
+    if (!head || head.rebuiltBy !== undefined) throw new Error('ConditionalCheckFailedException');
+    this.putItem({ ...head, mergeGen });
+  }
+
   publishes = 0;
   /** Publishes still to be cancelled by a concurrent transaction, before any applies. */
   contendNext = 0;
@@ -362,16 +385,19 @@ export class FakeRebuildStore implements RebuildStore {
     if (
       !head ||
       head.rebuiltBy !== undefined ||
+      Number(head.mergeGen ?? 0) !== p.mergeGen - 1 ||
+      p.changes.some((c) => this.target.has(k(c))) ||
       ptr?.schemaRevision !== p.pointers.schemaRevision ||
       ptr?.registryVersion !== p.pointers.registryVersion
     )
       return 'conflict' as const;
-    const next: Item = { ...head, mergeGen: 1, mergedState: p.state, rebuiltBy: p.runId };
+    const next: Item = { ...head, mergeGen: p.mergeGen, mergedState: p.state, rebuiltBy: p.runId };
     if (p.blocked) next.mergeBlocked = p.state;
     else delete next.mergeBlocked;
     this.putItem(next);
     this.putItem({ ...processingKeys.current(p.assetId), ...p.current });
     for (const item of p.index) this.putItem({ ...item });
+    for (const item of p.changes) this.putItem(item);
     this.publishes++;
     if (this.loseNextPublish) {
       this.loseNextPublish = false;
@@ -488,5 +514,6 @@ export function inventoryItems(s: FakeProcessingStore): Item[] {
   for (const [assetId, record] of s.current)
     out.push({ ...processingKeys.current(assetId), ...structuredClone(record) });
   for (const item of s.fieldIndex.values()) out.push({ ...item });
+  for (const item of s.changes.values()) out.push(structuredClone(item));
   return out;
 }

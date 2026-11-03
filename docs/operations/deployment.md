@@ -581,7 +581,7 @@ for that reason. From ADR-0017 on, every change ships a real upgrade path.
 
 The processing pipeline (ADR-0017) turns observations into assets. It is switched on by
 `processing.enabled` and, for now, **only in environment `dev`**: the configuration refuses it
-anywhere else until the change log and the release checks are built.
+anywhere else until the release checks are built.
 
 What it does, for each accepted observation:
 
@@ -707,7 +707,17 @@ until it is built, the projection sweep's runs fail and `projection-heartbeat` m
 `aws dynamodb describe-table --table-name <prefix>-<env>-inventory-g<N> --query
 "Table.GlobalSecondaryIndexes[?IndexName=='byProjectPending'].IndexStatus"`.
 
-Not built yet, so expect this gap in dev: no change history on assets.
+**Change history.** Each asset keeps a history of what Muster believed about it and when: the
+**Change history** card on the asset's page, and `GET /v1/assets/{assetId}/changes` (newest first,
+cursor-paged). Each line is one merge that changed a value, or the reason for one (a different
+source won, a different rule chose it, or the schema default took over), or a source starting or
+stopping. It names the report and rule behind each new value. A report that repeats the same values
+adds no line, though the record still updates its "last observed" time. Everyone who can open an
+asset can read its history (maintainer decision, 2026-11-03); confidential and restricted fields
+show only that they changed. Entries are written in the same transaction as the record and are never
+edited or deleted: no role in Muster may update or delete one. Assets that existed before this
+version have no history until their next change. Cost: under $0.25 a month after a year at 2,000
+assets reported daily, about $1 at 10,000.
 
 **Pausing it.** `"processing": {"enabled": true, "paused": true}` keeps the pipeline deployed but
 quiet: the worker's stream mapping is disabled and its reserved concurrency set to zero, and so
@@ -765,8 +775,10 @@ the deployment configuration (10,000 to 1,000,000,000):
 
    ```
    filter (status = "429" or integrationStatus = "429")
-     and routeKey in ["GET /v1/assets", "GET /v1/assets/{assetId}", "GET /v1/review", "GET /v1/review/{itemId}",
-                      "GET /iam/v1/assets", "GET /iam/v1/assets/{assetId}", "GET /iam/v1/review", "GET /iam/v1/review/{itemId}"]
+     and routeKey in ["GET /v1/assets", "GET /v1/assets/{assetId}", "GET /v1/assets/{assetId}/changes",
+                      "GET /v1/review", "GET /v1/review/{itemId}",
+                      "GET /iam/v1/assets", "GET /iam/v1/assets/{assetId}", "GET /iam/v1/assets/{assetId}/changes",
+                      "GET /iam/v1/review", "GET /iam/v1/review/{itemId}"]
    | stats count(*) as refused by personId, iamCaller, ip, routeKey, integrationStatus
    | sort refused desc
    ```
@@ -981,7 +993,9 @@ deployed runner's (and, when resuming, the run's).
 3. **Compare.** `pnpm --filter @muster/backend exec tsx src/rebuild/compare-cli.ts <region>
    <prefix>-<env>-inventory-g1 <prefix>-<env>-inventory-g2` compares the two tables' content,
    ignoring housekeeping counters. An asset last merged under older rules (an earlier schema
-   revision or registry version) is compared without those version stamps and counted.
+   revision or registry version) is compared without those version stamps and counted. Every
+   change-history entry must be copied unchanged (`history.copied`), and each asset must have
+   exactly one new rebuild entry (`history.runItems`).
 4. **Switch, or discard.** To switch, deploy with `inventory.tableGeneration` set to the new
    generation, the old one in `inventory.retainedGenerations`, `rebuild.enabled` false and
    `processing.paused` false. Remove the old generation from `retainedGenerations` once you are
@@ -997,7 +1011,12 @@ and deploys your configuration again, checking that the runner, its role and the
 gone and the pipeline is running. It takes about 30 minutes and never edits your configuration
 file. `make smoke-quick` skips it.
 
-Not rebuilt yet, because they do not exist yet: steward decisions, change history, findings.
+Not rebuilt yet, because they do not exist yet: steward decisions, findings.
+
+**Change history is copied, not rebuilt**, because it records beliefs that later reports corrected
+and so cannot be worked out from the evidence. The rebuild copies every entry from the live table,
+then adds one "rebuild" line per asset showing anything the rebuild changed in the record. For that
+it reads the live table's history and current records, and nothing else there.
 Identifier guards (housekeeping counters) are not copied; the worker treats a missing guard as new.
 
 **Upgrading a deployment from before this version.** The ingestion and processing stacks used to
@@ -1012,6 +1031,12 @@ An **evidence restore** (ADR-0018) rebuilds all three tables (observations, cont
 inventory) into fresh generations from the evidence bucket, after a table was lost or damaged.
 The evidence bucket holds every occurrence and every decision, so nothing the pipeline decided is
 lost; open reviews come from a point-in-time recovery of the control table.
+
+**Change history is not carried over by a restore.** It is not evidence, so each asset's history
+starts again at the restore, with one line saying earlier history was not carried over. Copying it
+from a point-in-time recovery of the inventory table is planned (#102). If the old inventory table
+still exists, keep it retained until you have what you need from it. Compare a restore with
+`compare-cli.ts … --restore`, which counts the old history instead of comparing it.
 
 Run it with your deployment configuration as it is now (processing on, no rebuild, no maintenance
 pause; lift a pause first, since the restore reopens ingestion and administration at the switch):

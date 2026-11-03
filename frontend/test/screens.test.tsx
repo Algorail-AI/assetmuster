@@ -15,6 +15,8 @@ interface Backend {
   details: Record<string, Record<string, unknown>>;
   reviews: Record<string, unknown>[];
   reviewDetails: Record<string, Record<string, unknown>>;
+  /** Each asset's change history, newest first; served two entries a page. */
+  changes: Record<string, Record<string, unknown>[]>;
 }
 
 const ITEM = `2026-10-17T11:00:00.000Z~R${'a'.repeat(32)}`;
@@ -142,6 +144,53 @@ function newBackend(): Backend {
         attributes: { hostname: { value: null } },
       },
     ],
+    changes: {
+      '01JASSET000000000000000001': [
+        {
+          mergeGen: 4,
+          at: '2026-10-17T11:58:00.000Z',
+          kind: 'merge',
+          fields: [
+            {
+              field: 'hostname',
+              before: { value: 'web-00', provenance: { sourceId: 'scan' } },
+              after: {
+                value: 'web-01',
+                provenance: {
+                  sourceId: 'example-cmdb',
+                  observationId: 'obs-77',
+                  rule: 'precedence:hostname',
+                },
+              },
+            },
+            { field: 'owner', masked: true },
+          ],
+          sources: { added: ['example-cmdb'], removed: [] },
+        },
+        { mergeGen: 3, at: '2026-10-16T09:00:00.000Z', kind: 'rebuild', runId: 'r1', fields: [] },
+        {
+          mergeGen: 2,
+          at: '2026-10-15T09:00:00.000Z',
+          kind: 'merge',
+          truncated: true,
+          changedFields: ['hostname', 'tags'],
+          fields: [],
+        },
+        {
+          mergeGen: 1,
+          at: '2026-10-14T09:00:00.000Z',
+          kind: 'merge',
+          created: true,
+          fields: [
+            {
+              field: 'hostname',
+              after: { value: 'web-00', provenance: { sourceId: 'scan', observationId: 'o1' } },
+            },
+            { field: 'site', after: { value: 'bldg-1', provenance: { default: true } } },
+          ],
+        },
+      ],
+    },
     details: {
       '01JASSET000000000000000001': {
         assetId: '01JASSET000000000000000001',
@@ -224,6 +273,18 @@ function apiHandler(b: Backend, requests: Request[]) {
         assets: page,
         columns: ['hostname', 'owner'],
         ...(start + 2 < list.length ? { nextCursor: String(start + 2) } : {}),
+      });
+    }
+    const changesPath = /^\/v1\/assets\/([^/]+)\/changes$/.exec(u.pathname);
+    if (changesPath && method === 'GET') {
+      const id = decodeURIComponent(changesPath[1]!);
+      if (!b.details[id]) return jsonResponse(404, { error: 'asset not found' });
+      const all = b.changes[id] ?? [];
+      const start = Number(u.searchParams.get('cursor') ?? 0);
+      return jsonResponse(200, {
+        assetId: id,
+        changes: all.slice(start, start + 2),
+        ...(start + 2 < all.length ? { nextCursor: String(start + 2) } : {}),
       });
     }
     const assetPath = /^\/v1\/assets\/(.+)$/.exec(u.pathname);
@@ -432,14 +493,41 @@ describe('inventory', () => {
 
   it('shows an asset: values with their source, masked and default fields, sources and artifacts', async () => {
     await start(['muster-reader'], '#/assets/01JASSET000000000000000001');
-    expect(await screen.findByText('Hostname')).toBeTruthy();
-    expect(screen.getByText('web-01')).toBeTruthy();
-    expect(screen.getByText('obs-77')).toBeTruthy();
+    const fields = within(await screen.findByRole('region', { name: 'Fields' }));
+    expect(fields.getByText('Hostname')).toBeTruthy();
+    expect(fields.getByText('web-01')).toBeTruthy();
+    expect(fields.getByText('obs-77')).toBeTruthy();
     expect(screen.getByText('Hidden: this field is confidential.')).toBeTruthy();
     expect(screen.getByText('Schema default')).toBeTruthy();
     expect(screen.getByText('{"env":"test"}')).toBeTruthy();
     expect(screen.getAllByText('scan').length).toBeGreaterThan(0);
     expect(screen.getByText(/text\/plain, 12 bytes, report/)).toBeTruthy();
+  });
+
+  it("shows the asset's change history to every role, newest first, masked, and pages back", async () => {
+    await start(['muster-reader'], '#/assets/01JASSET000000000000000001');
+    const history = within(await screen.findByRole('list', { name: 'Changes, newest first' }));
+    expect(history.getByText('web-00')).toBeTruthy();
+    expect(
+      history.getByText('Reported by example-cmdb in obs-77, rule precedence:hostname.'),
+    ).toBeTruthy();
+    expect(history.getByText('(hidden: this field is confidential)')).toBeTruthy();
+    expect(history.getByText('example-cmdb')).toBeTruthy();
+    expect(history.getByText('A repair rebuild reproduced the record unchanged.')).toBeTruthy();
+    expect(history.queryByText('Record created')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Show older changes' }));
+    expect(await history.findByText('Record created')).toBeTruthy();
+    expect(history.getByText('hostname, tags')).toBeTruthy();
+    expect(history.getByText('The schema default.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Show older changes' })).toBeNull();
+    expect(history.getAllByRole('listitem').length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('says when an asset has no history yet', async () => {
+    const b = newBackend();
+    b.changes = {};
+    await start(['muster-reader'], '#/assets/01JASSET000000000000000001', b);
+    expect(await screen.findByText('No changes recorded yet.')).toBeTruthy();
   });
 
   it('shows a blocked asset as a notice, not a crash', async () => {

@@ -10,6 +10,12 @@
  * field-index entries, which follow the rules they were merged under (a `merge-1` record has
  * none). Its values and provenance must still match. The re-merge pass (section 7) is what will
  * keep originals current; it is not built yet.
+ *
+ * **Belief history** (the change log, section 8) is carried, not rebuilt. After a repair rebuild,
+ * every entry of the original must be in the rebuild unchanged, and the rebuild holds exactly one
+ * more entry per asset: the run's own `rebuild` entry. After an evidence restore (`restore`), the
+ * original's history is not carried over, so it is counted, not compared, and each asset holds
+ * exactly one `restore` entry.
  */
 import { canonicalJson } from '@muster/shared';
 
@@ -22,7 +28,17 @@ export interface Comparison {
   differenceCount: number;
   /** Assets compared without rule-version stamps, because the original was merged under older rules. */
   olderRules: number;
+  /**
+   * Change-log items: equal in both tables (`copied`), the run's own entries' items (`runItems`),
+   * and the original's left out of a restore's comparison (`notCarried`).
+   */
+  history: { copied: number; runItems: number; notCarried: number };
   items: { old: number; new: number };
+}
+
+export interface CompareOptions {
+  /** The rebuilt table came from an evidence restore, which does not carry history over. */
+  restore?: boolean;
 }
 
 const HEAD_HOUSEKEEPING = [
@@ -86,17 +102,27 @@ function targetKeys(items: Item[]) {
   return out;
 }
 
-export function compareInventories(oldItems: Item[], newItems: Item[]): Comparison {
+export function compareInventories(
+  oldItems: Item[],
+  newItems: Item[],
+  options: CompareOptions = {},
+): Comparison {
+  const runKind = options.restore ? 'restore' : 'rebuild';
+  let notCarried = 0;
   const oldTargets = targetKeys(oldItems);
   const newTargets = targetKeys(newItems);
   const older = new Set<string>();
   for (const [pk, t] of oldTargets)
     if (newTargets.has(pk) && newTargets.get(pk) !== t) older.add(pk);
 
-  const index = (items: Item[]) => {
+  const index = (items: Item[], side: 'old' | 'new') => {
     const m = new Map<string, string>();
     for (const item of items) {
       if (item.pk.startsWith('IDX#') && older.has(`ASSET#${String(item.assetId)}`)) continue;
+      if (side === 'old' && options.restore && item.pk.startsWith('CHANGE#')) {
+        notCarried++;
+        continue;
+      }
       let form = logical(item);
       if (!form) continue;
       if (item.sk === 'CURRENT' && older.has(item.pk)) form = withoutRuleStamps(form);
@@ -104,24 +130,47 @@ export function compareInventories(oldItems: Item[], newItems: Item[]): Comparis
     }
     return m;
   };
-  const a = index(oldItems);
-  const b = index(newItems);
+  const a = index(oldItems, 'old');
+  const b = index(newItems, 'new');
   const differences: string[] = [];
   let count = 0;
   const note = (d: string) => {
     count++;
     if (differences.length < MAX_DIFFERENCES) differences.push(d);
   };
+  let copied = 0;
   for (const [k, v] of a) {
     if (!b.has(k)) note(`only in the original: ${k}`);
     else if (b.get(k) !== v) note(`differs: ${k}`);
+    else if (k.startsWith('CHANGE#')) copied++;
   }
-  for (const k of b.keys()) if (!a.has(k)) note(`only in the rebuild: ${k}`);
+  // The run's own history entries are the only items the rebuild may add: one entry per asset.
+  const runGens = new Map<string, Set<unknown>>();
+  let runItems = 0;
+  const byKey = new Map(newItems.map((i) => [keyOf(i), i]));
+  for (const k of b.keys()) {
+    if (a.has(k)) continue;
+    const item = byKey.get(k)!;
+    if (item.pk.startsWith('CHANGE#') && item.kind === runKind) {
+      runItems++;
+      const id = item.pk.slice('CHANGE#'.length);
+      runGens.set(id, (runGens.get(id) ?? new Set()).add(item.mergeGen));
+    } else note(`only in the rebuild: ${k}`);
+  }
+  for (const item of newItems) {
+    if (!item.pk.startsWith('ASSET#') || item.sk !== 'HEAD') continue;
+    const id = item.pk.slice('ASSET#'.length);
+    const n = runGens.get(id)?.size ?? 0;
+    if (n !== 1) note(`asset ${id} has ${n} ${runKind} entries in its history, not 1`);
+    runGens.delete(id);
+  }
+  for (const id of runGens.keys()) note(`a ${runKind} entry for ${id}, which has no head`);
   return {
     equal: count === 0,
     differences,
     differenceCount: count,
     olderRules: older.size,
+    history: { copied, runItems, notCarried },
     items: { old: a.size, new: b.size },
   };
 }

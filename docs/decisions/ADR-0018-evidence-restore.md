@@ -380,6 +380,11 @@ ingestion, so it is separate from `make smoke`.
   copies; the restore must carry them, and the review rule of section 4 changes.
 - **Change history and findings** have only the inventory table's backups as their copy; whether
   to copy them from a point-in-time recovery of the inventory table is decided with the change log.
+  Decided on 2026-11-03 with the change log (#76): **not in that batch.** A restore's publish
+  writes one `restore` entry per asset, the first of its history, saying earlier history was not
+  carried over, and the comparison (`compare-cli.ts --restore`) counts the original's history
+  instead of comparing it. Copying it from a point-in-time recovery is #102. Findings are not
+  built yet.
 - **The decision-archive sweep** must exist before the 15-minute recovery point holds outside dev.
   Done on 2026-11-02 (#75): it copies what the stream did not, every 5 minutes, and keeps running
   through the freeze, so the drain waits for it (section 11).

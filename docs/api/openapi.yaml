@@ -429,6 +429,38 @@ paths:
       responses:
         '200': { description: Asset }
         '404': { description: Unknown asset id, or no active schema }
+  /v1/assets/{assetId}/changes:
+    parameters:
+      - { in: path, name: assetId, required: true, schema: { type: string } }
+    get:
+      summary: An asset's change history, newest first (data-model access pattern A5)
+      description: >-
+        What Muster believed about the asset and when (ADR-0017 section 8). Each entry is one
+        merge that changed belief: `mergeGen`, `at` (when it was published), `kind` (`merge`,
+        `rebuild` or `restore`, with `runId` for the last two), `created` for the asset's first
+        record, and `fields`: each changed field with its `before` and `after` value and
+        provenance (the source, report and rule behind it); an absent side means no value. Also
+        `sources` and `artifacts` (`added`, `removed`), `blocked` and `curationState` (`before`,
+        `after`) when they changed, and `rules` (the schema, registry and merge engine versions
+        applied). A report repeating the same values adds no entry. An entry too large to store
+        whole lists only `changedFields` and carries `truncated: true`. Confidential and
+        restricted fields are masked as on the record: `{field, masked: true}`. Cursor-paged by
+        whole entries, no totals; a page may stop before `limit` once about 1 MB has been read.
+        An asset with no history yet answers an empty list.
+      security: [{ peopleToken: [] }]
+      x-muster-roles: [administrator, steward, operator, auditor, reader]
+      parameters:
+        - { in: query, name: cursor, required: false, schema: { type: string } }
+        - {
+            in: query,
+            name: limit,
+            required: false,
+            schema: { type: integer, minimum: 1, maximum: 100, default: 25 },
+          }
+      responses:
+        '200': { description: 'Entries, and nextCursor when another page may exist' }
+        '400': { description: Bad limit, or a cursor that is not one for this asset }
+        '404': { description: Unknown or malformed asset id, or no active schema }
   /v1/review:
     get:
       summary: List the open review items, newest first (data-model access pattern A10)

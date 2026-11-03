@@ -794,6 +794,42 @@ code,
   font-size: 12px;
 }
 
+/* ----- change history ----- */
+.history {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.history-entry {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: 12px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 13px;
+}
+.history-when {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  color: var(--ink-secondary);
+}
+.history-what {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.history-fields {
+  margin: 0;
+  padding: 0 0 0 16px;
+}
+.history-fields li + li {
+  margin-top: 4px;
+}
+
 /* ----- inventory search ----- */
 .search-filter {
   align-items: flex-end;

@@ -114,6 +114,7 @@ export async function runProjectionSweep(
                 store: deps.store,
                 log: alog,
                 metrics: tally,
+                now: deps.now,
                 deadline,
                 // Full jitter: a lost race waits a random time, up to 50 ms doubling to 2 s.
                 backoff: (attempt) =>

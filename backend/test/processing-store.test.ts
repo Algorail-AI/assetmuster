@@ -257,10 +257,17 @@ describe('DynamoProcessingStore: projection and archive', () => {
         put: [{ pk: 'IDX#server#hostname', sk: '=web-02#ASSET#A', assetId: 'A' }],
         delete: [{ pk: 'IDX#server#hostname', sk: '=web-01#ASSET#A' }],
       },
+      changes: [{ pk: 'CHANGE#A', sk: '000000000003#0', mergeGen: 3, fields: [] }],
     });
     const items = sent[0]!.input.TransactItems as Record<string, any>[];
-    // The index changes ride in the same transaction as the record they describe.
-    expect(items).toHaveLength(6);
+    // The index changes and the change-log entry ride in the same transaction as the record.
+    expect(items).toHaveLength(7);
+    // History is appended, never rewritten: the entry goes in only where its key is absent.
+    expect(items[6]!.Put).toEqual({
+      TableName: 'inv',
+      Item: { pk: 'CHANGE#A', sk: '000000000003#0', mergeGen: 3, fields: [] },
+      ConditionExpression: 'attribute_not_exists(pk)',
+    });
     expect(items[4]!.Delete).toEqual({
       TableName: 'inv',
       Key: { pk: 'IDX#server#hostname', sk: '=web-01#ASSET#A' },
@@ -292,6 +299,7 @@ describe('DynamoProcessingStore: projection and archive', () => {
       current: { assetId: 'A', blocked: true },
       pointers: { schemaRevision: '3', registryVersion: 'R' },
       index: { put: [], delete: [] },
+      changes: [],
     });
     expect((blocked.sent[0]!.input.TransactItems as any[])[0].Update.UpdateExpression).toContain(
       'mergeBlocked = :st',
@@ -536,8 +544,27 @@ describe('DynamoProcessingStore: reads and recovery paths', () => {
       current: {},
       pointers: { schemaRevision: '1', registryVersion: 'R' },
       index: { put: [], delete: [] },
+      changes: [],
     };
     expect(await stub(() => cancelled()).store.commitMerge(merge)).toBe('conflict');
+    // An existing change-log entry at the generation a merge commits, with the head's conditions
+    // holding, is corruption: thrown, not retried as a race.
+    const withEntry = {
+      ...merge,
+      changes: [{ pk: 'CHANGE#A', sk: '000000000001#0' }],
+    };
+    const reasons = (codes: string[]) =>
+      Object.assign(cancelled(), { CancellationReasons: codes.map((Code) => ({ Code })) });
+    await expect(
+      stub(() =>
+        reasons(['None', 'None', 'None', 'None', 'ConditionalCheckFailed']),
+      ).store.commitMerge(withEntry),
+    ).rejects.toThrow('already has a change-log entry at generation 1');
+    expect(
+      await stub(() =>
+        reasons(['ConditionalCheckFailed', 'None', 'None', 'None', 'ConditionalCheckFailed']),
+      ).store.commitMerge(withEntry),
+    ).toBe('conflict');
     await expect(stub(() => new Error('x')).store.commitMerge(merge)).rejects.toThrow('x');
     await expect(stub(() => new Error('x')).store.advanceFolded('A', 1, 2)).rejects.toThrow('x');
   });

@@ -1,13 +1,15 @@
 /**
  * Asset detail (web-ui.md §3, `AssetDetail` artboard), thin first version: every field with its
- * value and the source and observation that supplied it, the sources reporting the asset, and
- * artifacts. The provenance panel, conflicts and manual values come in later phases.
+ * value and the source and observation that supplied it, the sources reporting the asset,
+ * artifacts, and the change history. The provenance panel, conflicts and manual values come in
+ * later phases.
  */
 import { useApp, useFailure } from '../App.js';
 import type { Asset, AssetField } from '../api.js';
 import { href } from '../router.js';
 import { summarize } from '../schemaDoc.js';
 import { Chip, ErrorBox, Loading, Time, useLoad } from '../ui/parts.js';
+import { AssetHistory } from './AssetHistory.js';
 import { FieldValue } from './Inventory.js';
 
 export function AssetPage({ assetId }: { assetId: string }) {
@@ -141,6 +143,7 @@ function AssetBody({ asset: raw, schemaDoc }: { asset: Asset; schemaDoc: unknown
           )}
         </section>
       </div>
+      <AssetHistory assetId={asset.assetId} label={label} />
     </>
   );
 }

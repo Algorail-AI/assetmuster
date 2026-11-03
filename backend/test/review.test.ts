@@ -400,7 +400,7 @@ describe('review routes', () => {
     }) as unknown as APIGatewayProxyEventV2;
   const item = review('2026-10-25T08:00:00.000Z', 1);
   const handler = createHandler({
-    store: fakeStore([item]),
+    store: { ...fakeStore([item]), queryChanges: async () => ({ items: [] }) },
     access: { issuer, clientIds: ['web'] },
     log: silentLog,
   });
