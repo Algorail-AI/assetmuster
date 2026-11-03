@@ -22,6 +22,11 @@ import { ValidationFailure } from './validate.js';
 import { applyOccurrence } from './views.js';
 
 export class ProjectionError extends Error {}
+/**
+ * An asset is missing a pending marker it still needs (counted as `MissingMarkers`): corruption,
+ * repaired by a rebuild. A `ProjectionError`, so callers that do not tell it apart are unchanged.
+ */
+export class MissingMarkerError extends ProjectionError {}
 /** A projection stopped between fold chunks at its caller's deadline; its progress is kept. */
 export class ProjectionDeadline extends Error {}
 
@@ -79,12 +84,17 @@ export async function fold(deps: ProjectDeps, assetId: string): Promise<void> {
     const to = Math.min(G, F + FOLD_CHUNK);
     const markers = await store.queryPending(assetId, F + 1, to);
     const gens = new Set(markers.map((m) => m.gen));
-    for (let g = F + 1; g <= to; g++) {
-      if (!gens.has(g)) {
-        // A missing generation is corruption: alarm, and leave the asset for repair by rebuild.
-        count(deps.metrics, ProcessingMetric.missingMarkers);
-        throw new ProjectionError(`asset ${assetId} is missing pending marker ${g}`);
-      }
+    let missing: number | undefined;
+    for (let g = F + 1; g <= to && missing === undefined; g++) if (!gens.has(g)) missing = g;
+    if (missing !== undefined) {
+      // Another projector may have folded these generations, then deleted their markers, between
+      // the head read and the marker query. It advances the head before it deletes, so a strong
+      // reread shows it: start again from the new head.
+      const again = await store.getHead(assetId);
+      if (again && again.foldedGen > F) continue;
+      // Still needed and still missing: corruption. Alarm, and leave the asset for a rebuild.
+      count(deps.metrics, ProcessingMetric.missingMarkers);
+      throw new MissingMarkerError(`asset ${assetId} is missing pending marker ${missing}`);
     }
 
     // Apply each marker's occurrence to its source's view; applying is idempotent.

@@ -76,6 +76,13 @@ export interface DecisionCommit {
   parked?: ParkedPlan;
 }
 
+/** A decision item as the decision-archive sweep reads it: the payload unvalidated. */
+export interface DecisionArchiveItem {
+  decision: unknown;
+  archivePending?: string;
+  archivedAt?: string;
+}
+
 /** The atomic snapshot read after a cancellation or lost response (section 3). */
 export interface DecisionSnapshot {
   /** The decision item's payload, unvalidated; absent when there is no decision. */
@@ -115,6 +122,15 @@ export interface ProcessingStore extends ResolveReads {
   ): Promise<'marked' | 'conditionFailed'>;
   /** After a failed housekeeping condition: does the decision already carry `archivedAt`? */
   decisionArchived(o: OccurrenceId): Promise<boolean>;
+  /** Strong read of the decision item, for the decision-archive sweep; undefined when absent. */
+  getDecisionForArchive(o: OccurrenceId): Promise<DecisionArchiveItem | undefined>;
+
+  // ----- Projection sweep (section 12)
+  /**
+   * Strong read of the head: `absent` (no head), `pending` (it carries `projectPendingAt`, so a
+   * decision since its last merge is not yet merged) or `clear`.
+   */
+  projectionPending(assetId: string): Promise<'absent' | 'pending' | 'clear'>;
 
   // ----- Fold (section 6)
   queryPending(assetId: string, fromGen: number, toGen: number): Promise<PendingMarker[]>;

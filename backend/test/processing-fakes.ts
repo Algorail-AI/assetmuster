@@ -271,7 +271,10 @@ export class FakeProcessingStore implements ProcessingStore {
 
   // ----- decision archive
 
-  async putDecisionObject(key: string, body: string) {
+  async putDecisionObject(
+    key: string,
+    body: string,
+  ): Promise<'written' | 'exists' | 'conflict' | 'forbidden'> {
     if (this.decisionObjects.has(key)) return 'exists' as const;
     this.decisionObjects.set(key, body);
     return 'written' as const;
@@ -290,6 +293,23 @@ export class FakeProcessingStore implements ProcessingStore {
   }
   async decisionArchived(o: OccurrenceId) {
     return !!this.decisions.get(occKey(o))?.archivedAt;
+  }
+  async getDecisionForArchive(o: OccurrenceId) {
+    const d = this.decisions.get(occKey(o));
+    if (!d) return undefined;
+    return {
+      decision: structuredClone(d.decision),
+      ...(d.archivePending !== undefined ? { archivePending: d.archivePending } : {}),
+      ...(d.archivedAt !== undefined ? { archivedAt: d.archivedAt } : {}),
+    };
+  }
+
+  // ----- projection sweep
+
+  async projectionPending(assetId: string) {
+    const h = this.heads.get(assetId);
+    if (!h) return 'absent' as const;
+    return h.projectPendingAt !== undefined ? ('pending' as const) : ('clear' as const);
   }
 
   // ----- fold

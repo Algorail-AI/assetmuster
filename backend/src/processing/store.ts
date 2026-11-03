@@ -20,6 +20,7 @@ import type { SourceRecord } from '../store/types.js';
 import { gen12, processingKeys, VIEW_PARTS, type OccurrenceId, type ViewPart } from './keys.js';
 import type { Head, HolderRecord, PendingMarker, SourceView } from './model.js';
 import type {
+  DecisionArchiveItem,
   DecisionCommit,
   DecisionSnapshot,
   FrozenSchema,
@@ -589,6 +590,24 @@ export class DynamoProcessingStore implements ProcessingStore {
   async decisionArchived(o: OccurrenceId) {
     const item = await this.get(this.t.observations, processingKeys.decision(o));
     return typeof item?.archivedAt === 'string';
+  }
+
+  async getDecisionForArchive(o: OccurrenceId): Promise<DecisionArchiveItem | undefined> {
+    const item = await this.get(this.t.observations, processingKeys.decision(o));
+    if (!item) return undefined;
+    return {
+      decision: item.decision,
+      ...(typeof item.archivePending === 'string' ? { archivePending: item.archivePending } : {}),
+      ...(typeof item.archivedAt === 'string' ? { archivedAt: item.archivedAt } : {}),
+    };
+  }
+
+  // ----- Projection sweep (section 12)
+
+  async projectionPending(assetId: string) {
+    const item = await this.get(this.t.inventory, processingKeys.head(assetId));
+    if (!item) return 'absent' as const;
+    return typeof item.projectPendingAt === 'string' ? ('pending' as const) : ('clear' as const);
   }
 
   // ----- Fold (section 6)

@@ -17,7 +17,7 @@ echo "$*" >> "$AWS_LOG"
 if [[ -n "${STUB_DENY:-}" && "$*" == *"$STUB_DENY"* ]]; then
   n=$(($(cat "$DENY_COUNT" 2>/dev/null || echo 0) + 1)); echo "$n" > "$DENY_COUNT"
   if [[ -z "${STUB_DENY_TIMES:-}" || $n -le $STUB_DENY_TIMES ]]; then
-    echo "An error occurred (${STUB_DENY_CODE:-AccessDeniedException}) when calling the operation: refused" >&2
+    echo "An error occurred (${STUB_DENY_CODE:-AccessDeniedException}) when calling the operation: ${STUB_DENY_MESSAGE:-refused}" >&2
     exit 254
   fi
   # STUB_DENY_THEN: after those refusals, fail with this error instead of succeeding.
@@ -54,6 +54,8 @@ case "$*" in
   *ExportRoleName*) echo "${STUB_EXPORT_ROLE:-None}" ;;
   *WorkerRoleName*) echo "${STUB_WORKER_ROLE:-None}" ;;
   *TodoSweepRoleName*) echo "${STUB_TODOSWEEP_ROLE:-None}" ;;
+  *DecisionArchiveRoleName*) echo "${STUB_DECARCHIVE_ROLE:-None}" ;;
+  *ProjectionSweepRoleName*) echo "${STUB_PROJSWEEP_ROLE:-None}" ;;
   *LatestStreamArn*) echo "arn:aws:dynamodb:example-region-1:123456789012:table/muster-dev-observations/stream/2026-01-01T00:00:00.000" ;;
   *RemergeRoleName*) echo "${STUB_REMERGE_ROLE:-None}" ;;
   *RebuildRoleName*) echo "${STUB_REBUILD_ROLE:-None}" ;;
@@ -193,8 +195,11 @@ grep -q "^note admin: its first allowed action failed .*ValidationException" <<<
 # every one: no answer can come from the policies of a role probed before it.
 fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_WORKER_ROLE=muster-dev-workerrole STUB_EXPORT_ROLE=muster-dev-exportrole \
+  STUB_TODOSWEEP_ROLE=muster-dev-todosweeprole STUB_DECARCHIVE_ROLE=muster-dev-decisionarchiverole \
+  STUB_REMERGE_ROLE=muster-dev-remergerole STUB_PROJSWEEP_ROLE=muster-dev-projectionsweeprole \
   STUB_INVENTORY=muster-dev-inventory-g1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
-want=$(printf 'muster-dev-iam-check-%s\n' admin archiver export ingest worker)
+want=$(printf 'muster-dev-iam-check-%s\n' admin archiver decisionarchive export ingest projectionsweep remerge \
+  todosweep worker | sort)
 created=$(grep -oE "iam create-role --role-name [^ ]+" "$AWS_LOG" | awk '{print $4}' | sort)
 assumed=$(grep -oE "sts assume-role --role-arn [^ ]+" "$AWS_LOG" | sed 's|.*:role/||' | sort)
 deleted=$(grep -oE "iam delete-role --role-name [^ ]+" "$AWS_LOG" | awk '{print $4}' | sort)
@@ -263,6 +268,112 @@ grep -q "^ok   remerge: a head shard of the byHead index" <<<"$out" &&
   grep -q 'delete-item .*--table-name muster-dev-control .*"SWEEP#process-remerge"},"sk":{"S":"IAMPROBE-' "$AWS_LOG" &&
   ok "the re-merge role is probed, and its checkpoint probe is cleaned up" ||
   bad "remerge probes: $(grep -c 'remerge' <<<"$out") lines"
+# It is probed for the projection sweep's index and checkpoint, the pending index and the stream,
+# as refusals; never for its own checkpoint as another's.
+grep -q "^FAIL remerge: a projection shard (Q00) of the byProjectPending index .*want denied" <<<"$out" &&
+  grep -q "^FAIL remerge: read of another sweep's checkpoint (SWEEP#process-project) .*want denied" <<<"$out" &&
+  grep -q "^FAIL remerge: a shard (D00) of the observations' pending index .*want denied" <<<"$out" &&
+  grep -q "^FAIL remerge: reading the observations stream .*want denied" <<<"$out" &&
+  ! grep -q "remerge: read of another sweep's checkpoint (SWEEP#process-remerge)" <<<"$out" &&
+  grep -q "^ok   remerge: read of its own checkpoint" <<<"$out" &&
+  ok "the re-merge role is probed for the projection sweep's index and checkpoint" ||
+  bad "remerge new denials: $(grep -cE 'remerge: (a projection shard|read of another)' <<<"$out") lines"
+
+# The projection sweep runs the re-merge's projection probes on a temporary role of its own, with
+# its own index and checkpoint (cleaned up) and the re-merge's index and checkpoint refused.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_PROJSWEEP_ROLE=muster-dev-projectionsweeprole STUB_INVENTORY=muster-dev-inventory-g1 \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^ok   projection sweep: a projection shard (Q00) of the byProjectPending index" <<<"$out" &&
+  grep -q "^ok   projection sweep: transactional head put" <<<"$out" &&
+  grep -q "^ok   projection sweep: its own checkpoint (SWEEP#process-project)" <<<"$out" &&
+  grep -q "^FAIL projection sweep: a head shard (H00) of the byHead index .*want denied" <<<"$out" &&
+  grep -q "^FAIL projection sweep: read of another sweep's checkpoint (SWEEP#process-remerge) .*want denied" <<<"$out" &&
+  grep -q "^FAIL projection sweep: reading the observations stream .*want denied" <<<"$out" &&
+  ! grep -q "projection sweep: read of another sweep's checkpoint (SWEEP#process-project)" <<<"$out" &&
+  ! grep -q "^\(ok  \|FAIL\) remerge:" <<<"$out" &&
+  grep -q 'query .*--table-name muster-dev-inventory-g1 --index-name byProjectPending .*"Q00"' "$AWS_LOG" &&
+  grep -q "iam create-role --role-name muster-dev-iam-check-projectionsweep" "$AWS_LOG" &&
+  grep -q 'delete-item .*--table-name muster-dev-control .*"SWEEP#process-project"},"sk":{"S":"IAMPROBE-' "$AWS_LOG" &&
+  grep -q 'delete-item .*--table-name muster-dev-control .*"REVIEW#IAMPROBE-[^"]*"},"sk":{"S":"projection"' "$AWS_LOG" &&
+  grep -q 'delete-item .*--table-name muster-dev-observations .*"DECAUTO#[^"]*#projection"' "$AWS_LOG" &&
+  ok "the projection sweep is probed on its own role, and its probe items are cleaned up" ||
+  bad "projection sweep probes: $(grep -c 'projection sweep' <<<"$out") lines"
+
+# The decision-archive sweep is probed on a temporary role of its own, against a decision item the
+# run seeds and removes; its write-once S3 key is its own, and its checkpoint probe is cleaned up.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DECARCHIVE_ROLE=muster-dev-decisionarchiverole STUB_INVENTORY=muster-dev-inventory-g1 \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+DA_KEY='"DECAUTO#[^"]*#archive"},"sk":{"S":"01J0'
+grep -q "^ok   decision archive: a decision shard (D00) of the pending index" <<<"$out" &&
+  grep -q "^ok   decision archive: the decision housekeeping update" <<<"$out" &&
+  grep -q "^ok   decision archive: its own checkpoint (SWEEP#process-archive)" <<<"$out" &&
+  grep -q "^ok   decision archive: S3 read of the decision archive" <<<"$out" &&
+  grep -q "^FAIL decision archive: a to-do shard (T00) of the pending index .*want denied" <<<"$out" &&
+  grep -q "^FAIL decision archive: read of an inventory item (ASSET#) .*want denied" <<<"$out" &&
+  grep -q "^FAIL decision archive: a head shard (H00) of the byHead index .*want denied" <<<"$out" &&
+  grep -q "^FAIL decision archive: read of another sweep's checkpoint (SWEEP#process-project) .*want denied" <<<"$out" &&
+  grep -q "^FAIL decision archive: listing decisions/auto/ .*want denied" <<<"$out" &&
+  grep -q "^FAIL decision archive: reading the observations stream .*want denied" <<<"$out" &&
+  ! grep -q "decision archive: read of another sweep's checkpoint (SWEEP#process-archive)" <<<"$out" &&
+  grep -q "iam create-role --role-name muster-dev-iam-check-decisionarchive" "$AWS_LOG" &&
+  grep -q "put-item --region example-region-1 --table-name muster-dev-observations --item {\"pk\":{\"S\":$DA_KEY" "$AWS_LOG" &&
+  grep -q "update-item .*--key {\"pk\":{\"S\":$DA_KEY.*REMOVE archivePending --condition-expression attribute_exists(pk)" "$AWS_LOG" &&
+  grep -qE -- "--key decisions/auto/[^ ]+/decisionarchive.json --if-none-match" "$AWS_LOG" &&
+  [[ $(grep -c "delete-item .*--table-name muster-dev-observations .*$DA_KEY" "$AWS_LOG") -eq 2 ]] &&
+  grep -q 'delete-item .*--table-name muster-dev-observations .*"DECAUTO#[^"]*#archive"},"sk":{"S":"standalone"' "$AWS_LOG" &&
+  grep -q 'delete-item .*--table-name muster-dev-control .*"SWEEP#process-archive"},"sk":{"S":"IAMPROBE-' "$AWS_LOG" &&
+  ok "the decision-archive sweep is probed on its own role, and its seeded and probe items are cleaned up" ||
+  bad "decision-archive probes: $(grep -c 'decision archive' <<<"$out") lines; $(grep -c "delete-item .*$DA_KEY" "$AWS_LOG") deletes"
+# Its inventory probes need the inventory table's name; without it they are left out, not failed.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DECARCHIVE_ROLE=muster-dev-decisionarchiverole bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^ok   decision archive: a decision shard (D00) of the pending index" <<<"$out" &&
+  ! grep -qE "decision archive: (read of an inventory item|a head shard|a projection shard)" <<<"$out" &&
+  ok "the decision-archive sweep's inventory probes wait for the inventory table" || bad "decision-archive without inventory"
+
+# With no processing stack, or one without these outputs, the processing roles are skipped, said
+# so, and no temporary role is made for them; the rest of the run goes on.
+for absent in "outputs None" "stack missing"; do
+  fresh
+  if [[ "$absent" == "stack missing" ]]; then
+    out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="--stack-name muster-dev-processing" STUB_DENY_CODE=ValidationError \
+      STUB_DENY_MESSAGE="Stack with id muster-dev-processing does not exist" \
+      STUB_INVENTORY=muster-dev-inventory-g1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+  else
+    out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_INVENTORY=muster-dev-inventory-g1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+  fi
+  grep -q "decision-archive sweep not deployed; its probes skipped" <<<"$out" &&
+    grep -q "projection sweep not deployed; its probes skipped" <<<"$out" &&
+    grep -q "re-merge pass not deployed; its probes skipped" <<<"$out" &&
+    grep -q "processing stack not deployed; worker probes skipped" <<<"$out" &&
+    ! grep -qE "iam create-role --role-name muster-dev-iam-check-(worker|todosweep|decisionarchive|remerge|projectionsweep) " "$AWS_LOG" &&
+    grep -q "passed, .* failed, .* skipped" <<<"$out" &&
+    ok "processing roles absent ($absent): skipped, no temporary roles" || bad "processing absent ($absent)"
+done
+
+# Another sweep's checkpoint is probed by a write as well as a read, and the written key, should a
+# wrong grant let it through, is removed by cleanup.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DECARCHIVE_ROLE=muster-dev-decisionarchiverole STUB_INVENTORY=muster-dev-inventory-g1 \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+# (The stub allows every call, so these probes report "got allowed"; what is checked is that they run.)
+grep -q "decision archive: write of another sweep's checkpoint (SWEEP#process-todo)" <<<"$out" &&
+  grep -q "archiver: write of another sweep's checkpoint (SWEEP#process-archive)" <<<"$out" &&
+  grep -q 'put-item .*SWEEP#process-todo.*IAMPROBE-iam-check-[^"]*-decision-archive' "$AWS_LOG" &&
+  grep -q 'delete-item .*SWEEP#process-todo.*IAMPROBE-iam-check-[^"]*-decision-archive' "$AWS_LOG" &&
+  ok "other sweeps' checkpoints are probed with a write too, and its key is cleaned up" || bad "checkpoint write probes"
+
+# A failed read of the processing stack's outputs (throttling, say) is not "not deployed": the run
+# stops before it makes anything, rather than pass without probing those roles.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="--stack-name muster-dev-processing" STUB_DENY_CODE=Throttling \
+  STUB_DENY_TIMES=1 STUB_DECARCHIVE_ROLE=muster-dev-decisionarchiverole STUB_INVENTORY=muster-dev-inventory-g1 \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"cannot read the processing stack's outputs"* && "$out" != *"not deployed; its probes skipped"* ]] &&
+  ! grep -q "iam create-role" "$AWS_LOG" &&
+  ok "a failed read of a processing output stops the run, never skips that role's probes" || bad "transient output failure ($rc): ${out:0:300}"
 
 # The to-do sweep runs every worker probe on a temporary role of its own, with its own write-once
 # S3 key, then its own: the T shards, its checkpoint (cleaned up), and no stream.
@@ -279,13 +390,28 @@ grep -q "^ok   to-do sweep: decision put and to-do delete in one transaction" <<
   grep -q 'delete-item .*--table-name muster-dev-control .*"SWEEP#archive"},"sk":{"S":"IAMPROBE-' "$AWS_LOG" &&
   ok "the to-do sweep is probed on its own role, and its checkpoint probes are cleaned up" ||
   bad "to-do sweep probes: $(grep -c 'to-do sweep' <<<"$out") lines"
-# The worker is probed for the sweep's extras too, as refusals.
+# The resolver probes and the archiver's refuse the projection sweep's index and the new sweeps'
+# checkpoints.
+grep -q "^FAIL to-do sweep: a projection shard (Q00) of the byProjectPending index .*want denied" <<<"$out" &&
+  grep -q "^FAIL to-do sweep: read of another sweep's checkpoint (SWEEP#process-archive) .*want denied" <<<"$out" &&
+  grep -q "^FAIL to-do sweep: read of another sweep's checkpoint (SWEEP#process-project) .*want denied" <<<"$out" &&
+  grep -q "^FAIL query of a projection shard (Q00) of the byProjectPending index .*want denied" <<<"$out" &&
+  grep -q "^FAIL archiver: read of another sweep's checkpoint (SWEEP#process-archive) .*want denied" <<<"$out" &&
+  grep -q "^FAIL archiver: read of another sweep's checkpoint (SWEEP#process-project) .*want denied" <<<"$out" &&
+  ok "the to-do sweep and the archiver are probed for the new sweeps' index and checkpoints" ||
+  bad "to-do sweep/archiver new denials"
+# The worker is probed for the sweeps' extras too, as refusals.
 fresh
-out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_WORKER_ROLE=muster-dev-workerrole bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_WORKER_ROLE=muster-dev-workerrole STUB_INVENTORY=muster-dev-inventory-g1 \
+  bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
 grep -q "^FAIL worker: query of a to-do shard (T00) of the pending index .*want denied" <<<"$out" &&
+  grep -q "^FAIL worker: query of a decision shard (D00) of the pending index .*want denied" <<<"$out" &&
+  grep -q "^FAIL worker: a projection shard (Q00) of the byProjectPending index .*want denied" <<<"$out" &&
   grep -q "^FAIL worker: the to-do sweep's checkpoint (SWEEP#process-todo) .*want denied" <<<"$out" &&
+  grep -q "^FAIL worker: read of another sweep's checkpoint (SWEEP#process-archive) .*want denied" <<<"$out" &&
+  grep -q "^FAIL worker: read of another sweep's checkpoint (SWEEP#process-project) .*want denied" <<<"$out" &&
   grep -q 'delete-item .*--table-name muster-dev-control .*"SWEEP#process-todo"},"sk":{"S":"IAMPROBE-[^"]*-worker"' "$AWS_LOG" &&
-  ok "the worker is probed for the to-do shards and the sweep's checkpoint" || bad "worker extras"
+  ok "the worker is probed for the sweeps' shards and checkpoints" || bad "worker extras"
 
 # A temporary role that never came into being (a Ctrl-C during its creation) is not a failed
 # cleanup; one this run could not create is never deleted, since it may be another run's.

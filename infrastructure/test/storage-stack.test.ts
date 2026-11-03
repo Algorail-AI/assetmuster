@@ -107,6 +107,7 @@ describe('storage stack (AWS-managed keys)', () => {
       'byCuration',
       'byFreshness',
       'byHead',
+      'byProjectPending',
       'bySourceTime',
       'byStatus',
     ]);
@@ -126,6 +127,22 @@ describe('storage stack (AWS-managed keys)', () => {
             ProjectionType: 'INCLUDE',
             NonKeyAttributes: ['mergedState', 'mergeBlocked'],
           },
+        },
+      ]),
+    });
+  });
+
+  it('keeps a sparse, keys-only byProjectPending index of out-of-date heads for the projection sweep (ADR-0017 section 12)', () => {
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'muster-test-inventory-g1',
+      GlobalSecondaryIndexes: Match.arrayWith([
+        {
+          IndexName: 'byProjectPending',
+          KeySchema: [
+            { AttributeName: 'projectPendingShard', KeyType: 'HASH' },
+            { AttributeName: 'projectPendingAt', KeyType: 'RANGE' },
+          ],
+          Projection: { ProjectionType: 'KEYS_ONLY' },
         },
       ]),
     });

@@ -99,6 +99,40 @@ const keys = (p: string[]) => ({
 });
 const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
 
+describe('the decision-archive sweep in an evidence restore (ADR-0018; ADR-0017 section 13)', () => {
+  it('is stopped in both restore stages, and runs again once restore mode is left', () => {
+    for (const stage of [observationsStage, inventoryStage]) {
+      const t = Template.fromStack(buildApp(parseConfig(stage)).processing!);
+      t.hasResourceProperties('AWS::Lambda::Function', {
+        FunctionName: 'muster-dev-decisionarchive',
+        ReservedConcurrentExecutions: 0,
+      });
+      t.hasResourceProperties('AWS::Events::Rule', {
+        Name: 'muster-dev-decision-archive',
+        State: 'DISABLED',
+      });
+    }
+    // The switch: restore mode left, the pipeline still paused. It runs again.
+    const after = Template.fromStack(
+      buildApp(
+        parseConfig({
+          ...base,
+          observations: inventoryStage.observations,
+          control: inventoryStage.control,
+        }),
+      ).processing!,
+    );
+    after.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'muster-dev-decisionarchive',
+      ReservedConcurrentExecutions: 1,
+    });
+    after.hasResourceProperties('AWS::Events::Rule', {
+      Name: 'muster-dev-decision-archive',
+      State: 'ENABLED',
+    });
+  }, 240_000);
+});
+
 describe('restore configuration', () => {
   const variant = (over: Record<string, unknown>, restore: Record<string, unknown> = {}) => ({
     ...observationsStage,

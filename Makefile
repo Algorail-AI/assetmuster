@@ -1,4 +1,4 @@
-.PHONY: install setup lint format typecheck test web synth test-hooks portability validate-config json-schema check-json-schema audit smoke smoke-quick smoke-todo-sweep smoke-restore seed-dev ci
+.PHONY: install setup lint format typecheck test web synth test-hooks portability validate-config json-schema check-json-schema audit smoke smoke-quick smoke-todo-sweep smoke-unfinished smoke-restore seed-dev ci
 
 install:
 	pnpm install --frozen-lockfile
@@ -83,6 +83,12 @@ smoke-quick:
 # about 20 minutes and shows the sweep deciding a report the stream never delivered.
 smoke-todo-sweep:
 	SMOKE_TODO_SWEEP=1 bash scripts/smoke-dev.sh
+
+# smoke-quick, plus the decision-archive and projection sweeps' live test (ADR-0017 section 12):
+# it denies the stream its decision copies for about 20 minutes and shows each sweep finishing
+# the work the stream left half done.
+smoke-unfinished:
+	SMOKE_UNFINISHED=1 bash scripts/smoke-dev.sh
 
 # The evidence restore's whole cycle (ADR-0018). Separate from smoke: it pauses ingestion for one
 # to two hours.

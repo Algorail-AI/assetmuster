@@ -135,7 +135,9 @@ sent one at a time.
 - It prices `byFreshness` updates. The index exists but is empty, because nothing writes
   `freshnessStatus` yet. Freshness evaluation will add them back unless it moves freshness off
   the current record (section 4).
-- It prices `byHead`, `byProjectPending` and findings writes that are not built.
+- It prices `byHead`, `byProjectPending` and findings writes that are not built. (`byHead` was
+  built on 2026-10-27 and `byProjectPending` on 2026-11-02; both are priced below and in the
+  floor.)
 - It understates reads, omits the archive GET, receipt and source-health writes, and counts a
   raw-body PUT per observation where a batch shares one.
 - **Receipts and ledger entries have no expiry**, so, like the S3 evidence, they grow for as long
@@ -160,7 +162,13 @@ tables, no customer-managed key, and ten people signing in:
   metrics. The to-do sweep (2026-10-31) adds about $0.90: two alarms and two metrics ($0.80), and
   about 2,900 runs a month of small reads and writes and a second or two of Lambda each ($0.10).
   It finds nothing while the stream is healthy, so it costs the same at any size; a report it
-  does decide costs what the stream would have spent on it. Cognito Plus adds $0.02 for each person who signs in that month.
+  does decide costs what the stream would have spent on it. The decision-archive and projection
+  sweeps (2026-11-02, #75) add about $1.90: the decision-archive sweep about $1.00 (8,640 runs a
+  month of about 33 small reads and 17 small writes and a second of Lambda, $0.20, plus two
+  alarms and two metrics, $0.80), the projection sweep about $0.90 (the to-do sweep's shape).
+  The `byProjectPending` index adds two small index writes per report that changes an asset
+  (when the asset goes out of date, and when its merge clears it): about $0.15 a month at 2,000
+  assets daily and $1.15 at 10,000; hourly, about $3.60 and $27. Cognito Plus adds $0.02 for each person who signs in that month.
 - **Collector tokens** are billed separately, at about $0.00225 for each token a collector
   requests (Cognito's client-credentials pricing): collectors × runs a day × tokens per run × 30
   × $0.00225 a month. A token lasts fifteen minutes; the collector guide says to reuse it until

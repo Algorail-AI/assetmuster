@@ -1,7 +1,7 @@
 /**
  * Processing metrics as CloudWatch embedded metric format (ADR-0017 section 12): a log line that
- * CloudWatch turns into metrics, one total per deployment per name. The worker, the to-do sweep
- * and the re-merge pass emit these; the other sweeps' series arrive with the sweeps.
+ * CloudWatch turns into metrics, one total per deployment per name. The worker, the three
+ * processing sweeps (to-do, decision archive, projection) and the re-merge pass emit these.
  */
 export const PROCESSING_METRIC_NAMESPACE = 'Muster/Processing';
 
@@ -25,6 +25,14 @@ export const ProcessingMetric = {
   todoSweepRuns: 'TodoSweepRuns',
   /** Age of the oldest to-do in any shard, stuck ones included; 0 when there is none. */
   oldestTodoAgeSeconds: 'OldestTodoAgeSeconds',
+  /** One per completed decision-archive sweep run: its heartbeat (ADR-0017 section 12). */
+  decisionArchiveSweepRuns: 'DecisionArchiveSweepRuns',
+  /** Time since the commit of the oldest decision not yet copied to S3; 0 when there is none. */
+  oldestUnarchivedDecisionAgeSeconds: 'OldestUnarchivedDecisionAgeSeconds',
+  /** One per completed projection sweep run: its heartbeat (ADR-0017 section 12). */
+  projectionSweepRuns: 'ProjectionSweepRuns',
+  /** Time since the oldest out-of-date asset became out of date; 0 when there is none. */
+  oldestProjectPendingAgeSeconds: 'OldestProjectPendingAgeSeconds',
 } as const;
 
 export type ProcessingMetricName = (typeof ProcessingMetric)[keyof typeof ProcessingMetric];

@@ -65,8 +65,8 @@ loss of every table; one whose request failed was not acknowledged, and the coll
 
 **Decisions have a recovery point.** A decision is copied to S3 after it commits, so a loss can
 take decisions that committed but were not yet copied. ADR-0017 section 10 sets the objective at
-about 15 minutes, which needs the decision-archive sweep (not built yet). Section 4 says what
-happens to those occurrences.
+about 15 minutes, which the decision-archive sweep provides (built 2026-11-02, #75). Section 4
+says what happens to those occurrences.
 
 **Lost for good:** batch receipts (`BATCH#`, a write-only audit record nobody reads; the raw
 request bodies stay in S3 under `raw/`), and anything else that lives only in a lost table.
@@ -381,6 +381,8 @@ ingestion, so it is separate from `make smoke`.
 - **Change history and findings** have only the inventory table's backups as their copy; whether
   to copy them from a point-in-time recovery of the inventory table is decided with the change log.
 - **The decision-archive sweep** must exist before the 15-minute recovery point holds outside dev.
+  Done on 2026-11-02 (#75): it copies what the stream did not, every 5 minutes, and keeps running
+  through the freeze, so the drain waits for it (section 11).
 - **The to-do sweep** must exist before a restore whose inventory stage takes longer than a day.
   Done on 2026-10-31 (#74): it decides restored to-dos whose stream records are gone, and
   `scripts/restore.sh` waits out a sweep run started before the freeze, as it does the re-merge
@@ -455,7 +457,11 @@ the runner holding no grant on a live table in the observations stage:
   observations table survived, it then waits (bounded) for the archiver to confirm the
   observations, whose copies are already in S3, and counts the decisions the worker committed but
   never copied: those are not in the evidence, so the restore decides those occurrences again
-  (section 4). It does not wait for them, since the paused worker cannot copy them.
+  (section 4). *Since 2026-11-02 (#75)* it waits for those decisions too, within the same bound:
+  the decision-archive sweep is not paused by the freeze and copies them. Then the
+  observations-stage deploy stops that sweep until the switch, and the script waits 6 minutes
+  after that change, then for its concurrency metric, before the control copy and the runner, so
+  no decision copy lands while the runner lists and reads the evidence.
 - **Nothing is frozen for a restore that cannot finish.** Every stage's configuration is checked
   with the deployment's own validator, and the control table's point-in-time recovery checked,
   before the freeze deploy. A deployment already under a maintenance pause is refused, so the

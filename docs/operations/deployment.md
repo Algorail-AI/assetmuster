@@ -28,8 +28,8 @@ already taken in your region. The `web` and `adminApi` settings are described un
 
 ## What it costs
 
-Muster has no servers. With nothing reporting it costs about $4 a month (CloudWatch metrics and
-alarms, the three [read alarms](#read-alarms) among them at $0.30 to $0.60, the hourly archive sweep and re-merge pass, and, with processing on, about $0.90 for the [to-do sweep](#the-processing-pipeline)), plus $0.02 for each person who signs in that month, and $1 to $3 for the [alarm topic's](#alarm-notifications) key if you create one. The
+Muster has no servers. With nothing reporting it costs about $6 a month (CloudWatch metrics and
+alarms, the three [read alarms](#read-alarms) among them at $0.30 to $0.60, the hourly archive sweep and re-merge pass, and, with processing on, about $2.80 for the [to-do, decision-archive and projection sweeps](#the-processing-pipeline)), plus $0.02 for each person who signs in that month, and $1 to $3 for the [alarm topic's](#alarm-notifications) key if you create one. The
 rest scales with **how many reports arrive**, because every report is stored and processed in
 full, even when nothing in it changed. Estimates at us-east-1 list prices, for a deployment 400
 days old (ADR-0019 section 2):
@@ -314,6 +314,28 @@ delivery back on, also on failure and Ctrl-C; if it cannot, the run fails and pr
 `aws lambda update-event-source-mapping ... --enabled` command to run. Your credentials need
 `lambda:UpdateEventSourceMapping`, `lambda:InvokeFunction` and `logs:FilterLogEvents` for it.
 
+**The decision-archive and projection sweeps' live test.** `make smoke-unfinished` runs the same
+smoke test plus one more check, in dev and test only, and takes about 20 minutes longer. It
+creates work the stream leaves half done, then shows each sweep finishing its half:
+1. It submits a report for a new asset and waits until the asset reads back.
+2. It attaches a deny to the stream consumer's role and the to-do sweep's role (an inline IAM
+   policy, outside CloudFormation) that refuses only copying decisions into the evidence bucket's
+   `decisions/auto/`. It waits 90 seconds for IAM to apply it.
+3. It submits a second report for the same asset with a changed value. The stream decides it but
+   cannot copy the decision, so it never gets as far as updating the asset.
+4. Once the report is past the decision-archive sweep's 5-minute cutoff, it runs that sweep and
+   checks the decision was copied and marked archived, and the asset still shows the old value.
+5. Once the asset is past the projection sweep's 15-minute cutoff, it runs that sweep and checks
+   the sweep merged it (its log says `merged`) and the asset shows the new value.
+6. It removes the denies, replays the report's stream record through the stream consumer, and
+   checks the consumer handled it and changed nothing.
+
+The script always removes the denies, also on failure and Ctrl-C. If it cannot, the run fails and
+prints the `aws iam delete-role-policy` command for each role; until then the decision-archive
+sweep copies what the stream cannot, so nothing is lost. Your credentials need
+`iam:PutRolePolicy` and `iam:DeleteRolePolicy` on those two roles, `lambda:InvokeFunction` and
+`logs:FilterLogEvents`.
+
 The script always deletes its collector. If cleanup can't finish, the run fails and says what to
 delete by hand. It leaves two disabled sources (`smoke-test-a`, `smoke-test-b`; there is no source
 delete route) and a few immutable observations, which age out of the table
@@ -345,7 +367,7 @@ twice, so one out-of-date answer cannot make a grant look refused.
 
 ## Alarm notifications
 
-Muster has 16 alarms: four for the [archiver](#the-archiver), nine for the
+Muster has 20 alarms: four for the [archiver](#the-archiver), thirteen for the
 [processing pipeline](#the-processing-pipeline), and three [read alarms](#read-alarms). On their
 own they only change state in the CloudWatch console. Set `alarms.topicArn` to an SNS topic and
 every one of them sends its ALARM and OK changes to it. Subscribe email addresses to the topic, or
@@ -559,8 +581,7 @@ for that reason. From ADR-0017 on, every change ships a real upgrade path.
 
 The processing pipeline (ADR-0017) turns observations into assets. It is switched on by
 `processing.enabled` and, for now, **only in environment `dev`**: the configuration refuses it
-anywhere else until the change log, the decision-archive and projection sweeps, and the release
-checks are built.
+anywhere else until the change log and the release checks are built.
 
 What it does, for each accepted observation:
 
@@ -635,11 +656,15 @@ Alarms (`<prefix>-<env>-processing-*`), each meaning a person should look:
 | `missing-markers` | An asset is missing a pending marker; repair it with a rebuild (below). |
 | `validation-failures` | A stored observation or decision failed validation; work on it stopped. |
 | `archive-mismatches` | A decision's S3 copy differs from it; the decision will not expire. |
-| `failures` | Processing failed and waits for a retry. Before the decision commits, the stream retries it, and the to-do sweep tries it again every 15 minutes. After it commits, a failed archive or projection is retried by the stream, then by the decision-archive and projection sweeps (when built). |
+| `failures` | Processing failed and waits for a retry. Before the decision commits, the stream retries it, and the to-do sweep tries it again every 15 minutes. After it commits, a failed copy to S3 or a failed projection is retried by the stream, then by the decision-archive sweep (every 5 minutes) and the projection sweep (every 15). The function's log names the item and the error. |
 | `remerge-heartbeat` | The re-merge pass has not completed a run in three hours: its schedule stopped, the pipeline is paused, or it is failing (see the log group `/muster/<env>/remerge`). |
 | `remerge-incomplete` | No re-merge pass has found every asset current for over a day: an asset keeps failing to merge. Its log names the asset and the error. |
 | `todo-heartbeat` | The to-do sweep has completed no run in three 15-minute intervals, so roughly 45 to 60 minutes: its schedule stopped, the pipeline is paused, or it is failing (see the log group `/muster/<env>/todosweep`). Reports the stream drops are not being decided meanwhile. On a brand-new deployment it may go to ALARM at once, before its first run, and back to OK after it. |
 | `todo-age` | A report has waited more than an hour to be decided. Either the stream and the sweep are both failing on it (see `failures` and the logs), it is stopped for an operator (see `corruption` and `validation-failures`), or a large backlog is being worked through, as after a long pause. |
+| `decision-archive-heartbeat` | The decision-archive sweep has completed no run in three 5-minute intervals, so roughly 15 to 20 minutes: its schedule stopped, an evidence restore is in progress (it stops the sweep on purpose), or it is failing (see the log group `/muster/<env>/decisionarchive`). Decisions the stream did not copy to S3 are not being copied meanwhile. On a brand-new deployment it may go to ALARM at once, before its first run. |
+| `decision-archive-age` | A decision committed more than 10 minutes ago is still not copied to S3, so the 15-minute recovery point (ADR-0017 section 10) is at risk. The copy keeps failing (see `failures` and the sweep's log), the existing copy differs (see `archive-mismatches`), or the decision is stopped for an operator (see `corruption` and `validation-failures`). The age counts from when the decision was made, not when the report arrived, so a backlog of old reports does not set it off. |
+| `projection-heartbeat` | The projection sweep has completed no run in three 15-minute intervals: its schedule stopped, the pipeline is paused, or it is failing (see the log group `/muster/<env>/projectionsweep`). Assets the stream did not update stay out of date meanwhile. |
+| `projection-age` | An asset has been out of date for more than an hour after a decision about it: its projection keeps failing (see `failures`), it is stopped for an operator (see `missing-markers` and `validation-failures`), or a large backlog is being worked through. |
 
 **The to-do sweep** (ADR-0017 section 12) is the guarantee that every report is decided; the
 stream is only the fast path. Every 15 minutes it looks for to-dos received more than 15 minutes
@@ -654,22 +679,45 @@ altogether, a run can still reach Lambda's 15-minute limit and record nothing; t
 redoes its work, and the `todo-heartbeat` alarm counts the missed run. Each run logs one
 `to-do handled` line per report.
 
-Not built yet, so expect these gaps in dev:
+**The decision-archive sweep** (ADR-0017 sections 10 and 12) finishes the first half of what the
+stream can leave undone after a decision: the copy to S3. The stream copies each decision right
+after making it; if that keeps failing until the stream gives up, the decision exists only in
+DynamoDB, with no evidence copy, and never expires. Every 5 minutes the sweep looks for decisions
+whose report arrived more than 5 minutes before the run and that are still not copied, and
+copies each one exactly as the stream would have, then marks it archived. A copy that already
+exists and differs is never overwritten: `archive-mismatches` fires and the decision stays
+uncopied until a person looks. It runs as its own function, `<prefix>-<env>-decisionarchive`, one
+run at a time, and normally finishes in a second or two. **It keeps running while processing is
+paused**, so a rebuild or a restore can wait for it to copy everything first; only an evidence
+restore stops it, from its observations stage until the switch. Each run logs one `decision
+handled` line per decision.
 
-- **Decided but unfinished work:** if archiving a decision or projecting its asset fails after the
-  decision committed, the stream retries it; once those retries run out, it waits for the
-  decision-archive sweep and the projection sweep. The to-do sweep cannot see it, because the
-  decision removed its to-do. Until they ship, the next observation of the same asset projects it
-  again (or, for an asset never merged at all, the re-merge pass), but an unarchived decision
-  stays in DynamoDB.
-- No change history on assets.
+**The projection sweep** (ADR-0017 section 12) finishes the second half: updating the asset's
+record. If the stream gives up after making a decision but before updating the asset, the
+asset's head stays marked as waiting (`projectPendingAt`, the time it first went out of date;
+later reports do not move it). Every 15 minutes the sweep looks for assets waiting since more
+than 15 minutes before the run and updates each one, exactly as the stream would have. It runs as
+`<prefix>-<env>-projectionsweep`, with the to-do sweep's time limits, and pauses with the
+pipeline. Each run logs one `asset projected` line per asset, with the result (`merged`,
+`blocked`, `current` or `newer`).
+
+**Upgrading to these sweeps.** The deploy adds the `byProjectPending` index to the inventory table.
+Asset heads already carry what it indexes, so DynamoDB fills it from the assets waiting now;
+until it is built, the projection sweep's runs fail and `projection-heartbeat` may fire. Check with
+`aws dynamodb describe-table --table-name <prefix>-<env>-inventory-g<N> --query
+"Table.GlobalSecondaryIndexes[?IndexName=='byProjectPending'].IndexStatus"`.
+
+Not built yet, so expect this gap in dev: no change history on assets.
 
 **Pausing it.** `"processing": {"enabled": true, "paused": true}` keeps the pipeline deployed but
 quiet: the worker's stream mapping is disabled and its reserved concurrency set to zero, and so
-are the to-do sweep's and the re-merge pass's schedules and concurrency. Their heartbeat alarms
-fire after roughly 45 to 60 minutes paused (`todo-heartbeat`) and three hours (`remerge-heartbeat`),
-and `todo-age` once a waiting report is an hour old; all three are expected during a pause, a
-rebuild or a restore. Ingestion and the archiver keep running, and to-dos wait. Stream records
+are the schedules and concurrency of the to-do sweep, the projection sweep and the re-merge pass.
+Their heartbeat alarms fire after roughly 45 to 60 minutes paused (`todo-heartbeat`,
+`projection-heartbeat`) and three hours (`remerge-heartbeat`); these are expected during a pause,
+a rebuild or a restore, and they are what shows a long pause. The age alarms (`todo-age`,
+`projection-age`) cannot fire during a pause: a paused sweep reports no ages, so they are measured
+again when it resumes. The decision-archive sweep is not paused, on purpose, so decisions keep
+reaching S3. Ingestion and the archiver keep running, and to-dos wait. Stream records
 are kept for 24 hours; a to-do paused longer than that is decided by the to-do sweep once the
 pause ends.
 
@@ -908,8 +956,12 @@ deployed runner's (and, when resuming, the run's).
 2. **Run it.** `scripts/rebuild.sh config/dev.json --run-id my-run`. It checks the pipeline is
    quiet, waits until 15 minutes have passed since the pause (the Lambda maximum, so no worker
    run started before it can still be running) and until 16 minutes have passed since the pause
-   changed the to-do sweep and the re-merge pass (each runs for up to 15 minutes; the time comes
-   from their CloudFormation resources, because their concurrency metric arrives late), checks
+   changed the to-do sweep, the projection sweep and the re-merge pass (each runs for up to 15
+   minutes; the time comes from their CloudFormation resources, because their concurrency metric
+   arrives late). It then waits, up to 30 minutes (`MUSTER_REBUILD_DRAIN_SECONDS`), until every
+   decision is in S3: the decision-archive sweep, which a pause does not stop, copies any the
+   stream did not. If some stay uncopied, it refuses and points at the sweep's log and the
+   `archive-mismatches` alarm, rather than start a run that would stop on them. It checks
    the target is empty, and prints a cost
    estimate (about $3.50 per million decisions; above `rebuild.confirmAboveUsd`, default $100, it
    needs `--confirm`). It then starts the run and invokes every shard at once, round after round,
@@ -974,12 +1026,14 @@ control table has point-in-time recovery. Before each deploy it shows the change
 the same `--run-id` resumes:
 
 1. **Freeze.** Pauses ingestion (collectors get `503` and retry), administration, the worker,
-   the to-do sweep and the re-merge pass, and waits out their timeouts. For the to-do sweep and
-   the re-merge pass that is until 16 minutes after the freeze changed each one (from its
-   CloudFormation resource), then until its concurrency metric is quiet. If the observations table survived, it waits up to 30 minutes
-   for the archiver to confirm the observations (their copies are already in the bucket), and
-   counts the decisions the worker committed but never copied to the bucket: the restore decides
-   those occurrences again, and the result may differ (ADR-0018 section 4).
+   the to-do sweep, the projection sweep and the re-merge pass, and waits out their timeouts. For
+   the three sweeps and passes that is until 16 minutes after the freeze changed each one (from
+   its CloudFormation resource), then until its concurrency metric is quiet. If the observations
+   table survived, it waits up to 30 minutes for the archiver to confirm the observations (their
+   copies are already in the bucket) and for the decision-archive sweep, which the freeze does not
+   stop, to copy every decision the stream did not. It then counts any decisions still not
+   copied: the restore decides those occurrences again, and the result may differ (ADR-0018
+   section 4).
 2. **Fresh tables.** Prints the estimate (about $11.40 per million occurrences, from ADR-0018
    section 8, plus any pre-warming you asked for; above `rebuild.confirmAboveUsd` it needs
    `--confirm`) and deploys fresh generations of all three tables with the runner in its observations stage. When its estimate says a new
@@ -987,6 +1041,10 @@ the same `--run-id` resumes:
    fresh observations table would cost (about $94, once) and how many hours it would save. It
    pre-warms only if you passed `--prewarm`; to change your mind, answer no at the deploy prompt
    and re-run with the same `--run-id`. Once this step is done, a resumed run keeps its choice.
+   This deploy also stops the decision-archive sweep until the switch, so no decision copy lands
+   while the runner reads the evidence; the script waits 6 minutes (its timeout and a minute),
+   then until its concurrency metric is quiet. Its `decision-archive-heartbeat` alarm fires during
+   the restore, as expected.
 3. **Control copy.** A point-in-time recovery of the control table, from a moment after the
    freeze, into a scratch table `<prefix>-<env>-control-pitr-<run id>` (tagged with the run),
    copied into the fresh control table. No stack owns the scratch table: it holds a full copy of
@@ -1000,7 +1058,8 @@ the same `--run-id` resumes:
    frozen. The original tables are kept as retained generations, so no deploy can delete them.
 6. **Inventory phases.** The runner rebuilds the inventory and verifies that every occurrence
    ended with exactly one decision or one to-do.
-7. **Switch.** The fresh inventory goes live and everything resumes. The script leaves the
+7. **Switch.** The fresh inventory goes live and everything resumes, the decision-archive sweep
+   included. The script leaves the
    switched configuration in its state folder and asks before writing it over your file (it never
    does under `--yes`); commit it. Then it offers to delete the scratch table.
 

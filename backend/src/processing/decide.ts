@@ -347,12 +347,27 @@ async function assignedPlan(
 
 const ARCHIVE_CONFLICT_RETRIES = 3;
 
+/** What archiving a decision uses: the stream consumer's and the decision-archive sweep's alike. */
+export interface ArchiveDeps {
+  store: Pick<
+    ProcessingStore,
+    'putDecisionObject' | 'readDecisionObject' | 'markDecisionArchived' | 'decisionArchived'
+  >;
+  metrics: ProcessingMetrics;
+  now: () => Date;
+  sleep?: (ms: number) => Promise<void>;
+}
+
 /**
  * Archive the decision payload to S3 write-once, then mark the item archived with
  * `ttl = hotUntil` (section 10). A different existing copy is never overwritten: it is counted
- * and alarmed, and the decision stays unarchived, so it never expires.
+ * and alarmed (`mismatch`), and the decision stays unarchived, so it never expires.
  */
-export async function archiveDecision(deps: DecideDeps, d: Decision, log: Logger): Promise<void> {
+export async function archiveDecision(
+  deps: ArchiveDeps,
+  d: Decision,
+  log: Logger,
+): Promise<'archived' | 'mismatch'> {
   const { store } = deps;
   const occ = { sourceId: d.sourceId, observationId: d.observationId, instance: d.instance };
   const key = decisionObjectKey(occ);
@@ -380,7 +395,7 @@ export async function archiveDecision(deps: DecideDeps, d: Decision, log: Logger
       if (parsed === undefined || r.body !== body) {
         count(deps.metrics, ProcessingMetric.archiveMismatches);
         log.error('decision archive differs from the decision; it will not expire', { key });
-        return;
+        return 'mismatch';
       }
       break;
     }
@@ -392,4 +407,5 @@ export async function archiveDecision(deps: DecideDeps, d: Decision, log: Logger
   const marked = await store.markDecisionArchived(occ, shard, d.hotUntil, deps.now().toISOString());
   if (marked === 'conditionFailed' && !(await store.decisionArchived(occ)))
     throw new Error('decision housekeeping update failed its condition unexpectedly');
+  return 'archived';
 }

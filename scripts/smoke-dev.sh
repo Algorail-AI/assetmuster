@@ -74,6 +74,26 @@
 # credentials need lambda:UpdateEventSourceMapping, lambda:InvokeFunction on the sweep, and
 # logs:FilterLogEvents. SMOKE_MAPPING_SECONDS (default 300) bounds each wait for the mapping.
 #
+# The decision-archive and projection sweeps (ADR-0017 section 12): with SMOKE_UNFINISHED=1 (make
+# smoke-unfinished), in dev and test only (SMOKE_CONFIRM doesn't extend it), the run also proves
+# each sweep finishes work the stream left half done. It submits a report for a new asset and
+# waits for it to read back, then attaches an inline deny-only policy to both resolver roles (the
+# stream consumer's and the to-do sweep's), outside CloudFormation, refusing s3:PutObject under
+# decisions/auto/ in the evidence bucket. A second report for the same asset is then decided but
+# never copied to S3, so it is never projected either. The run waits until the report is past the
+# decision-archive sweep's 5-minute cutoff and runs that sweep, checks the decision is copied and
+# marked, and that the asset still shows the old value; then waits until the asset is past the
+# projection sweep's 15-minute cutoff, runs it, and checks the sweep merged the asset (its log
+# says "merged") and the API shows the new value. Finally it removes the denies and replays the
+# report's stream record through the stream consumer, which must handle it without changing
+# anything. About 20 extra minutes. Cleanup removes the denies on success, failure and Ctrl-C; if
+# it cannot, the run fails and prints the aws iam delete-role-policy command for each role (the
+# sweeps keep everything correct meanwhile, with their own roles); the deny also lapses by itself
+# an hour after it was attached, even if the run was killed outright. Your credentials need
+# iam:PutRolePolicy and iam:DeleteRolePolicy on the two roles, lambda:InvokeFunction on the
+# stream consumer and both sweeps, and logs:FilterLogEvents. SMOKE_IAM_SETTLE_SECONDS (default
+# 90) is the wait for IAM to apply the deny.
+#
 # Not exercised here (unit-tested in backend/test/ingest.test.ts instead):
 #   - 404 "source not registered": unreachable live, because a collector can only be scoped
 #     to registered sources and sources cannot be deleted.
@@ -235,6 +255,7 @@ settle() {
 cleanup() {
   local ok=0 code="" try user
   restore_stream || ok=1
+  allow_copies || ok=1
   for user in "${PEOPLE_USERS[@]}"; do
     for try in 1 2 3; do
       code=$(delete_person "$user")
@@ -596,6 +617,215 @@ todo_sweep_check() {
   expect $? "the late record changed nothing: same decision, no to-do" "${d2:0:200}"
 }
 
+# ---- The decision-archive and projection sweeps' live test (ADR-0017 section 12; make
+# smoke-unfinished). It denies the two resolver roles their decision copies to S3, outside
+# CloudFormation, so the denies must always come off: cleanup removes each one this run attached,
+# on success, failure and Ctrl-C, and says how to do it by hand if it cannot.
+DENY_POLICY=muster-smoke-deny-decision-copies
+DENIED_ROLES=() # each role is registered just before its deny is attached; removed ones leave
+# deny_document PARTITION BUCKET UNTIL: refuse only decision copies, and nothing else, until the
+# UTC time UNTIL. Cleanup removes it; the expiry turns it off even if this run is killed outright.
+deny_document() {
+  jq -cn --arg r "arn:$1:s3:::$2/decisions/auto/*" --arg until "$3" \
+    '{Version: "2012-10-17", Statement: [{Sid: "SmokeDenyDecisionCopies", Effect: "Deny", Action: "s3:PutObject",
+      Resource: $r, Condition: {DateLessThan: {"aws:CurrentTime": $until}}}]}'
+}
+deny_copies() { # deny_copies ROLE DOCUMENT: attach the deny; registered first, so cleanup removes it
+  DENIED_ROLES+=("$1")
+  aws iam put-role-policy --role-name "$1" --policy-name "$DENY_POLICY" --policy-document "$2" \
+    >/dev/null 2>"$TMP/iam.err"
+}
+allow_copies() { # allow_copies: remove every deny this run attached; 1, with the commands, if it cannot
+  local role try left=()
+  for role in "${DENIED_ROLES[@]}"; do
+    for try in 1 2 3; do
+      aws iam delete-role-policy --role-name "$role" --policy-name "$DENY_POLICY" >/dev/null 2>"$TMP/iam.err" &&
+        continue 2
+      grep -q NoSuchEntity "$TMP/iam.err" 2>/dev/null && continue 2 # never attached, or already gone
+      sleep 5
+    done
+    left+=("$role")
+  done
+  DENIED_ROLES=("${left[@]}")
+  ((${#left[@]} == 0)) && return 0
+  for role in "${left[@]}"; do
+    echo "smoke: CLEANUP FAILED: role $role may still be denied its decision copies to S3 (the decision-archive sweep copies them meanwhile). Remove the deny: aws iam delete-role-policy --role-name $role --policy-name $DENY_POLICY" >&2
+  done
+  return 1
+}
+logged_in() { # logged_in MESSAGE FIELD VALUE KEY WANT < filter-log-events JSON: found or missing
+  jq -e --arg m "$1" --arg f "$2" --arg v "$3" --arg k "$4" --arg w "$5" '[.events[]?.message | fromjson? | objects
+    | select(.message == $m and .[$f] == $v and .[$k] == $w)] | length > 0' >/dev/null 2>&1 && echo found || echo missing
+}
+logged() { # logged LOG-GROUP MESSAGE FIELD VALUE KEY WANT SINCE-MS: whether a function logged it
+  aws logs filter-log-events --region "$REGION" --log-group-name "$1" --start-time "$7" \
+    --filter-pattern "\"$2\" \"$4\"" --output json 2>/dev/null | logged_in "$2" "$3" "$4" "$5" "$6"
+}
+plain_item() { # plain_item < get-item JSON: the item as plain JSON, "absent" or "error"
+  jq -c 'def plain: if type != "object" then .
+      elif has("S") then .S elif has("N") then (.N | tonumber) elif has("BOOL") then .BOOL
+      elif has("NULL") then null elif has("M") then (.M | map_values(plain)) elif has("L") then (.L | map(plain))
+      elif has("SS") then .SS elif has("NS") then (.NS | map(tonumber)) else . end;
+    if has("Item") then .Item | map_values(plain) else "absent" end' 2>/dev/null || echo error
+}
+get_plain() { # get_plain TABLE PK SK: the item as plain JSON, "absent" or "error"
+  local r
+  r=$(aws dynamodb get-item --region "$REGION" --table-name "$1" --consistent-read \
+    --key "$(jq -cn --arg p "$2" --arg s "$3" '{pk: {S: $p}, sk: {S: $s}}')" --output json 2>/dev/null) ||
+    { echo error; return 0; }
+  [[ -z "$r" ]] && { echo absent; return 0; }
+  plain_item <<<"$r"
+}
+replay_record() { # replay_record TODO-PK TODO-SK: one stream INSERT of a to-do, as the stream delivers it
+  jq -cn --arg p "$1" --arg s "$2" \
+    '{Records: [{eventName: "INSERT", eventSource: "aws:dynamodb", dynamodb: {Keys: {pk: {S: $p}, sk: {S: $s}}, SequenceNumber: "smoke-replay"}}]}'
+}
+# unfinished_unavailable: asked for by name (make smoke-unfinished) where there is no processing
+# stack, the test is a failure, not a quiet pass.
+unfinished_unavailable() {
+  [[ "${SMOKE_UNFINISHED:-}" == 1 ]] || return 0
+  check "the unfinished-work test (SMOKE_UNFINISHED=1) has a processing stack to test" deployed "not deployed"
+}
+# unfinished_check: a decision committed but never copied, and so never projected; each sweep
+# finishes its half; a late stream record changes nothing. About 20 minutes.
+unfinished_check() {
+  local archive projection paused worker_role todo_role partition doc vm oid1 oid2 i1 i2 d1 asset h0 h r
+  local received pending_at due now item obj since replayed meta code archived_at merge_gen _
+  echo "--- the decision-archive and projection sweeps finish what the stream left (ADR-0017 section 12)"
+  if ! probe_allowed "$ENVIRONMENT"; then
+    echo "SKIPPED: the unfinished-work test changes the resolver roles, so it runs only in dev or test"
+    return 0
+  fi
+  archive=$(output processing DecisionArchiveFunctionName 2>/dev/null || true)
+  projection=$(output processing ProjectionSweepFunctionName 2>/dev/null || true)
+  worker_role=$(output processing WorkerRoleName 2>/dev/null || true)
+  todo_role=$(output processing TodoSweepRoleName 2>/dev/null || true)
+  paused=$(output processing Paused 2>/dev/null || true)
+  if [[ -z "$archive" || "$archive" == None || -z "$projection" || "$projection" == None ||
+    -z "$worker_role" || "$worker_role" == None || -z "$todo_role" || "$todo_role" == None || "$paused" != false ]]; then
+    check "both sweeps and both resolver roles are deployed, and the pipeline is not paused" \
+      "deployed, paused false" \
+      "decision archive ${archive:-none}, projection ${projection:-none}, roles ${worker_role:-none} ${todo_role:-none}, paused ${paused:-unknown}"
+    return 0
+  fi
+  since=$(($(date +%s) * 1000 - 60000))
+  vm="vm-smoke-$RUN-unfinished"
+
+  # A new asset, merged the normal way. The re-merge pass never touches an asset already merged
+  # under the active rules, so only the projection sweep can merge the second report below.
+  oid1="smoke-$RUN-unfinished-1"
+  i1=$(submit "$oid1" ".identifiers[\"vm-id\"] = \"$vm\" | .attributes.deviceName = \"smoke-unfinished-1\"") || i1=""
+  d1=$([[ -n "$i1" ]] && SMOKE_PROCESS_SECONDS=120 decision_of "$SRC_A" "$oid1" "$i1") || d1=""
+  asset=$(jq -r 'select(.kind == "assigned") | .assetId' <<<"${d1:-null}" 2>/dev/null)
+  check "a first report makes a new asset, which reads back" ok \
+    "$(asset_where "${asset:-none}" '.asset.attributes.deviceName.value == "smoke-unfinished-1"')" "$(body)"
+  h0=$(get_plain "$INVENTORY_TABLE" "ASSET#${asset:-none}" HEAD)
+  jq -e 'type == "object" and (has("projectPendingAt") | not)' <<<"$h0" >/dev/null 2>&1
+  expect $? "its head is merged, with nothing pending" "${h0:0:200}"
+  [[ -n "$asset" ]] && jq -e 'type == "object"' <<<"$h0" >/dev/null 2>&1 || return 0
+
+  partition=$(aws sts get-caller-identity --region "$REGION" --query Arn --output text 2>/dev/null | cut -d: -f2)
+  # The test needs about 20 minutes; an hour leaves room, and bounds a deny cleanup never removed.
+  doc=$(deny_document "${partition:-unknown}" "$BUCKET" "$(date -u -d '+60 minutes' +%Y-%m-%dT%H:%M:%SZ)")
+  # On screen before anything can go wrong, so it is there even if this run is killed outright.
+  echo "     (denying decision copies; if this run is killed, remove the denies: aws iam delete-role-policy --role-name $worker_role --policy-name $DENY_POLICY; and the same with --role-name $todo_role)"
+  deny_copies "$worker_role" "$doc" && deny_copies "$todo_role" "$doc"
+  expect $? "both resolver roles are denied their decision copies to S3" "$(head -c 300 "$TMP/iam.err" 2>/dev/null)"
+  ((${#DENIED_ROLES[@]} == 2)) && [[ -n "$partition" ]] || { allow_copies; return 0; }
+  echo "     waiting ${SMOKE_IAM_SETTLE_SECONDS:-90}s for IAM to apply the deny"
+  sleep "${SMOKE_IAM_SETTLE_SECONDS:-90}"
+
+  # The second report is decided, but its copy is refused, so the stream never projects it.
+  oid2="smoke-$RUN-unfinished-2"
+  i2=$(submit "$oid2" ".identifiers[\"vm-id\"] = \"$vm\" | .attributes.deviceName = \"smoke-unfinished-2\"") || i2=""
+  r=$([[ -n "$i2" ]] && SMOKE_PROCESS_SECONDS=120 decision_of "$SRC_A" "$oid2" "$i2") || r=""
+  jq -e --arg a "$asset" '.kind == "assigned" and .assetId == $a' <<<"${r:-null}" >/dev/null 2>&1
+  expect $? "the second report is decided for the same asset" "${r:0:300}"
+  item=$(get_plain "$OBS_TABLE" "DECAUTO#$SRC_A#$oid2" "${i2:-none}")
+  if jq -e 'has("archivedAt")' <<<"$item" >/dev/null 2>&1; then
+    check "the stream could not copy the decision" "not copied" "copied (the deny was not in effect yet; run again, or raise SMOKE_IAM_SETTLE_SECONDS)"
+    allow_copies
+    return 0
+  fi
+  jq -e 'has("archivePending") and (has("archivedAt") | not)' <<<"$item" >/dev/null 2>&1
+  expect $? "the stream could not copy the decision: it is still waiting in its archive shard" "${item:0:200}"
+  settle "the stream consumer logged it as unfinished" found "" -- handled "/muster/$ENVIRONMENT/processworker" stream "$oid2" unfinished "$since"
+  h=$(get_plain "$INVENTORY_TABLE" "ASSET#$asset" HEAD)
+  pending_at=$(jq -r '.projectPendingAt // empty' <<<"$h" 2>/dev/null)
+  [[ -n "$pending_at" ]]
+  expect $? "so the asset was not projected: its head is pending" "${h:0:200}"
+  check "the API still shows the first report's value" ok \
+    "$(SMOKE_PROCESS_SECONDS=0 asset_where "$asset" '.asset.attributes.deviceName.value == "smoke-unfinished-1"')" "$(body)"
+
+  # The decision-archive sweep copies it once it is past the 5-minute cutoff (against arrival).
+  received=$(jq -r '.receivedAt // empty' <<<"$item" 2>/dev/null)
+  due=$(($(date -u -d "${received:-now}" +%s) + 330))
+  now=$(date -u +%s)
+  if ((due > now)); then
+    echo "     waiting $(((due - now + 59) / 60)) minutes for the report to pass the decision-archive sweep's 5-minute cutoff"
+    sleep $((due - now))
+  fi
+  r=$(sweep_run "$archive") || r=""
+  [[ -n "$r" ]] && echo "     decision-archive sweep: $(jq -c '{completed, attempted, outcomes, walkFailures}' <<<"$r" 2>/dev/null)"
+  jq -e '.completed == true and .walkFailures == 0' <<<"${r:-null}" >/dev/null 2>&1
+  expect $? "a decision-archive sweep run completes" "${r:0:300}$(head -c 300 "$TMP/sweep.err" 2>/dev/null)"
+  settle "the decision-archive sweep's log has it, done" found "" -- \
+    logged "/muster/$ENVIRONMENT/decisionarchive" "decision handled" observationId "$oid2" outcome done "$since"
+  item=$(get_plain "$OBS_TABLE" "DECAUTO#$SRC_A#$oid2" "$i2")
+  archived_at=$(jq -r '.archivedAt // empty' <<<"$item" 2>/dev/null)
+  jq -e 'has("archivedAt") and (has("archivePending") | not) and .ttl == .decision.hotUntil' <<<"$item" >/dev/null 2>&1
+  expect $? "the decision is marked archived, expiring at its hotUntil" "${item:0:300}"
+  obj=$(aws s3 cp --region "$REGION" "s3://$BUCKET/decisions/auto/$SRC_A/$oid2/$i2.json" - 2>/dev/null) || obj=""
+  jq -n --argjson a "${obj:-null}" --argjson b "$(jq -c '.decision' <<<"$item" 2>/dev/null || echo null)" -e '$a != null and $a == $b' >/dev/null 2>&1
+  expect $? "its S3 copy is the decision" "${obj:0:200}"
+  check "the copy alone does not project: the API still shows the first value" ok \
+    "$(SMOKE_PROCESS_SECONDS=0 asset_where "$asset" '.asset.attributes.deviceName.value == "smoke-unfinished-1"')" "$(body)"
+
+  # The projection sweep merges the asset once it is past the 15-minute cutoff.
+  due=$(($(date -u -d "$pending_at" +%s) + 930))
+  now=$(date -u +%s)
+  if ((due > now)); then
+    echo "     waiting $(((due - now + 59) / 60)) minutes for the asset to pass the projection sweep's 15-minute cutoff"
+    sleep $((due - now))
+  fi
+  r=$(sweep_run "$projection") || r=""
+  [[ -n "$r" ]] && echo "     projection sweep: $(jq -c '{completed, attempted, outcomes, walkFailures}' <<<"$r" 2>/dev/null)"
+  jq -e '.completed == true and .walkFailures == 0' <<<"${r:-null}" >/dev/null 2>&1
+  expect $? "a projection sweep run completes" "${r:0:300}$(head -c 300 "$TMP/sweep.err" 2>/dev/null)"
+  settle "the projection sweep merged it (its log says merged, not current)" found "" -- \
+    logged "/muster/$ENVIRONMENT/projectionsweep" "asset projected" assetId "$asset" result merged "$since"
+  h=$(get_plain "$INVENTORY_TABLE" "ASSET#$asset" HEAD)
+  jq -e --argjson o "$h0" '(has("projectPendingAt") | not) and (has("projectPendingShard") | not)
+    and .foldedGen > $o.foldedGen and .mergeGen > $o.mergeGen' <<<"$h" >/dev/null 2>&1
+  expect $? "its head is merged again, nothing pending" "${h:0:300}"
+  merge_gen=$(jq -r '.mergeGen // empty' <<<"$h" 2>/dev/null)
+  check "the API shows the second report's value" ok \
+    "$(asset_where "$asset" '.asset.attributes.deviceName.value == "smoke-unfinished-2"')" "$(body)"
+
+  # The denies come off; then the stream's late record, replayed exactly, changes nothing.
+  allow_copies
+  expect $? "the denies are removed"
+  replayed=$(($(date +%s) * 1000 - 5000))
+  code=failed
+  for _ in $(seq 1 12); do
+    if aws lambda invoke --region "$REGION" --function-name "$PROCESSING" --cli-binary-format raw-in-base64-out \
+      --payload "$(replay_record "TODO#$SRC_A#$oid2" "$i2")" --output json "$TMP/replay.json" >"$TMP/replay.meta" 2>/dev/null &&
+      jq -e '.FunctionError | not' "$TMP/replay.meta" >/dev/null 2>&1 &&
+      jq -e '.batchItemFailures == []' "$TMP/replay.json" >/dev/null 2>&1; then
+      code=ok
+      break
+    fi
+    sleep 15 # IAM may still be applying the removal
+  done
+  check "the stream consumer handles a replay of the report's stream record" ok "$code" "$(head -c 300 "$TMP/replay.json" 2>/dev/null)"
+  settle "it logged the replay as done" found "" -- handled "/muster/$ENVIRONMENT/processworker" stream "$oid2" done "$replayed"
+  item=$(get_plain "$OBS_TABLE" "DECAUTO#$SRC_A#$oid2" "$i2")
+  h=$(get_plain "$INVENTORY_TABLE" "ASSET#$asset" HEAD)
+  [[ -n "$archived_at" && "$(jq -r '.archivedAt // empty' <<<"$item" 2>/dev/null)" == "$archived_at" &&
+    "$(jq -r '.mergeGen // empty' <<<"$h" 2>/dev/null)" == "$merge_gen" ]]
+  expect $? "the replay changed nothing: same archive time, same merge" "${item:0:150} ${h:0:150}"
+}
+
 # ---- People sign-in helpers (ADR-0016).
 PEOPLE_USERS=()
 # idp OPERATION JSON: one cognito-idp call whose input (which may hold a password, session, or
@@ -735,8 +965,10 @@ access_line_names() {
 # Muster's alarms (#93): the archive and read ones always exist, the processing ones with its stack.
 ALWAYS_ALARMS=(archive-backlog-age archive-content-mismatch archive-heartbeat archive-incomplete-pass
   read-gateway-refusals read-inventory-units read-throttles)
-PROCESSING_ALARMS=(processing-archive-mismatches processing-corruption processing-failures
-  processing-missing-markers processing-remerge-heartbeat processing-remerge-incomplete
+PROCESSING_ALARMS=(processing-archive-mismatches processing-corruption
+  processing-decision-archive-age processing-decision-archive-heartbeat processing-failures
+  processing-missing-markers processing-projection-age processing-projection-heartbeat
+  processing-remerge-heartbeat processing-remerge-incomplete
   processing-todo-age processing-todo-heartbeat processing-validation-failures)
 
 # stack_state STACK-SUFFIX: deployed, absent, or failed. Only CloudFormation's own "does not
@@ -1247,6 +1479,7 @@ PROCESSING=$(output processing WorkerFunctionName 2>/dev/null || true)
 if [[ -z "$PROCESSING" || "$PROCESSING" == None ]]; then
   echo "skip processing: stack $PREFIX-$ENVIRONMENT-processing is not deployed"
   todo_sweep_unavailable
+  unfinished_unavailable
 else
   echo "--- processing: observations become assets (ADR-0017)"
   D=$(decision_of "$SRC_A" "$OID" "$INSTANCE") || D=""
@@ -1416,6 +1649,15 @@ else
     expect $? "a fresh collector token after the to-do sweep test"
   else
     echo "     (the to-do sweep's live test runs with make smoke-todo-sweep)"
+  fi
+  if [[ "${SMOKE_UNFINISHED:-}" == 1 ]]; then
+    unfinished_check
+    # The test outlasts the collector token's 15-minute lifetime too.
+    TOKEN=$(token_for "$CLIENT_ID" "$CLIENT_SECRET")
+    [[ -n "$TOKEN" ]]
+    expect $? "a fresh collector token after the unfinished-work test"
+  else
+    echo "     (the decision-archive and projection sweeps' live test runs with make smoke-unfinished)"
   fi
 fi
 

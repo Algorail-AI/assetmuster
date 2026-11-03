@@ -21,11 +21,24 @@ export function shardOf(letter: string, identity: unknown): string {
   return `${letter}${String(b % 16).padStart(2, '0')}`;
 }
 
+/** The 16 shard labels of one letter, `<letter>00` to `<letter>15` (section 0). */
+const shardLabels = (letter: string): readonly string[] =>
+  Array.from({ length: 16 }, (_, i) => `${letter}${String(i).padStart(2, '0')}`);
+
 /** The head shards, `H00` to `H15`: the `byHead` index's partitions (ADR-0017 section 7). */
-export const HEAD_SHARDS: readonly string[] = Array.from(
-  { length: 16 },
-  (_, i) => `H${String(i).padStart(2, '0')}`,
-);
+export const HEAD_SHARDS = shardLabels('H');
+
+/**
+ * The decision shards of `byArchivePending`, `D00` to `D15`: decisions not yet copied to S3,
+ * which only the decision-archive sweep walks (ADR-0017 sections 10 and 12).
+ */
+export const DECISION_ARCHIVE_SHARDS = shardLabels('D');
+
+/**
+ * The projection shards, `Q00` to `Q15`: the `byProjectPending` index's partitions, assets not
+ * yet merged since their last decision, which only the projection sweep walks (section 12).
+ */
+export const PROJECT_PENDING_SHARDS = shardLabels('Q');
 
 export interface OccurrenceId {
   sourceId: string;
@@ -54,6 +67,29 @@ export function todoOccurrenceOfKey(pk: string | undefined, sk: string | undefin
     observationId: decodeKeyComponent(parts[1]),
     instance: sk,
   } satisfies OccurrenceId;
+}
+
+/**
+ * The occurrence a decision's key names (`DECAUTO#<sourceId>#<observationId>` / `<instance>`,
+ * the inverse of `processingKeys.decision`), or undefined when the key is not a decision's.
+ */
+export function decisionOccurrenceOfKey(pk: string | undefined, sk: string | undefined) {
+  if (!pk?.startsWith('DECAUTO#') || !sk) return undefined;
+  const parts = pk.slice('DECAUTO#'.length).split('#');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return undefined;
+  return {
+    sourceId: decodeKeyComponent(parts[0]),
+    observationId: decodeKeyComponent(parts[1]),
+    instance: sk,
+  } satisfies OccurrenceId;
+}
+
+/** The asset a head's key names (`ASSET#<assetId>` / `HEAD`), or undefined for any other key. */
+export function assetIdOfHeadKey(pk: string | undefined, sk: string | undefined) {
+  if (!pk?.startsWith('ASSET#') || sk !== 'HEAD') return undefined;
+  const assetId = pk.slice('ASSET#'.length);
+  // Asset ids are minted by Muster (ids.ts) and never contain a separator.
+  return assetId && !assetId.includes('#') ? assetId : undefined;
 }
 
 /** The `ID#…` partition of an identifier value: type, encoded namespace, normalized value. */

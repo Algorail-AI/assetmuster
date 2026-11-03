@@ -1,6 +1,6 @@
 /**
- * The to-do sweep's hard stop (ADR-0017 section 12, as built). After it, every AWS operation the
- * sweep's work clients issue is refused before it is sent, so a run always ends with time left
+ * A processing sweep's hard stop (ADR-0017 section 12, as built). After it, every AWS operation
+ * the sweep's work clients issue is refused before it is sent, so a run always ends with time left
  * to save its checkpoints and report, inside Lambda's 15-minute limit.
  *
  * Stopping between any two requests is safe: a decision commits in one transaction or not at all,
@@ -43,7 +43,7 @@ export function addHardStop(
 ): void {
   const refuse = () => {
     if (now() >= stop.at)
-      throw new SweepDeadline('the to-do sweep passed its hard stop; request not sent');
+      throw new SweepDeadline('the sweep passed its hard stop; request not sent');
   };
   const options = { step: 'initialize', name: 'musterSweepHardStop', priority: 'high' } as const;
   if (client instanceof S3Client)

@@ -15,15 +15,19 @@
 # preview, and asks before each deploy. The steps (each is skipped once done, so re-running with
 # the same --run-id resumes):
 #   1. Freeze: pause ingestion, administration and processing, and wait out their timeouts: 16
-#      minutes for the re-merge pass and the to-do sweep, counted from when the freeze changed
-#      each one's CloudFormation resource, then until their concurrency metrics are quiet. If
-#      the observations table survived, wait (up to 30 minutes) for the archiver to confirm the
-#      observations, and count the decisions the worker committed but never copied to S3: the
-#      restore decides those occurrences again (ADR-0018 section 4).
+#      minutes for the re-merge pass, the to-do sweep and the projection sweep, counted from when
+#      the freeze changed each one's CloudFormation resource, then until their concurrency
+#      metrics are quiet. If the observations table survived, wait (up to 30 minutes) for the
+#      archiver to confirm the observations and for the decision-archive sweep, which the freeze
+#      does not pause, to copy to S3 the decisions the stream did not. Decisions still uncopied
+#      after that are counted: the restore decides those occurrences again (ADR-0018 section 4).
 #   2. Fresh tables: estimate the cost and time, deploy fresh generations of all three tables
 #      and the runner in its observations stage, and, with --prewarm, pre-warm the fresh
 #      observations table when the estimate says a cold table would add more than an hour.
-#      Without --prewarm, the estimate says what pre-warming would cost and save.
+#      Without --prewarm, the estimate says what pre-warming would cost and save. That deploy
+#      also stops the decision-archive sweep until the switch, so no decision copy lands while
+#      the runner reads the evidence; it waits 6 minutes (the sweep's timeout and a minute), then
+#      until the sweep's concurrency metric is quiet, before the control copy.
 #   3. Control copy: a point-in-time recovery of the control table into a scratch table (or
 #      --control-source, a table you recovered yourself), copied into the fresh control table.
 #   4. Observations stage: scripts/rebuild.sh puts the evidence back.
@@ -76,6 +80,8 @@ QUIET_SECONDS=150
 # for until 16 minutes after its CloudFormation resource last changed (its timeout and a minute's
 # margin), then by its own concurrency metric, for at most REMERGE_WAIT_SECONDS more.
 LONG_RUN_SECONDS=960
+# The decision-archive sweep's 5-minute timeout, and a minute's margin.
+ARCHIVE_RUN_SECONDS=360
 REMERGE_WAIT_SECONDS=1200
 
 die() {
@@ -218,6 +224,10 @@ optional_output() {
 }
 REMERGE=$(optional_output processing RemergeFunctionName) || die "cannot read the processing stack's outputs; try again"
 TODOSWEEP=$(optional_output processing TodoSweepFunctionName) || die "cannot read the processing stack's outputs; try again"
+PROJECTIONSWEEP=$(optional_output processing ProjectionSweepFunctionName) || die "cannot read the processing stack's outputs; try again"
+# The function's name is fixed, so it is the same after the observations-stage deploy. One that
+# did not exist before the restore cannot be running when that deploy has stopped it.
+DECISIONARCHIVE=$(optional_output processing DecisionArchiveFunctionName) || die "cannot read the processing stack's outputs; try again"
 idle() { # idle FUNCTION: 0 when it has not run for five minutes
   local busy
   busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/Lambda \
@@ -226,44 +236,49 @@ idle() { # idle FUNCTION: 0 when it has not run for five minutes
     --period 60 --statistics Maximum --query 'max(Datapoints[].Maximum) || `0`' --output text) || return 1
   [[ "${busy%.*}" == 0 ]]
 }
-# The re-merge pass and the to-do sweep write the live tables, and a run started before the freeze
-# may still be writing for up to 15 minutes. The freeze sets their reserved concurrency to zero, so
+# The re-merge pass, the to-do sweep and the projection sweep write the live tables, and a run
+# started before the freeze may still be writing for up to 15 minutes. The freeze sets their reserved concurrency to zero, so
 # no run starts after it; one that started before has ended 15 minutes after that change, and the
 # function's CloudFormation resource records when it last changed, no earlier than that. The
 # concurrency metric is only a second look: it arrives late, and a missing datapoint reads as zero.
-# long_runner_state FUNCTION LABEL: dies unless its reserved concurrency is 0 and its CloudFormation
-# resource is complete; then sets LONG_RUN_STATE to the resource's "STATUS TIMESTAMP".
+# The decision-archive sweep is stopped the same way by the observations-stage deploy, with its own
+# 5-minute timeout.
+# long_runner_state FUNCTION LABEL [STEP]: dies unless its reserved concurrency is 0 and its
+# CloudFormation resource is complete; then sets LONG_RUN_STATE to the resource's "STATUS TIMESTAMP".
 LONG_RUN_STATE=""
 long_runner_state() {
-  local fn=$1 label=$2 reserved status
+  local fn=$1 label=$2 step=${3:-the freeze} reserved status
   reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$fn" \
     --query ReservedConcurrentExecutions --output text) || die "cannot read the $label's concurrency"
-  [[ "$reserved" == 0 ]] || die "the $label's reserved concurrency is $reserved after the freeze, not 0; run this again once the freeze deploy has finished"
+  [[ "$reserved" == 0 ]] || die "the $label's reserved concurrency is $reserved after $step, not 0; run this again once that deploy has finished"
   LONG_RUN_STATE=$(aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
     --query "StackResources[?PhysicalResourceId=='$fn' && ResourceType=='AWS::Lambda::Function'].[ResourceStatus, Timestamp]" \
     --output text) || die "cannot read when the $label last changed"
   read -r status _ <<<"$LONG_RUN_STATE"
-  [[ "$status" == *_COMPLETE ]] || die "the $label's resource is ${status:-not found}, not complete; run this again once the freeze deploy has finished"
+  [[ "$status" == *_COMPLETE ]] || die "the $label's resource is ${status:-not found}, not complete; run this again once that deploy has finished"
 }
-long_runner_quiet() { # long_runner_quiet FUNCTION LABEL
-  local fn=$1 label=$2 first since wait_for busy waited=0
-  long_runner_state "$fn" "$label"
+# long_runner_quiet FUNCTION LABEL [SECONDS STEP VERB]: wait until SECONDS (default 16 minutes)
+# after STEP (default the freeze) VERB (paused) the function, then until its metric is quiet.
+long_runner_quiet() {
+  local fn=$1 label=$2 seconds=${3:-$LONG_RUN_SECONDS} step=${4:-the freeze} verb=${5:-paused}
+  local first since wait_for busy waited=0
+  long_runner_state "$fn" "$label" "$step"
   first=$LONG_RUN_STATE
   read -r _ since <<<"$first"
   [[ "$since" =~ ^[0-9.]+$ ]] && since="@${since%%.*}"
   since=$(date -u -d "$since" +%s 2>/dev/null) || die "cannot read when the $label last changed ($first)"
-  wait_for=$((since + LONG_RUN_SECONDS - $(date -u +%s)))
+  wait_for=$((since + seconds - $(date -u +%s)))
   if [[ $wait_for -gt 0 ]]; then
-    echo "restore: waiting $(((wait_for + 59) / 60)) minutes, until 16 minutes after the freeze paused the $label, for a run that started before it to end"
+    echo "restore: waiting $(((wait_for + 59) / 60)) minutes, until $((seconds / 60)) minutes after $step $verb the $label, for a run that started before it to end"
     sleep "$wait_for"
     # Still paused, and not changed by another deploy or a rollback meanwhile; the metric below
     # could not tell, since it reads a missing datapoint as zero.
-    long_runner_state "$fn" "$label"
+    long_runner_state "$fn" "$label" "$step"
     [[ "$LONG_RUN_STATE" == "$first" ]] || die "the $label changed during the wait (another deploy?); run this again"
   fi
   until idle "$fn"; do
     ((waited >= REMERGE_WAIT_SECONDS)) &&
-      die "the $label is still running $((REMERGE_WAIT_SECONDS / 60)) minutes after the freeze; run this again to continue"
+      die "the $label is still running $((REMERGE_WAIT_SECONDS / 60)) minutes after $step; run this again to continue"
     echo "restore: waiting for a $label run that started before the freeze to finish"
     sleep 60
     waited=$((waited + 60))
@@ -337,6 +352,7 @@ if ! done_step freeze; then
   sleep "$QUIET_SECONDS"
   if [[ -n "$REMERGE" ]]; then long_runner_quiet "$REMERGE" "re-merge pass"; fi
   if [[ -n "$TODOSWEEP" ]]; then long_runner_quiet "$TODOSWEEP" "to-do sweep"; fi
+  if [[ -n "$PROJECTIONSWEEP" ]]; then long_runner_quiet "$PROJECTIONSWEEP" "projection sweep"; fi
   date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/frozen-at"
   mark freeze
 fi
@@ -354,20 +370,24 @@ if ! done_step drained; then
     }
     # Every acknowledged observation is already in S3; the archiver only confirms it. Waiting for
     # it keeps the restored table in step with the live one, and shows an archiver in trouble.
+    # The stream copies each decision to S3 right after it commits; the decision-archive sweep,
+    # which the freeze does not pause, copies any it did not. Waiting for it puts every decision
+    # it can copy into the evidence.
     deadline=$((SECONDS + DRAIN_SECONDS))
     while :; do
       p=$(pending P) || fail "cannot count the observations pending archival"
-      [[ "$p" == 0 ]] && { echo "restore: the archiver has confirmed every observation"; break; }
+      d=$(pending D) || fail "cannot count the decisions pending archival"
+      [[ "$p" == 0 && "$d" == 0 ]] && { echo "restore: the archiver has confirmed every observation, and every decision is in S3"; break; }
       if ((SECONDS >= deadline)); then
-        echo "restore: WARNING: $p observations are still unconfirmed after $((DRAIN_SECONDS / 60)) minutes; their copies are in S3, so the restore still has them, but check the archiver" >&2
+        [[ "$p" == 0 ]] || echo "restore: WARNING: $p observations are still unconfirmed after $((DRAIN_SECONDS / 60)) minutes; their copies are in S3, so the restore still has them, but check the archiver" >&2
         break
       fi
-      echo "restore: waiting for the archiver: $p observations pending"
+      echo "restore: waiting for the archiver and the decision-archive sweep: $p observations and $d decisions pending"
       sleep 60
     done
-    # The worker copies each decision to S3 itself, after it commits, and it is paused now. A
-    # decision it committed but did not copy is not in the evidence: the restore decides that
-    # occurrence again, and the result may differ (ADR-0018 section 4).
+    # A decision committed but still not copied is not in the evidence: the restore decides that
+    # occurrence again, and the result may differ (ADR-0018 section 4). The decision-archive
+    # sweep's log (/muster/<env>/decisionarchive) and the archive-mismatches alarm say why.
     d=$(pending D) || fail "cannot count the decisions pending archival"
     [[ "$d" == 0 ]] && echo "restore: every decision is in S3" ||
       echo "restore: WARNING: $d decisions committed but not copied to S3; the restore decides those occurrences again (ADR-0018 section 4)" >&2
@@ -451,6 +471,13 @@ if [[ -f "$STATE/warm" ]] && ! done_step warmed; then
   done
   wait_until "pre-warming to settle" 10800 settled
   mark warmed
+fi
+
+# ---- 2b. The decision-archive sweep, stopped by the observations-stage deploy, has finished any
+# run it started before: from here on no decision copy lands while the runner reads the evidence.
+if [[ -n "$DECISIONARCHIVE" ]] && ! done_step archive-stopped; then
+  long_runner_quiet "$DECISIONARCHIVE" "decision-archive sweep" "$ARCHIVE_RUN_SECONDS" "the observations-stage deploy" stopped
+  mark archive-stopped
 fi
 
 # ---- 3. The control copy, from a point-in-time recovery after the freeze.
