@@ -363,7 +363,13 @@ export class FakeRebuildStore implements RebuildStore {
     return r ? structuredClone(r) : undefined;
   }
   async putChange(item: Item) {
+    if (this.target.has(k(item))) return 'exists' as const;
     this.putItem(item);
+    return 'written' as const;
+  }
+  async getChange(key: { pk: string; sk: string }) {
+    const it = this.getItem(key);
+    return it ? structuredClone(it) : undefined;
   }
   async setMergeGen(assetId: string, mergeGen: number) {
     const head = this.getItem(processingKeys.head(assetId));

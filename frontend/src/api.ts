@@ -142,6 +142,8 @@ export interface ChangeEntry {
   artifacts?: { added: unknown[]; removed: unknown[] };
   truncated?: true;
   changedFields?: string[];
+  /** Changed fields too many to list even by name. */
+  changedFieldsOmitted?: number;
   incomplete?: true;
   fields: FieldChange[];
 }

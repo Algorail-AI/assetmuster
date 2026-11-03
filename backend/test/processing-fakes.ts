@@ -3,6 +3,7 @@
  * every plan's conditions are checked first, then all of its writes apply, or none do. Hooks let
  * a test run something just before a commit (a racing worker) or lose a response after it.
  */
+import { ChangeLogCollision } from '../src/processing/change-log.js';
 import {
   compileSchema,
   type CompiledSchema,
@@ -416,9 +417,7 @@ export class FakeProcessingStore implements ProcessingStore {
     if (new Set(keys).size !== keys.length) throw new Error('two operations on one item');
     for (const c of m.changes)
       if (this.changes.has(`${c.pk}|${c.sk}`))
-        throw new Error(
-          `asset ${m.assetId} already has a change-log entry at generation ${m.read.mergeGen + 1}`,
-        );
+        throw new ChangeLogCollision(m.assetId, m.read.mergeGen + 1);
     head.mergeGen += 1;
     head.mergedState = m.state;
     if (m.blocked) head.mergeBlocked = m.state;

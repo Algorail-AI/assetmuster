@@ -18,6 +18,7 @@ import { readBoundedObject } from '../store/bounded-object.js';
 import { estimateItemBytes } from '../store/item-size.js';
 import type { SourceRecord } from '../store/types.js';
 import { gen12, processingKeys, VIEW_PARTS, type OccurrenceId, type ViewPart } from './keys.js';
+import { ChangeLogCollision } from './change-log.js';
 import type { Head, HolderRecord, PendingMarker, SourceView } from './model.js';
 import type {
   DecisionArchiveItem,
@@ -888,9 +889,7 @@ export class DynamoProcessingStore implements ProcessingStore {
         (err as { CancellationReasons?: { Code?: string }[] }).CancellationReasons ?? []
       ).map((r) => r.Code);
       if (codes[0] === 'None' && codes.slice(firstChange).includes('ConditionalCheckFailed'))
-        throw new Error(
-          `asset ${m.assetId} already has a change-log entry at generation ${m.read.mergeGen + 1}`,
-        );
+        throw new ChangeLogCollision(m.assetId, m.read.mergeGen + 1);
       return 'conflict' as const;
     }
   }

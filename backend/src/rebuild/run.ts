@@ -1573,7 +1573,15 @@ const history: Runner = async (deps, run, s) =>
         const gen = item.mergeGen;
         if (item.pk !== `CHANGE#${assetId}` || !Number.isSafeInteger(gen) || (gen as number) < 1)
           throw new StopRun(`change-log item ${item.pk} / ${item.sk} of ${assetId} is malformed`);
-        await store.putChange(item);
+        // History is never overwritten: a taken key must already hold exactly this item (a
+        // resumed page copying it again), or the run stops.
+        if ((await store.putChange(item)) === 'exists') {
+          const there = await store.getChange(item);
+          if (!there || canonicalJson(there) !== canonicalJson(item))
+            throw new StopRun(
+              `change-log item ${item.pk} / ${item.sk} already holds something else in the target`,
+            );
+        }
         top = Math.max(top, gen as number);
       }
       bump(s, 'historyItems', page.items.length);

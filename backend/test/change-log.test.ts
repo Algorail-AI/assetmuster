@@ -162,9 +162,13 @@ describe('the change log: what counts as a change (ADR-0017 section 8, as built)
         artifacts: [art('b'.repeat(64))],
       },
     );
+    // An artifact is recorded by its hash, source and kind: its media type has no length limit.
     expect(diffRecords(a, b)).toMatchObject({
       sources: { added: ['hv'], removed: ['cmdb'] },
-      artifacts: { added: [art('b'.repeat(64))], removed: [art('a'.repeat(64))] },
+      artifacts: {
+        added: [{ sha256: 'b'.repeat(64), sourceId: 'hv' }],
+        removed: [{ sha256: 'a'.repeat(64), sourceId: 'hv' }],
+      },
     });
   });
 
@@ -244,6 +248,41 @@ describe('the change log: splitting and truncation', () => {
       changedFields: Object.keys(big(10)),
     });
     expect(estimateItemBytes(items[0]!)).toBeLessThanOrEqual(MAX_CHANGE_PART_BYTES);
+  });
+
+  it('Codex P1: stays within budget when valid artifacts carry very long media types', () => {
+    // A media type has no length limit, so 50 artifacts can fill most of a 380 KB record.
+    const arts = (c: string) =>
+      Array.from({ length: 50 }, (_, i) => ({
+        sha256: `${c}${String(i).padStart(63, '0')}`,
+        mediaType: `application/${'x'.repeat(4_000)}`,
+        bytes: 1,
+        sourceId: 'cmdb',
+      }));
+    const items = changeItems(
+      ctx(),
+      record(big(4), { artifacts: arts('a') }),
+      record({}, { artifacts: arts('b') }),
+    );
+    for (const i of items) expect(estimateItemBytes(i)).toBeLessThanOrEqual(MAX_CHANGE_PART_BYTES);
+    const art = items[0]!.artifacts as { added: Record<string, unknown>[] };
+    expect(art.added).toHaveLength(50);
+    expect(art.added[0]).toEqual({ sha256: `b${'0'.repeat(63)}`, sourceId: 'cmdb' });
+  });
+
+  it('lists as many changed field names as fit, and counts the rest', () => {
+    const many = Object.fromEntries(
+      Array.from({ length: 6_000 }, (_, i) => [
+        `f${String(i).padStart(63, '0')}`,
+        { value: 1, provenance: prov() },
+      ]),
+    );
+    const items = changeItems(ctx(), record({}), record({ ...big(8), ...many }));
+    expect(items).toHaveLength(1);
+    expect(estimateItemBytes(items[0]!)).toBeLessThanOrEqual(MAX_CHANGE_PART_BYTES);
+    const listed = (items[0]!.changedFields as string[]).length;
+    expect(listed).toBeGreaterThan(1_000);
+    expect(listed + Number(items[0]!.changedFieldsOmitted)).toBe(6_008);
   });
 
   it('truncates a single change too large for any part', () => {

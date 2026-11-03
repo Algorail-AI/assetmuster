@@ -935,6 +935,15 @@ rget() { # rget TABLE KEY [projection]: one GetItem as the role being probed
   as_role "${args[@]}"
 }
 
+# A change-log item's attributes by placeholder, as the read function asks for them (several are
+# reserved words): the read role may query them, the export role may not.
+CHANGE_ATTRS="" CHANGE_NAMES="" ci=0
+for ca in pk sk assetId mergeGen part parts kind at runId assetType created blocked curationState \
+  sources artifacts rules fields truncated changedFields changedFieldsOmitted; do
+  CHANGE_ATTRS+="${CHANGE_ATTRS:+, }#a$ci" CHANGE_NAMES+="${CHANGE_NAMES:+,}\"#a$ci\":\"$ca\"" ci=$((ci + 1))
+done
+CHANGE_NAMES="{$CHANGE_NAMES}"
+
 # ---- The read role: current records' own attributes and type listings only.
 if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   use_policies "$READ_ROLE" read
@@ -961,13 +970,6 @@ if [[ -n "$READ_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
     as_role dynamodb get-item --region "$REGION" --table-name "$INVENTORY" \
     --key "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")" --projection-expression 'pk, sk, assetId'
   # History: one asset's change-log partition, only with a projection of its own attributes.
-  # Every attribute by placeholder, as the read function asks, since several are reserved words.
-  CHANGE_ATTRS="" CHANGE_NAMES="" ci=0
-  for ca in pk sk assetId mergeGen part parts kind at runId assetType created blocked curationState \
-    sources artifacts rules fields truncated changedFields; do
-    CHANGE_ATTRS+="${CHANGE_ATTRS:+, }#a$ci" CHANGE_NAMES+="${CHANGE_NAMES:+,}\"#a$ci\":\"$ca\"" ci=$((ci + 1))
-  done
-  CHANGE_NAMES="{$CHANGE_NAMES}"
   probe "read: a change-log partition, projected" allowed \
     as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
     --expression-attribute-values "{\":p\":{\"S\":\"CHANGE#IAMPROBE-$RUN\"}}" \
@@ -1060,6 +1062,11 @@ if [[ -n "$EXPORT_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
   probe "export: a field-index partition" denied \
     as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
     --expression-attribute-values "{\":p\":{\"S\":\"IDX#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk, assetId'
+  # History is the read role's alone too.
+  probe "export: a change-log partition" denied \
+    as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
+    --expression-attribute-values "{\":p\":{\"S\":\"CHANGE#IAMPROBE-$RUN\"}}" \
+    --projection-expression "$CHANGE_ATTRS" --expression-attribute-names "$CHANGE_NAMES"
   probe "export: a query of an asset's items" denied \
     as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --key-condition-expression 'pk = :p' \
     --expression-attribute-values "{\":p\":{\"S\":\"ASSET#IAMPROBE-$RUN\"}}" --projection-expression 'pk, sk'
@@ -1184,6 +1191,8 @@ elif [[ -n "$REBUILD_ROLE" && -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None 
     tput_ "$REBUILD_TARGET" "$(item "CHANGE#IAMPROBE-$RUN" "000000000001#0")"
   probe "rebuild: transactional change-log put in the target" allowed \
     transact "$(printf '[{"Put":{"TableName":"%s","Item":%s}}]' "$REBUILD_TARGET" "$(item "CHANGE#IAMPROBE-$RUN" "000000000002#0")")"
+  probe "rebuild: read back a change-log entry in the target" allowed \
+    get --table-name "$REBUILD_TARGET" --key "$(key "CHANGE#IAMPROBE-$RUN" "000000000001#0")"
   probe "rebuild: update of a change-log entry in the target" denied \
     as_role dynamodb update-item --region "$REGION" --table-name "$REBUILD_TARGET" --key "$(key "CHANGE#IAMPROBE-$RUN" "000000000001#0")" \
     --update-expression 'SET note = :n' --expression-attribute-values '{":n":{"S":"x"}}'

@@ -150,8 +150,13 @@ export interface RebuildStore {
   getLiveCurrent(assetId: string): Promise<Record<string, unknown> | undefined>;
 
   // ----- The fresh target inventory table (the only table it writes)
-  /** Copy one change-log item unchanged: a standalone put, idempotent. */
-  putChange(item: ChangeItem): Promise<void>;
+  /**
+   * Copy one change-log item unchanged: a standalone put, only where its key is absent. `exists`
+   * when the key is taken; the runner then reads it back and compares.
+   */
+  putChange(item: ChangeItem): Promise<'written' | 'exists'>;
+  /** Strong read of one change-log item of the target. */
+  getChange(key: { pk: string; sk: string }): Promise<ChangeItem | undefined>;
   /** Set the head's merge generation to the highest copied history entry's. */
   setMergeGen(assetId: string, mergeGen: number): Promise<void>;
   /** Create the head with its type, or confirm an existing head has the same type. */

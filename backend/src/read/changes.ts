@@ -8,10 +8,14 @@
  * written. A masked change keeps its field name, as the record does, and nothing else.
  *
  * An entry's parts are read together. A page holds whole entries only: at most `limit` of them,
- * and it stops early once about 1 MB of entries has been read, always after at least one.
+ * and it stops early once about 1 MB of entries has been read, always after at least one. Reads
+ * are strongly consistent, and an entry found missing a part (one a merge may be committing at
+ * that moment, since a query can see some of a transaction's items before others) is read once
+ * more before the page moves past it; still incomplete then, it is shown flagged `incomplete`.
  */
 import type { CompiledSchema } from '@muster/shared';
 import { isUlid } from '../ids.js';
+import { MAX_CHANGE_PARTS } from '../processing/change-log.js';
 import { estimateItemBytes } from '../store/item-size.js';
 import { maskedFields, type ReadResult, type ReadStore } from './service.js';
 
@@ -33,6 +37,8 @@ export interface ChangeStore extends ReadStore {
 }
 
 export const DEFAULT_CHANGES = 25;
+/** The largest generation a 12-digit key holds (processing/keys.ts `gen12`). */
+const MAX_GENERATION = 999_999_999_999;
 export const MAX_CHANGES = 100;
 /** A page stops once this much has been read, so a few very large entries cannot overrun it. */
 export const PAGE_BYTES = 1024 * 1024;
@@ -48,7 +54,9 @@ function decodeCursor(cursor: string, assetId: string): number | undefined {
       string,
       unknown
     >;
-    if (c.v !== 1 || c.a !== assetId || !Number.isSafeInteger(c.g) || (c.g as number) < 1)
+    // Generations are 12 digits in the key; a larger one is no position in any history.
+    const g = c.g as number;
+    if (c.v !== 1 || c.a !== assetId || !Number.isSafeInteger(g) || g < 1 || g > MAX_GENERATION)
       return undefined;
     return c.g as number;
   } catch {
@@ -69,7 +77,18 @@ const HEADER = [
   'rules',
   'truncated',
   'changedFields',
+  'changedFieldsOmitted',
 ] as const;
+
+/** Every part of one entry, each once: parts 0 to `parts - 1` of one generation. */
+function whole(parts: ChangeItem[]): boolean {
+  const sorted = [...parts].sort((a, b) => Number(a.part) - Number(b.part));
+  const n = Number(sorted[0]?.parts);
+  return (
+    sorted.length === n &&
+    sorted.every((p, i) => Number(p.part) === i && p.mergeGen === sorted[0]!.mergeGen)
+  );
+}
 
 /** One entry from its parts, masked. `incomplete` if a part is missing: never expected. */
 export function presentEntry(parts: ChangeItem[], schema: CompiledSchema) {
@@ -83,13 +102,7 @@ export function presentEntry(parts: ChangeItem[], schema: CompiledSchema) {
       isMasked(String(f.field)) ? { field: String(f.field), masked: true } : f,
     ),
   );
-  const expected = Number(head.parts);
-  if (
-    Number(head.part) !== 0 ||
-    sorted.length !== expected ||
-    sorted.some((p, i) => Number(p.part) !== i)
-  )
-    out.incomplete = true;
+  if (!whole(sorted)) out.incomplete = true;
   return out;
 }
 
@@ -156,6 +169,19 @@ export async function getChanges(
     start = page.next;
   }
   if (group.length && !more) entries.push(group);
+  // A part missing now may be a commit in progress: read that generation again, once.
+  for (let i = 0; i < entries.length; i++) {
+    const gen = entries[i]![0]!.mergeGen;
+    if (whole(entries[i]!) || !Number.isSafeInteger(gen)) continue;
+    const again = await store.queryChanges(
+      assetId,
+      (gen as number) + 1,
+      undefined,
+      MAX_CHANGE_PARTS,
+    );
+    const parts = again.items.filter((x) => x.mergeGen === gen);
+    if (parts.length) entries[i] = parts;
+  }
   const lastGen = Number(entries.at(-1)?.[0]?.mergeGen);
 
   if (entries.length === 0 && below === undefined) {

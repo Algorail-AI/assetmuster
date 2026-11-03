@@ -604,7 +604,24 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
   }
 
   async putChange(item: ChangeItem) {
-    await this.put(item);
+    try {
+      await this.doc.send(
+        new PutCommand({
+          TableName: this.t.target,
+          Item: measured(item),
+          ConditionExpression: 'attribute_not_exists(pk)',
+          ReturnValues: 'NONE',
+        }),
+      );
+      return 'written' as const;
+    } catch (err) {
+      if (isConditionFailure(err)) return 'exists' as const;
+      throw err;
+    }
+  }
+
+  async getChange(key: { pk: string; sk: string }) {
+    return (await this.get(this.t.target, key)) as ChangeItem | undefined;
   }
 
   async setMergeGen(assetId: string, mergeGen: number) {

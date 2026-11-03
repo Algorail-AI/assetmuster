@@ -128,6 +128,7 @@ function Entry({ entry: e, label }: { entry: ChangeEntry; label: (field: string)
           <div>
             Too many changes to store in full. Fields that changed:{' '}
             <span className="mono">{(e.changedFields ?? []).join(', ')}</span>
+            {e.changedFieldsOmitted ? `, and ${e.changedFieldsOmitted} more` : ''}
           </div>
         )}
         {e.sources && e.sources.added.length > 0 && (

@@ -85,7 +85,8 @@ range the search may read. The search suggestions and facet counts above wait fo
 
 Built 2026-11-03: `GET /v1/assets/{assetId}/changes` (A5), the asset's change history (ADR-0017
 section 8), newest first, cursor-paged by whole entries, a page stopping early once about 1 MB is
-read. Every role may read it (maintainer decision; web-ui.md had proposed auditors and up). Fields
+read. Reads are strongly consistent, and an entry found missing a part (a query can see some of a
+transaction's items before the rest) is read once more before the page moves past it. Every role may read it (maintainer decision; web-ui.md had proposed auditors and up). Fields
 are masked by the record's rule under the active schema, keeping only the field name. The change
 log is its own partition, `CHANGE#<assetId>`, so the read role's new grant is `Query` on `CHANGE#*`
 with a mandatory projection of an entry's own attributes; it still cannot list an asset's

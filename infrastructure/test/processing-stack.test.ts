@@ -768,7 +768,10 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
     });
     const noReturn = { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } };
     const expected: Record<string, [string[], Record<string, unknown>]> = {
-      TargetReads: [['dynamodb:GetItem', 'dynamodb:Query'], keys(['ASSET#*', 'ID#*', 'TYPE#*'])],
+      TargetReads: [
+        ['dynamodb:GetItem', 'dynamodb:Query'],
+        keys(['ASSET#*', 'ID#*', 'TYPE#*', 'CHANGE#*']),
+      ],
       TargetWrites: [
         ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
         { ...keys(['ASSET#*', 'ID#*', 'TYPE#*']), ...noReturn },

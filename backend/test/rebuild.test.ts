@@ -505,6 +505,18 @@ describe('repair rebuild: belief history (ADR-0017 sections 8 and 13)', () => {
     expect(cmp.history.runItems).toBe(9);
   });
 
+  it('Codex P2: never overwrites a target history item that holds something else', async () => {
+    const { a1 } = await deployment();
+    const asset = (decisionOf(a1) as { assetId: string }).assetId;
+    const [first] = live(asset);
+    // A stale or forged item already at a live entry's key in the target: the copy must stop.
+    rb.target.set(`${first!.pk}\u0000${first!.sk}`, { ...first!, fields: [] });
+    const s = await rebuild();
+    expect(s.stopped).toMatchObject({ phase: 'history' });
+    expect(s.stopped!.reason).toContain('already holds something else');
+    expect(rb.target.get(`${first!.pk}\u0000${first!.sk}`)!.fields).toEqual([]);
+  });
+
   it('stops on a malformed history item in the live table', async () => {
     const { a1 } = await deployment();
     const asset = (decisionOf(a1) as { assetId: string }).assetId;

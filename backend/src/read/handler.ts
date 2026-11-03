@@ -78,6 +78,7 @@ export const CHANGE_ATTRIBUTES = [
   'fields',
   'truncated',
   'changedFields',
+  'changedFieldsOmitted',
 ];
 
 /**
@@ -226,6 +227,8 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
           ...(below === undefined ? {} : { ':below': `${gen12(below)}#` }),
         },
         ...projection(CHANGE_ATTRIBUTES),
+        // Strongly consistent, so a committed entry is read whole (changes.ts).
+        ConsistentRead: true,
         ScanIndexForward: false,
         Limit: limit,
         ...(start ? { ExclusiveStartKey: start } : {}),

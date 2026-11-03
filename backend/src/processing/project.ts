@@ -5,7 +5,7 @@
  * repeat run is a no-op.
  */
 import { indexChanges, indexItems, type IndexItem } from '../field-index.js';
-import { changeItems } from './change-log.js';
+import { ChangeLogCollision, changeItems } from './change-log.js';
 import { estimateItemBytes } from '../store/item-size.js';
 import type { Logger } from '../logging.js';
 import type { ViewPart } from './keys.js';
@@ -230,16 +230,22 @@ async function merge(
     });
   // The last point to stop at a deadline: nothing of this merge is written before it.
   stop();
-  const result = await store.commitMerge({
-    assetId,
-    read: { mergeGen: head.mergeGen, viewsVersion: head.viewsVersion, assignGen: head.assignGen },
-    state,
-    blocked,
-    current,
-    pointers,
-    index,
-    changes,
-  });
+  const result = await store
+    .commitMerge({
+      assetId,
+      read: { mergeGen: head.mergeGen, viewsVersion: head.viewsVersion, assignGen: head.assignGen },
+      state,
+      blocked,
+      current,
+      pointers,
+      index,
+      changes,
+    })
+    .catch((err: unknown) => {
+      // History already written at this generation: corruption, alarmed once here (INV-D8).
+      if (err instanceof ChangeLogCollision) count(deps.metrics, ProcessingMetric.corruption);
+      throw err;
+    });
   if (result === 'conflict') return 'retry';
   return blocked ? 'blocked' : 'merged';
 }

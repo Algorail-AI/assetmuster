@@ -1101,7 +1101,7 @@ export class ProcessingStack extends Stack {
         'TargetReads',
         ['dynamodb:GetItem', 'dynamodb:Query'],
         targetArn,
-        keys(['ASSET#*', 'ID#*', 'TYPE#*']),
+        keys(['ASSET#*', 'ID#*', 'TYPE#*', 'CHANGE#*']),
       );
       grant('TargetWrites', ['dynamodb:PutItem', 'dynamodb:UpdateItem'], targetArn, {
         ...keys(['ASSET#*', 'ID#*', 'TYPE#*']),

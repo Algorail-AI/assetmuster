@@ -184,6 +184,8 @@ describe('ingestion stack', () => {
       props.FilterPattern,
     );
     expect(pattern, props.FilterPattern).not.toBeNull();
+    // CloudWatch refuses a filter pattern longer than 1,024 characters (PutMetricFilter).
+    expect(props.FilterPattern.length).toBeLessThanOrEqual(1024);
     const routes = pattern![1]!
       .split(' || ')
       .map((term) => /^\$\.routeKey = "([^"]+)"$/.exec(term)?.[1]);

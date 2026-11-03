@@ -22,11 +22,27 @@
  * its own rather than beside the record under `ASSET#<assetId>`, so the read role can list
  * history without listing an asset's views or ledger, and the processing roles can only add to
  * it. An entry larger than one item is split, by field, into at most three parts of at most
- * 350 KB. Beyond that it is one part listing only the changed field names, flagged `truncated`.
+ * 350 KB. Beyond that it is one part listing only the changed field names, flagged `truncated`,
+ * with as many names as fit and a count of the rest (`changedFieldsOmitted`).
+ *
+ * An artifact is recorded by its hash, source and kind only, each of bounded length: its media
+ * type has no length limit, and the record already holds the full reference. So an entry's
+ * first part, without its field changes, is always far below the budget.
  */
 import { canonicalJson } from '@muster/shared';
 import { estimateItemBytes } from '../store/item-size.js';
 import { processingKeys } from './keys.js';
+
+/**
+ * An entry already exists at the generation a merge commits, while the head's own conditions held:
+ * only corruption or tampering explains it (INV-D8). Counted as `Corruption` and never retried.
+ */
+export class ChangeLogCollision extends Error {
+  constructor(assetId: string, mergeGen: number) {
+    super(`asset ${assetId} already has a change-log entry at generation ${mergeGen}`);
+    this.name = 'ChangeLogCollision';
+  }
+}
 
 export const MAX_CHANGE_PARTS = 3;
 export const MAX_CHANGE_PART_BYTES = 350 * 1024;
@@ -60,7 +76,18 @@ export interface ChangeDiff {
   blocked?: { before: boolean; after: boolean };
   curationState?: { before?: string; after?: string };
   sources?: { added: string[]; removed: string[] };
+  /** Artifacts by hash, source and kind (`compactArtifact`). */
   artifacts?: { added: unknown[]; removed: unknown[] };
+}
+
+/** An artifact reference as history records it: the bounded parts that identify it. */
+function compactArtifact(a: unknown): Record<string, unknown> {
+  const r = (a ?? {}) as Record<string, unknown>;
+  return Object.fromEntries(
+    (['sha256', 'sourceId', 'kind'] as const)
+      .filter((k) => r[k] !== undefined)
+      .map((k) => [k, r[k]]),
+  );
 }
 
 export interface ChangeContext {
@@ -148,7 +175,11 @@ export function diffRecords(
     const list = (r: Record<string, unknown>) =>
       Array.isArray(r.artifacts) ? (r.artifacts as unknown[]) : [];
     const art = setDiff(list(before), list(after), (x) => canonicalJson(x));
-    if (art.added.length || art.removed.length) diff.artifacts = art;
+    if (art.added.length || art.removed.length)
+      diff.artifacts = {
+        added: art.added.map(compactArtifact),
+        removed: art.removed.map(compactArtifact),
+      };
   }
   return diff;
 }
@@ -228,14 +259,19 @@ export function changeItems(
       ...(i === 0 ? header : {}),
       fields,
     }));
-  // Too large for three parts: the changed field names only.
+  // Too large for three parts: the changed field names only, as many as fit, and how many not.
+  // The header is bounded (sources, compact artifacts, rule versions), so the budget holds.
+  const empty = { ...common(0, 1), ...header, fields: [], truncated: true, changedFields: [] };
+  let used = estimateItemBytes({ ...empty, changedFieldsOmitted: diff.fields.length });
+  const names: string[] = [];
+  for (const f of diff.fields) {
+    const bytes = elementBytes(f.field);
+    if (used + bytes > MAX_CHANGE_PART_BYTES) break;
+    names.push(f.field);
+    used += bytes;
+  }
+  const omitted = diff.fields.length - names.length;
   return [
-    {
-      ...common(0, 1),
-      ...header,
-      fields: [],
-      truncated: true,
-      changedFields: diff.fields.map((f) => f.field),
-    },
+    { ...empty, changedFields: names, ...(omitted > 0 ? { changedFieldsOmitted: omitted } : {}) },
   ];
 }

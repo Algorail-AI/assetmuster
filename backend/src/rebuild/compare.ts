@@ -102,6 +102,15 @@ function targetKeys(items: Item[]) {
   return out;
 }
 
+/** Every part of one entry, each once: parts 0 to `parts - 1`. */
+function wholeEntry(parts: Item[]): boolean {
+  const sorted = [...parts].sort((x, y) => Number(x.part) - Number(y.part));
+  const n = Number(sorted[0]?.parts);
+  return (
+    sorted.length === n && sorted.every((p, i) => Number(p.part) === i && Number(p.parts) === n)
+  );
+}
+
 export function compareInventories(
   oldItems: Item[],
   newItems: Item[],
@@ -144,27 +153,47 @@ export function compareInventories(
     else if (b.get(k) !== v) note(`differs: ${k}`);
     else if (k.startsWith('CHANGE#')) copied++;
   }
-  // The run's own history entries are the only items the rebuild may add: one entry per asset.
-  const runGens = new Map<string, Set<unknown>>();
+  // The run's own history entries are the only items the rebuild may add. Each asset holds one:
+  // every part of it, from one run, above all its copied history, at its head's merge generation
+  // (so the worker's next merge appends after it).
+  const runParts = new Map<string, Item[]>();
+  const copiedTop = new Map<string, number>();
   let runItems = 0;
   const byKey = new Map(newItems.map((i) => [keyOf(i), i]));
   for (const k of b.keys()) {
-    if (a.has(k)) continue;
     const item = byKey.get(k)!;
-    if (item.pk.startsWith('CHANGE#') && item.kind === runKind) {
+    const id = item.pk.startsWith('CHANGE#') ? item.pk.slice('CHANGE#'.length) : undefined;
+    if (a.has(k)) {
+      if (id !== undefined)
+        copiedTop.set(id, Math.max(copiedTop.get(id) ?? 0, Number(item.mergeGen) || 0));
+      continue;
+    }
+    if (id !== undefined && item.kind === runKind) {
       runItems++;
-      const id = item.pk.slice('CHANGE#'.length);
-      runGens.set(id, (runGens.get(id) ?? new Set()).add(item.mergeGen));
+      runParts.set(id, [...(runParts.get(id) ?? []), item]);
     } else note(`only in the rebuild: ${k}`);
   }
-  for (const item of newItems) {
-    if (!item.pk.startsWith('ASSET#') || item.sk !== 'HEAD') continue;
-    const id = item.pk.slice('ASSET#'.length);
-    const n = runGens.get(id)?.size ?? 0;
-    if (n !== 1) note(`asset ${id} has ${n} ${runKind} entries in its history, not 1`);
-    runGens.delete(id);
+  for (const head of newItems) {
+    if (!head.pk.startsWith('ASSET#') || head.sk !== 'HEAD') continue;
+    const id = head.pk.slice('ASSET#'.length);
+    const parts = runParts.get(id) ?? [];
+    runParts.delete(id);
+    const gens = new Set(parts.map((p) => p.mergeGen));
+    if (gens.size !== 1) {
+      note(`asset ${id} has ${gens.size} ${runKind} entries in its history, not 1`);
+      continue;
+    }
+    const gen = Number(parts[0]!.mergeGen);
+    if (!wholeEntry(parts) || new Set(parts.map((p) => p.runId)).size !== 1)
+      note(`asset ${id}'s ${runKind} entry is missing a part or mixes runs`);
+    if (!(gen > (copiedTop.get(id) ?? 0)))
+      note(`asset ${id}'s ${runKind} entry is not above its copied history`);
+    if (head.mergeGen !== gen)
+      note(
+        `asset ${id}'s head is at generation ${String(head.mergeGen)}, not its ${runKind} entry's ${gen}`,
+      );
   }
-  for (const id of runGens.keys()) note(`a ${runKind} entry for ${id}, which has no head`);
+  for (const id of runParts.keys()) note(`a ${runKind} entry for ${id}, which has no head`);
   return {
     equal: count === 0,
     differences,

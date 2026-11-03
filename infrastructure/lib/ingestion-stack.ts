@@ -109,6 +109,7 @@ export const CHANGE_ITEM_ATTRIBUTES = [
   'fields',
   'truncated',
   'changedFields',
+  'changedFieldsOmitted',
 ];
 
 /**

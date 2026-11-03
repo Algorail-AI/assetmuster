@@ -468,6 +468,20 @@ describe('the change log (ADR-0017 section 8)', () => {
     );
   });
 
+  it('S1: an entry already at the generation a merge commits is corruption, alarmed, not retried', async () => {
+    const occ = ingest(observe('cmdb'));
+    await processTodo(deps, occ);
+    const assetId = (decisionOf(occ) as { assetId: string }).assetId;
+    const sk = '000000000002#0';
+    store.changes.set(`CHANGE#${assetId}|${sk}`, { pk: `CHANGE#${assetId}`, sk, forged: true });
+    const merges = store.merges;
+    expect(await report('cmdb', { ...base, cpuCount: 16 })).not.toBe('done');
+    expect(deps.metrics).toMatchObject({ Corruption: 1 });
+    expect(store.merges).toBe(merges);
+    // The forged entry is left as it was: history is never overwritten.
+    expect(store.changes.get(`CHANGE#${assetId}|${sk}`)).toMatchObject({ forged: true });
+  });
+
   it('a merge that loses its race writes no entry; the winner writes the one for that generation', async () => {
     const occ = ingest(observe('cmdb'));
     await processTodo(deps, occ);

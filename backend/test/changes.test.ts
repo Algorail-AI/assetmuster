@@ -189,6 +189,46 @@ describe('getChanges', () => {
     expect(second.changes.map((c: any) => c.mergeGen)).toEqual([3]);
   });
 
+  it('Codex P2: reads an entry again when a part is not yet visible, before paging past it', async () => {
+    const items: ChangeItem[] = [];
+    for (const g of [3, 2, 1]) {
+      const parts = g === 2 ? 2 : 1;
+      for (let part = 0; part < parts; part++)
+        items.push({
+          pk: `CHANGE#${ASSET}`,
+          sk: `${String(g).padStart(12, '0')}#${part}`,
+          assetId: ASSET,
+          mergeGen: g,
+          part,
+          parts,
+          kind: 'merge',
+          at: 't',
+          fields: [{ field: 'hostname', after: { value: `h${g}.${part}`, provenance: prov('o') } }],
+        });
+    }
+    const store = fakeStore(items);
+    // The first query sees generation 2's part 0 but not yet its part 1, as a query can while
+    // the transaction commits; the re-read sees both.
+    const query = store.queryChanges.bind(store);
+    let first = true;
+    store.queryChanges = async (...args) => {
+      const r = await query(...args);
+      if (first) {
+        first = false;
+        return { ...r, items: r.items.filter((i) => i.sk !== '000000000002#1') };
+      }
+      return r;
+    };
+    const changes = body(await getChanges(store, ASSET, {})).changes as any[];
+    expect(changes.map((c) => [c.mergeGen, c.incomplete ?? false])).toEqual([
+      [3, false],
+      [2, false],
+      [1, false],
+    ]);
+    expect(changes[1].fields.map((f: any) => f.after.value)).toEqual(['h2.0', 'h2.1']);
+    expect(store.queries.at(-1)).toEqual({ below: 3, limit: 3 });
+  });
+
   it('passes a truncated entry through with the changed field names', async () => {
     const items = changeItems(
       { assetId: ASSET, mergeGen: 1, kind: 'merge', at: 't' },
@@ -227,8 +267,10 @@ describe('getChanges', () => {
     expect((await getChanges(store, ASSET, { cursor: 'garbage' })).statusCode).toBe(400);
     const page = body(await getChanges(store, ASSET, { limit: '2' }));
     expect((await getChanges(store, OTHER, { cursor: page.nextCursor })).statusCode).toBe(400);
-    const forged = Buffer.from(JSON.stringify({ v: 1, a: ASSET, g: 0 })).toString('base64url');
-    expect((await getChanges(store, ASSET, { cursor: forged })).statusCode).toBe(400);
+    for (const g of [0, 1_000_000_000_000, 1.5]) {
+      const forged = Buffer.from(JSON.stringify({ v: 1, a: ASSET, g })).toString('base64url');
+      expect((await getChanges(store, ASSET, { cursor: forged })).statusCode, String(g)).toBe(400);
+    }
   });
 
   it('every attribute a change item can carry is one the read role may fetch', () => {
@@ -324,6 +366,8 @@ describe('DynamoReadStore.queryChanges', () => {
       TableName: 'inv',
       KeyConditionExpression: 'pk = :pk AND sk < :below',
       ExpressionAttributeValues: { ':pk': `CHANGE#${ASSET}`, ':below': '000000000005#' },
+      // Strongly consistent: a committed entry is read whole.
+      ConsistentRead: true,
       ScanIndexForward: false,
       Limit: 30,
       ExclusiveStartKey: { pk: 'p', sk: 's' },

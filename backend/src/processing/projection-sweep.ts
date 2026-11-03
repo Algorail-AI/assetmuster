@@ -23,6 +23,7 @@ import { assetIdOfHeadKey, PROJECT_PENDING_SHARDS } from './keys.js';
 import { count, ProcessingMetric, type ProcessingMetricsWriter } from './metrics.js';
 import type { ProcessingStore } from './ports.js';
 import type { ProjectPendingIndex } from './project-pending-index.js';
+import { ChangeLogCollision } from './change-log.js';
 import { MissingMarkerError, project } from './project.js';
 import { ageSince, runProcessingSweep, type ProcessingSweepBudget } from './sweep-run.js';
 import { ValidationFailure } from './validate.js';
@@ -125,8 +126,13 @@ export async function runProjectionSweep(
             alog.info('asset projected', { outcome: 'done', result });
             return 'done';
           } catch (err) {
-            if (err instanceof ValidationFailure || err instanceof MissingMarkerError) {
-              // fold counted the missing marker; a validation failure is counted here.
+            if (
+              err instanceof ValidationFailure ||
+              err instanceof MissingMarkerError ||
+              err instanceof ChangeLogCollision
+            ) {
+              // fold counted the missing marker and merge the collision; a validation failure is
+              // counted here.
               if (err instanceof ValidationFailure)
                 count(tally, ProcessingMetric.validationFailures);
               alog.error('projection stopped for an operator', {

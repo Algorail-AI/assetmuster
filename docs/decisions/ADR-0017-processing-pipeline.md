@@ -725,7 +725,10 @@ logical content.
   record still reads no clock), `created` on an asset's first record, the changed fields with
   `before` and `after` (value and provenance), source, artifact, block and curation changes, and
   the rule versions the merge applied. Parts are packed by field in name order; the first carries
-  the rest.
+  the rest. An artifact is recorded by its hash, source and kind only (its media type has no
+  length limit), so the first part without its fields is always small; a truncated entry lists as
+  many changed field names as fit and counts the rest (`changedFieldsOmitted`). An existing entry
+  at a merge's generation is counted as `Corruption`.
 - **Blocked envelopes** carry no attributes, sources or artifacts. Entering a block records every
   value it displaced; leaving one, every value it restores. Sources and artifacts are compared only
   between two published records.
@@ -1339,15 +1342,17 @@ simpler equivalent. Each is to be revisited when its dependency lands.
   or `MERGEENGINE`: neither exists yet.
 - **Belief history (as built 2026-11-03, #76)** is phase `history`, between `views` and
   `publish`, repair mode only. It copies every `CHANGE#<assetId>` item from the live table into the
-  target with standalone puts, unchanged, resuming a long history from its checkpoint, and sets the
-  head's `mergeGen` to the highest copied generation. The publish then writes one `rebuild` entry
+  target with standalone puts, unchanged, each only where its key is absent (a taken key is read
+  back and must hold exactly the same item, else the run stops), resuming a long history from its
+  checkpoint, and sets the head's `mergeGen` to the highest copied generation. The publish then writes one `rebuild` entry
   at the next generation (conditioned on the head's `mergeGen`), its diff against the live current
   record: empty when the rebuild reproduced the record, and otherwise what the rebuild corrected.
   The role's grants on the live table are `Query` on `CHANGE#*` and `GetItem` on `ASSET#*`
   projected to a current record's own attributes, both read-only, instead of the `Query` on
-  `ASSET#*` planned above; on the target, `PutItem` on `CHANGE#*`, never an update or delete. The
-  comparison requires every original entry in the rebuild unchanged, and exactly one `rebuild`
-  entry per asset. An evidence restore (ADR-0018) reads no live table: its publish writes one
+  `ASSET#*` planned above; on the target, `PutItem` and reads on `CHANGE#*`, never an update or
+  delete. The comparison requires every original entry in the rebuild unchanged, and for each
+  asset exactly one `rebuild` entry: every part present, from one run, above all its copied
+  history, at the head's `mergeGen`. An evidence restore (ADR-0018) reads no live table: its publish writes one
   `restore` entry per asset, the first of that asset's history; carrying the earlier history from
   a point-in-time recovery is #102.
 - **Guards are not written.** An absent guard reads as generation 0, which the worker handles;
