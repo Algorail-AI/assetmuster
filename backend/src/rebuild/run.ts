@@ -30,9 +30,15 @@
  * inventory table, then verifies the result. A runner deployed in one stage does nothing in the
  * other's phases.
  *
+ * **Belief history** (the change log, section 8) is not derived from evidence, so it is carried,
+ * not rebuilt: a repair rebuild copies every entry from the live table, and each asset's publish
+ * appends one `rebuild` entry, its diff against the live record. An evidence restore cannot read
+ * history from evidence, so each asset's publish appends one `restore` entry, the first of its
+ * history (copying it from a backup of the inventory table is a follow-up).
+ *
  * Not in this version, by design, because the pieces they rebuild do not exist yet: steward
- * decisions (Phase 3), belief history (the change log, section 8), findings, the `MERGEENGINE`
- * marker, and the schema compatibility check of section 5. Guards are not written: an absent
+ * decisions (Phase 3), findings, the `MERGEENGINE` marker, and the schema compatibility check of
+ * section 5. Guards are not written: an absent
  * guard reads as generation 0, which the worker handles, and guard counters are housekeeping.
  */
 import { createHash, randomUUID } from 'node:crypto';
@@ -53,6 +59,7 @@ import {
   type OccurrenceId,
 } from '../processing/keys.js';
 import { loadOccurrence, readArchivedOccurrence } from '../processing/load.js';
+import { changeItems } from '../processing/change-log.js';
 import { blockedEnvelope, mergeRecord, targetKeyOf } from '../processing/merge.js';
 import {
   MAX_CURRENT_RECORD_BYTES,
@@ -75,6 +82,7 @@ export const PHASES = [
   'reviews',
   'identity',
   'views',
+  'history',
   'publish',
   'done',
 ] as const;
@@ -103,6 +111,7 @@ const SHARDED = new Set<Phase>([
   'evidence',
   'identity',
   'views',
+  'history',
   'publish',
   'verify',
 ]);
@@ -1537,6 +1546,58 @@ function foldEntry(
   applyOccurrence(view, occurrence);
 }
 
+// ----- Phase 8: belief history (repair only)
+
+interface HistoryProgress {
+  assetId: string;
+  cursor?: Cursor;
+  top: number;
+}
+
+/**
+ * Copy every change-log entry of each asset from the live table into the target, unchanged, and
+ * set the head's merge generation to the highest copied, so the publish and every later merge
+ * append after it. Copies are idempotent, so a resumed asset repeats them harmlessly; a long
+ * history is resumed from its checkpoint.
+ */
+const history: Runner = async (deps, run, s) =>
+  overAssets(deps, run, s, async (assetId) => {
+    const { store } = deps;
+    const saved = s.cursor?.asset as HistoryProgress | undefined;
+    const resume = saved?.assetId === assetId ? saved : undefined;
+    let top = resume?.top ?? 0;
+    let cursor = resume?.cursor;
+    do {
+      const page = await store.queryLiveChanges(assetId, cursor);
+      for (const item of page.items) {
+        const gen = item.mergeGen;
+        if (item.pk !== `CHANGE#${assetId}` || !Number.isSafeInteger(gen) || (gen as number) < 1)
+          throw new StopRun(`change-log item ${item.pk} / ${item.sk} of ${assetId} is malformed`);
+        // History is never overwritten: a taken key must already hold exactly this item (a
+        // resumed page copying it again), or the run stops.
+        if ((await store.putChange(item)) === 'exists') {
+          const there = await store.getChange(item);
+          if (!there || canonicalJson(there) !== canonicalJson(item))
+            throw new StopRun(
+              `change-log item ${item.pk} / ${item.sk} already holds something else in the target`,
+            );
+        }
+        top = Math.max(top, gen as number);
+      }
+      bump(s, 'historyItems', page.items.length);
+      cursor = page.cursor;
+      if (cursor && !budgetLeft(deps)) {
+        s.cursor = { ...s.cursor, asset: { assetId, cursor, top } };
+        return false;
+      }
+    } while (cursor);
+    if (top > 0) {
+      await store.setMergeGen(assetId, top);
+      bump(s, 'historyAssets');
+    }
+    return true;
+  });
+
 // ----- Phase 9: publish
 
 /**
@@ -1579,9 +1640,26 @@ const publish: Runner = async (deps, run, s) => {
     const bytes = estimateItemBytes({ pk: `ASSET#${assetId}`, sk: 'CURRENT', ...record });
     const blocked = bytes > MAX_CURRENT_RECORD_BYTES;
     const current = blocked ? blockedEnvelope(record, bytes) : record;
+    // The run's own history entry, one above the copied history: a repair's diff against the
+    // live record (what the rebuild changed), a restore's the first entry of the asset's history.
+    const restore = run.mode === 'restore';
+    const mergeGen = head.mergeGen + 1;
+    const changes = changeItems(
+      {
+        assetId,
+        mergeGen,
+        kind: restore ? 'restore' : 'rebuild',
+        at: deps.now().toISOString(),
+        runId: run.runId,
+      },
+      restore ? undefined : await store.getLiveCurrent(assetId),
+      current,
+    );
     const plan = {
       assetId,
       runId: run.runId,
+      mergeGen,
+      changes,
       state: { viewsVersion: head.viewsVersion, foldedGen: head.assignGen, targetKey },
       blocked,
       current,
@@ -1623,6 +1701,7 @@ const PHASE_RUNNERS: Record<WorkPhase, Runner> = {
   evidence,
   identity,
   views,
+  history,
   publish,
   verify: verifyRestore,
 };

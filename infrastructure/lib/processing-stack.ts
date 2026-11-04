@@ -22,6 +22,7 @@ import {
   type DeploymentConfig,
 } from './config.js';
 import { musterFunction } from './function.js';
+import { CURRENT_RECORD_ATTRIBUTES } from './ingestion-stack.js';
 import type { StorageStack } from './storage-stack.js';
 import { liveObservationsStream, liveTables, type TableRef } from './tables.js';
 
@@ -306,6 +307,9 @@ export class ProcessingStack extends Stack {
       ['IDX#*'],
       transactionOnly,
     );
+    // The change log (section 8): appended in the merge's own transaction. No update or delete,
+    // so no role of the pipeline can rewrite history (INV-D8).
+    grant('InvChangeLog', ['dynamodb:PutItem'], inventory.tableArn, ['CHANGE#*'], transactionOnly);
     grant(
       'InvChecks',
       ['dynamodb:ConditionCheckItem'],
@@ -907,6 +911,8 @@ export class ProcessingStack extends Stack {
       ['IDX#*'],
       transactionOnly,
     );
+    // The change log (section 8): appended in the merge's transaction, never updated or deleted.
+    grant('InvChangeLog', ['dynamodb:PutItem'], inventory.tableArn, ['CHANGE#*'], transactionOnly);
     grant('InvChecks', ['dynamodb:ConditionCheckItem'], inventory.tableArn, ['ASSET#*'], noReturn);
 
     // ----- Control table: the rules merge reads and checks, and exactly its own checkpoint.
@@ -1095,7 +1101,7 @@ export class ProcessingStack extends Stack {
         'TargetReads',
         ['dynamodb:GetItem', 'dynamodb:Query'],
         targetArn,
-        keys(['ASSET#*', 'ID#*', 'TYPE#*']),
+        keys(['ASSET#*', 'ID#*', 'TYPE#*', 'CHANGE#*']),
       );
       grant('TargetWrites', ['dynamodb:PutItem', 'dynamodb:UpdateItem'], targetArn, {
         ...keys(['ASSET#*', 'ID#*', 'TYPE#*']),
@@ -1111,6 +1117,24 @@ export class ProcessingStack extends Stack {
         ...keys(['ASSET#*']),
         ...noReturn,
       });
+      // Belief history (ADR-0017 section 8): copied entries (standalone puts) and the run's own
+      // entry (in the publish transaction). Never an update or a delete.
+      grant('TargetChangeLog', ['dynamodb:PutItem'], targetArn, {
+        ...keys(['CHANGE#*']),
+        ...noReturn,
+      });
+      if (!restore) {
+        // ----- The live inventory table, read-only, for a repair's belief history alone: its
+        // change log, and its current records' own attributes for the rebuilt entry's diff
+        // (never a source view or ledger entry). A restore reads no live table.
+        const liveArn = tableArn(liveInventory);
+        grant('LiveHistoryReads', ['dynamodb:Query'], liveArn, keys(['CHANGE#*']));
+        grant('LiveCurrentReads', ['dynamodb:GetItem'], liveArn, {
+          ...keys(['ASSET#*']),
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': CURRENT_RECORD_ATTRIBUTES },
+          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+        });
+      }
 
       // ----- Observations table: read-only. The scan is the one way to enumerate decisions, so
       // it is limited to the attributes the rebuild needs; observation bodies are read by key.

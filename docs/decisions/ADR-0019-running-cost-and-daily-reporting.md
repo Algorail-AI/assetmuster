@@ -125,6 +125,16 @@ runs about two seconds. With its two alarms and two metric series, about $0.85 a
 assets and $1.05 at 10,000, mostly the alarms and metrics. Each schema activation or source edit then
 recomputes every asset once: about $0.04 at 2,000 assets and $0.20 at 10,000.
 
+**Since 2026-11-03 the merge also keeps the change log** (ADR-0017 section 8). It reads nothing
+new: the merge already reads the published record. It writes an entry only when belief changes,
+not for a report that repeats the same values. At one changed value in ten reports, that is about
+12,000 entries a month at 2,000 assets and 90,000 at 10,000, each about 1 to 2 KB: 4 write units
+inside the merge's transaction. Under $0.05 a month in writes at 2,000 assets, about $0.25 at
+10,000. Entries never expire, so storage with point-in-time recovery grows about 1 cent a month
+each month at 2,000 assets and 6 cents at 10,000: under $0.25 a month in all after a year at
+2,000, about $1 at 10,000. A new asset's first entry holds every value, about 15 KB, once. A
+repair rebuild copies every entry: about $0.20 more at 2,000 assets after a year, $1.50 at 10,000.
+
 Adding two S3 PUTs per observation (occurrence and decision), one raw-body PUT per request, one
 archive GET, Lambda (about one 512 MB second per observation, a planning allowance), the HTTP API,
 and log ingestion gives **about $80 per million observations** in batches of 100, and about $88

@@ -430,6 +430,15 @@ asset_where() { # asset_where ASSET-ID JQ-TEST: wait until the asset read satisf
     sleep 2
   done
 }
+changes_where() { # changes_where ASSET-ID JQ-TEST: wait until the asset's history satisfies the test
+  local deadline=$((SECONDS + ${SMOKE_PROCESS_SECONDS:-90})) code
+  while :; do
+    code=$(admin GET "/v1/assets/$1/changes")
+    [[ "$code" == 200 ]] && jq -e "$2" "$TMP/body" >/dev/null 2>&1 && { echo ok; return 0; }
+    ((SECONDS >= deadline)) && { echo "$code"; return 1; }
+    sleep 2
+  done
+}
 submit() { # submit OBSERVATION-ID [jq-edit]: one observation for SRC_A; prints its instance
   observation "$SRC_A" "$1" "${2:-.}" > "$TMP/p.json"
   [[ "$(ingest /v1/observations "$TMP/p.json" "$TOKEN")" == 202 ]] || return 1
@@ -924,6 +933,7 @@ DELETE|/v1/collectors/$ABSENT_COLLECTOR||administrator|404
 PUT|/v1/schema|{}|administrator|400
 GET|/v1/assets?type=virtual-system||administrator steward operator auditor reader|200
 GET|/v1/assets/$ABSENT_ASSET||administrator steward operator auditor reader|404
+GET|/v1/assets/$ABSENT_ASSET/changes||administrator steward operator auditor reader|404
 GET|/v1/assets.csv?type=virtual-system&columns=||administrator steward operator auditor reader|200
 GET|/v1/review||$reviewers|200
 GET|/v1/review/$ABSENT_REVIEW||$reviewers|404
@@ -1494,6 +1504,26 @@ else
   I=$(submit "smoke-$RUN-new" ".identifiers[\"vm-id\"] = \"vm-smoke-$RUN\"") && D=$(decision_of "$SRC_A" "smoke-$RUN-new" "$I") || D=""
   jq -e --arg a "$ASSET_A" '.kind == "assigned" and .created == true and .assetId != $a' <<<"${D:-null}" >/dev/null 2>&1
   expect $? "a new vm-id creates a new asset" "${D:0:300}"
+
+  # Change history (ADR-0017 section 8, #76): the new asset's first merge recorded its creation;
+  # a changed value appends one entry; a report repeating the same values appends none.
+  NEW_ASSET=$(jq -r 'select(.kind == "assigned") | .assetId' <<<"${D:-null}" 2>/dev/null)
+  if [[ -n "$NEW_ASSET" ]]; then
+    check "the new asset's history records its creation, from this run's report" ok \
+      "$(changes_where "$NEW_ASSET" "(.changes | length) == 1 and .changes[0].created == true and .changes[0].kind == \"merge\"
+        and ([.changes[0].fields[] | select(.field == \"deviceName\") | .after.provenance.observationId] == [\"smoke-$RUN-new\"])")" "$(body)"
+    I=$(submit "smoke-$RUN-new2" ".identifiers[\"vm-id\"] = \"vm-smoke-$RUN\" | .attributes.cpuCount = 4") || I=""
+    check "a changed value appends one entry, from 2 to 4, naming its report" ok \
+      "$(changes_where "$NEW_ASSET" "(.changes | length) == 2 and .changes[0].mergeGen > .changes[1].mergeGen
+        and (.changes[0].fields | length) == 1 and (.changes[0].fields[0] | .field == \"cpuCount\"
+          and .before.value == 2 and .after.value == 4 and .after.provenance.observationId == \"smoke-$RUN-new2\")")" "$(body)"
+    I=$(submit "smoke-$RUN-new3" ".identifiers[\"vm-id\"] = \"vm-smoke-$RUN\" | .attributes.cpuCount = 4") || I=""
+    check "the asset is merged again from a report repeating the same values" ok \
+      "$(asset_where "$NEW_ASSET" ".asset.attributes.cpuCount.provenance.observationId == \"smoke-$RUN-new3\"")" "$(body)"
+    check "that repeat appends no entry to the history" 200 "$(admin GET "/v1/assets/$NEW_ASSET/changes")" "$(body)"
+    jq -e '(.changes | length) == 2' "$TMP/body" >/dev/null
+    expect $? "the history still holds two entries" "$(head -c 300 "$TMP/body")"
+  fi
 
   I=$(submit "smoke-$RUN-b" ".identifiers = {\"vm-id\": \"vm-smoke-$RUN-b\", \"source-native-id\": \"nat-$RUN\"}") &&
     D=$(decision_of "$SRC_A" "smoke-$RUN-b" "$I") || D=""

@@ -109,6 +109,8 @@ function fromEnvironment() {
       control: config.controlTable,
       evidenceBucket: config.evidenceBucket,
       target,
+      // A repair rebuild reads the live table's history; a restore reads no live table.
+      ...(stage === undefined && live ? { live } : {}),
     },
   );
   return createRebuildHandler({

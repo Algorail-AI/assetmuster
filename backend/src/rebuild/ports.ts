@@ -8,6 +8,7 @@
  * inventory table and the run's own checkpoint item.
  */
 import type { IndexItem } from '../field-index.js';
+import type { ChangeItem } from '../processing/change-log.js';
 import type { BoundedObject } from '../store/bounded-object.js';
 import type { SourceRecord } from '../store/types.js';
 import type { OccurrenceId } from '../processing/keys.js';
@@ -53,6 +54,13 @@ export interface RebuildPublish {
   pointers: { schemaRevision: string; registryVersion: string };
   /** The record's field-index entries; the target is fresh, so there is nothing to delete. */
   index: IndexItem[];
+  /** The generation this publish commits: one above the highest copied history entry. */
+  mergeGen: number;
+  /**
+   * The run's own change-log entry at `mergeGen` (`rebuild` or `restore`), each part put only
+   * where its key is absent.
+   */
+  changes: ChangeItem[];
 }
 
 export interface RebuildHead {
@@ -132,7 +140,25 @@ export interface RebuildStore {
     lease: { token: string; now: string; claimSeq?: number | null },
   ): Promise<'ok' | 'lost'>;
 
+  // ----- The live inventory table: a repair rebuild's belief history only (section 13, phase 8)
+  /** One page of an asset's change-log items in the live table, in key order, strongly. */
+  queryLiveChanges(
+    assetId: string,
+    cursor?: Cursor,
+  ): Promise<{ items: ChangeItem[]; cursor?: Cursor }>;
+  /** Strong read of an asset's current record in the live table, for the rebuilt entry's diff. */
+  getLiveCurrent(assetId: string): Promise<Record<string, unknown> | undefined>;
+
   // ----- The fresh target inventory table (the only table it writes)
+  /**
+   * Copy one change-log item unchanged: a standalone put, only where its key is absent. `exists`
+   * when the key is taken; the runner then reads it back and compares.
+   */
+  putChange(item: ChangeItem): Promise<'written' | 'exists'>;
+  /** Strong read of one change-log item of the target. */
+  getChange(key: { pk: string; sk: string }): Promise<ChangeItem | undefined>;
+  /** Set the head's merge generation to the highest copied history entry's. */
+  setMergeGen(assetId: string, mergeGen: number): Promise<void>;
   /** Create the head with its type, or confirm an existing head has the same type. */
   ensureHead(assetId: string, assetType: string): Promise<'ok' | 'type-conflict'>;
   getHolder(key: { pk: string; sk: string }): Promise<HolderRecord | undefined>;
@@ -172,7 +198,9 @@ export interface RebuildStore {
   /** Strong read of the target head's generations and `rebuiltBy`. */
   getHead(
     assetId: string,
-  ): Promise<(RebuildHead & { viewsVersion: number; rebuiltBy?: string }) | undefined>;
+  ): Promise<
+    (RebuildHead & { viewsVersion: number; mergeGen: number; rebuiltBy?: string }) | undefined
+  >;
 }
 
 /** A table item as written: its key and every attribute. */

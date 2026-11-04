@@ -406,4 +406,11 @@ describe('restore inventory stage: the repair grants, on the now-live generation
     );
     expect(JSON.stringify(r.statements)).not.toMatch(/table\/muster-dev-(observations|control)"/);
   });
+
+  it('reads no live inventory table: a restore does not carry belief history', () => {
+    expect(r.statements.some((s) => String(s.Sid).startsWith('Live'))).toBe(false);
+    expect(JSON.stringify(r.statements)).not.toContain('inventory-g1');
+    // Its own history entries still go to the target.
+    expect(JSON.stringify(r.sid('TargetChangeLog').Resource)).toContain('muster-dev-inventory-g2');
+  });
 });

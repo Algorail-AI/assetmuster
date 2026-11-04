@@ -423,6 +423,110 @@ describe('repair rebuild: acceptance', () => {
   });
 });
 
+describe('repair rebuild: belief history (ADR-0017 sections 8 and 13)', () => {
+  const heads = () => [...rb.target.values()].filter((i) => i.sk === 'HEAD');
+  const live = (assetId: string) =>
+    [...store.changes.values()].filter((c) => c.pk === `CHANGE#${assetId}`);
+  const copied = (assetId: string) =>
+    [...rb.target.values()].filter((c) => c.pk === `CHANGE#${assetId}`);
+  /** Five more reports, each changing a value: a history longer than one page. */
+  async function longHistory(a1: { sourceId: string; observationId: string; instance: string }) {
+    for (let n = 0; n < 5; n++)
+      await process(
+        observe('cmdb', {
+          identifiers: { 'vm-id': 'vm-0001', hostname: 'web-01' },
+          attributes: { deviceName: `web-01-v${n}`, hypervisor: 'hv-a' },
+        }),
+      );
+    return (decisionOf(a1) as { assetId: string }).assetId;
+  }
+
+  it('copies every entry unchanged, then appends one rebuild entry per asset above it', async () => {
+    const { a1 } = await deployment();
+    const asset = await longHistory(a1);
+    expect(live(asset).length).toBeGreaterThan(5);
+    const s = await rebuild();
+    expect(s.done).toBe(true);
+    expect(s.counts.historyAssets).toBe(9);
+    for (const head of heads()) {
+      const id = String(head.assetId);
+      const original = live(id);
+      const top = Math.max(...original.map((c) => Number(c.mergeGen)));
+      const target = copied(id);
+      for (const c of original) expect(target, `${c.pk} ${c.sk}`).toContainEqual(c);
+      const own = target.filter((c) => !original.some((o) => o.sk === c.sk));
+      // The rebuild reproduced every record, so its entry records the run and no change.
+      expect(own).toEqual([
+        {
+          pk: `CHANGE#${id}`,
+          sk: `${String(top + 1).padStart(12, '0')}#0`,
+          assetId: id,
+          mergeGen: top + 1,
+          part: 0,
+          parts: 1,
+          kind: 'rebuild',
+          at: '2026-10-18T09:00:00.000Z',
+          runId: 'run-1',
+          assetType: 'virtual-system',
+          rules: expect.any(Object),
+          fields: [],
+        },
+      ]);
+      // The worker's next merge appends above the rebuild's entry.
+      expect(head.mergeGen, id).toBe(top + 1);
+    }
+  });
+
+  it('records what the rebuild changed against the live record', async () => {
+    const { a1 } = await deployment();
+    const asset = (decisionOf(a1) as { assetId: string }).assetId;
+    const attrs = store.current.get(asset)!.attributes as Record<string, { value: unknown }>;
+    const right = attrs.deviceName!.value;
+    attrs.deviceName!.value = 'wrong';
+    expect((await rebuild()).done).toBe(true);
+    const own = copied(asset).find((c) => c.kind === 'rebuild')!;
+    expect(own.fields).toEqual([
+      {
+        field: 'deviceName',
+        before: expect.objectContaining({ value: 'wrong' }),
+        after: expect.objectContaining({ value: right }),
+      },
+    ]);
+  });
+
+  it('resumes a long history across invocations that run out of time', async () => {
+    const { a1 } = await deployment();
+    await longHistory(a1);
+    const s = await rebuild(3);
+    expect(s.done).toBe(true);
+    const cmp = compareInventories(inventoryItems(store), rb.targetItems());
+    expect(cmp.differences).toEqual([]);
+    expect(cmp.history.copied).toBe(store.changes.size);
+    expect(cmp.history.runItems).toBe(9);
+  });
+
+  it('Codex P2: never overwrites a target history item that holds something else', async () => {
+    const { a1 } = await deployment();
+    const asset = (decisionOf(a1) as { assetId: string }).assetId;
+    const [first] = live(asset);
+    // A stale or forged item already at a live entry's key in the target: the copy must stop.
+    rb.target.set(`${first!.pk}\u0000${first!.sk}`, { ...first!, fields: [] });
+    const s = await rebuild();
+    expect(s.stopped).toMatchObject({ phase: 'history' });
+    expect(s.stopped!.reason).toContain('already holds something else');
+    expect(rb.target.get(`${first!.pk}\u0000${first!.sk}`)!.fields).toEqual([]);
+  });
+
+  it('stops on a malformed history item in the live table', async () => {
+    const { a1 } = await deployment();
+    const asset = (decisionOf(a1) as { assetId: string }).assetId;
+    store.changes.set('x', { pk: `CHANGE#${asset}`, sk: '000000000099#0', mergeGen: 'x' });
+    const s = await rebuild();
+    expect(s.stopped).toMatchObject({ phase: 'history' });
+    expect(s.stopped!.reason).toContain('malformed');
+  });
+});
+
 describe('repair rebuild in shards (ADR-0018 section 8)', () => {
   it('gives the same result in four shards as in one, with every shard taking a part', async () => {
     await deployment();

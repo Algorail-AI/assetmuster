@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { emptyView } from '../src/processing/views.js';
 import { compareInventories, type Item } from '../src/rebuild/compare.js';
 import { main } from '../src/rebuild/compare-cli.js';
+import { CURRENT_ATTRIBUTES } from '../src/read/handler.js';
 import { createRebuildHandler } from '../src/rebuild/handler.js';
 import { DynamoRebuildStore, SCAN_ATTRIBUTES } from '../src/rebuild/store.js';
 import { silentLog } from './fakes.js';
@@ -16,7 +17,7 @@ interface Sent {
   input: Record<string, any>;
 }
 
-function stub(answer: (cmd: Sent, n: number) => unknown = () => ({})) {
+function stub(answer: (cmd: Sent, n: number) => unknown = () => ({}), live?: string) {
   const sent: Sent[] = [];
   const client = {
     async send(cmd: Sent) {
@@ -29,7 +30,13 @@ function stub(answer: (cmd: Sent, n: number) => unknown = () => ({})) {
   const store = new DynamoRebuildStore(
     client as unknown as DynamoDBDocumentClient,
     client as unknown as S3Client,
-    { observations: 'obs', control: 'ctl', evidenceBucket: 'bucket', target: 'inv-g2' },
+    {
+      observations: 'obs',
+      control: 'ctl',
+      evidenceBucket: 'bucket',
+      target: 'inv-g2',
+      ...(live ? { live } : {}),
+    },
   );
   return { store, sent };
 }
@@ -408,6 +415,7 @@ describe('DynamoRebuildStore', () => {
             sources: new Set(['b', 'a']),
             assignGen: 2,
             viewsVersion: 1,
+            mergeGen: 4,
             rebuiltBy: 'r',
           },
         };
@@ -436,6 +444,7 @@ describe('DynamoRebuildStore', () => {
       sources: ['a', 'b'],
       assignGen: 2,
       viewsVersion: 1,
+      mergeGen: 4,
       rebuiltBy: 'r',
     });
     const empty = stub(() => ({}));
@@ -459,18 +468,27 @@ describe('DynamoRebuildStore', () => {
       current: { assetId: 'A' },
       pointers: { schemaRevision: '1', registryVersion: 'v' },
       index: [{ pk: 'IDX#server#hostname', sk: '=web-01#ASSET#A', assetId: 'A' }],
+      mergeGen: 5,
+      changes: [{ pk: 'CHANGE#A', sk: '000000000005#0', kind: 'rebuild', fields: [] }],
     };
     expect(await store.publish(p)).toBe('ok');
     const items = sent[0]!.input.TransactItems;
-    // The index entries go to the fresh target in the same transaction.
-    expect(items).toHaveLength(5);
+    // The index entries and the run's history entry go to the fresh target in one transaction.
+    expect(items).toHaveLength(6);
     expect(items[4].Put).toEqual({
       TableName: 'inv-g2',
       Item: { pk: 'IDX#server#hostname', sk: '=web-01#ASSET#A', assetId: 'A' },
     });
+    expect(items[5].Put).toEqual({
+      TableName: 'inv-g2',
+      Item: { pk: 'CHANGE#A', sk: '000000000005#0', kind: 'rebuild', fields: [] },
+      ConditionExpression: 'attribute_not_exists(pk)',
+    });
+    // Published one above the copied history, and only from there.
     expect(items[0].Update.ConditionExpression).toBe(
-      'attribute_exists(pk) AND attribute_not_exists(rebuiltBy)',
+      'attribute_exists(pk) AND attribute_not_exists(rebuiltBy) AND mergeGen = :m',
     );
+    expect(items[0].Update.ExpressionAttributeValues).toMatchObject({ ':m': 4, ':m1': 5 });
     expect(items[0].Update.UpdateExpression).toContain('REMOVE mergeBlocked');
     expect(items[1].Put).toMatchObject({
       TableName: 'inv-g2',
@@ -508,6 +526,8 @@ describe('DynamoRebuildStore', () => {
         current: {},
         pointers: { schemaRevision: '1', registryVersion: 'v' },
         index: [],
+        mergeGen: 1,
+        changes: [],
       });
     expect(await cancel(['None', 'None', 'TransactionConflict', 'None'])).toBe('contended');
     expect(await cancel(['ConditionalCheckFailed', 'None', 'TransactionConflict', 'None'])).toBe(
@@ -525,9 +545,21 @@ describe('compareInventories', () => {
     assetId: 'A',
     sources: new Set(['b', 'a']),
     assignGen: 3,
+    // The head's merge generation is the run entry's (the `run` item below).
+    mergeGen: 1,
     mergedState: { targetKey: target },
     ...extra,
   });
+  /** The rebuild's own history entry for asset A, which every rebuilt asset has exactly one of. */
+  const run: Item = {
+    pk: 'CHANGE#A',
+    sk: '000000000001#0',
+    kind: 'rebuild',
+    mergeGen: 1,
+    part: 0,
+    parts: 1,
+    runId: 'r',
+  };
   const current = (registryVersion: string, value = 'x'): Item => ({
     pk: 'ASSET#A',
     sk: 'CURRENT',
@@ -549,13 +581,15 @@ describe('compareInventories', () => {
       { pk: 'ASSET#A', sk: 'LEDGER#1', gen: 1, occurrence: {} },
       { pk: 'ASSET#A', sk: 'SRC#s#VALUES', version: 1, values: {} },
       { pk: 'ID#x', sk: 'CLAIM', assetId: 'A', version: 1, raws: ['x'] },
+      run,
     ];
     expect(compareInventories(a, b)).toEqual({
       equal: true,
       differences: [],
       differenceCount: 0,
       olderRules: 0,
-      items: { old: 4, new: 4 },
+      history: { copied: 0, runItems: 1, notCarried: 0 },
+      items: { old: 4, new: 5 },
     });
   });
 
@@ -584,24 +618,111 @@ describe('compareInventories', () => {
   it('compares a record merged under older rules without its version stamps, but still its values', () => {
     const same = compareInventories(
       [head('1|old|m'), current('old')],
-      [head('1|new|m'), current('new')],
+      [head('1|new|m'), current('new'), run],
     );
     expect(same).toMatchObject({ equal: true, olderRules: 1 });
     const value = compareInventories(
       [head('1|old|m'), current('old', 'x')],
-      [head('1|new|m'), current('new', 'y')],
+      [head('1|new|m'), current('new', 'y'), run],
     );
     expect(value.differences).toEqual(['differs: ASSET#A / CURRENT']);
     // Under the same rules, a stamp difference is a real difference.
-    expect(compareInventories([head('t'), current('old')], [head('t'), current('new')]).equal).toBe(
-      false,
-    );
+    expect(
+      compareInventories([head('t'), current('old')], [head('t'), current('new'), run]).equal,
+    ).toBe(false);
     expect(
       compareInventories(
         [head('t'), { pk: 'ASSET#A', sk: 'CURRENT' }],
-        [head('u'), { pk: 'ASSET#A', sk: 'CURRENT' }],
+        [head('u'), { pk: 'ASSET#A', sk: 'CURRENT' }, run],
       ).equal,
     ).toBe(true);
+  });
+
+  it('requires every original history entry copied unchanged, and one run entry per asset', () => {
+    const entry = (gen: number, extra: Record<string, unknown> = {}): Item => ({
+      pk: 'CHANGE#A',
+      sk: `${String(gen).padStart(12, '0')}#0`,
+      kind: 'merge',
+      mergeGen: gen,
+      part: 0,
+      parts: 1,
+      fields: [{ field: 'f' }],
+      ...extra,
+    });
+    const rebuilt = (gen: number, extra: Record<string, unknown> = {}) =>
+      entry(gen, { kind: 'rebuild', runId: 'r2', fields: [], ...extra });
+    // The rebuilt head sits at its run entry's generation, one above the copied history.
+    const at = (gen: number) => head('t', { mergeGen: gen });
+    const copied = [entry(1), entry(2), entry(3, { kind: 'rebuild', runId: 'r1' })];
+    const original = [head('t'), ...copied];
+    const ok = compareInventories(original, [at(4), ...copied, rebuilt(4)]);
+    expect(ok.differences).toEqual([]);
+    expect(ok).toMatchObject({ equal: true, history: { copied: 3, runItems: 1, notCarried: 0 } });
+    // A two-part run entry is one entry.
+    const two = [rebuilt(4, { parts: 2 }), rebuilt(4, { sk: '000000000004#1', part: 1, parts: 2 })];
+    expect(compareInventories(original, [at(4), ...copied, ...two]).equal).toBe(true);
+    const r = (items: Item[]) => compareInventories(original, items).differences;
+    expect(r([at(4), entry(1), copied[2]!, rebuilt(4)])).toEqual([
+      'only in the original: CHANGE#A / 000000000002#0',
+    ]);
+    expect(r([at(4), entry(1), entry(2, { fields: [] }), copied[2]!, rebuilt(4)])).toEqual([
+      'differs: CHANGE#A / 000000000002#0',
+    ]);
+    expect(r([at(4), ...copied])).toEqual(['asset A has 0 rebuild entries in its history, not 1']);
+    expect(r([at(5), ...copied, rebuilt(4), rebuilt(5)])).toEqual([
+      'asset A has 2 rebuild entries in its history, not 1',
+    ]);
+    // Only the run's own kind may be added: never a merge entry the original lacks.
+    expect(r([at(4), ...copied, rebuilt(4), entry(5)])).toEqual([
+      'only in the rebuild: CHANGE#A / 000000000005#0',
+    ]);
+    expect(r([at(4), ...copied, rebuilt(4), { ...rebuilt(1), pk: 'CHANGE#B' }])).toEqual([
+      'a rebuild entry for B, which has no head',
+    ]);
+    // Codex review: a run entry missing a part, or of two runs, does not pass.
+    expect(r([at(4), ...copied, two[0]!])).toEqual([
+      "asset A's rebuild entry is missing a part or mixes runs",
+    ]);
+    expect(r([at(4), ...copied, two[0]!, { ...two[1]!, runId: 'other' }])).toEqual([
+      "asset A's rebuild entry is missing a part or mixes runs",
+    ]);
+    // A head left behind its run entry would make the next merge collide with it.
+    expect(r([at(0), ...copied, rebuilt(4)])).toEqual([
+      "asset A's head is at generation 0, not its rebuild entry's 4",
+    ]);
+    // A run entry below the copied history is not after it.
+    expect(
+      compareInventories([head('t'), entry(1), entry(5)], [at(3), entry(1), entry(5), rebuilt(3)])
+        .differences,
+    ).toEqual(["asset A's rebuild entry is not above its copied history"]);
+  });
+
+  it("after a restore, counts the original's history instead of comparing it", () => {
+    const original = [
+      head('t'),
+      { pk: 'CHANGE#A', sk: '000000000001#0', kind: 'merge', mergeGen: 1, part: 0, parts: 1 },
+    ];
+    const restored = {
+      pk: 'CHANGE#A',
+      sk: '000000000001#0',
+      kind: 'restore',
+      mergeGen: 1,
+      part: 0,
+      parts: 1,
+      runId: 'r',
+    };
+    expect(compareInventories(original, [head('t'), restored], { restore: true })).toMatchObject({
+      equal: true,
+      history: { copied: 0, runItems: 1, notCarried: 1 },
+    });
+    // Without the option, the same tables differ: a rebuild must carry history.
+    expect(compareInventories(original, [head('t'), restored]).equal).toBe(false);
+    // A restore's entry is `restore`, never `rebuild`.
+    expect(
+      compareInventories(original, [head('t'), { ...restored, kind: 'rebuild' }], {
+        restore: true,
+      }).equal,
+    ).toBe(false);
   });
 });
 
@@ -610,15 +731,25 @@ describe('compareInventories and the field index', () => {
     pk: 'ASSET#A',
     sk: 'HEAD',
     assetId: 'A',
+    mergeGen: 1,
     mergedState: { targetKey },
   });
   const entry = (sk: string): Item => ({ pk: 'IDX#vs#deviceName', sk, assetId: 'A' });
 
   it('compares index entries, except those of an asset merged under an older engine', () => {
     // Same rules: a missing or different entry is a real difference.
+    const run: Item = {
+      pk: 'CHANGE#A',
+      sk: '000000000001#0',
+      kind: 'rebuild',
+      mergeGen: 1,
+      part: 0,
+      parts: 1,
+      runId: 'r',
+    };
     const exact = compareInventories(
       [head('1|r|merge-2'), entry('=web-01#ASSET#A')],
-      [head('1|r|merge-2'), entry('=web-02#ASSET#A')],
+      [head('1|r|merge-2'), entry('=web-02#ASSET#A'), run],
     );
     expect(exact.differences).toEqual([
       'only in the original: IDX#vs#deviceName / =web-01#ASSET#A',
@@ -632,6 +763,7 @@ describe('compareInventories and the field index', () => {
         head('1|r|merge-2'),
         { pk: 'ASSET#A', sk: 'CURRENT', mergeEngineVersion: 'merge-2' },
         entry('=web-01#ASSET#A'),
+        run,
       ],
     );
     expect(older).toMatchObject({ equal: true, olderRules: 1 });
@@ -697,5 +829,87 @@ describe('rebuild handler', () => {
       phase: 'config',
       reason: expect.stringContaining('pointer is missing'),
     });
+  });
+});
+
+describe('DynamoRebuildStore: belief history', () => {
+  it("reads the live table's history and current record strongly, and copies into the target", async () => {
+    const { store, sent } = stub(
+      (cmd, n) =>
+        n === 0
+          ? {
+              Items: [{ pk: 'CHANGE#A', sk: '000000000001#0', mergeGen: 1 }],
+              LastEvaluatedKey: { x: 1 },
+            }
+          : n === 1
+            ? { Item: { pk: 'ASSET#A', sk: 'CURRENT', assetId: 'A' } }
+            : {},
+      'inv-g1',
+    );
+    expect(await store.queryLiveChanges('A', { pk: 'CHANGE#A', sk: '0' })).toEqual({
+      items: [{ pk: 'CHANGE#A', sk: '000000000001#0', mergeGen: 1 }],
+      cursor: { x: 1 },
+    });
+    expect(sent[0]!.input).toEqual({
+      TableName: 'inv-g1',
+      KeyConditionExpression: 'pk = :pk',
+      ExpressionAttributeValues: { ':pk': 'CHANGE#A' },
+      ConsistentRead: true,
+      ExclusiveStartKey: { pk: 'CHANGE#A', sk: '0' },
+    });
+    expect(await store.getLiveCurrent('A')).toEqual({ pk: 'ASSET#A', sk: 'CURRENT', assetId: 'A' });
+    expect(sent[1]!.input).toMatchObject({
+      TableName: 'inv-g1',
+      Key: { pk: 'ASSET#A', sk: 'CURRENT' },
+      ConsistentRead: true,
+    });
+    // Only a current record's own attributes: the role may read nothing else in the live table.
+    expect(Object.values(sent[1]!.input.ExpressionAttributeNames as object).sort()).toEqual(
+      [...CURRENT_ATTRIBUTES].sort(),
+    );
+    expect(await store.putChange({ pk: 'CHANGE#A', sk: '000000000001#0', mergeGen: 1 })).toBe(
+      'written',
+    );
+    // History is copied only where its key is absent, never over an existing entry.
+    expect(sent[2]!.input).toEqual({
+      TableName: 'inv-g2',
+      Item: { pk: 'CHANGE#A', sk: '000000000001#0', mergeGen: 1 },
+      ConditionExpression: 'attribute_not_exists(pk)',
+      ReturnValues: 'NONE',
+    });
+    await store.setMergeGen('A', 7);
+    expect(sent[3]!.input).toMatchObject({
+      TableName: 'inv-g2',
+      Key: { pk: 'ASSET#A', sk: 'HEAD' },
+      UpdateExpression: 'SET mergeGen = :g',
+      ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(rebuiltBy)',
+      ExpressionAttributeValues: { ':g': 7 },
+    });
+  });
+
+  it('answers exists when a copied history key is taken, and reads it back strongly', async () => {
+    const taken = stub(() => err('ConditionalCheckFailedException'));
+    expect(await taken.store.putChange({ pk: 'CHANGE#A', sk: '000000000001#0' })).toBe('exists');
+    await expect(
+      stub(() => err('Throttled')).store.putChange({ pk: 'CHANGE#A', sk: 'x' }),
+    ).rejects.toThrow('Throttled');
+    const read = stub(() => ({ Item: { pk: 'CHANGE#A', sk: '000000000001#0', mergeGen: 1 } }));
+    expect(await read.store.getChange({ pk: 'CHANGE#A', sk: '000000000001#0' })).toEqual({
+      pk: 'CHANGE#A',
+      sk: '000000000001#0',
+      mergeGen: 1,
+    });
+    expect(read.sent[0]!.input).toEqual({
+      TableName: 'inv-g2',
+      Key: { pk: 'CHANGE#A', sk: '000000000001#0' },
+      ConsistentRead: true,
+    });
+  });
+
+  it('refuses to read history when it was given no live table, as in a restore', async () => {
+    const { store, sent } = stub();
+    await expect(store.queryLiveChanges('A')).rejects.toThrow('no live inventory table');
+    await expect(store.getLiveCurrent('A')).rejects.toThrow('no live inventory table');
+    expect(sent).toHaveLength(0);
   });
 });

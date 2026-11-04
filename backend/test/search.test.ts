@@ -764,7 +764,7 @@ describe('the list route', () => {
   it('reads repeated filters from the raw query string, commas and all', async () => {
     const { store } = fakeStore([...fleet(), record(9, { hostname: 'a,b', site: 'bldg-1' })]);
     const handler = createHandler({
-      store,
+      store: { ...store, queryChanges: async () => ({ items: [] }) },
       access: { issuer, clientIds: ['web'] },
       log: silentLog,
     });

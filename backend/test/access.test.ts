@@ -29,6 +29,8 @@ const EXPECTED: Record<string, Role[]> = {
   // ADR-0015 read routes: every role reads; sensitive fields are masked in the response.
   'GET /v1/assets': ['administrator', 'steward', 'operator', 'auditor', 'reader'],
   'GET /v1/assets/{assetId}': ['administrator', 'steward', 'operator', 'auditor', 'reader'],
+  // An asset's change history: everyone who can open the asset (maintainer, 2026-11-03).
+  'GET /v1/assets/{assetId}/changes': ['administrator', 'steward', 'operator', 'auditor', 'reader'],
   // CSV export: a read-only user may export (requirements §12.2).
   'GET /v1/assets.csv': ['administrator', 'steward', 'operator', 'auditor', 'reader'],
   // The read-only review queue: stewards work it, auditors oversee it.

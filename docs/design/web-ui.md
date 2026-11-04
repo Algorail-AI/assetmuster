@@ -56,7 +56,8 @@ the phase that completes it. Role names are from §12.2 of the requirements.
 | Provenance panel, conflicts | `AssetDetail` | read-only + | 2 | per-field provenance in the current record |
 | Manual override set / edit / release | `AssetDetail` | steward | 3 | `PUT`/`DELETE /v1/assets/{assetId}/manual/{field}` (proposed) |
 | Identifiers, per-source view | `AssetHistory` | read-only + | 2 | `/identifiers`, `/sources` (proposed) |
-| Observations, change log, assignments | `AssetHistory` | auditor + | 2 | `/observations`, `/changes`, `/assignments` (proposed) |
+| Change log | `AssetDetail` (a card on the asset page) | read-only + | 2 | `GET /v1/assets/{assetId}/changes` — **exists today** (maintainer decision, 2026-11-03: everyone who can open the asset) |
+| Observations, assignments | `AssetHistory` | auditor + | 2 | `/observations`, `/assignments` (proposed) |
 | Review queue list | `ReviewQueue` | steward, auditor | 2 | `GET /v1/review` and `GET /v1/review/{itemId}`, read-only, from the control `byStatus` index (A10) — **exist today** |
 | Review decision | `ReviewItem` | steward | 3 | `POST /v1/review/{itemId}/decision` (proposed) |
 | Findings list | `Findings` | steward, operator | 2 | `GET /v1/findings` (proposed) |
@@ -199,7 +200,7 @@ Detail and rationale in ADR-0015. Summary, so the gap is countable:
 | `GET /v1/assets/{assetId}/identifiers` | identifiers with `validFrom` / `validTo` | 2 |
 | `GET /v1/assets/{assetId}/sources` | each source's own latest effective values | 2 |
 | `GET /v1/assets/{assetId}/observations` | evidence timeline, cursor paged | 2 |
-| `GET /v1/assets/{assetId}/changes` | merged-record change log with rule and version | 2 |
+| `GET /v1/assets/{assetId}/changes` | merged-record change log with rule and version — **exists today** | 2 |
 | `GET /v1/assets/{assetId}/assignments` | assignment and correction history | 2 |
 | `GET /v1/assets.csv?filter&columns` | Phase 1 export: the list endpoint in CSV, escaped server-side | 1 |
 | `GET /v1/sources/{sourceId}/batches` | submissions with accepted, duplicate and rejected counts, and the per-field problems of a rejected batch (ADR-0014) | 2 |

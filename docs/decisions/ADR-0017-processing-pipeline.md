@@ -703,6 +703,43 @@ versions, generations, `updatedAt`, and the pending attributes. A property test 
 permutations of the same observations, folded and merged under fixed rules, produce identical
 logical content.
 
+**As built (2026-11-03, #76).** The change log follows this section with three amendments.
+- **What counts as a change.** An entry is written when a field's value changes, or the basis of
+  the belief does: a different source wins, a different rule selects it, or it falls back to the
+  schema default. Also when the record is created, a source starts or stops reporting the asset,
+  artifacts are added or removed, the record becomes blocked or unblocked, or its curation state
+  changes. A newer report that repeats the same value under the same source and rule is **not** a
+  change, though the record then cites it. Neither are `lastObservedAt`, per-source receipt times
+  or the rule-version stamps. Read literally, "logical content differs" would count every report,
+  since every report becomes the provenance of what it repeats: about 4,000 entries a day at
+  2,000 assets with two daily sources, nearly all saying nothing changed, and 30 to 60 times the
+  storage. The `AssetHistory` artboard already shows the narrower version. Logical content is
+  still what determinism is asserted on; this definition is the change log's alone.
+- **Layout.** An entry is `CHANGE#<assetId>` / `<generation, 12 digits>#<part>`, in a partition
+  of its own rather than under `ASSET#<assetId>`. The read role then lists history without being
+  able to list an asset's views or ledger, and the processing roles' only grant on it is a
+  transactional put, so nothing in the pipeline can update or delete history (INV-D8). Each part
+  is put on `attribute_not_exists(pk)`; an existing entry at the generation a merge commits, with
+  the head's conditions holding, is corruption and is thrown, not retried. An entry carries
+  `kind` (`merge`, `rebuild` or `restore`), `at` (the wall-clock time of the publish: the merged
+  record still reads no clock), `created` on an asset's first record, the changed fields with
+  `before` and `after` (value and provenance), source, artifact, block and curation changes, and
+  the rule versions the merge applied. Parts are packed by field in name order; the first carries
+  the rest. An artifact is recorded by its hash, source and kind only (its media type has no
+  length limit), so the first part without its fields is always small; a truncated entry lists as
+  many changed field names as fit and counts the rest (`changedFieldsOmitted`). An existing entry
+  at a merge's generation is counted as `Corruption`.
+- **Blocked envelopes** carry no attributes, sources or artifacts. Entering a block records every
+  value it displaced; leaving one, every value it restores. Sources and artifacts are compared only
+  between two published records.
+
+The merge engine version is unchanged (`merge-2`): the record is not, so no re-merge is needed.
+During the deploy that introduces it, a merge by the old code writes no entry; the next merge's
+entry is still against the record that merge published. Assets merged before have no history
+until their next change. Every role that can read an asset may read its history (maintainer
+decision, 2026-11-03), masked by the record's rule. Cost: under $0.25 a month after a year at
+2,000 assets reported daily, about $1 at 10,000 (ADR-0019 section 2).
+
 ### 9. Merge semantics
 
 Each field's strategy comes from the schema. The ranking keys are:
@@ -1301,9 +1338,23 @@ simpler equivalent. Each is to be revisited when its dependency lands.
 - **No drain step.** Phase 2 already requires every table decision to equal its S3 copy, which
   is what the drain guarantees. Observations still awaiting archive confirmation keep their hot
   items (expiry is set only on confirmation), so the rebuild reads those from the table.
-- **Steward decisions, belief history and findings** are not rebuilt, and the role has no grant
-  on `DECSTEWARD#`, the previous table or `MERGEENGINE`: none of them exist yet. The publish
-  writes no `rebuilt` change entry.
+- **Steward decisions and findings** are not rebuilt, and the role has no grant on `DECSTEWARD#`
+  or `MERGEENGINE`: neither exists yet.
+- **Belief history (as built 2026-11-03, #76)** is phase `history`, between `views` and
+  `publish`, repair mode only. It copies every `CHANGE#<assetId>` item from the live table into the
+  target with standalone puts, unchanged, each only where its key is absent (a taken key is read
+  back and must hold exactly the same item, else the run stops), resuming a long history from its
+  checkpoint, and sets the head's `mergeGen` to the highest copied generation. The publish then writes one `rebuild` entry
+  at the next generation (conditioned on the head's `mergeGen`), its diff against the live current
+  record: empty when the rebuild reproduced the record, and otherwise what the rebuild corrected.
+  The role's grants on the live table are `Query` on `CHANGE#*` and `GetItem` on `ASSET#*`
+  projected to a current record's own attributes, both read-only, instead of the `Query` on
+  `ASSET#*` planned above; on the target, `PutItem` and reads on `CHANGE#*`, never an update or
+  delete. The comparison requires every original entry in the rebuild unchanged, and for each
+  asset exactly one `rebuild` entry: every part present, from one run, above all its copied
+  history, at the head's `mergeGen`. An evidence restore (ADR-0018) reads no live table: its publish writes one
+  `restore` entry per asset, the first of that asset's history; carrying the earlier history from
+  a point-in-time recovery is #102.
 - **Guards are not written.** An absent guard reads as generation 0, which the worker handles;
   guard counters are housekeeping.
 - **Views and heads are one phase.** Each asset's ledger is folded once, and its head written

@@ -238,7 +238,7 @@ echo "--- compare $LIVE with $TARGET"
 pnpm --dir "$ROOT" --filter @muster/backend -s exec tsx src/rebuild/compare-cli.ts "$REGION" "$LIVE" "$TARGET" > "$TMP/compare.json" 2>&1
 rc=$?
 if [[ $rc -eq 0 ]]; then
-  check "the rebuilt inventory equals the live one ($(jq -r '.items.new' "$TMP/compare.json") items, $(jq -r '.olderRules' "$TMP/compare.json") merged under older rules)" ok
+  check "the rebuilt inventory equals the live one ($(jq -r '.items.new' "$TMP/compare.json") items, $(jq -r '.olderRules' "$TMP/compare.json") merged under older rules, $(jq -r '.history.copied' "$TMP/compare.json") history items copied)" ok
 else
   check "the rebuilt inventory equals the live one" failed "$(jq -c '{differenceCount, differences: .differences[:5]}' "$TMP/compare.json" 2>/dev/null || head -c 300 "$TMP/compare.json")"
 fi

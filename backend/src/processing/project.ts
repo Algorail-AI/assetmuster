@@ -5,6 +5,7 @@
  * repeat run is a no-op.
  */
 import { indexChanges, indexItems, type IndexItem } from '../field-index.js';
+import { ChangeLogCollision, changeItems } from './change-log.js';
 import { estimateItemBytes } from '../store/item-size.js';
 import type { Logger } from '../logging.js';
 import type { ViewPart } from './keys.js';
@@ -34,6 +35,8 @@ export interface ProjectDeps {
   store: ProcessingStore;
   log: Logger;
   metrics: ProcessingMetrics;
+  /** Wall-clock time, for the change log's `at` only: the merged record reads no clock. */
+  now: () => Date;
   /**
    * Stop once `now()` reaches `at`: before each occurrence a fold loads and before a merge (the
    * re-merge pass, inside Lambda's time limit).
@@ -168,9 +171,11 @@ async function merge(
     return 'newer';
   if (same(head.mergeBlocked)) return 'blocked';
 
-  // The published record's index entries, to be replaced. Read after the head: a merge that
-  // commits in between changes `mergeGen`, which cancels this one.
-  const before = await publishedIndex(deps, await store.getCurrent(assetId));
+  // The published record, for its index entries (to be replaced) and the change log's diff. Read
+  // after the head: a merge that commits in between changes `mergeGen`, which cancels this one,
+  // so the diff is always against the record at exactly generation `mergeGen`.
+  const published = await store.getCurrent(assetId);
+  const before = await publishedIndex(deps, published);
   // A deadline is checked before each further read, so nothing starts after it.
   const stop = () => stopAtDeadline(deps, `merge of ${assetId}`);
   const views = await store.getAllViews(assetId, stop);
@@ -211,17 +216,36 @@ async function merge(
     throw new ProjectionError(
       `merge of ${assetId} would change ${index.put.length + index.delete.length} index entries`,
     );
+  // Belief history (section 8): the entry this merge appends, keyed by the generation it
+  // commits; none when only housekeeping changed.
+  const changes = changeItems(
+    { assetId, mergeGen: head.mergeGen + 1, kind: 'merge', at: deps.now().toISOString() },
+    published,
+    current,
+  );
+  if (changes.some((c) => c.truncated))
+    deps.log.warn('change-log entry too large; recorded the changed field names only', {
+      assetId,
+      mergeGen: head.mergeGen + 1,
+    });
   // The last point to stop at a deadline: nothing of this merge is written before it.
   stop();
-  const result = await store.commitMerge({
-    assetId,
-    read: { mergeGen: head.mergeGen, viewsVersion: head.viewsVersion, assignGen: head.assignGen },
-    state,
-    blocked,
-    current,
-    pointers,
-    index,
-  });
+  const result = await store
+    .commitMerge({
+      assetId,
+      read: { mergeGen: head.mergeGen, viewsVersion: head.viewsVersion, assignGen: head.assignGen },
+      state,
+      blocked,
+      current,
+      pointers,
+      index,
+      changes,
+    })
+    .catch((err: unknown) => {
+      // History already written at this generation: corruption, alarmed once here (INV-D8).
+      if (err instanceof ChangeLogCollision) count(deps.metrics, ProcessingMetric.corruption);
+      throw err;
+    });
   if (result === 'conflict') return 'retry';
   return blocked ? 'blocked' : 'merged';
 }

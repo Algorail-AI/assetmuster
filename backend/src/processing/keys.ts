@@ -117,6 +117,14 @@ export const processingKeys = {
   claim: (idPk: string) => ({ pk: idPk, sk: 'CLAIM' }),
   guard: (idPk: string) => ({ pk: idPk, sk: 'GUARD' }),
   lookup: (idPk: string, assetId: string) => ({ pk: idPk, sk: `ASSET#${assetId}` }),
+  /**
+   * One part of a change-log entry (ADR-0017 section 8, as built): a partition per asset, sorted
+   * by the merge generation that wrote it, then the part (0 to 2).
+   */
+  change: (assetId: string, mergeGen: number, part: number) => ({
+    pk: `CHANGE#${assetId}`,
+    sk: `${gen12(mergeGen)}#${part}`,
+  }),
   typeListing: (assetType: string, assetId: string) => ({
     pk: `TYPE#${enc(assetType)}`,
     sk: `ASSET#${assetId}`,

@@ -7,6 +7,7 @@
 import type { CompiledSchema } from '@muster/shared';
 import type { BoundedObject } from '../store/bounded-object.js';
 import type { IndexItem, IndexKey } from '../field-index.js';
+import type { ChangeItem } from './change-log.js';
 import type { SourceRecord } from '../store/types.js';
 import type { OccurrenceId } from './keys.js';
 import type { Decision, HolderRecord, MergeState, PendingMarker, SourceView } from './model.js';
@@ -169,4 +170,9 @@ export interface MergeCommit {
   pointers: { schemaRevision: string; registryVersion: string };
   /** Field-index entries to put and delete, in the same transaction (field-index.ts). */
   index: { put: IndexItem[]; delete: IndexKey[] };
+  /**
+   * The change-log entry's parts (change-log.ts), at most three, each put only where its key is
+   * absent: a history entry is never overwritten. Empty when only housekeeping changed.
+   */
+  changes: ChangeItem[];
 }

@@ -10,6 +10,12 @@
  * field-index entries, which follow the rules they were merged under (a `merge-1` record has
  * none). Its values and provenance must still match. The re-merge pass (section 7) is what will
  * keep originals current; it is not built yet.
+ *
+ * **Belief history** (the change log, section 8) is carried, not rebuilt. After a repair rebuild,
+ * every entry of the original must be in the rebuild unchanged, and the rebuild holds exactly one
+ * more entry per asset: the run's own `rebuild` entry. After an evidence restore (`restore`), the
+ * original's history is not carried over, so it is counted, not compared, and each asset holds
+ * exactly one `restore` entry.
  */
 import { canonicalJson } from '@muster/shared';
 
@@ -22,7 +28,17 @@ export interface Comparison {
   differenceCount: number;
   /** Assets compared without rule-version stamps, because the original was merged under older rules. */
   olderRules: number;
+  /**
+   * Change-log items: equal in both tables (`copied`), the run's own entries' items (`runItems`),
+   * and the original's left out of a restore's comparison (`notCarried`).
+   */
+  history: { copied: number; runItems: number; notCarried: number };
   items: { old: number; new: number };
+}
+
+export interface CompareOptions {
+  /** The rebuilt table came from an evidence restore, which does not carry history over. */
+  restore?: boolean;
 }
 
 const HEAD_HOUSEKEEPING = [
@@ -86,17 +102,36 @@ function targetKeys(items: Item[]) {
   return out;
 }
 
-export function compareInventories(oldItems: Item[], newItems: Item[]): Comparison {
+/** Every part of one entry, each once: parts 0 to `parts - 1`. */
+function wholeEntry(parts: Item[]): boolean {
+  const sorted = [...parts].sort((x, y) => Number(x.part) - Number(y.part));
+  const n = Number(sorted[0]?.parts);
+  return (
+    sorted.length === n && sorted.every((p, i) => Number(p.part) === i && Number(p.parts) === n)
+  );
+}
+
+export function compareInventories(
+  oldItems: Item[],
+  newItems: Item[],
+  options: CompareOptions = {},
+): Comparison {
+  const runKind = options.restore ? 'restore' : 'rebuild';
+  let notCarried = 0;
   const oldTargets = targetKeys(oldItems);
   const newTargets = targetKeys(newItems);
   const older = new Set<string>();
   for (const [pk, t] of oldTargets)
     if (newTargets.has(pk) && newTargets.get(pk) !== t) older.add(pk);
 
-  const index = (items: Item[]) => {
+  const index = (items: Item[], side: 'old' | 'new') => {
     const m = new Map<string, string>();
     for (const item of items) {
       if (item.pk.startsWith('IDX#') && older.has(`ASSET#${String(item.assetId)}`)) continue;
+      if (side === 'old' && options.restore && item.pk.startsWith('CHANGE#')) {
+        notCarried++;
+        continue;
+      }
       let form = logical(item);
       if (!form) continue;
       if (item.sk === 'CURRENT' && older.has(item.pk)) form = withoutRuleStamps(form);
@@ -104,24 +139,67 @@ export function compareInventories(oldItems: Item[], newItems: Item[]): Comparis
     }
     return m;
   };
-  const a = index(oldItems);
-  const b = index(newItems);
+  const a = index(oldItems, 'old');
+  const b = index(newItems, 'new');
   const differences: string[] = [];
   let count = 0;
   const note = (d: string) => {
     count++;
     if (differences.length < MAX_DIFFERENCES) differences.push(d);
   };
+  let copied = 0;
   for (const [k, v] of a) {
     if (!b.has(k)) note(`only in the original: ${k}`);
     else if (b.get(k) !== v) note(`differs: ${k}`);
+    else if (k.startsWith('CHANGE#')) copied++;
   }
-  for (const k of b.keys()) if (!a.has(k)) note(`only in the rebuild: ${k}`);
+  // The run's own history entries are the only items the rebuild may add. Each asset holds one:
+  // every part of it, from one run, above all its copied history, at its head's merge generation
+  // (so the worker's next merge appends after it).
+  const runParts = new Map<string, Item[]>();
+  const copiedTop = new Map<string, number>();
+  let runItems = 0;
+  const byKey = new Map(newItems.map((i) => [keyOf(i), i]));
+  for (const k of b.keys()) {
+    const item = byKey.get(k)!;
+    const id = item.pk.startsWith('CHANGE#') ? item.pk.slice('CHANGE#'.length) : undefined;
+    if (a.has(k)) {
+      if (id !== undefined)
+        copiedTop.set(id, Math.max(copiedTop.get(id) ?? 0, Number(item.mergeGen) || 0));
+      continue;
+    }
+    if (id !== undefined && item.kind === runKind) {
+      runItems++;
+      runParts.set(id, [...(runParts.get(id) ?? []), item]);
+    } else note(`only in the rebuild: ${k}`);
+  }
+  for (const head of newItems) {
+    if (!head.pk.startsWith('ASSET#') || head.sk !== 'HEAD') continue;
+    const id = head.pk.slice('ASSET#'.length);
+    const parts = runParts.get(id) ?? [];
+    runParts.delete(id);
+    const gens = new Set(parts.map((p) => p.mergeGen));
+    if (gens.size !== 1) {
+      note(`asset ${id} has ${gens.size} ${runKind} entries in its history, not 1`);
+      continue;
+    }
+    const gen = Number(parts[0]!.mergeGen);
+    if (!wholeEntry(parts) || new Set(parts.map((p) => p.runId)).size !== 1)
+      note(`asset ${id}'s ${runKind} entry is missing a part or mixes runs`);
+    if (!(gen > (copiedTop.get(id) ?? 0)))
+      note(`asset ${id}'s ${runKind} entry is not above its copied history`);
+    if (head.mergeGen !== gen)
+      note(
+        `asset ${id}'s head is at generation ${String(head.mergeGen)}, not its ${runKind} entry's ${gen}`,
+      );
+  }
+  for (const id of runParts.keys()) note(`a ${runKind} entry for ${id}, which has no head`);
   return {
     equal: count === 0,
     differences,
     differenceCount: count,
     olderRules: older.size,
+    history: { copied, runItems, notCarried },
     items: { old: a.size, new: b.size },
   };
 }

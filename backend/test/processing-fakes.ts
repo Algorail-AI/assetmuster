@@ -3,6 +3,7 @@
  * every plan's conditions are checked first, then all of its writes apply, or none do. Hooks let
  * a test run something just before a commit (a racing worker) or lose a response after it.
  */
+import { ChangeLogCollision } from '../src/processing/change-log.js';
 import {
   compileSchema,
   type CompiledSchema,
@@ -50,6 +51,8 @@ export class FakeProcessingStore implements ProcessingStore {
   current = new Map<string, Record<string, unknown>>();
   /** Field-index entries by `pk|sk`. */
   fieldIndex = new Map<string, IndexItem>();
+  /** Change-log parts, by `pk|sk` (change-log.ts). */
+  changes = new Map<string, Record<string, unknown> & { pk: string; sk: string }>();
   reviews = new Map<string, Record<string, unknown>>();
   decisionObjects = new Map<string, string>();
   /** Occurrence archive objects (observations/…), written by `ingest` as ingestion does. */
@@ -412,6 +415,9 @@ export class FakeProcessingStore implements ProcessingStore {
     // DynamoDB refuses a transaction that names one key twice, before applying any of it.
     const keys = [...m.index.delete, ...m.index.put].map((i) => `${i.pk}|${i.sk}`);
     if (new Set(keys).size !== keys.length) throw new Error('two operations on one item');
+    for (const c of m.changes)
+      if (this.changes.has(`${c.pk}|${c.sk}`))
+        throw new ChangeLogCollision(m.assetId, m.read.mergeGen + 1);
     head.mergeGen += 1;
     head.mergedState = m.state;
     if (m.blocked) head.mergeBlocked = m.state;
@@ -421,6 +427,7 @@ export class FakeProcessingStore implements ProcessingStore {
     this.current.set(m.assetId, structuredClone(m.current));
     for (const k of m.index.delete) this.fieldIndex.delete(`${k.pk}|${k.sk}`);
     for (const i of m.index.put) this.fieldIndex.set(`${i.pk}|${i.sk}`, structuredClone(i));
+    for (const c of m.changes) this.changes.set(`${c.pk}|${c.sk}`, structuredClone(c));
     this.merges++;
     return 'ok' as const;
   }

@@ -22,8 +22,10 @@ import {
 import { encodeKeyComponent } from '@muster/shared';
 import { controlKeys } from '../keys.js';
 import { processingKeys, VIEW_PARTS, type OccurrenceId } from '../processing/keys.js';
+import type { ChangeItem } from '../processing/change-log.js';
 import type { HolderRecord, SourceView } from '../processing/model.js';
 import { DynamoProcessingStore, measured, toHolder, viewItem } from '../processing/store.js';
+import { CURRENT_ATTRIBUTES } from '../read/handler.js';
 import { readBoundedObject } from '../store/bounded-object.js';
 import type { SourceRecord } from '../store/types.js';
 import type {
@@ -45,6 +47,11 @@ export interface RebuildTables {
   evidenceBucket: string;
   /** The fresh inventory table this run fills. */
   target: string;
+  /**
+   * The live inventory table, read for belief history only: its change-log entries and current
+   * records (section 13, phase 8). A repair rebuild's alone; a restore reads no live table.
+   */
+  live?: string;
 }
 
 /** Must match REBUILD_SCAN_ATTRIBUTES in the processing stack (the role's scan projection). */
@@ -553,8 +560,81 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
       sources: sources instanceof Set ? [...(sources as Set<string>)].sort() : [],
       assignGen: Number(item.assignGen ?? 0),
       viewsVersion: Number(item.viewsVersion ?? 0),
+      mergeGen: Number(item.mergeGen ?? 0),
       ...(typeof item.rebuiltBy === 'string' ? { rebuiltBy: item.rebuiltBy } : {}),
     };
+  }
+
+  // ----- The live inventory table (belief history)
+
+  private liveTable(): string {
+    if (!this.t.live) throw new Error('this run has no live inventory table to read history from');
+    return this.t.live;
+  }
+
+  async queryLiveChanges(assetId: string, cursor?: Cursor) {
+    const r = await this.doc.send(
+      new QueryCommand({
+        TableName: this.liveTable(),
+        KeyConditionExpression: 'pk = :pk',
+        ExpressionAttributeValues: { ':pk': `CHANGE#${assetId}` },
+        ConsistentRead: true,
+        ...(cursor ? { ExclusiveStartKey: cursor } : {}),
+      }),
+    );
+    return {
+      items: (r.Items ?? []) as ChangeItem[],
+      ...(r.LastEvaluatedKey ? { cursor: r.LastEvaluatedKey } : {}),
+    };
+  }
+
+  /** Projected to a current record's own attributes: the role may read nothing else there. */
+  async getLiveCurrent(assetId: string) {
+    const names = Object.fromEntries(CURRENT_ATTRIBUTES.map((a, i) => [`#a${i}`, a]));
+    const r = await this.doc.send(
+      new GetCommand({
+        TableName: this.liveTable(),
+        Key: processingKeys.current(assetId),
+        ConsistentRead: true,
+        ProjectionExpression: Object.keys(names).join(', '),
+        ExpressionAttributeNames: names,
+      }),
+    );
+    return r.Item as Record<string, unknown> | undefined;
+  }
+
+  async putChange(item: ChangeItem) {
+    try {
+      await this.doc.send(
+        new PutCommand({
+          TableName: this.t.target,
+          Item: measured(item),
+          ConditionExpression: 'attribute_not_exists(pk)',
+          ReturnValues: 'NONE',
+        }),
+      );
+      return 'written' as const;
+    } catch (err) {
+      if (isConditionFailure(err)) return 'exists' as const;
+      throw err;
+    }
+  }
+
+  async getChange(key: { pk: string; sk: string }) {
+    return (await this.get(this.t.target, key)) as ChangeItem | undefined;
+  }
+
+  async setMergeGen(assetId: string, mergeGen: number) {
+    await this.doc.send(
+      new UpdateCommand({
+        TableName: this.t.target,
+        Key: processingKeys.head(assetId),
+        UpdateExpression: 'SET mergeGen = :g',
+        ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(rebuiltBy)',
+        ExpressionAttributeValues: { ':g': mergeGen },
+        ReturnValues: 'NONE',
+      }),
+    );
   }
 
   async publish(p: RebuildPublish): Promise<'ok' | 'conflict' | 'contended'> {
@@ -567,10 +647,16 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
                 TableName: this.t.target,
                 Key: processingKeys.head(p.assetId),
                 UpdateExpression: p.blocked
-                  ? 'SET mergeGen = :one, mergedState = :st, mergeBlocked = :st, rebuiltBy = :run'
-                  : 'SET mergeGen = :one, mergedState = :st, rebuiltBy = :run REMOVE mergeBlocked',
-                ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(rebuiltBy)',
-                ExpressionAttributeValues: { ':one': 1, ':st': p.state, ':run': p.runId },
+                  ? 'SET mergeGen = :m1, mergedState = :st, mergeBlocked = :st, rebuiltBy = :run'
+                  : 'SET mergeGen = :m1, mergedState = :st, rebuiltBy = :run REMOVE mergeBlocked',
+                ConditionExpression:
+                  'attribute_exists(pk) AND attribute_not_exists(rebuiltBy) AND mergeGen = :m',
+                ExpressionAttributeValues: {
+                  ':m': p.mergeGen - 1,
+                  ':m1': p.mergeGen,
+                  ':st': p.state,
+                  ':run': p.runId,
+                },
               },
             },
             {
@@ -596,6 +682,14 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
               },
             },
             ...p.index.map((item) => ({ Put: { TableName: this.t.target, Item: item } })),
+            // The run's history entry, only where its key is absent: history is never rewritten.
+            ...p.changes.map((item) => ({
+              Put: {
+                TableName: this.t.target,
+                Item: measured(item),
+                ConditionExpression: 'attribute_not_exists(pk)',
+              },
+            })),
           ],
         }),
       );

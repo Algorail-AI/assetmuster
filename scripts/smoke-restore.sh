@@ -216,9 +216,11 @@ if [[ $? -eq 0 ]]; then
 else
   check "the restored observations equal the live ones" failed "$(jq -c '{differenceCount, differences: .differences[:5]}' "$TMP/obs.json" 2>/dev/null || head -c 300 "$TMP/obs.json")"
 fi
-pnpm --dir "$ROOT" --filter @muster/backend -s exec tsx src/rebuild/compare-cli.ts "$REGION" "$LIVE_INV" "$NEW_INV" > "$TMP/inv.json" 2>&1
+# A restore does not carry the change log over (ADR-0018 section 10): --restore counts the live
+# history instead of comparing it, and wants one restore entry per asset.
+pnpm --dir "$ROOT" --filter @muster/backend -s exec tsx src/rebuild/compare-cli.ts "$REGION" "$LIVE_INV" "$NEW_INV" --restore > "$TMP/inv.json" 2>&1
 if [[ $? -eq 0 ]]; then
-  check "the restored inventory equals the live one ($(jq -r '.items.new' "$TMP/inv.json") items, $(jq -r '.olderRules' "$TMP/inv.json") merged under older rules)" ok
+  check "the restored inventory equals the live one ($(jq -r '.items.new' "$TMP/inv.json") items, $(jq -r '.olderRules' "$TMP/inv.json") merged under older rules, $(jq -r '.history.notCarried' "$TMP/inv.json") history items not carried)" ok
 else
   check "the restored inventory equals the live one" failed "$(jq -c '{differenceCount, differences: .differences[:5]}' "$TMP/inv.json" 2>/dev/null || head -c 300 "$TMP/inv.json")"
 fi

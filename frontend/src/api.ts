@@ -119,6 +119,41 @@ export interface Asset {
   registryVersion?: string;
 }
 
+/** One side of a changed field: its value and the provenance behind it. */
+export interface ChangeSide {
+  value: unknown;
+  provenance?: Record<string, unknown>;
+}
+
+/** A changed field in a history entry: before and after (absent: no value), or masked. */
+export type FieldChange =
+  { field: string; masked: true } | { field: string; before?: ChangeSide; after?: ChangeSide };
+
+/** One entry of an asset's change history (ADR-0017 section 8): one merge that changed belief. */
+export interface ChangeEntry {
+  mergeGen: number;
+  at: string;
+  kind: 'merge' | 'rebuild' | 'restore';
+  runId?: string;
+  created?: true;
+  blocked?: { before: boolean; after: boolean };
+  curationState?: { before?: string; after?: string };
+  sources?: { added: string[]; removed: string[] };
+  artifacts?: { added: unknown[]; removed: unknown[] };
+  truncated?: true;
+  changedFields?: string[];
+  /** Changed fields too many to list even by name. */
+  changedFieldsOmitted?: number;
+  incomplete?: true;
+  fields: FieldChange[];
+}
+
+export interface ChangePage {
+  assetId: string;
+  changes: ChangeEntry[];
+  nextCursor?: string;
+}
+
 /** Why the pipeline held a report back (backend ParkedSummary reasons; ADR-0017 section 3). */
 export type ReviewReason =
   | 'ambiguous'
@@ -249,6 +284,11 @@ export class Api {
   }
   getAsset(assetId: string) {
     return this.call<{ asset: Asset }>('GET', `/v1/assets/${enc(assetId)}`).then((b) => b.asset);
+  }
+  /** One page of an asset's change history, newest first. */
+  getChanges(assetId: string, cursor?: string) {
+    const q = cursor ? `?${new URLSearchParams({ cursor })}` : '';
+    return this.call<ChangePage>('GET', `/v1/assets/${enc(assetId)}/changes${q}`);
   }
   listReviews(cursor?: string) {
     const q = cursor ? `?${new URLSearchParams({ cursor })}` : '';

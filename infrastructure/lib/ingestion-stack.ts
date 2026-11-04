@@ -88,6 +88,30 @@ export const REVIEW_ITEM_ATTRIBUTES = [
  */
 export const REPORT_ITEM_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'observation'];
 
+/** A change-log item's attributes; must match CHANGE_ATTRIBUTES in backend/src/read/handler.ts. */
+export const CHANGE_ITEM_ATTRIBUTES = [
+  'pk',
+  'sk',
+  'assetId',
+  'mergeGen',
+  'part',
+  'parts',
+  'kind',
+  'at',
+  'runId',
+  'assetType',
+  'created',
+  'blocked',
+  'curationState',
+  'sources',
+  'artifacts',
+  'rules',
+  'fields',
+  'truncated',
+  'changedFields',
+  'changedFieldsOmitted',
+];
+
 /**
  * Inventory read routes (ADR-0015) and the read-only review queue, served by the read function
  * with the same authorizers.
@@ -95,6 +119,7 @@ export const REPORT_ITEM_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'ob
 export const READ_ROUTES = [
   ['/v1/assets', ['GET']],
   ['/v1/assets/{assetId}', ['GET']],
+  ['/v1/assets/{assetId}/changes', ['GET']],
   ['/v1/review', ['GET']],
   ['/v1/review/{itemId}', ['GET']],
 ] as const;
@@ -381,6 +406,22 @@ export class IngestionStack extends Stack {
           'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['IDX#*'] },
           Null: { 'dynamodb:LeadingKeys': 'false' },
           'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['pk', 'sk', 'assetId'] },
+          StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+        },
+      }),
+    );
+    // An asset's change history (ADR-0017 section 8): its own `CHANGE#<assetId>` partition, so
+    // listing history lists nothing else of the asset (not its source views or ledger). Values
+    // are masked by the read code, as for current records. The export role does not get this.
+    this.readFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadChangeLog',
+        actions: ['dynamodb:Query'],
+        resources: [liveInventoryArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['CHANGE#*'] },
+          Null: { 'dynamodb:LeadingKeys': 'false' },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': CHANGE_ITEM_ATTRIBUTES },
           StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
         },
       }),

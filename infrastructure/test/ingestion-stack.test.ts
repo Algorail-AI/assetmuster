@@ -3,7 +3,7 @@ import { Match, Template } from 'aws-cdk-lib/assertions';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/app.js';
 import { parseConfig } from '../lib/config.js';
-import { READ_ROUTES } from '../lib/ingestion-stack.js';
+import { CHANGE_ITEM_ATTRIBUTES, READ_ROUTES } from '../lib/ingestion-stack.js';
 import type { AwsSolutionsChecks } from 'cdk-nag';
 import type { Stack } from 'aws-cdk-lib';
 
@@ -96,6 +96,7 @@ describe('ingestion stack', () => {
       // ADR-0015 read routes, served by the read function behind the same authorizers.
       'GET /v1/assets',
       'GET /v1/assets/{assetId}',
+      'GET /v1/assets/{assetId}/changes',
       'GET /v1/assets.csv',
       // The read-only review queue, on the read function too.
       'GET /v1/review',
@@ -183,6 +184,8 @@ describe('ingestion stack', () => {
       props.FilterPattern,
     );
     expect(pattern, props.FilterPattern).not.toBeNull();
+    // CloudWatch refuses a filter pattern longer than 1,024 characters (PutMetricFilter).
+    expect(props.FilterPattern.length).toBeLessThanOrEqual(1024);
     const routes = pattern![1]!
       .split(' || ')
       .map((term) => /^\$\.routeKey = "([^"]+)"$/.exec(term)?.[1]);
@@ -452,6 +455,19 @@ describe('ingestion stack', () => {
       (s) => acts(s).includes('dynamodb:Query') && JSON.stringify(s.Condition).includes('IDX#'),
     );
     expect(onInventory.map((s) => s.Sid)).toEqual(['SearchFieldIndex']);
+    // History: one asset's change-log partition, with a mandatory projection of its own
+    // attributes. Never the asset's own partition, which holds source views and ledger entries.
+    expect(st.find((s) => s.Sid === 'ReadChangeLog')!).toMatchObject({
+      Action: 'dynamodb:Query',
+      Condition: {
+        'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['CHANGE#*'] },
+        Null: { 'dynamodb:LeadingKeys': 'false' },
+        'ForAllValues:StringEquals': { 'dynamodb:Attributes': CHANGE_ITEM_ATTRIBUTES },
+        StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+      },
+    });
+    const queries = st.filter((s) => acts(s).includes('dynamodb:Query'));
+    for (const q of queries) expect(JSON.stringify(q.Condition), q.Sid).not.toContain('ASSET#');
     const current = st.find((s) => s.Sid === 'ReadCurrentRecords')!;
     expect(current.Action).toBe('dynamodb:BatchGetItem');
     const attrs = (current.Condition as Record<string, Record<string, string[]>>)[
@@ -621,7 +637,7 @@ describe('ingestion stack', () => {
         ),
       )
       .map(([id]) => id);
-    expect(adminRouteIds).toHaveLength(14);
+    expect(adminRouteIds).toHaveLength(15);
     const iamRouteIds = Object.entries(routes)
       .filter(([, r]) =>
         String((r as { Properties: { RouteKey: string } }).Properties.RouteKey).includes(
@@ -629,7 +645,7 @@ describe('ingestion stack', () => {
         ),
       )
       .map(([id]) => id);
-    expect(iamRouteIds).toHaveLength(14);
+    expect(iamRouteIds).toHaveLength(15);
     for (const id of iamRouteIds) expect(stage.DependsOn).toContain(id);
     for (const id of adminRouteIds) expect(stage.DependsOn).toContain(id);
   });
