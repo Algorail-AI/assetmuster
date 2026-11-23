@@ -191,6 +191,48 @@ export interface DeploymentConfig {
      */
     topicArn?: string;
   };
+  /**
+   * A copy of the evidence bucket in a second bucket, kept by S3 replication (ADR-0020). Absent
+   * (or `enabled: false`): no copy.
+   */
+  evidenceCopy?: EvidenceCopyConfig;
+}
+
+/**
+ * Where the evidence copy lives and how long each copy is locked (ADR-0020). Every field is
+ * resolved: the defaults are filled in when the configuration is parsed.
+ */
+export interface EvidenceCopyConfig {
+  /** The copy bucket's account. Default: the deployment's. */
+  account: string;
+  /** The copy bucket's region. Default: the deployment's; another region is recommended. */
+  region: string;
+  /** Default `<namePrefix>-<environment>-evidence-copy-<account>-<region>`. */
+  bucketName: string;
+  /** Days S3 Object Lock protects each copy, counted from when it is made. Absent: no lock. */
+  lockDays?: number;
+  /** Governance (the default) lets a holder of s3:BypassGovernanceRetention delete early. */
+  lockMode: 'governance' | 'compliance';
+  /** IAM role ARNs given read-only access to the copy, for copying back across accounts. */
+  restoreReaders: string[];
+}
+
+/** The replication rule's fixed ID; the checker and the failure alarm look for it. */
+export const EVIDENCE_COPY_RULE_ID = 'evidence-copy';
+
+/** The replication role's fixed name, which the copy bucket's policy names before it exists. */
+export function evidenceCopyRoleName(config: DeploymentConfig): string {
+  return `${config.namePrefix}-${config.environment}-evidence-copy`;
+}
+
+/** The backfill job's role (S3 Batch Replication). */
+export function evidenceBackfillRoleName(config: DeploymentConfig): string {
+  return `${config.namePrefix}-${config.environment}-evidence-backfill`;
+}
+
+/** The copy stack's name, the same in the main app and in bin/evidence-copy.ts. */
+export function evidenceCopyStackName(config: DeploymentConfig): string {
+  return `${config.namePrefix}-${config.environment}-evidence-copy`;
 }
 
 /**
@@ -366,6 +408,113 @@ function topicArn(value: unknown, region: unknown): string {
   if (partition !== undefined && m[1] !== partition)
     fail(`${name} must be in the region's partition, ${partition}`);
   return value;
+}
+
+const EVIDENCE_COPY_KEYS = new Set([
+  'enabled',
+  'account',
+  'region',
+  'bucketName',
+  'lockDays',
+  'lockMode',
+  'restoreReaders',
+]);
+const REGION = /^[a-z]{2}(-gov)?(-iso[a-z]?)?-[a-z]+-[0-9]$/;
+/** S3 general purpose bucket names, without dots (dots break TLS to virtual-hosted addresses). */
+const BUCKET_NAME = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+
+/**
+ * The `evidenceCopy` section (ADR-0020). Undefined when absent or not enabled. A lock is refused
+ * wherever the deployment can be destroyed, so dev and test never lock a file (INV-S8).
+ */
+function evidenceCopy(raw: Record<string, unknown>): EvidenceCopyConfig | undefined {
+  const value = raw.evidenceCopy;
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    fail('evidenceCopy must be an object');
+  const v = value as Record<string, unknown>;
+  for (const key of Object.keys(v))
+    if (!EVIDENCE_COPY_KEYS.has(key)) fail(`evidenceCopy.${key} is not a setting`);
+  if (!requireBoolean(v.enabled, 'evidenceCopy.enabled')) return undefined;
+
+  const enc = (raw.encryption ?? {}) as Record<string, unknown>;
+  if (enc.customerManagedKey === true)
+    fail(
+      'evidenceCopy is not available with encryption.customerManagedKey yet: a KMS-encrypted copy needs key policies across accounts and regions that are not built (ADR-0020)',
+    );
+  if (raw.account === undefined || raw.region === undefined)
+    fail('evidenceCopy needs account and region to be set in the configuration');
+  const account = v.account === undefined ? String(raw.account) : String(v.account);
+  if (!/^[0-9]{12}$/.test(account)) fail('evidenceCopy.account must be a 12-digit string');
+  const region = v.region === undefined ? String(raw.region) : String(v.region);
+  if (!REGION.test(region)) fail('evidenceCopy.region does not look like an AWS region name');
+  const partition = RegionInfo.get(String(raw.region)).partition;
+  const copyPartition = RegionInfo.get(region).partition;
+  if (partition !== undefined && copyPartition !== undefined && partition !== copyPartition)
+    fail(`evidenceCopy.region must be in the deployment's partition, ${partition}`);
+
+  const fallbackName = `${String(raw.namePrefix)}-${String(raw.environment)}-evidence-copy-${account}-${region}`;
+  if (v.bucketName === undefined && !BUCKET_NAME.test(fallbackName))
+    fail(
+      `evidenceCopy.bucketName must be set: the default name, ${fallbackName}, is longer than S3's 63 characters`,
+    );
+  const bucketName = v.bucketName === undefined ? fallbackName : String(v.bucketName);
+  if (!BUCKET_NAME.test(bucketName))
+    fail(
+      'evidenceCopy.bucketName must be 3 to 63 lowercase letters, digits or hyphens, starting and ending with a letter or digit',
+    );
+
+  const lockDays =
+    v.lockDays === undefined
+      ? undefined
+      : requireRange(v.lockDays, 'evidenceCopy.lockDays', 1, 36_500);
+  if (v.lockMode !== undefined && lockDays === undefined)
+    fail('evidenceCopy.lockMode needs evidenceCopy.lockDays');
+  if (v.lockMode !== undefined && v.lockMode !== 'governance' && v.lockMode !== 'compliance')
+    fail("evidenceCopy.lockMode must be 'governance' or 'compliance'");
+  if (lockDays !== undefined && raw.removalPolicy !== 'retain')
+    fail(
+      "evidenceCopy.lockDays needs removalPolicy 'retain': a deployment that can be destroyed never locks files",
+    );
+
+  if (
+    v.restoreReaders !== undefined &&
+    (!Array.isArray(v.restoreReaders) || v.restoreReaders.length > 10)
+  )
+    fail('evidenceCopy.restoreReaders must be a list of at most 10 IAM role ARNs');
+  const restoreReaders = ((v.restoreReaders ?? []) as unknown[]).map((arn, i) => {
+    const m =
+      typeof arn === 'string'
+        ? /^arn:([a-z-]+):iam::[0-9]{12}:role\/[\w+=,.@/-]{1,512}$/.exec(arn)
+        : null;
+    if (!m) fail(`evidenceCopy.restoreReaders[${i}] must be an IAM role ARN`);
+    if (partition !== undefined && m[1] !== partition)
+      fail(`evidenceCopy.restoreReaders[${i}] must be in the deployment's partition, ${partition}`);
+    return arn as string;
+  });
+
+  return {
+    account,
+    region,
+    bucketName,
+    ...(lockDays === undefined ? {} : { lockDays }),
+    lockMode: v.lockMode === 'compliance' ? 'compliance' : 'governance',
+    restoreReaders,
+  };
+}
+
+/**
+ * Advice about a valid configuration, printed by bin/check-config.ts. Nothing here stops a deploy.
+ */
+export function configWarnings(config: DeploymentConfig): string[] {
+  const warnings: string[] = [];
+  if (config.removalPolicy === 'retain' && config.evidenceCopy === undefined)
+    warnings.push(
+      config.encryption.customerManagedKey
+        ? 'the evidence bucket has no copy: evidenceCopy is not available with encryption.customerManagedKey yet (ADR-0020)'
+        : 'the evidence bucket has no copy: set evidenceCopy (ADR-0020, docs/operations/deployment.md, Evidence copy)',
+    );
+  return warnings;
 }
 
 function requireBoolean(value: unknown, name: string): boolean {
@@ -712,6 +861,8 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     config.collectorAuthDomainPrefix = String(r.collectorAuthDomainPrefix);
   if (r.peopleAuthDomainPrefix !== undefined)
     config.peopleAuthDomainPrefix = String(r.peopleAuthDomainPrefix);
+  const copy = evidenceCopy(r);
+  if (copy !== undefined) config.evidenceCopy = copy;
   return config;
 }
 
