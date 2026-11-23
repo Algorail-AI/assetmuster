@@ -9,7 +9,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode, type RefOb
 import { useApp, useFailure } from '../App.js';
 import { ApiError, type AssetField } from '../api.js';
 import { href, navigate } from '../router.js';
-import { summarize, type FieldSummary } from '../schemaDoc.js';
+import { maskReason, summarize, type FieldSummary } from '../schemaDoc.js';
 import {
   acceptsPrefix,
   checkSearch,
@@ -33,12 +33,19 @@ import {
 import { Chip, Empty, ErrorBox, Loading, Problems, Time, useLoad } from '../ui/parts.js';
 import { ExportPanel } from './ExportPanel.js';
 
-/** One cell's text: a value, "empty" for an explicit null, or masked. */
-export function FieldValue({ field }: { field: AssetField | undefined }) {
+/** One cell's text: a value, "empty" for an explicit null, or masked with the reason on hover. */
+export function FieldValue({
+  field,
+  reason,
+}: {
+  field: AssetField | undefined;
+  /** Why the API masked it (schemaDoc.ts maskReason). */
+  reason?: string;
+}) {
   if (!field) return <span className="muted">—</span>;
   if ('masked' in field)
     return (
-      <Chip tone="off" icon="barred">
+      <Chip tone="off" icon="barred" {...(reason ? { title: reason } : {})}>
         Masked
       </Chip>
     );
@@ -55,6 +62,7 @@ export function InventoryPage({ assetType, search }: { assetType?: string; searc
   const [exporting, setExporting] = useState(false);
   const summary = summarize(
     schema.state.status === 'ok' ? schema.state.value?.document : undefined,
+    schema.state.status === 'ok' ? schema.state.value?.clearance : undefined,
   );
   const types = schema.state.status === 'ok' && schema.state.value ? summary.assetTypes : [];
   const current = assetType ?? types[0]?.name;
@@ -214,6 +222,7 @@ function SearchArea({
           assetType={assetType}
           search={applied}
           labels={new Map(fields.map((f) => [f.name, f.label]))}
+          reason={(name) => maskReason(fields.find((f) => f.name === name))}
           sortable={sortable}
           onSort={onSort}
           onClear={() => go(assetType, { filters: [] })}
@@ -572,6 +581,8 @@ interface TableProps {
   assetType: string;
   search: Search;
   labels: Map<string, string>;
+  /** Why a masked column is hidden. */
+  reason: (field: string) => string;
   sortable: Set<string>;
   onSort: (field: string) => void;
   onClear: () => void;
@@ -591,6 +602,7 @@ function AssetResults({
   assetType,
   search,
   labels,
+  reason,
   sortable,
   onSort,
   onClear,
@@ -743,7 +755,7 @@ function AssetResults({
                 <>
                   {columns.map((c) => (
                     <td key={c}>
-                      <FieldValue field={a.attributes?.[c]} />
+                      <FieldValue field={a.attributes?.[c]} reason={reason(c)} />
                     </td>
                   ))}
                   <td>

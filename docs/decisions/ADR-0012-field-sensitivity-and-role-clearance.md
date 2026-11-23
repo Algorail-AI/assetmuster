@@ -1,6 +1,6 @@
 # ADR-0012: Field sensitivity maps to role clearance in deployment configuration
 
-**Status:** Proposed
+**Status:** Accepted (2026-11-04, with the amendments below; built in #78)
 **Date:** 2026-10-02
 
 ## Context
@@ -43,7 +43,58 @@ explanation, and shows a masked field's provenance withheld as well.
 
 This adds an invariant to `docs/INVARIANTS.md` when accepted: *fields above the caller's clearance
 are masked by the API, never by the interface* (enforced by tests per role, strength Enforced).
-That edit is not in this batch.
+It is INV-S7.
+
+## Amendments at acceptance (2026-11-04, #78)
+
+The maintainer made three decisions; the rest are the agent's routine choices, recorded here.
+
+1. **`public` is dropped** (maintainer). Sensitivity has three levels: `internal` (the default when
+   a field has none), `confidential` and `restricted`. Every role reads `internal`, so a fourth,
+   lower level meant nothing. The schema compiler refuses `public` with a message saying to use
+   `internal`, in every schema it compiles, stored revisions included. No deployment outside dev
+   had a schema, and dev's had no `public` field, so there is no compatibility path.
+2. **The default ceilings are accepted** (maintainer): administrator and auditor `restricted`,
+   steward `confidential`, operator and reader `internal`. A deployment changes any of them with
+   the `clearance` setting; a role left out keeps its default, and an unknown role or level fails
+   at synth time.
+3. **Confidential and restricted fields stay in the field index** (maintainer; search part 3's
+   security review, finding S1). A cleared role may search and sort on them. Anyone else is
+   refused with `403` before the index, a cursor or a record is read. The read role could already
+   read the values whole from current records, so the index exposes nothing new.
+
+Routine choices:
+
+- **The IAM routes get the administrator's ceiling**, since ADR-0016 gives them administrator
+  authority. Lowering the administrator's ceiling lowers theirs. Any IAM principal that may invoke
+  `/iam/*` can therefore export what an administrator can; the deployment guide says to grant
+  that only to roles meant to hold administrator authority (security review S2). A lowered
+  administrator ceiling is a default view, not a boundary: administrators control the schema and
+  could relabel a field (security review S1).
+- **A person in several roles gets the highest of their ceilings**, the way any one role can open a
+  route. A person with no role reaches no read route.
+- **A field the active schema does not define is masked for every caller**, so anything unexpected
+  stays hidden.
+- **Masking follows the active schema at read time**, history included: relabel a field and the
+  next request uses the new label.
+- **Exports:** the default column set leaves out fields above the caller's ceiling, and naming one
+  is refused with `403`. The audit line records the ceiling, the authority (a person or IAM) and
+  the person's roles, never a value. Saved export profiles are not built; when they are, they
+  follow the same rule.
+- **The screens learn the ceiling from the API.** `GET /v1/schema` returns `clearance`, computed
+  from the caller's roles; the browser never computes it from the token, and the map is not in the
+  web page's public `config.json`. The screens use it only to say why a field is hidden and to
+  disable what the API would refuse.
+- **The schema route hides value-bearing settings above the ceiling.** A field's `default` becomes
+  a real asset value, so for a field above the caller's ceiling the response keeps only the
+  descriptive keys: name, label, description, type, items, appliesTo, sensitivity, display,
+  exportable, includeInDefaultExport, searchable and sortable. Everything else, `default`,
+  `allowedValues` and `validation` included, is dropped. The stored document is unchanged.
+- **Delivery:** the map reaches the admin, read and export functions only, as `MUSTER_CLEARANCE`.
+  A separate parser reads it when they start; missing or malformed, the function refuses to start,
+  so every request gets a `500` and nothing is shown unmasked. Ingestion, archiving, processing,
+  the sweeps and rebuild never see it.
+- **Identifier lookups** have no route yet; when one is built it uses the same masking function.
 
 ## Alternatives considered
 

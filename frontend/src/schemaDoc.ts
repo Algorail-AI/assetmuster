@@ -19,6 +19,11 @@ export interface FieldSummary extends NamedItem {
   flags: string[];
   merge?: string;
   sensitivity?: string;
+  /**
+   * The API masks this field for the person signed in: its sensitivity is above their clearance
+   * (ADR-0012). For display only; the API enforces it whatever the screen shows.
+   */
+  withheld: boolean;
 }
 
 export interface IdentifierSummary extends NamedItem {
@@ -79,11 +84,35 @@ function namespaceOf(ns: unknown): string {
   return str(n.kind) ?? 'global';
 }
 
-/** Masked by the API for every role for now (backend read/service.ts), until ADR-0012 is decided. */
-export const withheld = (f: FieldSummary) =>
-  f.sensitivity === 'confidential' || f.sensitivity === 'restricted';
+/** Sensitivity levels, lowest first (ADR-0012). */
+const LEVELS = ['internal', 'confidential', 'restricted'];
 
-export function summarize(document: unknown): SchemaSummary {
+/**
+ * Whether a field of this sensitivity is above a clearance. The clearance comes from the API
+ * (`GET /v1/schema`); without one, or with a level the screens do not know, everything above
+ * `internal` counts as above it, so the screens never offer more than the API will give.
+ */
+export function aboveClearance(sensitivity: string | undefined, clearance: string | undefined) {
+  const field = LEVELS.indexOf(sensitivity ?? 'internal');
+  const ceiling = Math.max(0, LEVELS.indexOf(clearance ?? 'internal'));
+  return field < 0 || field > ceiling;
+}
+
+/** The API masks this field for the person signed in. */
+export const withheld = (f: FieldSummary) => f.withheld;
+
+/** Why the API hides a field's value from the person signed in, as a sentence. */
+export function maskReason(f: FieldSummary | undefined): string {
+  if (!f) return 'Not in the active schema: hidden from every role.';
+  const level = f.sensitivity ?? 'internal';
+  return `${level.charAt(0).toUpperCase()}${level.slice(1)}: above your clearance.`;
+}
+
+/**
+ * The schema's parts for display. `clearance` is the signed-in person's, as `GET /v1/schema`
+ * reports it; it marks the fields the API masks for them.
+ */
+export function summarize(document: unknown, clearance?: string): SchemaSummary {
   const d = (typeof document === 'object' && document !== null ? document : {}) as Record<
     string,
     unknown
@@ -113,6 +142,7 @@ export function summarize(document: unknown): SchemaSummary {
       ],
       ...(merge ? { merge } : {}),
       ...(sensitivity ? { sensitivity } : {}),
+      withheld: aboveClearance(sensitivity, clearance),
     });
   }
   const identifierTypes: IdentifierSummary[] = [];

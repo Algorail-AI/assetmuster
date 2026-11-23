@@ -21,13 +21,19 @@
  * still running is cancelled. A batch cut off there goes back unread, and a request that read
  * nothing by then answers 503, to be tried again.
  *
- * Guards (search part 1's security review): a filter or sort on a masked field (service.ts) is
- * refused with 403, and every other problem with 400, all before the index is read. Filter values
+ * Guards (search part 1's security review; ADR-0012): a filter or sort on a field above the
+ * caller's clearance (service.ts `maskedFields`) is refused with 403, and every other problem with
+ * 400, all before the index, a cursor or a record is read. Filter values
  * reach the index only in their indexed form, as expression values. The cursor holds positions,
  * never keys: the server rebuilds each start key, inside the range the request may read.
  */
 import { createHash } from 'node:crypto';
-import { storedValue, type CompiledSchema, type FieldDefinition } from '@muster/shared';
+import {
+  storedValue,
+  type CompiledSchema,
+  type FieldDefinition,
+  type Sensitivity,
+} from '@muster/shared';
 import {
   cutIndexValue,
   encodeIndexValue,
@@ -116,6 +122,8 @@ interface Filter {
 
 interface Plan {
   assetType: string;
+  /** The caller's clearance: the summaries are masked above it. */
+  clearance: Sensitivity;
   filters: Filter[];
   descending: boolean;
   /** The field whose index is walked. */
@@ -142,6 +150,7 @@ const tooSlow = () => bad('search', 'the inventory is answering too slowly; try 
 export async function searchAssets(
   store: SearchStore,
   query: SearchQuery,
+  clearance: Sensitivity,
   clock: () => number = Date.now,
 ): Promise<ReadResult> {
   // The hard stop counts from here, so a slow schema read leaves the search less time, not more.
@@ -153,7 +162,7 @@ export async function searchAssets(
     signal: stopping.signal,
   };
   try {
-    return await searchWithin(store, query, clock, started, deadline);
+    return await searchWithin(store, query, clearance, clock, started, deadline);
   } finally {
     clearTimeout(timer);
   }
@@ -162,6 +171,7 @@ export async function searchAssets(
 async function searchWithin(
   store: SearchStore,
   query: SearchQuery,
+  clearance: Sensitivity,
   clock: () => number,
   started: number,
   deadline: Deadline,
@@ -179,7 +189,7 @@ async function searchWithin(
       return bad('limit', `1 to ${MAX_PAGE}`, 400, 'invalid limit');
     limit = n;
   }
-  const plan = planSearch(schema, assetType, query);
+  const plan = planSearch(schema, assetType, query, clearance);
   if ('statusCode' in plan) return plan;
 
   let positions: (Position | 'done')[] = plan.partitions.map(() => ({ range: 0 }));
@@ -196,10 +206,11 @@ function planSearch(
   schema: CompiledSchema,
   assetType: string,
   query: SearchQuery,
+  clearance: Sensitivity,
 ): Plan | ReadResult {
   if (query.where.length > MAX_FILTERS)
     return bad('where', `at most ${MAX_FILTERS} filters, all of which must match`);
-  const isMasked = maskedFields(schema);
+  const isMasked = maskedFields(schema, clearance);
   const applicable = new Map(
     (schema.fieldsByAssetType.get(assetType) ?? []).map((f) => [f.name, f]),
   );
@@ -272,7 +283,7 @@ function planSearch(
     )
     .digest('base64url')
     .slice(0, 22);
-  return { assetType, filters, descending, walk, partitions, ranges, fingerprint };
+  return { assetType, clearance, filters, descending, walk, partitions, ranges, fingerprint };
 }
 
 /** The sort-key prefix of a filter's entries: a whole value ends at its `#`. */
@@ -516,7 +527,7 @@ async function runSearch(
       const r = records.get(entry.assetId);
       if (!r || !matches(r, walk.partition, entry.sk, plan)) continue;
       found.push({
-        ...assetSummary(r, schema, columns),
+        ...assetSummary(r, schema, columns, plan.clearance),
         assetId: entry.assetId,
         assetType: plan.assetType,
       });

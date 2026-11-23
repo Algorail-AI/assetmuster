@@ -23,7 +23,7 @@ Edit `account`, `region`, `namePrefix`, and `environment`. For anything beyond d
 `fipsEndpoints: true` where FIPS-validated service endpoints are required (GovCloud). Set
 `collectorAuthDomainPrefix` (and `peopleAuthDomainPrefix`) if a default hosted-domain prefix is
 already taken in your region. The `web` and `adminApi` settings are described under
-[People sign-in](#people-sign-in). The file is gitignored; the reference for every setting is
+[People sign-in](#people-sign-in), and `clearance` under [Field clearance](#field-clearance). The file is gitignored; the reference for every setting is
 `infrastructure/lib/config.ts`.
 
 ## What it costs
@@ -163,6 +163,51 @@ password and enrolls an authenticator app.
 To remove access: `admin-disable-user`, or `admin-remove-user-from-group` for one role, then
 `admin-user-global-sign-out`. **An access token already issued stays valid until it expires, at
 most 15 minutes later.** That is the reason for the short lifetime.
+
+### Field clearance
+
+Each schema field has a sensitivity: `internal` (the default), `confidential` or `restricted`.
+Each role has a **ceiling**, the highest sensitivity it may read (ADR-0012). The API masks
+anything above the caller's ceiling: the value and its source never reach the browser, history
+shows only that the field changed, and a search, sort or export column on it is refused with
+`403`. The screens show such a field as masked, or disabled, with the reason. The defaults:
+
+| Role | Ceiling | Sees |
+|---|---|---|
+| administrator | `restricted` | everything |
+| auditor | `restricted` | everything |
+| steward | `confidential` | internal and confidential fields |
+| operator | `internal` | internal fields only |
+| reader | `internal` | internal fields only |
+
+A person in several roles gets the highest of their ceilings. The IAM routes (`/iam/v1`) get the
+administrator's, so any IAM principal allowed `execute-api:Invoke` on `/iam/*` can read and export
+every value the administrator can: grant that only to the automation and break-glass roles meant
+to hold administrator authority, or turn `adminApi.iamRoutes` off. To change a ceiling, set it in
+the deployment configuration and deploy; roles you leave out keep their default:
+
+```json
+"clearance": { "reader": "confidential", "operator": "confidential" }
+```
+
+An unknown role or level fails the deploy before anything changes. The setting reaches only the
+admin, read and export functions (environment variable `MUSTER_CLEARANCE`), and each refuses to
+start without a valid one: every request then gets a `500` and nothing is shown unmasked. Raising
+a ceiling takes effect at the next request after the deploy. Lowering one cannot take back what
+was already seen or exported; each export's audit line records the ceiling and roles it ran under.
+
+**The administrator's ceiling is not a barrier against administrators.** They control the schema,
+so one could relabel a field `internal` and every role would then read it, history included (the
+activation is audited as `schema.activate`). Lower the administrator's ceiling to keep sensitive
+values off their screens by default, not to keep them from an administrator who sets out to read
+them.
+
+`GET /v1/schema` returns the caller's `clearance`. For a field above it, the schema shows only
+what the field is (name, label, description, type, where it applies, its sensitivity and its
+display, export, search and sort flags), not its default, allowed values or validation, since a
+default becomes a real value. If you lower the administrator's ceiling below a field's
+sensitivity, the schema screen's comparison before activation shows that field as changed: keep
+the schema file in your own version control and upload it from there.
 
 ### Lost authenticator
 
@@ -601,11 +646,12 @@ is no longer in DynamoDB (it expired, or a later report with the same observatio
 it), the worker reads its archived copy from S3 instead (ADR-0018 section 6), with the same
 checks.
 
-The inventory pages of the web interface and `GET /v1/assets` read the result. Fields marked
-confidential or restricted are masked for everyone until ADR-0012 is decided. `GET /v1/assets`
+The inventory pages of the web interface and `GET /v1/assets` read the result. Fields above the
+caller's clearance are masked ([Field clearance](#field-clearance)). `GET /v1/assets`
 also searches: `where=field:equals:value` or `where=field:startsWith:text` (up to four, all of
 which must match) and `sort=field&order=asc|desc`, on fields the schema marks searchable or
-sortable (`docs/api/openapi.yaml`). A search on a masked field is refused. A search reads at most
+sortable (`docs/api/openapi.yaml`). A search or sort on a field above the caller's clearance is
+refused. A search reads at most
 500 records a request; one that stops on that bound says `partial` and gives a cursor to continue.
 
 With each record, the worker also keeps the **field index**: a sorted entry for every
@@ -713,7 +759,7 @@ cursor-paged). Each line is one merge that changed a value, or the reason for on
 source won, a different rule chose it, or the schema default took over), or a source starting or
 stopping. It names the report and rule behind each new value. A report that repeats the same values
 adds no line, though the record still updates its "last observed" time. Everyone who can open an
-asset can read its history (maintainer decision, 2026-11-03); confidential and restricted fields
+asset can read its history (maintainer decision, 2026-11-03); fields above the reader's clearance
 show only that they changed. Entries are written in the same transaction as the record and are never
 edited or deleted: no role in Muster may update or delete one. Assets that existed before this
 version have no history until their next change. Cost: under $0.25 a month after a year at 2,000

@@ -8,7 +8,7 @@ import { config, fakeFetch, jsonResponse, makeSession, signedInSession } from '.
 interface Backend {
   sources: Record<string, unknown>[];
   collectors: Record<string, unknown>[];
-  schema?: { version: number; activatedAt: string; document: unknown };
+  schema?: { version: number; activatedAt: string; clearance?: string; document: unknown };
   /** Force a reply for "METHOD /path". */
   override: Record<string, () => Response | Promise<Response>>;
   assets: Record<string, unknown>[];
@@ -68,6 +68,8 @@ function newBackend(): Backend {
     schema: {
       version: 3,
       activatedAt: NOW,
+      // A reader's, as the API computes it from the token (ADR-0012).
+      clearance: 'internal',
       document: {
         name: 'Example inventory',
         assetTypes: [{ name: 'virtual-system', label: 'Virtual system' }],
@@ -80,6 +82,7 @@ function newBackend(): Backend {
             searchable: true,
             merge: { strategy: 'freshest' },
           },
+          { name: 'owner', label: 'Owner', type: 'email', sensitivity: 'confidential' },
         ],
       },
     },
@@ -497,7 +500,7 @@ describe('inventory', () => {
     expect(fields.getByText('Hostname')).toBeTruthy();
     expect(fields.getByText('web-01')).toBeTruthy();
     expect(fields.getByText('obs-77')).toBeTruthy();
-    expect(screen.getByText('Hidden: this field is confidential.')).toBeTruthy();
+    expect(screen.getByText('Hidden. Confidential: above your clearance.')).toBeTruthy();
     expect(screen.getByText('Schema default')).toBeTruthy();
     expect(screen.getByText('{"env":"test"}')).toBeTruthy();
     expect(screen.getAllByText('scan').length).toBeGreaterThan(0);
@@ -511,7 +514,7 @@ describe('inventory', () => {
     expect(
       history.getByText('Reported by example-cmdb in obs-77, rule precedence:hostname.'),
     ).toBeTruthy();
-    expect(history.getByText('(hidden: this field is confidential)')).toBeTruthy();
+    expect(history.getByText('(value hidden. Confidential: above your clearance.)')).toBeTruthy();
     expect(history.getByText('example-cmdb')).toBeTruthy();
     expect(history.getByText('A repair rebuild reproduced the record unchanged.')).toBeTruthy();
     expect(history.queryByText('Record created')).toBeNull();
@@ -677,19 +680,42 @@ describe('inventory search', () => {
     const field = screen.getByLabelText('Filter 1: field');
     const option = (name: string) =>
       within(field).getByRole('option', { name }) as HTMLOptionElement;
-    expect(option('Owner (Confidential: no role may search or sort on it yet.)').disabled).toBe(
-      true,
-    );
+    expect(option('Owner (Confidential: above your clearance.)').disabled).toBe(true);
     expect(option("Tags (Lists and structured values can't be searched.)").disabled).toBe(true);
     expect(option('Hostname').disabled).toBe(false);
     const sort = screen.getByLabelText('Sort by');
     expect(
       (
         within(sort).getByRole('option', {
-          name: 'Owner (Confidential: no role may search or sort on it yet.)',
+          name: 'Owner (Confidential: above your clearance.)',
         }) as HTMLOptionElement
       ).disabled,
     ).toBe(true);
+  });
+
+  it('offers a field the API clears the person for, and keeps one above it disabled', async () => {
+    const b = searchBackend();
+    b.schema!.clearance = 'confidential';
+    (b.schema!.document as { fields: Record<string, unknown>[] }).fields.push({
+      name: 'secret',
+      label: 'Secret',
+      type: 'string',
+      sensitivity: 'restricted',
+      searchable: true,
+      sortable: true,
+    });
+    await start(['muster-steward'], VS, b);
+    await screen.findByText('web-01');
+    fireEvent.click(screen.getByRole('button', { name: 'Add a filter' }));
+    const field = screen.getByLabelText('Filter 1: field');
+    const option = (name: string) =>
+      within(field).getByRole('option', { name }) as HTMLOptionElement;
+    expect(option('Owner').disabled).toBe(false);
+    expect(option('Secret (Restricted: above your clearance.)').disabled).toBe(true);
+    const sort = screen.getByLabelText('Sort by');
+    expect(
+      (within(sort).getByRole('option', { name: 'Owner' }) as HTMLOptionElement).disabled,
+    ).toBe(false);
   });
 
   it('sorts from a column header, A to Z, Z to A, then off, with no order sent without a sort', async () => {
@@ -763,7 +789,7 @@ describe('inventory search', () => {
     ].join('&');
     const second = await start(['muster-reader'], `${VS}?${hostile}`, searchBackend());
     expect(await screen.findByText('“nope” is not a field of Virtual system.')).toBeTruthy();
-    expect(screen.getByText('Confidential: no role may search or sort on it yet.')).toBeTruthy();
+    expect(screen.getByText('Confidential: above your clearance.')).toBeTruthy();
     expect(screen.getByText(/“hostname:contains:x” is not a filter Muster can read/)).toBeTruthy();
     // A value is text, never markup.
     expect(screen.getByDisplayValue('<img src=x onerror=alert(1)>')).toBeTruthy();
@@ -1178,6 +1204,31 @@ describe('CSV export', () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
+  it('lets a person export the fields their clearance covers, and says why not the rest', async () => {
+    const b = exportBackend();
+    b.schema!.clearance = 'confidential';
+    (b.schema!.document as { fields: Record<string, unknown>[] }).fields.push({
+      name: 'secret',
+      label: 'Secret',
+      type: 'string',
+      sensitivity: 'restricted',
+      includeInDefaultExport: true,
+    });
+    const t = await start(['muster-steward'], '#/inventory/virtual-system', b);
+    fireEvent.click(await screen.findByRole('button', { name: 'Export CSV' }));
+    const panel = screen.getByRole('region', { name: 'Export Virtual system as CSV' });
+    const box = (name: string) => within(panel).getByRole('checkbox', { name: new RegExp(name) });
+    expect((box('Owner') as HTMLInputElement).disabled).toBe(false);
+    expect((box('Owner') as HTMLInputElement).checked).toBe(true);
+    expect((box('Secret') as HTMLInputElement).disabled).toBe(true);
+    expect(within(panel).getByText('Restricted: above your clearance. Not exported.')).toBeTruthy();
+    expect(within(panel).queryByText(/Confidential: above/)).toBeNull();
+    fireEvent.click(within(panel).getByRole('button', { name: 'Download CSV' }));
+    await within(panel).findByText(/\.csv$/);
+    const call = t.requests.find((r) => r.path === '/v1/assets.csv')!;
+    expect(new URLSearchParams(call.query).get('columns')).toBe('hostname,owner,cpus');
+  });
+
   it("offers the type's exportable fields, defaults ticked, and downloads the chosen columns in order", async () => {
     const t = await start(['muster-reader'], '#/inventory/virtual-system', exportBackend());
     fireEvent.click(await screen.findByRole('button', { name: 'Export CSV' }));
@@ -1186,9 +1237,11 @@ describe('CSV export', () => {
     expect((box('Hostname') as HTMLInputElement).checked).toBe(true);
     expect((box('CPUs') as HTMLInputElement).checked).toBe(true);
     expect((box('Site') as HTMLInputElement).checked).toBe(false);
-    // Withheld for every role: listed, never choosable.
+    // Above a reader's clearance: listed, never choosable, with the reason.
     expect((box('Owner') as HTMLInputElement).disabled).toBe(true);
-    expect(within(panel).getByText('Withheld: confidential fields are not exported.')).toBeTruthy();
+    expect(
+      within(panel).getByText('Confidential: above your clearance. Not exported.'),
+    ).toBeTruthy();
     // Not exportable, and another type's field: not offered at all.
     expect(within(panel).queryByText('Internal ref')).toBeNull();
     expect(within(panel).queryByText('Toner')).toBeNull();

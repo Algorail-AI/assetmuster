@@ -253,7 +253,7 @@
           "sensitivity": {
             "default": "internal",
             "type": "string",
-            "enum": ["public", "internal", "confidential", "restricted"]
+            "enum": ["internal", "confidential", "restricted"]
           },
           "manuallyMaintainable": {
             "default": false,

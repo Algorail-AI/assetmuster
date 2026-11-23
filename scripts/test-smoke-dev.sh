@@ -147,7 +147,7 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
 ) && ok "settle retries until the expected result" || bad "settle retry"
 (
   lib
-  TMP=$TMPD; RUN=r; TOKEN=t; API=https://api.example.com
+  TMP=$TMPD; RUN=r; TOKEN=t; API=https://api.example.com; SMOKE_EMAIL=smoke-owner-r@example.com
   ingest() { echo '{"accepted":0,"duplicate":1}' > "$TMP/body"; echo 202; }
   [[ "$(next_obs smoke-test-a)" == 202-not-accepted ]] || exit 1
   ingest() { echo '{"accepted":1}' > "$TMP/body"; echo 202; }
@@ -829,6 +829,87 @@ esm_stub() {
     grep -q '^GET|/v1/review||administrator steward auditor|200$' <<<"$rows" &&
     grep -q '^GET|/v1/review/2000-01-01T00%3A00%3A00.000Z~R0\{32\}||administrator steward auditor|404$' <<<"$rows"
 ) && ok "the role matrix covers all fifteen routes" || bad "role matrix"
+(
+  lib
+  SMOKE_EMAIL=smoke-owner-1@example.com
+  o=$(observation smoke-test-a smoke-1-x)
+  jq -e '.attributes.pointOfContactEmail == "smoke-owner-1@example.com"' <<<"$o" >/dev/null &&
+    jq -e '.allowedFields | index("pointOfContactEmail") != null' <<<"$(source_json smoke-test-a true)" >/dev/null
+) && ok "the smoke report carries a confidential value its source may send" || bad "smoke confidential value"
+(
+  lib
+  TMP=$TMPD; TEST_CLIENT=client-1
+  (umask 077; echo '{"AccessToken":"a1","RefreshToken":"r1-secret","IdToken":"i1"}' > "$TMP/tokens-u1.json")
+  idp() { [[ $1 == get-tokens-from-refresh-token ]] && printf '%s' "$2" > "$TMPD/refresh.in" &&
+    echo '{"AuthenticationResult":{"AccessToken":"a2","RefreshToken":"r2","IdToken":"i2"}}'; }
+  refresh_person u1 || exit 1
+  jq -e '.RefreshToken == "r1-secret" and .ClientId == "client-1"' "$TMPD/refresh.in" >/dev/null || exit 2
+  [[ $(token_of u1 AccessToken) == a2 && $(token_of u1 RefreshToken) == r2 ]] || exit 3
+  [[ $(stat -c %a "$TMP/tokens-u1.json") == 600 ]] || exit 4
+  idp() { return 1; }
+  ! refresh_person u1 2>/dev/null
+) && ok "a token refresh goes through the private-input helper and keeps the rotated token" || bad "refresh_person (case $?)"
+
+# A fake read API for the clearance checks: token tok-ROLE; LEAK names a role that gets too much.
+clearance_api() {
+  TMP=$TMPD; RUN=1; ASSET_A=01JASSET000000000000000001; SMOKE_EMAIL=smoke-owner-1@example.com
+  SETTLE_SECONDS=0; sleep() { :; }
+  CONFIG=$TMPD/clearance-config.json
+  printf '%s\n' "${CLEARANCE_CONFIG:-{\}}" > "$CONFIG"
+  refresh_person() { (umask 077; jq -n --arg r "${1##*-}" '{AccessToken: ("tok-" + $r)}' > "$TMP/tokens-$1.json"); }
+  sees() { [[ $1 =~ ^(administrator|auditor|steward)$ || $1 == "${LEAK:-}" || $1 == "${RAISED:-}" ]]; }
+  person() {
+    local role=${3#tok-} e=$SMOKE_EMAIL
+    case $2 in
+      /v1/schema)
+        jq -n --arg c "$(case $role in administrator | auditor) echo restricted ;; steward) echo confidential ;;
+          "${RAISED:-}") echo confidential ;; *) echo internal ;; esac)" '{clearance: $c}' > "$TMP/body"; echo 200 ;;
+      "/v1/assets/$ASSET_A")
+        if sees "$role"; then jq -n --arg e "$e" '{asset: {attributes: {pointOfContactEmail: {value: $e, provenance: {}}}}}'
+        else echo '{"asset":{"attributes":{"pointOfContactEmail":{"masked":true}}}}'; fi > "$TMP/body"; echo 200 ;;
+      "/v1/assets/$ASSET_A/changes"*)
+        if sees "$role"; then jq -n --arg e "$e" '{changes: [{fields: [{field: "pointOfContactEmail", after: {value: $e}}]}]}'
+        else echo '{"changes":[{"fields":[{"field":"pointOfContactEmail","masked":true}]}]}'; fi > "$TMP/body"; echo 200 ;;
+      *pointOfContactEmail*)
+        if sees "$role"; then jq -n --arg a "$ASSET_A" '{assets: [{assetId: $a}]}' > "$TMP/body"; echo 200
+        else echo '{"error":"you may not search"}' > "$TMP/body"; echo 403; fi ;;
+      *) echo 500 ;;
+    esac
+  }
+  person_csv() {
+    if sees "${2#tok-}"; then
+      printf '"assetId","assetType","deviceName","pointOfContactEmail"\r\n"%s","virtual-system","smoke-vm01","%s"\r\n' \
+        "$ASSET_A" "$SMOKE_EMAIL" > "$TMP/export.csv"; echo 200
+    else echo '{"error":"no"}' > "$TMP/export.csv"; echo 403; fi
+  }
+}
+(
+  lib
+  clearance_api
+  clearance_check >/dev/null
+  [[ $FAIL -eq 0 && $PASS -eq 35 ]] || { echo "pass $PASS fail $FAIL" >&2; exit 1; }
+) && ok "the clearance checks pass on an API that masks by role" || bad "clearance checks (correct API)"
+(
+  for leak in reader operator; do
+    (
+      lib
+      clearance_api
+      LEAK=$leak
+      clearance_check >/dev/null
+      [[ $FAIL -ge 4 ]]
+    ) || exit 1
+  done
+) && ok "the clearance checks fail when a role below the field's sensitivity gets it" || bad "clearance checks (leaky API)"
+(
+  lib
+  # A deployment that raises the reader to confidential: the reader's checks expect the value.
+  CLEARANCE_CONFIG='{"clearance":{"reader":"confidential"}}' RAISED=reader clearance_api
+  RAISED=reader
+  [[ $(ceiling_of reader) == confidential && $(ceiling_of operator) == internal &&
+    $(ceiling_of administrator) == restricted ]] || exit 1
+  clearance_check >/dev/null
+  [[ $FAIL -eq 0 && $PASS -eq 35 ]] || { echo "pass $PASS fail $FAIL" >&2; exit 2; }
+) && ok "the clearance checks follow the configuration's ceilings" || bad "clearance checks (configured ceilings, case $?)"
 (
   lib
   cleanup() { return 1; }

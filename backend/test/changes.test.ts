@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- these tests assert on response and SDK shapes */
-import { compileSchema } from '@muster/shared';
+import { compileSchema, DEFAULT_CLEARANCE } from '@muster/shared';
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { describe, expect, it } from 'vitest';
 import { changeItems } from '../src/processing/change-log.js';
@@ -105,7 +105,7 @@ const body = (r: { body: unknown }) => r.body as Record<string, any>;
 
 describe('getChanges', () => {
   it('lists entries newest first, whole, with the report and rule behind each value', async () => {
-    const r = await getChanges(fakeStore(history(3)), ASSET, {});
+    const r = await getChanges(fakeStore(history(3)), ASSET, {}, 'internal');
     expect(r.statusCode).toBe(200);
     const changes = body(r).changes as Record<string, any>[];
     expect(changes.map((c) => c.mergeGen)).toEqual([3, 2, 1]);
@@ -126,7 +126,8 @@ describe('getChanges', () => {
 
   it("masks confidential and restricted fields by the record's rule, keeping only the name", async () => {
     const items = history(2, { secret: 's3cr3t' });
-    const changes = body(await getChanges(fakeStore(items), ASSET, {})).changes as any[];
+    const changes = body(await getChanges(fakeStore(items), ASSET, {}, 'internal'))
+      .changes as any[];
     const created = changes.at(-1)!;
     expect(created.fields).toEqual([
       { field: 'hostname', after: { value: 'h1', provenance: prov('o-h1') } },
@@ -139,7 +140,8 @@ describe('getChanges', () => {
 
   it('masks a field the active schema does not define', async () => {
     const items = history(1, { gone: 'old value' });
-    const [entry] = body(await getChanges(fakeStore(items), ASSET, {})).changes as any[];
+    const [entry] = body(await getChanges(fakeStore(items), ASSET, {}, 'internal'))
+      .changes as any[];
     expect(entry.fields).toContainEqual({ field: 'gone', masked: true });
     expect(JSON.stringify(entry)).not.toContain('old value');
   });
@@ -150,7 +152,7 @@ describe('getChanges', () => {
     let cursor: string | undefined;
     for (let page = 0; page < 5; page++) {
       const r = body(
-        await getChanges(store, ASSET, { limit: '12', ...(cursor ? { cursor } : {}) }),
+        await getChanges(store, ASSET, { limit: '12', ...(cursor ? { cursor } : {}) }, 'internal'),
       );
       seen.push(...(r.changes as { mergeGen: number }[]).map((c) => c.mergeGen));
       cursor = r.nextCursor;
@@ -179,13 +181,13 @@ describe('getChanges', () => {
     const parts = items.filter((i) => i.mergeGen === 4).length;
     expect(parts).toBe(3);
     const store = fakeStore(items, { maxBytes: 300 * 1024 });
-    const first = body(await getChanges(store, ASSET, {}));
+    const first = body(await getChanges(store, ASSET, {}, 'internal'));
     // About 660 KB an entry: the second would pass 1 MB, so the page stops after the first.
     expect(first.changes.map((c: any) => c.mergeGen)).toEqual([4]);
     expect(first.changes[0].incomplete).toBeUndefined();
     expect(first.changes[0].fields.map((f: any) => f.field)).toEqual(['blob', 'hostname', 'owner']);
     expect(PAGE_BYTES).toBe(1024 * 1024);
-    const second = body(await getChanges(store, ASSET, { cursor: first.nextCursor }));
+    const second = body(await getChanges(store, ASSET, { cursor: first.nextCursor }, 'internal'));
     expect(second.changes.map((c: any) => c.mergeGen)).toEqual([3]);
   });
 
@@ -219,7 +221,7 @@ describe('getChanges', () => {
       }
       return r;
     };
-    const changes = body(await getChanges(store, ASSET, {})).changes as any[];
+    const changes = body(await getChanges(store, ASSET, {}, 'internal')).changes as any[];
     expect(changes.map((c) => [c.mergeGen, c.incomplete ?? false])).toEqual([
       [3, false],
       [2, false],
@@ -235,7 +237,8 @@ describe('getChanges', () => {
       undefined,
       rec(Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`f${i}`, 'x'.repeat(100_000)]))),
     );
-    const [entry] = body(await getChanges(fakeStore(items), ASSET, {})).changes as any[];
+    const [entry] = body(await getChanges(fakeStore(items), ASSET, {}, 'internal'))
+      .changes as any[];
     expect(entry).toMatchObject({ truncated: true, fields: [] });
     expect(entry.changedFields).toHaveLength(12);
   });
@@ -245,7 +248,8 @@ describe('getChanges', () => {
     const two = history(3).find((i) => i.mergeGen === 2)!;
     // Generation 2 as a two-part entry whose part 0 is lost.
     items.push({ ...two, sk: '000000000002#1', part: 1, parts: 2 });
-    const changes = body(await getChanges(fakeStore(items), ASSET, {})).changes as any[];
+    const changes = body(await getChanges(fakeStore(items), ASSET, {}, 'internal'))
+      .changes as any[];
     expect(changes.map((c) => [c.mergeGen, c.incomplete ?? false])).toEqual([
       [3, false],
       [2, true],
@@ -254,22 +258,31 @@ describe('getChanges', () => {
   });
 
   it('answers an empty list for an asset with no history yet, and 404 for none at all', async () => {
-    const r = await getChanges(fakeStore([]), ASSET, {});
+    const r = await getChanges(fakeStore([]), ASSET, {}, 'internal');
     expect(r).toEqual({ statusCode: 200, body: { assetId: ASSET, changes: [] } });
-    expect((await getChanges(fakeStore([], { record: false }), ASSET, {})).statusCode).toBe(404);
-    expect((await getChanges(fakeStore([]), 'not-an-id', {})).statusCode).toBe(404);
+    expect(
+      (await getChanges(fakeStore([], { record: false }), ASSET, {}, 'internal')).statusCode,
+    ).toBe(404);
+    expect((await getChanges(fakeStore([]), 'not-an-id', {}, 'internal')).statusCode).toBe(404);
   });
 
   it('refuses a bad limit, a garbage cursor, and a cursor for another asset', async () => {
     const store = fakeStore(history(30));
     for (const limit of ['0', '101', 'x', '1.5'])
-      expect((await getChanges(store, ASSET, { limit })).statusCode).toBe(400);
-    expect((await getChanges(store, ASSET, { cursor: 'garbage' })).statusCode).toBe(400);
-    const page = body(await getChanges(store, ASSET, { limit: '2' }));
-    expect((await getChanges(store, OTHER, { cursor: page.nextCursor })).statusCode).toBe(400);
+      expect((await getChanges(store, ASSET, { limit }, 'internal')).statusCode).toBe(400);
+    expect((await getChanges(store, ASSET, { cursor: 'garbage' }, 'internal')).statusCode).toBe(
+      400,
+    );
+    const page = body(await getChanges(store, ASSET, { limit: '2' }, 'internal'));
+    expect(
+      (await getChanges(store, OTHER, { cursor: page.nextCursor }, 'internal')).statusCode,
+    ).toBe(400);
     for (const g of [0, 1_000_000_000_000, 1.5]) {
       const forged = Buffer.from(JSON.stringify({ v: 1, a: ASSET, g })).toString('base64url');
-      expect((await getChanges(store, ASSET, { cursor: forged })).statusCode, String(g)).toBe(400);
+      expect(
+        (await getChanges(store, ASSET, { cursor: forged }, 'internal')).statusCode,
+        String(g),
+      ).toBe(400);
     }
   });
 
@@ -304,6 +317,7 @@ describe('the changes route', () => {
       getReport: async () => undefined,
     },
     access: { issuer, clientIds: ['web'] },
+    clearance: DEFAULT_CLEARANCE,
     log: silentLog,
   });
   const event = (groups?: string[]) =>

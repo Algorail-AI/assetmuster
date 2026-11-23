@@ -7,7 +7,7 @@
 import { useApp, useFailure } from '../App.js';
 import type { Asset, AssetField } from '../api.js';
 import { href } from '../router.js';
-import { summarize } from '../schemaDoc.js';
+import { maskReason, summarize } from '../schemaDoc.js';
 import { Chip, ErrorBox, Loading, Time, useLoad } from '../ui/parts.js';
 import { AssetHistory } from './AssetHistory.js';
 import { FieldValue } from './Inventory.js';
@@ -40,14 +40,27 @@ export function AssetPage({ assetId }: { assetId: string }) {
         {state.status === 'loading' && <Loading what="the asset" />}
         {state.status === 'error' && <ErrorBox error={state.error} onRetry={reload} />}
         {state.status === 'ok' && (
-          <AssetBody asset={state.value[0]} schemaDoc={state.value[1]?.document} />
+          <AssetBody
+            asset={state.value[0]}
+            schemaDoc={state.value[1]?.document}
+            clearance={state.value[1]?.clearance}
+          />
         )}
       </div>
     </>
   );
 }
 
-function AssetBody({ asset: raw, schemaDoc }: { asset: Asset; schemaDoc: unknown }) {
+function AssetBody({
+  asset: raw,
+  schemaDoc,
+  clearance,
+}: {
+  asset: Asset;
+  schemaDoc: unknown;
+  /** The signed-in person's clearance, as the API reports it: for the reasons shown. */
+  clearance: string | undefined;
+}) {
   // A blocked envelope may arrive without these; never let that break the page.
   const asset = {
     ...raw,
@@ -55,12 +68,13 @@ function AssetBody({ asset: raw, schemaDoc }: { asset: Asset; schemaDoc: unknown
     artifacts: raw.artifacts ?? [],
     attributes: raw.attributes ?? {},
   };
-  const schema = summarize(schemaDoc);
+  const schema = summarize(schemaDoc, clearance);
   const typeLabel =
     schema.assetTypes.find((t) => t.name === asset.assetType)?.label ?? asset.assetType;
   // Fields in schema order, then any the schema no longer lists.
   const order = schema.fields.map((f) => f.name);
   const label = (n: string) => schema.fields.find((f) => f.name === n)?.label ?? n;
+  const reason = (n: string) => maskReason(schema.fields.find((f) => f.name === n));
   const names = Object.keys(asset.attributes).sort(
     (a, b) => (order.indexOf(a) + 1 || 1e9) - (order.indexOf(b) + 1 || 1e9) || (a < b ? -1 : 1),
   );
@@ -94,7 +108,13 @@ function AssetBody({ asset: raw, schemaDoc }: { asset: Asset; schemaDoc: unknown
             </thead>
             <tbody>
               {names.map((n) => (
-                <FieldRow key={n} name={n} label={label(n)} field={asset.attributes[n]!} />
+                <FieldRow
+                  key={n}
+                  name={n}
+                  label={label(n)}
+                  field={asset.attributes[n]!}
+                  reason={reason(n)}
+                />
               ))}
             </tbody>
           </table>
@@ -143,12 +163,22 @@ function AssetBody({ asset: raw, schemaDoc }: { asset: Asset; schemaDoc: unknown
           )}
         </section>
       </div>
-      <AssetHistory assetId={asset.assetId} label={label} />
+      <AssetHistory assetId={asset.assetId} label={label} reason={reason} />
     </>
   );
 }
 
-function FieldRow({ name, label, field }: { name: string; label: string; field: AssetField }) {
+function FieldRow({
+  name,
+  label,
+  field,
+  reason,
+}: {
+  name: string;
+  label: string;
+  field: AssetField;
+  reason: string;
+}) {
   const p = 'masked' in field ? undefined : field.provenance;
   const isDefault = p && p.default === true;
   return (
@@ -158,11 +188,11 @@ function FieldRow({ name, label, field }: { name: string; label: string; field: 
         <div className="caption mono">{name}</div>
       </td>
       <td>
-        <FieldValue field={field} />
+        <FieldValue field={field} reason={reason} />
       </td>
       <td>
         {'masked' in field ? (
-          <span className="caption">Hidden: this field is confidential.</span>
+          <span className="caption">Hidden. {reason}</span>
         ) : isDefault ? (
           <Chip tone="accent" icon="dot">
             Schema default

@@ -95,7 +95,20 @@ export const mergeStrategySchema = z.enum([
 ]);
 export type MergeStrategy = z.infer<typeof mergeStrategySchema>;
 
-export const sensitivitySchema = z.enum(['public', 'internal', 'confidential', 'restricted']);
+/**
+ * How sensitive a field's values are, lowest first (ADR-0012). Each role reads up to its ceiling
+ * in the deployment configuration; anything above comes back masked. `public` was a fourth level
+ * until 2026-11-04: it is refused with a pointer to `internal`, which every role may read.
+ */
+export const SENSITIVITY_LEVELS = ['internal', 'confidential', 'restricted'] as const;
+export type Sensitivity = (typeof SENSITIVITY_LEVELS)[number];
+
+export const sensitivitySchema = z.enum(SENSITIVITY_LEVELS, {
+  error: (issue) =>
+    issue.input === 'public'
+      ? "'public' is no longer a sensitivity: use 'internal', which every role may read (ADR-0012)"
+      : undefined,
+});
 
 export const assetTypeSchema = z
   .object({

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
-import { compileSchema } from '@muster/shared';
+import { compileSchema, DEFAULT_CLEARANCE } from '@muster/shared';
 import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from 'aws-lambda';
 import { describe, expect, it } from 'vitest';
 import {
@@ -120,7 +120,7 @@ function fakeStore(
 
 const NOW = new Date('2026-10-26T14:05:33.123Z');
 
-const OPTS = { now: NOW, gzip: false };
+const OPTS = { now: NOW, gzip: false, clearance: 'internal' as const };
 
 async function csvOf(store: ReadStore, query: Record<string, string>) {
   const r = await exportAssets(store, query, OPTS);
@@ -139,7 +139,7 @@ describe('exportAssets', () => {
   it("exports the default columns with labels: masked and other types' fields left out", async () => {
     const { store } = fakeStore(3, (n) => (n === 2 ? undefined : record(n)));
     const r = await csvOf(store, { type: 'server' });
-    expect(defaultExportColumns(schema, 'server')).toEqual(['hostname', 'cpus']);
+    expect(defaultExportColumns(schema, 'server', 'internal')).toEqual(['hostname', 'cpus']);
     expect(r.columns).toEqual(['hostname', 'cpus']);
     expect(r.csv.startsWith('\uFEFF')).toBe(true);
     expect(r.csv.endsWith('\r\n')).toBe(true);
@@ -182,7 +182,7 @@ describe('exportAssets', () => {
   });
 
   it('refuses masked fields with 403, and unknown, other-type, unexportable and repeated fields with 400', async () => {
-    const { store, reads } = fakeStore(2);
+    const { store, reads, lists } = fakeStore(2);
     const refusal = async (columns: string) => {
       const r = await exportAssets(store, { type: 'server', columns }, OPTS);
       return [r.statusCode, (r as { body: { problems: { path: string }[] } }).body.problems[0]!];
@@ -197,8 +197,9 @@ describe('exportAssets', () => {
     expect((await refusal('internalRef'))[0]).toBe(400);
     expect((await refusal('hostname,hostname'))[0]).toBe(400);
     expect((await refusal('hostname,'))[0]).toBe(400);
-    // Nothing was read for a refused export.
+    // Nothing was read for a refused export: no listing, no record (INV-S7).
     expect(reads).toHaveLength(0);
+    expect(lists).toHaveLength(0);
   });
 
   it('refuses a missing or unknown type, a bad header or system flag, and answers 404 with no schema', async () => {
@@ -321,7 +322,7 @@ describe('csvCell', () => {
 describe('the file and the response', () => {
   it('compresses for a caller that accepts gzip, base64 for the gateway either way', async () => {
     const { store } = fakeStore(3);
-    const zipped = await exportAssets(store, { type: 'server' }, { now: NOW, gzip: true });
+    const zipped = await exportAssets(store, { type: 'server' }, { ...OPTS, gzip: true });
     const plain = await exportAssets(store, { type: 'server' }, OPTS);
     if (!('filename' in zipped) || !('filename' in plain)) throw new Error('refused');
     expect(gunzipSync(zipped.body).toString('utf8')).toBe(plain.body.toString('utf8'));
@@ -352,10 +353,7 @@ describe('the file and the response', () => {
       const r = await exportAssets(
         big.store,
         { type: 'server', columns: 'hostname' },
-        {
-          now: NOW,
-          gzip,
-        },
+        { ...OPTS, gzip },
       );
       expect(r.statusCode, `gzip ${gzip}`).toBe(413);
       expect((r.body as { error: string }).error).toMatch(/too large/);
@@ -458,6 +456,7 @@ describe('export route', () => {
     const handler = createHandler({
       store: fakeStore(3).store,
       access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
       log,
       now: () => NOW,
     });
@@ -500,6 +499,7 @@ describe('export route', () => {
       store: fakeStore(6_000, (n) => record(n, { hostname: v(`h${n}-${'x'.repeat(1_000)}`) }))
         .store,
       access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
       log,
     });
     const refused = (await handler(

@@ -3,9 +3,10 @@
  * /v1/assets/{assetId}/changes`, newest first, with an opaque cursor. Every role that can read the
  * asset may read its history (maintainer decision, 2026-11-03, #76).
  *
- * Masking is the record's rule (service.ts `maskedFields`), applied under the active schema at
- * read time: a field masked now is masked in every entry, whatever it was when the entry was
- * written. A masked change keeps its field name, as the record does, and nothing else.
+ * Masking is the record's rule (service.ts `maskedFields`, ADR-0012), for the caller's clearance
+ * and under the active schema at read time: a field masked now is masked in every entry, whatever
+ * it was when the entry was written. A masked change keeps its field name, as the record does,
+ * and nothing else.
  *
  * An entry's parts are read together. A page holds whole entries only: at most `limit` of them,
  * and it stops early once about 1 MB of entries has been read, always after at least one. Reads
@@ -13,7 +14,7 @@
  * that moment, since a query can see some of a transaction's items before others) is read once
  * more before the page moves past it; still incomplete then, it is shown flagged `incomplete`.
  */
-import type { CompiledSchema } from '@muster/shared';
+import type { CompiledSchema, Sensitivity } from '@muster/shared';
 import { isUlid } from '../ids.js';
 import { MAX_CHANGE_PARTS } from '../processing/change-log.js';
 import { estimateItemBytes } from '../store/item-size.js';
@@ -91,8 +92,8 @@ function whole(parts: ChangeItem[]): boolean {
 }
 
 /** One entry from its parts, masked. `incomplete` if a part is missing: never expected. */
-export function presentEntry(parts: ChangeItem[], schema: CompiledSchema) {
-  const isMasked = maskedFields(schema);
+export function presentEntry(parts: ChangeItem[], schema: CompiledSchema, clearance: Sensitivity) {
+  const isMasked = maskedFields(schema, clearance);
   const sorted = [...parts].sort((a, b) => Number(a.part) - Number(b.part));
   const head = sorted[0]!;
   const out: Record<string, unknown> = {};
@@ -110,6 +111,7 @@ export async function getChanges(
   store: ChangeStore,
   assetId: string,
   query: { cursor?: string; limit?: string },
+  clearance: Sensitivity,
 ): Promise<ReadResult> {
   if (!isUlid(assetId)) return { statusCode: 404, body: { error: `asset '${assetId}' not found` } };
   let limit = DEFAULT_CHANGES;
@@ -193,7 +195,7 @@ export async function getChanges(
     statusCode: 200,
     body: {
       assetId,
-      changes: entries.map((parts) => presentEntry(parts, schema)),
+      changes: entries.map((parts) => presentEntry(parts, schema, clearance)),
       ...(more && Number.isSafeInteger(lastGen)
         ? { nextCursor: encodeCursor(assetId, lastGen) }
         : {}),

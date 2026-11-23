@@ -5,7 +5,7 @@
  * untrusted, so it is read defensively and checked against the schema before anything is sent.
  * The checks here are a convenience: the API repeats every one of them.
  */
-import { withheld, type FieldSummary } from './schemaDoc.js';
+import { maskReason, withheld, type FieldSummary } from './schemaDoc.js';
 
 export type Operator = 'equals' | 'startsWith';
 
@@ -129,12 +129,10 @@ export function shorten(text: string): string {
 /** Why a field is listed but cannot be used, or undefined when it can be. */
 export function unusable(f: FieldSummary, purpose: 'search' | 'sort'): string | undefined {
   const verb = purpose === 'search' ? 'searched' : 'sorted';
-  if (withheld(f)) return `${capital(f.sensitivity!)}: no role may search or sort on it yet.`;
+  if (withheld(f)) return maskReason(f);
   if (!INDEXED_KINDS.has(f.kind)) return `Lists and structured values can't be ${verb}.`;
   return undefined;
 }
-
-const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 export const acceptsPrefix = (f: FieldSummary) => PREFIX_KINDS.has(f.kind);
 

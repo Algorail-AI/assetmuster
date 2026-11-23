@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { RegionInfo } from 'aws-cdk-lib/region-info';
+import { clearanceFromSetting, type ClearanceMap } from '@muster/shared';
 
 /**
  * Deployment configuration for one Muster environment.
@@ -168,6 +169,13 @@ export interface DeploymentConfig {
     /** Minutes one sweep run may spend confirming, 1 to 12 (inside Lambda's 15-minute limit). */
     sweepTimeBudgetMinutes: number;
   };
+  /**
+   * Each role's ceiling: the highest field sensitivity (`internal`, `confidential` or
+   * `restricted`) it may read (ADR-0012). The API masks anything above the caller's ceiling. A
+   * role left out keeps its default: administrator and auditor `restricted`, steward
+   * `confidential`, operator and reader `internal`. The IAM routes get the administrator's.
+   */
+  clearance: ClearanceMap;
   /** Alarm thresholds that depend on the deployment's size, and where alarms are sent. */
   alarms: {
     /**
@@ -624,6 +632,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       iamRoutes: opt(api.iamRoutes, true, (v) => requireBoolean(v, 'adminApi.iamRoutes')),
       testSignIn: opt(api.testSignIn, false, (v) => requireBoolean(v, 'adminApi.testSignIn')),
     },
+    clearance: clearance(r.clearance),
     alarms: {
       inventoryReadUnitsPerHour: opt(alm.inventoryReadUnitsPerHour, 500_000, (v) =>
         requireRange(v, 'alarms.inventoryReadUnitsPerHour', 10_000, 1_000_000_000),
@@ -704,6 +713,15 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   if (r.peopleAuthDomainPrefix !== undefined)
     config.peopleAuthDomainPrefix = String(r.peopleAuthDomainPrefix);
   return config;
+}
+
+/** The `clearance` section, with defaults for roles left out; an unknown role or level fails. */
+function clearance(value: unknown): ClearanceMap {
+  try {
+    return clearanceFromSetting(value);
+  } catch (err) {
+    fail((err as Error).message);
+  }
 }
 
 /** Load and validate the config file at `path` (relative paths resolve from the CDK app directory). */

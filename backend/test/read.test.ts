@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- these tests assert on SDK command and response shapes */
-import { compileSchema } from '@muster/shared';
+import { compileSchema, DEFAULT_CLEARANCE } from '@muster/shared';
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { describe, expect, it } from 'vitest';
 import { createHandler, DynamoReadStore } from '../src/read/handler.js';
@@ -21,7 +21,7 @@ const schema = compileSchema({
     { name: 'owner', label: 'Owner', type: 'email', sensitivity: 'confidential' },
     { name: 'secret', label: 'Secret', type: 'string', sensitivity: 'restricted' },
     { name: 'notes', label: 'Notes', type: 'string', display: false },
-    { name: 'site', label: 'Site', type: 'string', sensitivity: 'public' },
+    { name: 'site', label: 'Site', type: 'string', sensitivity: 'internal' },
   ],
 });
 
@@ -90,7 +90,7 @@ function fakeStore(
 describe('listAssets', () => {
   it('pages with an opaque cursor and returns masked summaries of the display fields', async () => {
     const store = fakeStore(30);
-    const first = (await listAssets(store, { type: 'server', limit: '10' })).body as {
+    const first = (await listAssets(store, { type: 'server', limit: '10' }, 'internal')).body as {
       assets: Record<string, any>[];
       columns: string[];
       nextCursor?: string;
@@ -111,13 +111,21 @@ describe('listAssets', () => {
     expect(first.assets[4]).toEqual({ assetId: id(5), assetType: 'server', pending: true });
     expect(JSON.stringify(first)).not.toContain('person@example.com');
     const second = (
-      await listAssets(store, { type: 'server', limit: '10', cursor: first.nextCursor! })
+      await listAssets(
+        store,
+        { type: 'server', limit: '10', cursor: first.nextCursor! },
+        'internal',
+      )
     ).body as {
       assets: { assetId: string }[];
     };
     expect(second.assets[0]!.assetId).toBe(id(11));
     const last = (
-      await listAssets(store, { type: 'server', limit: '25', cursor: first.nextCursor! })
+      await listAssets(
+        store,
+        { type: 'server', limit: '25', cursor: first.nextCursor! },
+        'internal',
+      )
     ).body as {
       nextCursor?: string;
     };
@@ -126,32 +134,38 @@ describe('listAssets', () => {
 
   it('refuses a missing or unknown type, a bad limit, and a cursor from another list', async () => {
     const store = fakeStore(5);
-    expect((await listAssets(store, {})).statusCode).toBe(400);
-    expect((await listAssets(store, { type: 'boat' })).statusCode).toBe(400);
+    expect((await listAssets(store, {}, 'internal')).statusCode).toBe(400);
+    expect((await listAssets(store, { type: 'boat' }, 'internal')).statusCode).toBe(400);
     for (const limit of ['0', '101', 'x', '1.5'])
-      expect((await listAssets(store, { type: 'server', limit })).statusCode).toBe(400);
-    const page = (await listAssets(fakeStore(30), { type: 'server', limit: '2' })).body as {
+      expect((await listAssets(store, { type: 'server', limit }, 'internal')).statusCode).toBe(400);
+    const page = (await listAssets(fakeStore(30), { type: 'server', limit: '2' }, 'internal'))
+      .body as {
       nextCursor: string;
     };
-    expect((await listAssets(store, { type: 'printer', cursor: page.nextCursor })).statusCode).toBe(
-      400,
-    );
-    expect((await listAssets(store, { type: 'server', cursor: 'garbage' })).statusCode).toBe(400);
+    expect(
+      (await listAssets(store, { type: 'printer', cursor: page.nextCursor }, 'internal'))
+        .statusCode,
+    ).toBe(400);
+    expect(
+      (await listAssets(store, { type: 'server', cursor: 'garbage' }, 'internal')).statusCode,
+    ).toBe(400);
     const forged = Buffer.from(JSON.stringify({ v: 1, t: 'server', a: '../x' })).toString(
       'base64url',
     );
-    expect((await listAssets(store, { type: 'server', cursor: forged })).statusCode).toBe(400);
+    expect(
+      (await listAssets(store, { type: 'server', cursor: forged }, 'internal')).statusCode,
+    ).toBe(400);
   });
 
   it('says so when no schema is active', async () => {
     const store = { ...fakeStore(1), getActiveSchema: async () => undefined };
-    expect((await listAssets(store, { type: 'server' })).statusCode).toBe(404);
+    expect((await listAssets(store, { type: 'server' }, 'internal')).statusCode).toBe(404);
   });
 });
 
 describe('getAsset', () => {
   it('returns every attribute with provenance, masking confidential, restricted and unknown fields', async () => {
-    const r = await getAsset(fakeStore(3), id(2));
+    const r = await getAsset(fakeStore(3), id(2), 'internal');
     expect(r.statusCode).toBe(200);
     const asset = (r.body as { asset: Record<string, any> }).asset;
     expect(asset).not.toHaveProperty('pk');
@@ -164,8 +178,8 @@ describe('getAsset', () => {
   });
 
   it('is 404 for an unknown or malformed id', async () => {
-    expect((await getAsset(fakeStore(3), id(5))).statusCode).toBe(404);
-    expect((await getAsset(fakeStore(3), 'not-an-id')).statusCode).toBe(404);
+    expect((await getAsset(fakeStore(3), id(5), 'internal')).statusCode).toBe(404);
+    expect((await getAsset(fakeStore(3), 'not-an-id', 'internal')).statusCode).toBe(404);
   });
 });
 
@@ -196,6 +210,7 @@ describe('read handler', () => {
   const handler = createHandler({
     store: fakeStore(3),
     access: { issuer, clientIds: ['web'] },
+    clearance: DEFAULT_CLEARANCE,
     log: silentLog,
   });
 
@@ -306,6 +321,7 @@ describe('read handler errors', () => {
         },
       },
       access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
       log: silentLog,
     });
     const r = (await failing(
@@ -316,6 +332,7 @@ describe('read handler errors', () => {
     const h = createHandler({
       store: fakeStore(1),
       access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
       log: silentLog,
     });
     const bad = (await h(
@@ -383,7 +400,7 @@ describe('DynamoReadStore hardening (1b-02, 1b-10, S3)', () => {
           [id(1), { assetId: id(1), assetType: 'server', blocked: true, sizes: { record: 999 } }],
         ]),
     };
-    const r = await getAsset(store, id(1));
+    const r = await getAsset(store, id(1), 'internal');
     expect((r.body as { asset: Record<string, unknown> }).asset).toMatchObject({
       blocked: true,
       sources: [],

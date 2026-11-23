@@ -284,6 +284,31 @@ describe('deployment config', () => {
     ).toBe(2);
   });
 
+  it('defaults each role’s clearance and validates overrides (ADR-0012)', () => {
+    const defaults = {
+      administrator: 'restricted',
+      steward: 'confidential',
+      operator: 'internal',
+      auditor: 'restricted',
+      reader: 'internal',
+    };
+    expect(parseConfig(valid).clearance).toEqual(defaults);
+    expect(loadConfig('config/dev.example.json').clearance).toEqual(defaults);
+    expect(parseConfig({ ...valid, clearance: { operator: 'confidential' } }).clearance).toEqual({
+      ...defaults,
+      operator: 'confidential',
+    });
+    expect(() => parseConfig({ ...valid, clearance: { robot: 'internal' } })).toThrow(
+      /Muster deployment config: clearance.robot is not a role/,
+    );
+    expect(() => parseConfig({ ...valid, clearance: { reader: 'public' } })).toThrow(
+      /Muster deployment config: clearance.reader must be one of internal, confidential, restricted/,
+    );
+    expect(() => parseConfig({ ...valid, clearance: ['reader'] })).toThrow(
+      /clearance must be an object/,
+    );
+  });
+
   it('defaults the web and admin API settings safely', () => {
     const c = parseConfig(valid);
     expect(c.web).toEqual({

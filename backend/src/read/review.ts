@@ -11,12 +11,12 @@
  * held-back one from another); this code asks only for the review item's own occurrence, and
  * masks what it returns. That is the same line the asset routes hold for current records.
  *
- * Masking is the asset page's: report fields above `internal` sensitivity, and fields the active
- * schema does not define, come back as `{"masked": true}`. Identifiers are shown, because they
+ * Masking is the asset page's (ADR-0012): report fields above the caller's clearance, and fields
+ * the active schema does not define, come back as `{"masked": true}`. Identifiers are shown, because they
  * are why the report was held back; the schema gives identifier types no sensitivity. A
  * namespace taken from a masked field's value is masked with it.
  */
-import type { NormalizedObservation } from '@muster/shared';
+import type { NormalizedObservation, Sensitivity } from '@muster/shared';
 import type { ParkedSummary } from '../processing/model.js';
 import {
   DEFAULT_PAGE,
@@ -243,6 +243,7 @@ function namespaceShown(namespace: string, isMasked: (field: string) => boolean)
 export async function getReview(
   store: ReadStore & ReviewStore,
   itemId: string,
+  clearance: Sensitivity,
 ): Promise<ReadResult> {
   const notFound = { statusCode: 404, body: { error: `review item '${itemId}' not found` } };
   const key = keyOf(itemId);
@@ -257,13 +258,13 @@ export async function getReview(
     store.getReport(occ.sourceId, occ.observationId),
     store.getCurrent(ids),
   ]);
-  const isMasked = maskedFields(schema);
+  const isMasked = maskedFields(schema, clearance);
   // Another instance at the same key is a different occurrence (ADR-0017 section 1): not this one.
   const report = hot && hot.instance === occ.instance ? presentReport(hot, isMasked) : undefined;
   const candidates = ids.map((assetId) => {
     const r = records.get(assetId);
     if (!r) return { assetId, pending: true };
-    return assetSummary(r, schema, displayColumns(schema, String(r.assetType)));
+    return assetSummary(r, schema, displayColumns(schema, String(r.assetType)), clearance);
   });
   return {
     statusCode: 200,

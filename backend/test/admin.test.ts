@@ -38,14 +38,14 @@ const sourceBody = {
 
 describe('admin', () => {
   it('activates a valid schema and refuses an invalid one with problems', async () => {
-    expect((await getSchema(deps)).statusCode).toBe(404);
+    expect((await getSchema(deps, 'internal')).statusCode).toBe(404);
     const ok = await putSchema(deps, SCHEMA, 'arn:example:admin');
     expect(ok.statusCode).toBe(201);
     expect(ok.body).toMatchObject({ version: 1 });
     const bad = await putSchema(deps, { schemaVersion: 'nope' });
     expect(bad.statusCode).toBe(400);
     expect((bad.body as { problems: unknown[] }).problems.length).toBeGreaterThan(0);
-    expect((await getSchema(deps)).body).toMatchObject({ version: 1 });
+    expect((await getSchema(deps, 'internal')).body).toMatchObject({ version: 1 });
     expect((await putSchema(deps, SCHEMA)).body).toMatchObject({ version: 2 });
   });
 

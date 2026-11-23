@@ -72,6 +72,9 @@ export interface CollectorCredentials {
 export interface ActiveSchema {
   version: number;
   activatedAt: string;
+  /** The highest sensitivity the person signed in may read (ADR-0012), computed by the API. */
+  clearance?: string;
+  /** Fields above that clearance carry only their descriptive settings. */
   document: unknown;
 }
 

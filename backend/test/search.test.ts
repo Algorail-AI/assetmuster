@@ -1,5 +1,10 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- these tests assert on response and SDK command shapes */
-import { compileSchema, type CompiledSchema } from '@muster/shared';
+import {
+  compileSchema,
+  DEFAULT_CLEARANCE,
+  type CompiledSchema,
+  type Sensitivity,
+} from '@muster/shared';
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { describe, expect, it } from 'vitest';
 import { indexItems, shardOf, type IndexItem } from '../src/field-index.js';
@@ -137,8 +142,12 @@ function testTime() {
   return time;
 }
 
-const search = (store: SearchStore, q: Partial<SearchQuery>, clock?: () => number) =>
-  searchAssets(store, { type: 'server', where: [], ...q }, clock);
+const search = (
+  store: SearchStore,
+  q: Partial<SearchQuery>,
+  clock?: () => number,
+  clearance: Sensitivity = 'internal',
+) => searchAssets(store, { type: 'server', where: [], ...q }, clearance, clock);
 
 /** Every page of a search, following its cursor. */
 async function allPages(store: SearchStore, q: Partial<SearchQuery>) {
@@ -766,6 +775,7 @@ describe('the list route', () => {
     const handler = createHandler({
       store: { ...store, queryChanges: async () => ({ items: [] }) },
       access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
       log: silentLog,
     });
     const raw = 'type=server&where=hostname%3Aequals%3Aa%2Cb&where=site:equals:bldg-1';

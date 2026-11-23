@@ -12,9 +12,16 @@ import {
   type DynamoDBDocumentClient,
 } from '@aws-sdk/lib-dynamodb';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { compileSchema, encodeKeyComponent, type CompiledSchema } from '@muster/shared';
+import {
+  compileSchema,
+  encodeKeyComponent,
+  type ClearanceMap,
+  type CompiledSchema,
+  type Sensitivity,
+} from '@muster/shared';
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
-import { checkAccess, type AccessConfig } from '../admin/access.js';
+import { checkAccess, type AccessConfig, type Principal } from '../admin/access.js';
+import { clearanceOf, loadClearance } from '../clearance.js';
 import { loadConfig } from '../config.js';
 import { json, problem, requestIdFrom, toResult } from '../http.js';
 import { createLogger, type Logger } from '../logging.js';
@@ -353,6 +360,8 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
 export interface ReadHandlerDeps {
   store: SearchStore & ReviewStore & ChangeStore;
   access: AccessConfig;
+  /** Each role's ceiling (ADR-0012), from MUSTER_CLEARANCE. */
+  clearance: ClearanceMap;
   log?: Logger;
   now?: () => Date;
   /** Milliseconds, for the export's time budget; tests set it. */
@@ -369,6 +378,8 @@ export function createHandler(deps: ReadHandlerDeps) {
       return toResult(problem(access.statusCode, requestId, access.reason));
     }
     const log = baseLog.child({ requestId, actor: access.principal.actor });
+    // The highest sensitivity this caller may read; every route below masks above it.
+    const ceiling = clearanceOf(access.principal, deps.clearance);
     try {
       let result;
       if (access.route === 'GET /v1/assets.csv') {
@@ -384,10 +395,11 @@ export function createHandler(deps: ReadHandlerDeps) {
           {
             now: deps.now?.() ?? new Date(),
             gzip: acceptsGzip(event.headers?.['accept-encoding']),
+            clearance: ceiling,
             ...(deps.clock ? { clock: deps.clock } : {}),
           },
         );
-        auditExport(exported, q, log);
+        auditExport(exported, q, log, access.principal, ceiling);
         if ('filename' in exported) return toResult(csvResponse(exported, requestId));
         result = exported;
       } else if (access.route === 'GET /v1/assets') {
@@ -406,16 +418,21 @@ export function createHandler(deps: ReadHandlerDeps) {
           ...(q.limit !== undefined ? { limit: q.limit } : {}),
         };
         result = isSearch(search)
-          ? await searchAssets(deps.store, { ...page, ...search }, deps.clock)
-          : await listAssets(deps.store, page);
+          ? await searchAssets(deps.store, { ...page, ...search }, ceiling, deps.clock)
+          : await listAssets(deps.store, page, ceiling);
       } else if (access.route === 'GET /v1/assets/{assetId}') {
-        result = await getAsset(deps.store, decoded(event.pathParameters?.assetId));
+        result = await getAsset(deps.store, decoded(event.pathParameters?.assetId), ceiling);
       } else if (access.route === 'GET /v1/assets/{assetId}/changes') {
         const q = event.queryStringParameters ?? {};
-        result = await getChanges(deps.store, decoded(event.pathParameters?.assetId), {
-          ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
-          ...(q.limit !== undefined ? { limit: q.limit } : {}),
-        });
+        result = await getChanges(
+          deps.store,
+          decoded(event.pathParameters?.assetId),
+          {
+            ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
+            ...(q.limit !== undefined ? { limit: q.limit } : {}),
+          },
+          ceiling,
+        );
       } else if (access.route === 'GET /v1/review') {
         const q = event.queryStringParameters ?? {};
         result = await listReviews(deps.store, {
@@ -423,7 +440,7 @@ export function createHandler(deps: ReadHandlerDeps) {
           ...(q.limit !== undefined ? { limit: q.limit } : {}),
         });
       } else if (access.route === 'GET /v1/review/{itemId}') {
-        result = await getReview(deps.store, decoded(event.pathParameters?.itemId));
+        result = await getReview(deps.store, decoded(event.pathParameters?.itemId), ceiling);
       } else {
         return toResult(problem(404, requestId, `no route for ${access.route}`));
       }
@@ -443,10 +460,22 @@ export function createHandler(deps: ReadHandlerDeps) {
 
 /**
  * Who exported what, or tried to, is an audit event (requirements §13): names and counts only,
- * never a value. Masking is the interim rule in service.ts: confidential and restricted fields
- * are withheld from every role.
+ * never a value. It records the clearance the export ran under and the roles it came from
+ * (ADR-0012), so two people's different files for the same request can be explained. The IAM
+ * path has no roles; it carries the administrator's ceiling (`authority: iam`).
  */
-function auditExport(exported: ExportResult, q: Record<string, string | undefined>, log: Logger) {
+function auditExport(
+  exported: ExportResult,
+  q: Record<string, string | undefined>,
+  log: Logger,
+  principal: Principal,
+  ceiling: Sensitivity,
+) {
+  const under = {
+    clearance: ceiling,
+    authority: principal.kind,
+    roles: principal.kind === 'user' ? [...principal.roles].sort() : [],
+  };
   if ('filename' in exported)
     log.info('audit', {
       action: 'inventory.export',
@@ -456,12 +485,13 @@ function auditExport(exported: ExportResult, q: Record<string, string | undefine
       system: exported.system,
       rows: exported.rows,
       bytes: exported.body.length,
-      masking: 'confidential-and-restricted-withheld',
+      ...under,
     });
   else
     log.warn('audit', {
       action: 'inventory.export.refused',
       status: exported.statusCode,
+      ...under,
       // As asked for, cut short: field and type names, which the caller chose.
       assetType: q.type?.slice(0, 64),
       columns: q.columns?.slice(0, 1024),
@@ -482,6 +512,8 @@ function decoded(raw: string | undefined): string {
 
 function fromEnvironment() {
   const config = loadConfig();
+  // A missing or malformed setting stops the function: every request gets a 500 (ADR-0012).
+  const clearance = loadClearance();
   const inventory = process.env.MUSTER_INVENTORY_TABLE;
   if (!inventory) throw new Error('missing environment variable MUSTER_INVENTORY_TABLE');
   if (!config.peopleIssuer) throw new Error('missing environment variable MUSTER_PEOPLE_ISSUER');
@@ -493,6 +525,7 @@ function fromEnvironment() {
       observations: config.observationsTable,
     }),
     access: { issuer: config.peopleIssuer, clientIds: config.peopleClientIds },
+    clearance,
   });
 }
 

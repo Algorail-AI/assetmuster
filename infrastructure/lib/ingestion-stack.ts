@@ -24,6 +24,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import type { Construct } from 'constructs';
+import { clearanceVariable } from '@muster/shared';
 import type { DeploymentConfig } from './config.js';
 import { musterFunction, retentionFor } from './function.js';
 import { People } from './people.js';
@@ -260,11 +261,15 @@ export class IngestionStack extends Stack {
         ? { environment: { ...commonEnv, MUSTER_MAINTENANCE_INGESTION: 'true' } }
         : {}),
     });
+    // Each role's ceiling (ADR-0012): only the functions that serve inventory values or the schema
+    // get it, and they refuse to start without it.
+    const clearance = clearanceVariable(config.clearance);
     // Reserved capacity: administrators can always revoke, whatever collectors are doing.
     this.adminFunction = fn('Admin', 'admin/handler.ts', {
       reservedConcurrentExecutions: 5,
       environment: {
         ...commonEnv,
+        MUSTER_CLEARANCE: clearance,
         MUSTER_PEOPLE_ISSUER: this.people.issuer,
         MUSTER_PEOPLE_CLIENT_IDS: Fn.join(
           ',',
@@ -279,6 +284,7 @@ export class IngestionStack extends Stack {
     const liveInventoryArn = tables.inventory.tableArn;
     const readEnvironment = {
       ...commonEnv,
+      MUSTER_CLEARANCE: clearance,
       MUSTER_INVENTORY_TABLE: liveInventory,
       MUSTER_PEOPLE_ISSUER: this.people.issuer,
       MUSTER_PEOPLE_CLIENT_IDS: Fn.join(

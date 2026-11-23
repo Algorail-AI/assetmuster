@@ -3,7 +3,7 @@ import { Api, ApiError, SessionExpired } from '../src/api.js';
 import { canSee, identityFrom, isAdministrator, primaryRole } from '../src/auth/roles.js';
 import { loadConfig, parseConfig } from '../src/config.js';
 import { href, parseRoute } from '../src/router.js';
-import { diffSchemas, summarize } from '../src/schemaDoc.js';
+import { aboveClearance, diffSchemas, maskReason, summarize } from '../src/schemaDoc.js';
 import { relativeAge } from '../src/ui/parts.js';
 import { parseSchemaFile } from '../src/pages/SchemaActivate.js';
 import {
@@ -322,6 +322,33 @@ describe('schema summary', () => {
       'global',
     ]);
     expect(s.ruleCount).toBe(2);
+  });
+
+  it('marks the fields above the clearance the API reports, and fails closed without one', () => {
+    const doc = {
+      fields: [
+        { name: 'plain', label: 'Plain', type: 'string' },
+        { name: 'inner', label: 'Inner', type: 'string', sensitivity: 'internal' },
+        { name: 'conf', label: 'Conf', type: 'string', sensitivity: 'confidential' },
+        { name: 'rest', label: 'Rest', type: 'string', sensitivity: 'restricted' },
+        { name: 'odd', label: 'Odd', type: 'string', sensitivity: 'public' },
+      ],
+    };
+    const hidden = (clearance?: string) =>
+      summarize(doc, clearance)
+        .fields.filter((f) => f.withheld)
+        .map((f) => f.name);
+    expect(hidden('internal')).toEqual(['conf', 'rest', 'odd']);
+    expect(hidden('confidential')).toEqual(['rest', 'odd']);
+    expect(hidden('restricted')).toEqual(['odd']);
+    expect(hidden(undefined)).toEqual(['conf', 'rest', 'odd']);
+    expect(hidden('everything')).toEqual(['conf', 'rest', 'odd']);
+    expect(aboveClearance(undefined, 'internal')).toBe(false);
+    expect(aboveClearance('restricted', 'restricted')).toBe(false);
+    const fields = summarize(doc, 'internal').fields;
+    expect(maskReason(fields[2])).toBe('Confidential: above your clearance.');
+    expect(maskReason(fields[3])).toBe('Restricted: above your clearance.');
+    expect(maskReason(undefined)).toBe('Not in the active schema: hidden from every role.');
   });
 
   it('survives anything', () => {

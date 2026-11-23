@@ -1,6 +1,6 @@
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { readFileSync } from 'node:fs';
-import { parseConfigText } from '@muster/shared';
+import { DEFAULT_CLEARANCE, parseConfigText } from '@muster/shared';
 import { describe, expect, it } from 'vitest';
 import { createHandler as createAdminHandler } from '../src/admin/handler.js';
 import { clientRequestIdFrom, parseJsonBody, requestIdFrom } from '../src/http.js';
@@ -206,6 +206,7 @@ describe('admin handler', () => {
       control: new FakeControlStore(),
       identity: new FakeIdentity(),
       access,
+      clearance: DEFAULT_CLEARANCE,
       now: () => new Date('2026-10-03T12:00:00Z'),
       log: createLogger({ service: 'admin' }, (l) => lines.push(JSON.parse(l))),
     });

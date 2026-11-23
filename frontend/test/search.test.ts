@@ -141,7 +141,7 @@ describe('checking a search against the schema', () => {
   it('says what is wrong with each filter', () => {
     expect(one('nope', 'equals', 'a')).toBe('“nope” is not a field of Server.');
     expect(one('tray', 'equals', 'a')).toBe('“tray” is not a field of Server.');
-    expect(one('owner', 'equals', 'a')).toBe('Confidential: no role may search or sort on it yet.');
+    expect(one('owner', 'equals', 'a')).toBe('Confidential: above your clearance.');
     expect(one('tags', 'equals', 'a')).toBe("Lists and structured values can't be searched.");
     expect(one('site', 'equals', 'a')).toBe('Site is not searchable.');
     expect(one('cpuCount', 'startsWith', '1')).toBe('CPUs is a integer; use “is”.');
@@ -172,9 +172,7 @@ describe('checking a search against the schema', () => {
     expect(check({ filters: five }).general).toEqual([
       'This search has 5 filters; a search may have at most 4. Remove some, then search.',
     ]);
-    expect(check({ filters: [], sort: 'owner' }).sort).toBe(
-      'Confidential: no role may search or sort on it yet.',
-    );
+    expect(check({ filters: [], sort: 'owner' }).sort).toBe('Confidential: above your clearance.');
     expect(check({ filters: [], sort: 'environment' }).sort).toBe('Environment is not sortable.');
     expect(check({ filters: [], sort: 'nope' }).sort).toBe('“nope” is not a field of Server.');
   });
