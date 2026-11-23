@@ -514,6 +514,24 @@ export function configWarnings(config: DeploymentConfig): string[] {
         ? 'the evidence bucket has no copy: evidenceCopy is not available with encryption.customerManagedKey yet (ADR-0020)'
         : 'the evidence bucket has no copy: set evidenceCopy (ADR-0020, docs/operations/deployment.md, Evidence copy)',
     );
+  const copy = config.evidenceCopy;
+  if (config.removalPolicy === 'retain' && copy) {
+    if (copy.region === config.region)
+      warnings.push(
+        "the evidence copy is in the deployment's own region, so it does not survive losing the region: set evidenceCopy.region",
+      );
+    if (
+      copy.account === config.account &&
+      !(copy.lockDays !== undefined && copy.lockMode === 'compliance')
+    )
+      warnings.push(
+        "the evidence copy is in the deployment's own account without a compliance lock, so that account's administrators can delete it: set evidenceCopy.account, or lockDays with lockMode compliance",
+      );
+    if (copy.lockDays === undefined)
+      warnings.push(
+        'the evidence copy has no lock, so anyone who can delete in its account can delete it: set evidenceCopy.lockDays',
+      );
+  }
   return warnings;
 }
 

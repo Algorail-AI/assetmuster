@@ -175,7 +175,52 @@ describe('evidenceCopy settings', () => {
     ).toEqual([
       'the evidence bucket has no copy: evidenceCopy is not available with encryption.customerManagedKey yet (ADR-0020)',
     ]);
-    expect(configWarnings(parseConfig({ ...prod, evidenceCopy: { enabled: true } }))).toEqual([]);
+    // A copy that protects against what production needs: another account and region, a lock.
+    expect(
+      configWarnings(
+        parseConfig({
+          ...prod,
+          evidenceCopy: {
+            enabled: true,
+            account: '222222222222',
+            region: 'us-west-2',
+            lockDays: 365,
+          },
+        }),
+      ),
+    ).toEqual([]);
+    // A compliance lock in the same account stops its administrators too.
+    expect(
+      configWarnings(
+        parseConfig({
+          ...prod,
+          evidenceCopy: {
+            enabled: true,
+            region: 'us-west-2',
+            lockDays: 365,
+            lockMode: 'compliance',
+          },
+        }),
+      ),
+    ).toEqual([]);
+    expect(configWarnings(parseConfig({ ...prod, evidenceCopy: { enabled: true } }))).toEqual([
+      "the evidence copy is in the deployment's own region, so it does not survive losing the region: set evidenceCopy.region",
+      "the evidence copy is in the deployment's own account without a compliance lock, so that account's administrators can delete it: set evidenceCopy.account, or lockDays with lockMode compliance",
+      'the evidence copy has no lock, so anyone who can delete in its account can delete it: set evidenceCopy.lockDays',
+    ]);
+    // Governance in the same account: its administrators can bypass it.
+    expect(
+      configWarnings(
+        parseConfig({
+          ...prod,
+          evidenceCopy: { enabled: true, region: 'us-west-2', lockDays: 365 },
+        }),
+      ),
+    ).toEqual([
+      "the evidence copy is in the deployment's own account without a compliance lock, so that account's administrators can delete it: set evidenceCopy.account, or lockDays with lockMode compliance",
+    ]);
+    // Dev is never warned: it can be destroyed, and never locks.
+    expect(configWarnings(parseConfig(withCopy({})))).toEqual([]);
 
     const dir = mkdtempSync(join(tmpdir(), 'evidence-copy-'));
     const path = join(dir, 'prod.json');
@@ -320,6 +365,13 @@ describe('evidence copy, dev: another region of the same account, no lock', () =
       ['InitiateReplication', ['s3:InitiateReplication']],
       ['GenerateManifest', ['s3:GetReplicationConfiguration', 's3:PutInventoryConfiguration']],
     ]);
+    // The copy account's bucket only: a same-named bucket anyone else creates gets nothing.
+    for (const sid of ['CopyToDestination', 'CheckDestination'])
+      expect(
+        roleStatements(storage, 'EvidenceCopyRole').find((s) => s.Sid === sid)!.Condition,
+      ).toEqual({
+        StringEquals: { 'aws:ResourceAccount': '111111111111' },
+      });
     const all = JSON.stringify(roleStatements(storage, 'Evidence'));
     expect(all).not.toMatch(/Delete|PutObject"|s3:\*/);
   });
@@ -450,6 +502,10 @@ describe('evidence copy in another account', () => {
         Rules: [Match.objectLike({ Destination: Match.objectLike({ Account: '222222222222' }) })],
       },
     });
+    expect(
+      roleStatements(storage, 'EvidenceCopyRole').find((s) => s.Sid === 'CopyToDestination')!
+        .Condition,
+    ).toEqual({ StringEquals: { 'aws:ResourceAccount': '222222222222' } });
     for (const s of [app.storage, app.archive]) expect(nagFindings(app.nag, s)).toEqual([]);
   });
 

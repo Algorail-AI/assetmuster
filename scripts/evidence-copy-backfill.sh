@@ -128,11 +128,16 @@ if [[ $VERIFY -eq 1 ]]; then
   TMP=$(mktemp -d) || die "cannot make a temporary directory"
   trap 'rm -rf "$TMP"' EXIT
   listing() {
-    aws s3api list-objects-v2 --region "$1" --bucket "$2" --query 'Contents[].[Key,Size]' --output text |
+    aws s3api list-objects-v2 --region "$1" --bucket "$2" --expected-bucket-owner "$3" \
+      --query 'Contents[].[Key,Size]' --output text |
       { grep -v '^None$' || true; } | LC_ALL=C sort
   }
-  listing "$REGION" "$BUCKET" > "$TMP/evidence" || fail "cannot list $BUCKET"
-  listing "$COPY_REGION" "$COPY" > "$TMP/copy" || fail "cannot list $COPY"
+  # Each bucket must belong to the account it should: a look-alike copy is never taken for ours.
+  OWNER=$(jq -r --arg d "$ACCOUNT" '.account // $d' "$CONFIG")
+  COPY_OWNER=$(jq -r --arg d "$OWNER" '.evidenceCopy.account // $d' "$CONFIG")
+  listing "$REGION" "$BUCKET" "$OWNER" > "$TMP/evidence" || fail "cannot list $BUCKET as account $OWNER's bucket"
+  listing "$COPY_REGION" "$COPY" "$COPY_OWNER" > "$TMP/copy" ||
+    fail "cannot list $COPY as account $COPY_OWNER's bucket"
   LC_ALL=C comm -23 "$TMP/evidence" "$TMP/copy" > "$TMP/missing"
   files=$(wc -l < "$TMP/evidence")
   missing=$(wc -l < "$TMP/missing")

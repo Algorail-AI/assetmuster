@@ -2,7 +2,10 @@
  * Copy evidence back from its copy (ADR-0020). Run by scripts/evidence-copy-back.sh:
  *
  *   tsx src/evidence-copy/copy-back-cli.ts --from <copy bucket> --from-region <region>
- *       --into <bucket> --into-region <region> [--concurrency <n>]
+ *       --from-account <owner> --into <bucket> --into-region <region> --into-account <owner>
+ *       [--concurrency <n>]
+ *
+ * Each bucket is used only if the named account owns it.
  *
  * Prints the report as JSON. Exit codes: 0 every file is in place and nothing needs a person,
  * 1 something does (the report says what), 2 usage.
@@ -17,18 +20,22 @@ import {
 import { basename } from 'node:path';
 import { clean, copyBack, type CopyBackPorts } from './copy-back.js';
 
-export function s3CopyBackPorts(
-  copy: S3Client,
-  copyBucket: string,
-  target: S3Client,
-  targetBucket: string,
-): CopyBackPorts {
+/** A bucket, and the account that must own it: any other owner is refused by S3 (403). */
+export interface OwnedBucket {
+  client: S3Client;
+  bucket: string;
+  owner: string;
+}
+
+export function s3CopyBackPorts(copy: OwnedBucket, target: OwnedBucket): CopyBackPorts {
+  const from = { Bucket: copy.bucket, ExpectedBucketOwner: copy.owner };
+  const into = { Bucket: target.bucket, ExpectedBucketOwner: target.owner };
   return {
     async listCopy(token) {
       const marker = token ? (JSON.parse(token) as { k: string; v: string }) : undefined;
-      const r = await copy.send(
+      const r = await copy.client.send(
         new ListObjectVersionsCommand({
-          Bucket: copyBucket,
+          ...from,
           ...(marker ? { KeyMarker: marker.k, VersionIdMarker: marker.v } : {}),
         }),
       );
@@ -46,8 +53,8 @@ export function s3CopyBackPorts(
       };
     },
     async readCopy(key, versionId) {
-      const r = await copy.send(
-        new GetObjectCommand({ Bucket: copyBucket, Key: key, VersionId: versionId }),
+      const r = await copy.client.send(
+        new GetObjectCommand({ ...from, Key: key, VersionId: versionId }),
       );
       return {
         body: await r.Body!.transformToByteArray(),
@@ -56,9 +63,9 @@ export function s3CopyBackPorts(
     },
     async writeTarget(key, body, contentType, sha256) {
       try {
-        await target.send(
+        await target.client.send(
           new PutObjectCommand({
-            Bucket: targetBucket,
+            ...into,
             Key: key,
             Body: body,
             ContentType: contentType,
@@ -74,12 +81,12 @@ export function s3CopyBackPorts(
       }
     },
     async readTarget(key) {
-      const r = await target.send(new GetObjectCommand({ Bucket: targetBucket, Key: key }));
+      const r = await target.client.send(new GetObjectCommand({ ...into, Key: key }));
       return r.Body!.transformToByteArray();
     },
     async listTarget(token) {
-      const r = await target.send(
-        new ListObjectsV2Command({ Bucket: targetBucket, ContinuationToken: token }),
+      const r = await target.client.send(
+        new ListObjectsV2Command({ ...into, ContinuationToken: token }),
       );
       return {
         objects: (r.Contents ?? []).map((o) => ({ key: o.Key!, size: o.Size ?? 0 })),
@@ -100,6 +107,8 @@ export async function main(argv: string[], print: (line: string) => void): Promi
   const fromRegion = args.get('from-region');
   const into = args.get('into');
   const intoRegion = args.get('into-region');
+  const fromAccount = args.get('from-account');
+  const intoAccount = args.get('into-account');
   const concurrency = Number(args.get('concurrency') ?? '32');
   if (
     !from ||
@@ -116,10 +125,8 @@ export async function main(argv: string[], print: (line: string) => void): Promi
   }
   const report = await copyBack(
     s3CopyBackPorts(
-      new S3Client({ region: fromRegion }),
-      from,
-      new S3Client({ region: intoRegion }),
-      into,
+      { client: new S3Client({ region: fromRegion }), bucket: from, owner: fromAccount! },
+      { client: new S3Client({ region: intoRegion }), bucket: into, owner: intoAccount! },
     ),
     concurrency,
   );
@@ -129,7 +136,7 @@ export async function main(argv: string[], print: (line: string) => void): Promi
 
 function usage(print: (line: string) => void): number {
   print(
-    'usage: copy-back-cli.ts --from <bucket> --from-region <region> --into <bucket> --into-region <region> [--concurrency <n>]',
+    'usage: copy-back-cli.ts --from <bucket> --from-region <region> --from-account <id> --into <bucket> --into-region <region> --into-account <id> [--concurrency <n>]',
   );
   return 2;
 }

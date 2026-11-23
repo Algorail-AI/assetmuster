@@ -10,12 +10,16 @@
 # s3:GetObject and s3:ListBucket on the target.
 #
 #   scripts/evidence-copy-back.sh path/to/config.json [--into BUCKET] [--into-region REGION]
-#                                 [--from BUCKET] [--from-region REGION] [--yes]
+#                                 [--from BUCKET] [--from-region REGION] [--from-account ID] [--yes]
 #
 #   --into, --into-region  Where to copy to. Default: the storage stack's evidence bucket, in the
-#                          configuration's region. A drill names an empty scratch bucket.
+#                          configuration's region. A drill names an empty scratch bucket. It must
+#                          belong to the configuration's account.
 #   --from, --from-region  The copy. Default: the storage stack's outputs, else evidenceCopy in the
 #                          configuration (bucketName, or the default name; region).
+#   --from-account         The account that must own the copy. Default: evidenceCopy.account, else
+#                          the configuration's account. A bucket of that name owned by anyone else
+#                          is refused, so a look-alike bucket is never restored from.
 #   --yes                  Do not ask first (the estimate is still printed).
 #
 # Pause ingestion first (maintenance.ingestion) when restoring the live bucket. Copy-back is safe
@@ -35,13 +39,14 @@ die() {
   exit 2
 }
 
-CONFIG="" INTO="" INTO_REGION="" FROM="" FROM_REGION="" YES=0
+CONFIG="" INTO="" INTO_REGION="" FROM="" FROM_REGION="" FROM_ACCOUNT="" YES=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --into) INTO=${2:-}; shift 2 || die "--into needs a bucket" ;;
     --into-region) INTO_REGION=${2:-}; shift 2 || die "--into-region needs a region" ;;
     --from) FROM=${2:-}; shift 2 || die "--from needs a bucket" ;;
     --from-region) FROM_REGION=${2:-}; shift 2 || die "--from-region needs a region" ;;
+    --from-account) FROM_ACCOUNT=${2:-}; shift 2 || die "--from-account needs an account id" ;;
     --yes) YES=1; shift ;;
     -*) die "unknown option $1" ;;
     *) [[ -z "$CONFIG" ]] || die "one configuration file only"; CONFIG=$1; shift ;;
@@ -65,14 +70,17 @@ known() { [[ -n "$1" && "$1" != None ]]; }
 if [[ -z "$FROM" ]]; then
   FROM=$(output EvidenceCopyBucketName)
   known "$FROM" || FROM=$(jq -r '.evidenceCopy.bucketName // empty' "$CONFIG")
-  copy_account=$(jq -r ".evidenceCopy.account // \"$ACCOUNT\"" "$CONFIG")
-  copy_region=$(jq -r ".evidenceCopy.region // \"$REGION\"" "$CONFIG")
+  copy_account=$(jq -r --arg d "$ACCOUNT" '.evidenceCopy.account // $d' "$CONFIG")
+  copy_region=$(jq -r --arg d "$REGION" '.evidenceCopy.region // $d' "$CONFIG")
   known "$FROM" || FROM="$PREFIX-$ENVIRONMENT-evidence-copy-$copy_account-$copy_region"
 fi
 if [[ -z "$FROM_REGION" ]]; then
   FROM_REGION=$(output EvidenceCopyRegion)
-  known "$FROM_REGION" || FROM_REGION=$(jq -r ".evidenceCopy.region // \"$REGION\"" "$CONFIG")
+  known "$FROM_REGION" || FROM_REGION=$(jq -r --arg d "$REGION" '.evidenceCopy.region // $d' "$CONFIG")
 fi
+[[ -n "$FROM_ACCOUNT" ]] || FROM_ACCOUNT=$(jq -r --arg d "$ACCOUNT" '.evidenceCopy.account // $d' "$CONFIG")
+[[ "$FROM_ACCOUNT" =~ ^[0-9]{12}$ ]] || die "--from-account must be a 12-digit account id"
+[[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || die "$CONFIG's account must be a 12-digit account id"
 if [[ -z "$INTO" ]]; then
   INTO=$(output EvidenceBucketName)
   known "$INTO" || die "cannot read the storage stack's EvidenceBucketName; name the target with --into"
@@ -91,14 +99,15 @@ if [[ "$files" =~ ^[0-9.]+$ ]]; then
 else
   echo "evidence-copy-back: S3 has not counted the copy yet: about \$$DOLLARS_PER_MILLION per million files"
 fi
-echo "evidence-copy-back: from $FROM ($FROM_REGION) into $INTO ($INTO_REGION); files already in $INTO are left alone"
+echo "evidence-copy-back: from $FROM ($FROM_REGION, account $FROM_ACCOUNT) into $INTO ($INTO_REGION); files already in $INTO are left alone"
 if [[ $YES -eq 0 ]]; then
   read -r -p "Copy back? [y/N] " answer
   [[ "$answer" == [yY]* ]] || die "not started"
 fi
 
 report=$(cd "$ROOT" && pnpm -s --filter @muster/backend exec tsx src/evidence-copy/copy-back-cli.ts \
-  --from "$FROM" --from-region "$FROM_REGION" --into "$INTO" --into-region "$INTO_REGION")
+  --from "$FROM" --from-region "$FROM_REGION" --from-account "$FROM_ACCOUNT" \
+  --into "$INTO" --into-region "$INTO_REGION" --into-account "$ACCOUNT")
 rc=$?
 last=$(tail -1 <<<"$report")
 if ! jq -e . >/dev/null 2>&1 <<<"$last"; then
@@ -107,6 +116,7 @@ if ! jq -e . >/dev/null 2>&1 <<<"$last"; then
 fi
 jq -r '"evidence-copy-back: \(.files) files in the copy: \(.written) copied, \(.alreadyPresent) already there, \(.probesLeftOut) IAM probe files left out"' <<<"$last"
 jq -r '
+  (.unexpectedKeys[]? | "evidence-copy-back: not the shape of an evidence file, so not copied: \(.)"),
   (.presentButDifferent[] | "evidence-copy-back: already in the target with different content (left alone): \(.)"),
   (.laterVersionsDiffer[] | "evidence-copy-back: the copy has a later version with different content (the first was copied): \(.)"),
   (.failed[] | "evidence-copy-back: could not copy: \(.)"),

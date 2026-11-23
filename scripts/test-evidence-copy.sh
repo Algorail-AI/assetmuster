@@ -99,8 +99,14 @@ STUB_OBJECTS=None run "$BACKFILL" "$TMPD/dev.json" --yes
 
 run "$BACKFILL" "$TMPD/dev.json" --verify-only
 [[ $rc -eq 0 && "$out" == *"holds all 2 evidence files"* ]] && ! grep -q create-job "$AWS_LOG" &&
-  grep -q -- "--region us-west-2 --bucket muster-dev-evidence-copy-111111111111-us-west-2" "$AWS_LOG" &&
-  ok "--verify-only checks without a job, listing the copy in its region" || bad "verify-only ($rc): $out"
+  grep -q -- "--region us-west-2 --bucket muster-dev-evidence-copy-111111111111-us-west-2 --expected-bucket-owner 111111111111" "$AWS_LOG" &&
+  grep -q -- "--region us-east-1 --bucket muster-dev-evidence --expected-bucket-owner 111111111111" "$AWS_LOG" &&
+  ok "--verify-only checks without a job, listing each bucket in its region as its owner's" || bad "verify-only ($rc): $out"
+
+cfg other '.evidenceCopy.account = "222222222222"'
+run "$BACKFILL" "$TMPD/other.json" --verify-only
+grep -q -- "muster-dev-evidence-copy-111111111111-us-west-2 --expected-bucket-owner 222222222222" "$AWS_LOG" &&
+  ok "--verify lists a copy in another account as that account's bucket" || bad "verify other owner ($rc): $(grep list-objects "$AWS_LOG")"
 
 STUB_COPY_LIST='a\t1\nb\t3\nz\t9' STUB_EVIDENCE_LIST='a\t1\nb\t2\nc\t4' run "$BACKFILL" "$TMPD/dev.json" --verify-only
 [[ $rc -eq 1 && "$out" == *"not in the copy: b"*"not in the copy: c"*"2 of 3 evidence files"* ]] &&
@@ -118,7 +124,7 @@ run "$COPYBACK" "$TMPD/dev.json"
 
 run "$COPYBACK" "$TMPD/dev.json" --yes
 cli=$(grep PNPM "$AWS_LOG")
-[[ $rc -eq 0 && "$cli" == *"--from muster-dev-evidence-copy-111111111111-us-west-2 --from-region us-west-2 --into muster-dev-evidence --into-region us-east-1"* ]] &&
+[[ $rc -eq 0 && "$cli" == *"--from muster-dev-evidence-copy-111111111111-us-west-2 --from-region us-west-2 --from-account 111111111111 --into muster-dev-evidence --into-region us-east-1 --into-account 111111111111"* ]] &&
   [[ "$out" == *'about $0.46, plus $0.02/GB between regions'* && "$out" == *"5 files in the copy: 4 copied, 0 already there, 1 IAM probe files left out"* ]] &&
   [[ "$out" == *"run scripts/restore.sh next"* ]] &&
   ok "copy-back restores the copy into the evidence bucket by default" || bad "copy-back ($rc): $out / $cli"
@@ -147,6 +153,25 @@ STUB_CLI_CRASH=1 run "$COPYBACK" "$TMPD/dev.json" --yes
 
 run "$COPYBACK" "$TMPD/off.json" --yes
 [[ $rc -eq 2 && "$out" == *"name one with --from"* ]] && ok "copy-back needs a copy" || bad "no copy ($rc): $out"
+
+run "$COPYBACK" "$TMPD/other.json" --yes
+grep PNPM "$AWS_LOG" | grep -q -- "--from-account 222222222222 --into muster-dev-evidence --into-region us-east-1 --into-account 111111111111" &&
+  ok "copy-back reads a copy in another account only as that account's bucket" || bad "other owner ($rc): $(grep PNPM "$AWS_LOG")"
+
+run "$COPYBACK" "$TMPD/dev.json" --yes --from-account 12345
+[[ $rc -eq 2 && "$out" == *"--from-account must be a 12-digit account id"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+  ok "copy-back refuses an owner that is not an account id" || bad "bad owner ($rc): $out"
+
+# A configuration value is data, never jq code (S6): a quote in it cannot reach jq's program.
+cfg inject '.evidenceCopy.account = "\" + $ENV.HOME + \"" | .evidenceCopy.region = "\" + $ENV.HOME + \""'
+STUB_COPY=None STUB_COPY_REGION=None run "$COPYBACK" "$TMPD/inject.json" --yes
+[[ $rc -eq 2 && "$out" == *"--from-account must be a 12-digit account id"* && "$out" != *"$HOME"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+  ok "copy-back treats configuration values as data, not jq code" || bad "jq injection ($rc): $out"
+
+STUB_CLI_RC=1 STUB_REPORT='{"files":2,"probesLeftOut":0,"written":1,"alreadyPresent":0,"unexpectedKeys":["notes/readme.txt"],"presentButDifferent":[],"laterVersionsDiffer":[],"missingAfter":[],"failed":[]}' \
+  run "$COPYBACK" "$TMPD/dev.json" --yes
+[[ $rc -eq 1 && "$out" == *"not the shape of an evidence file, so not copied: notes/readme.txt"* ]] &&
+  ok "copy-back lists files that are not evidence" || bad "unexpected keys ($rc): $out"
 
 echo
 if [[ $fails -gt 0 ]]; then echo "$fails failed"; exit 1; fi

@@ -67,11 +67,29 @@ There are also one-off costs:
    to S3, get a bucket of their own.
 6. **Least privilege.** The replication role has a fixed name and exactly the actions AWS
    documents for replication.
-   - The copy bucket's policy lets only that role write, with `s3:ReplicateObject` and
-     `s3:ReplicateTags`, and grants no delete.
-   - It names the deployment's account and narrows it to the role with `aws:PrincipalArn`, which
-     works across accounts before the role exists.
+   - The role may write copies only into a bucket owned by the copy's account
+     (`aws:ResourceAccount`). Copy-back and the backfill's `--verify` read the copy only as that
+     account's bucket (`ExpectedBucketOwner`). If the copy bucket is ever deleted, someone else
+     could create a bucket of the same, predictable name. That bucket would neither receive
+     evidence nor be restored from: replication to it fails, and the alarms fire.
+   - The copy bucket's policy grants the deployment's account only `s3:ReplicateObject` and
+     `s3:ReplicateTags`, and no delete.
+     - It names the deployment's account and narrows it to the role with `aws:PrincipalArn`,
+       which works across accounts before the role exists.
+     - The cost is that anyone who can recreate that role in the deployment's account matches
+       the condition too. They could add files or versions to the copy, never delete or overwrite
+       one.
+   - **That policy is the only limit when the copy is in another account.** In the deployment's
+     own account, IAM there governs the bucket as well. Its administrators can write to the copy
+     and delete from it, and a governance lock does not stop them, because `s3:*` includes
+     `s3:BypassGovernanceRetention`. Only a compliance lock, or another account, protects the copy
+     from the deployment account's own administrators. `check-config` warns a retained deployment
+     whose copy shares its account or region, or has no lock.
    - `restoreReaders` adds read-only access for a restore across accounts.
+   - The two service roles trust `s3.amazonaws.com` and `batchoperations.s3.amazonaws.com` with
+     no source conditions, as AWS's documented trust policies for replication and Batch
+     Operations do. `iam:PassRole` keeps either from being used by another account. Undocumented
+     conditions risk breaking replication without anything noticing.
 7. **Another account deploys separately.** A copy in another account is deployed by
    `bin/evidence-copy.ts` with that account's own credentials.
    - The deployment account is never trusted there with `cdk bootstrap --trust`, which would give
@@ -96,7 +114,9 @@ There are also one-off costs:
       version is a restore's duplicate or tampering. It reports later versions with different
       content.
     - It writes with `If-None-Match`, so it never overwrites (INV-D10).
-    - It leaves out the IAM probe's deliberately invalid test files (data-model section 6).
+    - It restores only files with the three shapes evidence has. These are occurrence archives,
+      request payloads and decision copies. It leaves out the IAM probe's deliberately invalid
+      test files (data-model section 6). It reports anything else and does not copy it.
     - It never changes the copy.
     - S3 checks each file's SHA-256 on arrival, and a second pass checks every file is in place.
     - `scripts/restore.sh` then rebuilds the tables, if they were lost too. The evidence restore
@@ -131,9 +151,16 @@ There are also one-off costs:
 
 ## Consequences
 
-- Evidence survives the loss of its bucket, its region (with a copy in another region), and its
-  account (with a copy in another account). With a lock, it also survives someone who can delete
-  in the deployment's account, for the lock's days.
+- Evidence survives the loss of its bucket.
+  - With a copy in another region, it survives the loss of the region.
+  - With a copy in another account, it survives the loss of the account, and someone who can
+    delete everything in it.
+  - With a compliance lock in the same account, it survives that someone for the lock's days.
+  - A governance lock in the same account does not protect it: an administrator there can bypass
+    it.
+- The replication and backfill roles have fixed names, and IAM names are global to the account.
+  A deployment rebuilt in another region of the same account must delete the old pair first, or
+  use another `environment` name.
 - Cost grows with files written, at about $5 per million, plus negligible storage. The fixed part,
   metrics and alarms, is about $1.70 a month.
 - A copy-back writes each restored file to the evidence bucket, and S3 copies it again. The copy

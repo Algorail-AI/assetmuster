@@ -3,6 +3,7 @@ import {
   clean,
   copyBack,
   earliest,
+  isEvidenceKey,
   keyOrder,
   PROBE_KEY,
   sha256,
@@ -88,13 +89,14 @@ describe('copy-back', () => {
     const b = buckets({
       'observations/2026-11-23/src/o1/i.json': once('{"a":1}'),
       'observations/2026-11-23/src/o2/i.json': once('{"a":2}'),
-      'decisions/auto/o1.json': once('{"d":1}'),
+      'decisions/auto/src/o1/i.json': once('{"d":1}'),
       'raw/src/2026/11/23/r1.json': once('{"r":1}'),
     });
     const r = await copyBack(b.ports, 2);
     expect(r).toEqual({
       files: 4,
       probesLeftOut: 0,
+      unexpectedKeys: [],
       written: 4,
       alreadyPresent: 0,
       presentButDifferent: [],
@@ -163,14 +165,47 @@ describe('copy-back', () => {
       'raw/iam-check-20261123120000-0a1b/2026/11/23/r1.json',
       // A real occurrence of a source named like a probe run.
       'observations/2026-11-23/iam-check-20261123120000-0a1b/o1/i.json',
-      'observations/iam-check-2026112312000-0a1b/probe.json',
     ];
+    // Not a probe's shape (13 digits), and not evidence either: reported, not copied.
+    const neither = 'observations/iam-check-2026112312000-0a1b/probe.json';
     for (const k of probes) expect(PROBE_KEY.test(k), k).toBe(true);
-    for (const k of lookalikes) expect(PROBE_KEY.test(k), k).toBe(false);
-    const b = buckets(Object.fromEntries([...probes, ...lookalikes].map((k) => [k, once('{}')])));
+    for (const k of [...lookalikes, neither]) expect(PROBE_KEY.test(k), k).toBe(false);
+    const b = buckets(
+      Object.fromEntries([...probes, ...lookalikes, neither].map((k) => [k, once('{}')])),
+    );
     const r = await copyBack(b.ports);
-    expect(r).toMatchObject({ files: 6, probesLeftOut: 3, written: 3, missingAfter: [] });
+    expect(r).toMatchObject({
+      files: 6,
+      probesLeftOut: 3,
+      unexpectedKeys: [neither],
+      written: 2,
+      missingAfter: [],
+    });
     expect(Object.keys(b.target).sort()).toEqual([...lookalikes].sort());
+  });
+
+  it('restores only evidence-shaped files, and reports the rest', async () => {
+    const evidence = [
+      'observations/2026-11-23/src/o1/i.json',
+      'raw/src/2026/11/23/r1.json',
+      'decisions/auto/src/o1/i.json',
+    ];
+    const other = [
+      'notes/readme.txt',
+      'observations/2026-11-23/src/o1/i.json.bak',
+      'observations/2026-11-23/src/extra/o1/i.json',
+      'raw/src/2026/11/r1.json',
+      'decisions/manual/src/o1/i.json',
+      'exports/job-1/out.csv',
+    ];
+    for (const k of evidence) expect(isEvidenceKey(k), k).toBe(true);
+    for (const k of other) expect(isEvidenceKey(k), k).toBe(false);
+    const b = buckets(Object.fromEntries([...evidence, ...other].map((k) => [k, once('{}')])));
+    const r = await copyBack(b.ports);
+    expect(Object.keys(b.target).sort()).toEqual([...evidence].sort());
+    expect([...r.unexpectedKeys].sort()).toEqual([...other].sort());
+    expect(r).toMatchObject({ written: 3, missingAfter: [] });
+    expect(clean(r)).toBe(false);
   });
 
   it('reports a file it could not copy, and the final listing misses it too', async () => {

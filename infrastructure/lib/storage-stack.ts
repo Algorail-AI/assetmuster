@@ -243,11 +243,15 @@ export class StorageStack extends Stack {
         description: 'S3 replication of the evidence bucket to its copy (ADR-0020)',
       });
       this.evidenceCopyRole = role;
+      const ownedByCopyAccount = { StringEquals: { 'aws:ResourceAccount': copy.account } };
       role.addToPolicy(
         new iam.PolicyStatement({
           sid: 'CopyToDestination',
           actions: ['s3:ReplicateObject', 's3:ReplicateTags'],
           resources: [`${copyArn}/*`],
+          // Only the copy account's bucket: if it were ever deleted, a bucket of the same name in
+          // anyone else's account would get nothing (S3 bucket names are global and reusable).
+          conditions: ownedByCopyAccount,
         }),
       );
       role.addToPolicy(
@@ -255,6 +259,7 @@ export class StorageStack extends Stack {
           sid: 'CheckDestination',
           actions: ['s3:GetBucketVersioning', 's3:ListBucket'],
           resources: [copyArn],
+          conditions: ownedByCopyAccount,
         }),
       );
       replication = {

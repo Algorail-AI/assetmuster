@@ -8,8 +8,9 @@
  *  - Never overwrites. Writes use If-None-Match, as Muster's own writers do: a file already in the
  *    target is left alone and compared. That makes it safe beside running writers and on a bucket
  *    only partly lost.
- *  - Leaves out the IAM probe's deliberately invalid files (PROBE_KEY): scripts/verify-archiver-
- *    iam.sh deletes them from the evidence bucket, but their copies stay, possibly locked.
+ *  - Restores only evidence-shaped files (EVIDENCE_KEYS) and reports anything else. It leaves out
+ *    the IAM probe's deliberately invalid files (PROBE_KEY) without a report: scripts/verify-
+ *    archiver-iam.sh deletes them from the evidence bucket, but their copies stay, maybe locked.
  *  - Never changes the copy. S3 checks each written file's SHA-256 as it arrives, and a second
  *    pass lists both buckets and checks every copied file is in the target with the same size.
  *
@@ -24,6 +25,18 @@ import { createHash } from 'node:crypto';
  * have this shape: occurrence archives start with a date, request payloads have four more path
  * parts, and decision archives are named by their occurrence.
  */
+/**
+ * The shapes evidence has (backend/src/keys.ts, backend/src/processing/keys.ts): occurrence
+ * archives, request payloads and decision copies, each path part percent-encoded so it holds no
+ * `/`. A copy-back restores nothing else; anything else in the copy is reported, not copied.
+ */
+export const EVIDENCE_KEYS = [
+  /^observations\/[0-9]{4}-[0-9]{2}-[0-9]{2}\/[^/]+\/[^/]+\/[^/]+\.json$/,
+  /^raw\/[^/]+\/[0-9]{4}\/[0-9]{2}\/[0-9]{2}\/[^/]+\.json$/,
+  /^decisions\/auto\/[^/]+\/[^/]+\/[^/]+\.json$/,
+];
+export const isEvidenceKey = (key: string) => EVIDENCE_KEYS.some((shape) => shape.test(key));
+
 export const PROBE_KEY =
   /^(observations|raw|decisions\/auto)\/iam-check-[0-9]{14}-[0-9a-f]{4}\/[^/]+$/;
 
@@ -55,6 +68,8 @@ export interface CopyBackReport {
   /** Distinct files found in the copy. */
   files: number;
   probesLeftOut: number;
+  /** Files in the copy that are not shaped like evidence: reported, never copied. */
+  unexpectedKeys: string[];
   written: number;
   /** Already in the target with the same content. */
   alreadyPresent: number;
@@ -118,6 +133,7 @@ export async function copyBack(ports: CopyBackPorts, concurrency = 32): Promise<
   const report: CopyBackReport = {
     files: 0,
     probesLeftOut: 0,
+    unexpectedKeys: [],
     written: 0,
     alreadyPresent: 0,
     presentButDifferent: [],
@@ -131,6 +147,10 @@ export async function copyBack(ports: CopyBackPorts, concurrency = 32): Promise<
     const first = earliest(group);
     if (PROBE_KEY.test(first.key)) {
       report.probesLeftOut++;
+      continue;
+    }
+    if (!isEvidenceKey(first.key)) {
+      note(report.unexpectedKeys, first.key);
       continue;
     }
     if (group.some((v) => v.etag !== first.etag)) note(report.laterVersionsDiffer, first.key);
@@ -177,7 +197,7 @@ async function verify(ports: CopyBackPorts, report: CopyBackReport) {
   };
   for await (const group of fileGroups(ports)) {
     const first = earliest(group);
-    if (PROBE_KEY.test(first.key)) continue;
+    if (!isEvidenceKey(first.key)) continue;
     let t = await next();
     while (t && keyOrder(t.key, first.key) < 0) {
       i++;
@@ -190,6 +210,7 @@ async function verify(ports: CopyBackPorts, report: CopyBackReport) {
 /** True when the restore left nothing for a person to look at. */
 export function clean(r: CopyBackReport): boolean {
   return (
+    r.unexpectedKeys.length === 0 &&
     r.presentButDifferent.length === 0 &&
     r.laterVersionsDiffer.length === 0 &&
     r.missingAfter.length === 0 &&

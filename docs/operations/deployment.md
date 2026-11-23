@@ -1098,12 +1098,15 @@ Turn it on in the configuration:
 | Setting | Default | Meaning |
 |---|---|---|
 | `enabled` | off | Build the copy. `check-config` warns a deployment with `removalPolicy: retain` that has none. |
-| `account` | the deployment's | The copy bucket's account. Another account protects against losing, or someone taking over, this one. |
+| `account` | the deployment's | The copy bucket's account. Another account protects against losing this one, and against anyone who can delete everything in it: in the deployment's own account, its administrators can delete the copy too. |
 | `region` | the deployment's | The copy bucket's region. Another region protects against losing this one. |
 | `bucketName` | `<namePrefix>-<environment>-evidence-copy-<account>-<region>` | Required when that default is longer than 63 characters. |
 | `lockDays` | no lock | Lock each copy with S3 Object Lock for this many days, counted from when the copy is made (1 to 36,500). Refused unless `removalPolicy` is `retain`: dev and test never lock files. |
-| `lockMode` | `governance` | With `governance`, someone holding `s3:BypassGovernanceRetention` can still delete a locked copy. With `compliance`, nobody can, not even the account's root user, until the days run out. Only closing the AWS account removes it sooner. Choose `compliance` only when you mean it. |
+| `lockMode` | `governance` | With `governance`, someone holding `s3:BypassGovernanceRetention` can still delete a locked copy. Every administrator of the copy's account holds it, so in the deployment's own account governance stops mistakes but not an administrator. With `compliance`, nobody can delete it, not even the account's root user, until the days run out. Only closing the AWS account removes it sooner. Choose `compliance` only when you mean it: everything written to the evidence bucket, junk included, then stays in the copy, and is paid for, for `lockDays`. |
 | `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). |
+
+For production, keep the copy in another account and region. `check-config` warns a deployment
+with `removalPolicy: retain` whose copy shares its account or its region, or has no lock.
 
 The configuration refuses `evidenceCopy` together with `encryption.customerManagedKey` for now. A
 copy under your own KMS key needs key policies across accounts and regions that are not built
@@ -1206,9 +1209,16 @@ region. When only the tables are lost, the evidence restore below is all you nee
 
 1. **Pause ingestion.** Set `maintenance.ingestion` (see
    [Pausing ingestion and configuration](#pausing-ingestion-and-configuration)) and deploy.
-   - If the bucket itself is gone, deploying recreates it empty.
-   - If the region is gone, deploy the whole configuration in another region first, with the copy
-     as `evidenceCopy` (it is in a third region or another account).
+   - **Files lost or damaged in an existing bucket:** that is all.
+   - **The bucket, the region or the deployment is gone:** deploy a fresh deployment and copy back
+     into its empty evidence bucket.
+     - Set its `evidenceCopy` to a **new** copy (another `bucketName`, or no copy for now), never to
+       the surviving one: the copy stack would try to create that bucket again.
+     - The replication and backfill roles have fixed names, and IAM names cover the whole account.
+       In the same account, delete the old `<prefix>-<env>-evidence-copy` and
+       `<prefix>-<env>-evidence-backfill` roles first, or use another `environment` name.
+     - Name the surviving copy with `--from`, `--from-region` and `--from-account` in step 2.
+     - Once the restore is done, run the backfill with `--all --verify` to fill the new copy.
 2. **Copy back:**
 
    ```bash
@@ -1221,8 +1231,11 @@ region. When only the tables are lost, the evidence restore below is all you nee
    - It writes with `If-None-Match`, so it never overwrites a file already in the bucket. It
      compares such a file and lists it if it differs, so it is safe on a bucket that is only
      partly lost.
-   - It leaves out the IAM probe's deliberately invalid test files (data-model section 6), never
-     writes to the copy, and checks every file is in place afterwards.
+   - It restores only files shaped like evidence, and lists anything else. It leaves out the IAM
+     probe's deliberately invalid test files (data-model section 6), never writes to the copy, and
+     checks every file is in place afterwards.
+   - It reads the copy only as its owner's bucket, `evidenceCopy.account` unless `--from-account`
+     says otherwise. A bucket of the same name owned by anyone else is refused.
    - It shows the estimated cost and asks first.
 
    With a copy in another account, run it with a role listed in `restoreReaders` that can also
