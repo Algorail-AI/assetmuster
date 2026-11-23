@@ -854,14 +854,16 @@ esm_stub() {
 clearance_api() {
   TMP=$TMPD; RUN=1; ASSET_A=01JASSET000000000000000001; SMOKE_EMAIL=smoke-owner-1@example.com
   SETTLE_SECONDS=0; sleep() { :; }
+  CONFIG=$TMPD/clearance-config.json
+  printf '%s\n' "${CLEARANCE_CONFIG:-{\}}" > "$CONFIG"
   refresh_person() { (umask 077; jq -n --arg r "${1##*-}" '{AccessToken: ("tok-" + $r)}' > "$TMP/tokens-$1.json"); }
-  sees() { [[ $1 =~ ^(administrator|auditor|steward)$ || $1 == "${LEAK:-}" ]]; }
+  sees() { [[ $1 =~ ^(administrator|auditor|steward)$ || $1 == "${LEAK:-}" || $1 == "${RAISED:-}" ]]; }
   person() {
     local role=${3#tok-} e=$SMOKE_EMAIL
     case $2 in
       /v1/schema)
         jq -n --arg c "$(case $role in administrator | auditor) echo restricted ;; steward) echo confidential ;;
-          *) echo internal ;; esac)" '{clearance: $c}' > "$TMP/body"; echo 200 ;;
+          "${RAISED:-}") echo confidential ;; *) echo internal ;; esac)" '{clearance: $c}' > "$TMP/body"; echo 200 ;;
       "/v1/assets/$ASSET_A")
         if sees "$role"; then jq -n --arg e "$e" '{asset: {attributes: {pointOfContactEmail: {value: $e, provenance: {}}}}}'
         else echo '{"asset":{"attributes":{"pointOfContactEmail":{"masked":true}}}}'; fi > "$TMP/body"; echo 200 ;;
@@ -898,6 +900,16 @@ clearance_api() {
     ) || exit 1
   done
 ) && ok "the clearance checks fail when a role below the field's sensitivity gets it" || bad "clearance checks (leaky API)"
+(
+  lib
+  # A deployment that raises the reader to confidential: the reader's checks expect the value.
+  CLEARANCE_CONFIG='{"clearance":{"reader":"confidential"}}' RAISED=reader clearance_api
+  RAISED=reader
+  [[ $(ceiling_of reader) == confidential && $(ceiling_of operator) == internal &&
+    $(ceiling_of administrator) == restricted ]] || exit 1
+  clearance_check >/dev/null
+  [[ $FAIL -eq 0 && $PASS -eq 35 ]] || { echo "pass $PASS fail $FAIL" >&2; exit 2; }
+) && ok "the clearance checks follow the configuration's ceilings" || bad "clearance checks (configured ceilings, case $?)"
 (
   lib
   cleanup() { return 1; }

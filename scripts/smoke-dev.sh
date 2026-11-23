@@ -23,7 +23,8 @@
 # deviceName, hypervisor, cpuCount (2), memoryGiB (4), environment ("test") and
 # pointOfContactEmail (a per-run example.com address), and must reject cpuCount 0 and environment
 # "bogus". The field clearance checks need pointOfContactEmail to be confidential, searchable and
-# exportable for virtual-system. The example schema does all of this. Checked before any write.
+# exportable for virtual-system, and read each role's ceiling from the configuration's clearance
+# setting. The example schema does all of this. Checked before any write.
 #
 # What it leaves behind, by design:
 #   - Two sources, smoke-test-a and smoke-test-b, left DISABLED. There is no source delete
@@ -934,18 +935,29 @@ refresh_person() {
   jq -e '.AccessToken and .RefreshToken' "$TMP/tokens-$1.json" >/dev/null || { echo "no tokens issued" >&2; return 1; }
 }
 
+# ceiling_of ROLE: the role's ceiling in this deployment's configuration ($CONFIG), or its
+# default when the configuration leaves it out (ADR-0012).
+ceiling_of() {
+  local fallback
+  case $1 in
+    administrator | auditor) fallback=restricted ;;
+    steward) fallback=confidential ;;
+    *) fallback=internal ;;
+  esac
+  jq -r --arg r "$1" --arg d "$fallback" '.clearance[$r] // $d' "$CONFIG"
+}
+
 # clearance_check: field clearance (ADR-0012) for each role, on the published smoke asset, whose
-# pointOfContactEmail ($SMOKE_EMAIL) is confidential. With the default ceilings, administrator,
-# auditor and steward see it with its provenance, in history, find the asset by it and export it;
-# operator and reader see it masked and are refused the search and the export column (403).
+# pointOfContactEmail ($SMOKE_EMAIL) is confidential. A role whose ceiling (ceiling_of) is
+# confidential or restricted sees it with its provenance, in history, finds the asset by it and
+# exports it; one whose ceiling is internal sees it masked and is refused the search, the sort
+# and the export column (403). With the defaults: administrator, auditor and steward see it.
 clearance_check() {
   local role tok want sees code pages next query
   for role in administrator auditor steward operator reader; do
-    case $role in
-      administrator | auditor) want=restricted sees=1 ;;
-      steward) want=confidential sees=1 ;;
-      *) want=internal sees=0 ;;
-    esac
+    want=$(ceiling_of "$role")
+    sees=0
+    [[ $want == confidential || $want == restricted ]] && sees=1
     if ! refresh_person "smoke-$RUN-$role" 2>"$TMP/why"; then
       check "$role: fresh tokens for the clearance checks" ok failed "$(cat "$TMP/why")"
       continue
@@ -1414,6 +1426,13 @@ bad_rc=$?
 [[ $good_rc -eq 0 && $bad_rc -eq 1 ]] && grep -q 'attributes.cpuCount' "$TMP/pre-bad.out" &&
   grep -q 'attributes.environment' "$TMP/pre-bad.out"
 expect $? "active schema accepts and rejects the test's observations as expected" "$(grep -E 'INVALID|valid|attributes|identifiers' "$TMP/pre-good.out" "$TMP/pre-bad.out" | head -6 | tr '\n' ' ')" || exit 1
+# The field clearance checks rely on pointOfContactEmail being a confidential, searchable,
+# exportable field of virtual-system; anything else would fail them after the writes.
+jq -e '[.fields[] | select(.name == "pointOfContactEmail")][0] | . != null
+  and .sensitivity == "confidential" and .searchable == true and .exportable != false
+  and ((.appliesTo // ["virtual-system"]) | index("virtual-system") != null)' "$TMP/schema.json" >/dev/null
+expect $? "the active schema's pointOfContactEmail is confidential, searchable and exportable" \
+  "$(jq -c '[.fields[] | select(.name == "pointOfContactEmail")][0]' "$TMP/schema.json" 2>/dev/null)" || exit 1
 for src in "$SRC_A" "$SRC_B"; do
   code=$(admin GET "/v1/sources/$src")
   if [[ "$code" == 200 ]]; then
@@ -1721,10 +1740,16 @@ else
         "$TMP/body" >/dev/null
       expect $? "its names are in $order order" "$(head -c 300 "$TMP/body")"
     done
-    # The IAM path carries the administrator's clearance (ADR-0012): it may search a confidential
-    # field. The index is read eventually consistent, so wait for the asset, not just a 200.
-    settle "an IAM search on pointOfContactEmail (confidential) finds the smoke asset" found "" -- \
-      admin_found "/v1/assets?type=virtual-system&where=pointOfContactEmail:equals:$(jq -rn --arg e "$SMOKE_EMAIL" '$e | @uri')"
+    # The IAM path carries the administrator's clearance (ADR-0012), by default above confidential:
+    # it may search the field. The index is read eventually consistent, so wait for the asset.
+    query="/v1/assets?type=virtual-system&where=pointOfContactEmail:equals:$(jq -rn --arg e "$SMOKE_EMAIL" '$e | @uri')"
+    if [[ $(ceiling_of administrator) == internal ]]; then
+      check "an IAM search on pointOfContactEmail is refused (administrator ceiling internal)" 403 \
+        "$(admin GET "$query")" "$(body)"
+    else
+      settle "an IAM search on pointOfContactEmail (confidential) finds the smoke asset" found "" -- \
+        admin_found "$query"
+    fi
     check "a sort on a field that is not sortable is refused" 400 \
       "$(admin GET '/v1/assets?type=virtual-system&sort=environment')" "$(body)"
   fi
@@ -1777,11 +1802,16 @@ else
     grep -qF "\"$ASSET_A\",\"virtual-system\",\"smoke-vm01\",\"2\"" "$TMP/export.csv"
     expect $? "it holds the smoke asset's row" "$(grep -F "$ASSET_A" "$TMP/export.csv" | head -1 | tr -d '\000-\011\013-\037\177')"
     sleep 1
-    check "the IAM export of pointOfContactEmail (confidential) downloads" 200 \
-      "$(export_csv 'type=virtual-system&columns=pointOfContactEmail&header=name')" "$(redact < "$TMP/export.csv")"
-    grep -qF "\"$ASSET_A\",\"virtual-system\",\"$SMOKE_EMAIL\"" "$TMP/export.csv"
-    expect $? "it holds the smoke asset's pointOfContactEmail" \
-      "$(grep -F "$ASSET_A" "$TMP/export.csv" | head -1 | tr -d '\000-\011\013-\037\177')"
+    if [[ $(ceiling_of administrator) == internal ]]; then
+      check "the IAM export refuses pointOfContactEmail (administrator ceiling internal)" 403 \
+        "$(export_csv 'type=virtual-system&columns=pointOfContactEmail')" "$(redact < "$TMP/export.csv")"
+    else
+      check "the IAM export of pointOfContactEmail (confidential) downloads" 200 \
+        "$(export_csv 'type=virtual-system&columns=pointOfContactEmail&header=name')" "$(redact < "$TMP/export.csv")"
+      grep -qF "\"$ASSET_A\",\"virtual-system\",\"$SMOKE_EMAIL\"" "$TMP/export.csv"
+      expect $? "it holds the smoke asset's pointOfContactEmail" \
+        "$(grep -F "$ASSET_A" "$TMP/export.csv" | head -1 | tr -d '\000-\011\013-\037\177')"
+    fi
   fi
 
   # Field clearance per role (ADR-0012), with the temporary users from the sign-in section.
