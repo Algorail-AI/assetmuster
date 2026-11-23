@@ -13,9 +13,12 @@ import { FieldValue } from './Inventory.js';
 export function AssetHistory({
   assetId,
   label,
+  reason,
 }: {
   assetId: string;
   label: (field: string) => string;
+  /** Why a masked field is hidden (schemaDoc.ts maskReason). */
+  reason: (field: string) => string;
 }) {
   const { api } = useApp();
   const fail = useFailure();
@@ -67,7 +70,7 @@ export function AssetHistory({
       {entries.length > 0 && (
         <ol className="history" aria-label="Changes, newest first">
           {entries.map((e) => (
-            <Entry key={e.mergeGen} entry={e} label={label} />
+            <Entry key={e.mergeGen} entry={e} label={label} reason={reason} />
           ))}
         </ol>
       )}
@@ -103,7 +106,15 @@ function headline(e: ChangeEntry): string | undefined {
 const hasChanges = (e: ChangeEntry) =>
   e.fields.length > 0 || !!e.sources || !!e.artifacts || !!e.curationState || !!e.truncated;
 
-function Entry({ entry: e, label }: { entry: ChangeEntry; label: (field: string) => string }) {
+function Entry({
+  entry: e,
+  label,
+  reason,
+}: {
+  entry: ChangeEntry;
+  label: (field: string) => string;
+  reason: (field: string) => string;
+}) {
   const head = headline(e);
   return (
     <li className="history-entry">
@@ -120,7 +131,7 @@ function Entry({ entry: e, label }: { entry: ChangeEntry; label: (field: string)
         {e.fields.length > 0 && (
           <ul className="history-fields">
             {e.fields.map((f) => (
-              <Field key={f.field} change={f} label={label(f.field)} />
+              <Field key={f.field} change={f} label={label(f.field)} reason={reason(f.field)} />
             ))}
           </ul>
         )}
@@ -159,11 +170,19 @@ function Entry({ entry: e, label }: { entry: ChangeEntry; label: (field: string)
   );
 }
 
-function Field({ change: c, label }: { change: FieldChange; label: string }) {
+function Field({
+  change: c,
+  label,
+  reason,
+}: {
+  change: FieldChange;
+  label: string;
+  reason: string;
+}) {
   if ('masked' in c)
     return (
       <li>
-        {label} changed <span className="caption">(hidden: this field is confidential)</span>
+        {label} changed <span className="caption">(value hidden. {reason})</span>
       </li>
     );
   return (

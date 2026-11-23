@@ -95,11 +95,11 @@ Facts that constrain the design. AWS documentation was checked on 2026-10-02.
 
      | Route | Allowed roles |
      |---|---|
-     | `GET /v1/schema` | all five. The interface builds every screen from the schema (UI rule R1), so every signed-in role must be able to read it |
+     | `GET /v1/schema` | all five. The interface builds every screen from the schema (UI rule R1), so every signed-in role must be able to read it. It reports the caller's clearance, and a field above it keeps only its descriptive settings (ADR-0012) |
      | `GET /v1/sources`, `GET /v1/sources/{id}` | administrator, operator, auditor |
      | `GET /v1/collectors` | administrator, operator, auditor. The list never contains secrets |
      | `PUT /v1/sources/{id}`, `POST /v1/collectors`, `PUT`/`DELETE /v1/collectors/{id}`, `PUT /v1/schema` | administrator |
-     | `GET /v1/assets`, `GET /v1/assets/{id}` | all five; fields above `internal` sensitivity are masked (ADR-0015 read routes, added with the pipeline) |
+     | `GET /v1/assets`, `GET /v1/assets/{id}` | all five; fields above the caller's clearance are masked (ADR-0012; ADR-0015 read routes, added with the pipeline) |
      | `GET /v1/review`, `GET /v1/review/{id}` | administrator, steward, auditor. Read-only review queue, added 2026-10-25; deciding an item is Phase 3 |
 
      Routes added after this decision join the table as they ship.

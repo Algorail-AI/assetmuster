@@ -3,7 +3,15 @@
  * source registry version, which every accepted observation freezes in
  * (data-model.md 3.1). Every change is logged as an audit event.
  */
-import { compileSchema, SchemaError, SOURCE_ID_PATTERN, type SchemaProblem } from '@muster/shared';
+import {
+  compileSchema,
+  isCleared,
+  SchemaError,
+  SOURCE_ID_PATTERN,
+  type CompiledSchema,
+  type SchemaProblem,
+  type Sensitivity,
+} from '@muster/shared';
 import { z } from 'zod';
 import { controlKeys } from '../keys.js';
 import type { Logger } from '../logging.js';
@@ -272,12 +280,69 @@ export async function putSchema(
   return { statusCode: 201, body: { version, activatedAt: now } };
 }
 
-export async function getSchema(deps: AdminDeps): Promise<AdminResult> {
+/**
+ * What `GET /v1/schema` still shows of a field above the caller's clearance (ADR-0012): what the
+ * field is, never a setting that holds or narrows its values. `default` becomes a real asset value
+ * (processing/merge.ts), and `allowedValues` and `validation` describe the values, so those and
+ * every other key are dropped.
+ */
+export const DESCRIPTIVE_FIELD_KEYS = [
+  'name',
+  'label',
+  'description',
+  'type',
+  'items',
+  'appliesTo',
+  'sensitivity',
+  'display',
+  'exportable',
+  'includeInDefaultExport',
+  'searchable',
+  'sortable',
+] as const;
+
+/**
+ * The schema document as this caller may see it: fields above their clearance keep only the
+ * descriptive keys. The stored document is not changed. A field the compiled schema does not
+ * know keeps only those keys too, so anything unexpected stays hidden.
+ */
+export function schemaForCaller(
+  document: unknown,
+  compiled: CompiledSchema,
+  clearance: Sensitivity,
+): unknown {
+  if (typeof document !== 'object' || document === null || Array.isArray(document)) return document;
+  const d = document as Record<string, unknown>;
+  if (!Array.isArray(d.fields)) return document;
+  return {
+    ...d,
+    fields: d.fields.map((f: unknown) => {
+      if (typeof f !== 'object' || f === null || Array.isArray(f)) return f;
+      const field = f as Record<string, unknown>;
+      const def = typeof field.name === 'string' ? compiled.fields.get(field.name) : undefined;
+      if (def && isCleared(def.sensitivity, clearance)) return field;
+      return Object.fromEntries(
+        DESCRIPTIVE_FIELD_KEYS.filter((k) => Object.hasOwn(field, k)).map((k) => [k, field[k]]),
+      );
+    }),
+  };
+}
+
+/**
+ * The active schema, as the caller may see it, with the caller's `clearance`: the highest
+ * sensitivity they may read. The screens use it to say why a field is masked; the API enforces it.
+ */
+export async function getSchema(deps: AdminDeps, clearance: Sensitivity): Promise<AdminResult> {
   const active = await deps.control.getActiveSchema();
   if (!active) return { statusCode: 404, body: { error: 'no active schema' } };
   return {
     statusCode: 200,
-    body: { version: active.version, activatedAt: active.activatedAt, document: active.document },
+    body: {
+      version: active.version,
+      activatedAt: active.activatedAt,
+      clearance,
+      document: schemaForCaller(active.document, active.compiled, clearance),
+    },
   };
 }
 

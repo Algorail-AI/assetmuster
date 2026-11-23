@@ -1,14 +1,14 @@
 /**
  * CSV export of the asset type on screen (web-ui.md §3, Phase 1). The choices come from the
- * schema; the API checks them again, then builds and escapes the file. Confidential and
- * restricted fields are listed but cannot be chosen, because the API withholds them from every
- * role until ADR-0012 is decided. Fields marked `exportable: false` are not listed.
+ * schema; the API checks them again, then builds and escapes the file. Fields above the person's
+ * clearance (ADR-0012) are listed but cannot be chosen, with the reason, because the API refuses
+ * them. Fields marked `exportable: false` are not listed.
  */
 import { useState } from 'react';
 import { useApp, useFailure } from '../App.js';
 import { ApiError } from '../api.js';
 import { saveFile } from '../download.js';
-import { withheld, type FieldSummary } from '../schemaDoc.js';
+import { maskReason, withheld, type FieldSummary } from '../schemaDoc.js';
 import { FormError } from '../ui/parts.js';
 
 export function ExportPanel({
@@ -152,9 +152,7 @@ export function ExportPanel({
                   <input type="checkbox" checked={false} disabled />
                   {f.label} <span className="mono">{f.name}</span>
                 </label>
-                <span className="field-hint">
-                  Withheld: {f.sensitivity} fields are not exported.
-                </span>
+                <span className="field-hint">{maskReason(f)} Not exported.</span>
               </li>
             ))}
           </ol>

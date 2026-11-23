@@ -6,7 +6,7 @@
 import { useApp, useFailure } from '../App.js';
 import type { ReviewDetail } from '../api.js';
 import { href } from '../router.js';
-import { summarize, type SchemaSummary } from '../schemaDoc.js';
+import { maskReason, summarize, type SchemaSummary } from '../schemaDoc.js';
 import { Chip, ErrorBox, Loading, Time, useLoad } from '../ui/parts.js';
 import { FieldValue } from './Inventory.js';
 import { REASON_DETAIL, reasonShort } from './ReviewQueue.js';
@@ -33,7 +33,10 @@ export function ReviewItemPage({ itemId }: { itemId: string }) {
         {state.status === 'loading' && <Loading what="the review item" />}
         {state.status === 'error' && <ErrorBox error={state.error} onRetry={reload} />}
         {state.status === 'ok' && (
-          <ItemBody detail={state.value[0]} schema={summarize(state.value[1]?.document)} />
+          <ItemBody
+            detail={state.value[0]}
+            schema={summarize(state.value[1]?.document, state.value[1]?.clearance)}
+          />
         )}
       </div>
     </>
@@ -45,6 +48,7 @@ function ItemBody({ detail, schema }: { detail: ReviewDetail; schema: SchemaSumm
   const typeLabel = (t: string | undefined) =>
     (t && schema.assetTypes.find((a) => a.name === t)?.label) ?? t ?? '';
   const fieldLabel = (n: string) => schema.fields.find((f) => f.name === n)?.label ?? n;
+  const reason = (n: string) => maskReason(schema.fields.find((f) => f.name === n));
   const idLabel = (n: string) => schema.identifierTypes.find((i) => i.name === n)?.label ?? n;
   // Fields in schema order, then any the schema no longer lists.
   const order = schema.fields.map((f) => f.name);
@@ -139,7 +143,11 @@ function ItemBody({ detail, schema }: { detail: ReviewDetail; schema: SchemaSumm
                       {i.namespace === undefined ? (
                         <span className="muted">everything</span>
                       ) : typeof i.namespace === 'object' ? (
-                        <Chip tone="off" icon="barred">
+                        <Chip
+                          tone="off"
+                          icon="barred"
+                          title="Taken from a field above your clearance."
+                        >
                           Masked
                         </Chip>
                       ) : (
@@ -167,7 +175,7 @@ function ItemBody({ detail, schema }: { detail: ReviewDetail; schema: SchemaSumm
                         <div className="caption mono">{f}</div>
                       </td>
                       <td>
-                        <FieldValue field={report.attributes[f]} />
+                        <FieldValue field={report.attributes[f]} reason={reason(f)} />
                       </td>
                     </tr>
                   ))}
@@ -214,7 +222,7 @@ function ItemBody({ detail, schema }: { detail: ReviewDetail; schema: SchemaSumm
                         {Object.entries(c.attributes ?? {}).map(([name, field]) => (
                           <div key={name}>
                             <span className="caption">{fieldLabel(name)}:</span>{' '}
-                            <FieldValue field={field} />
+                            <FieldValue field={field} reason={reason(name)} />
                           </div>
                         ))}
                       </td>

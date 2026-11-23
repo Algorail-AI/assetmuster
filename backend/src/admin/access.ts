@@ -7,10 +7,11 @@
  * application roles at this one point, and checks one fixed permission table. A route missing
  * from the table is refused.
  */
+import { ROLES, type Role } from '@muster/shared';
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 
-export const ROLES = ['administrator', 'steward', 'operator', 'auditor', 'reader'] as const;
-export type Role = (typeof ROLES)[number];
+// One list of roles for the permission table and the clearance map (ADR-0012).
+export { ROLES, type Role };
 
 /** Cognito group name to application role. Names are fixed (ADR-0016 decision 2). */
 export const GROUP_ROLES: Readonly<Record<string, Role>> = {
@@ -41,7 +42,7 @@ export const PERMISSIONS: Readonly<Record<string, readonly Role[]>> = {
   'DELETE /v1/collectors/{collectorId}': ADMIN,
   'PUT /v1/schema': ADMIN,
   // The inventory read routes (ADR-0015), served by the read function. Every role may read;
-  // fields above `internal` sensitivity are masked in the response.
+  // fields above the caller's clearance (ADR-0012) are masked in the response.
   'GET /v1/assets': ROLES,
   'GET /v1/assets/{assetId}': ROLES,
   // An asset's change history: everyone who can open the asset (maintainer decision, 2026-11-03).

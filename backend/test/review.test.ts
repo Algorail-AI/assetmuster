@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- these tests assert on SDK command and response shapes */
-import { compileSchema, type NormalizedObservation } from '@muster/shared';
+import { compileSchema, type NormalizedObservation, DEFAULT_CLEARANCE } from '@muster/shared';
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { describe, expect, it } from 'vitest';
 import { createHandler, DynamoReadStore } from '../src/read/handler.js';
@@ -41,7 +41,7 @@ const schema = compileSchema({
     { name: 'hostname', label: 'Hostname', type: 'string' },
     { name: 'vendor', label: 'Vendor', type: 'string' },
     { name: 'owner', label: 'Owner', type: 'email', sensitivity: 'confidential' },
-    { name: 'site', label: 'Site', type: 'string', sensitivity: 'public' },
+    { name: 'site', label: 'Site', type: 'string', sensitivity: 'internal' },
   ],
 });
 
@@ -299,7 +299,7 @@ describe('getReview', () => {
 
   it('returns the item, its report masked as on the asset page, and its candidates', async () => {
     const store = fakeStore([item], { reports: { 'cmdb/obs-1': hot } });
-    const r = await getReview(store, id);
+    const r = await getReview(store, id, 'internal');
     expect(r.statusCode).toBe(200);
     const body = r.body as any;
     expect(body.item).toMatchObject({
@@ -345,7 +345,7 @@ describe('getReview', () => {
 
   it('shows each candidate with its own type, and one not merged yet as pending', async () => {
     const store = fakeStore([item], { records: { [asset(1)]: current(1, 'printer') } });
-    const body = (await getReview(store, id)).body as any;
+    const body = (await getReview(store, id, 'internal')).body as any;
     expect(body.candidates).toEqual([
       expect.objectContaining({ assetId: asset(1), assetType: 'printer' }),
       { assetId: asset(2), pending: true },
@@ -353,15 +353,15 @@ describe('getReview', () => {
   });
 
   it('says the report is unavailable once it is out of the table, or the key holds another occurrence', async () => {
-    const gone = (await getReview(fakeStore([item]), id)).body as any;
+    const gone = (await getReview(fakeStore([item]), id, 'internal')).body as any;
     expect(gone.reportUnavailable).toBe(true);
     expect(gone.report).toBeUndefined();
     const other = fakeStore([item], { reports: { 'cmdb/obs-1': { ...hot, instance: 'i-other' } } });
-    expect(((await getReview(other, id)).body as any).reportUnavailable).toBe(true);
+    expect(((await getReview(other, id, 'internal')).body as any).reportUnavailable).toBe(true);
     const legacy = fakeStore([item], {
       reports: { 'cmdb/obs-1': { observation: hot.observation } },
     });
-    expect(((await getReview(legacy, id)).body as any).reportUnavailable).toBe(true);
+    expect(((await getReview(legacy, id, 'internal')).body as any).reportUnavailable).toBe(true);
   });
 
   it('is 404 for an unknown or malformed id, and when no schema is active', async () => {
@@ -375,9 +375,9 @@ describe('getReview', () => {
       `2026-10-25T08:00:00.000Z~R1`,
       `SOURCE#x~${rid(1)}`,
     ])
-      expect((await getReview(store, bad)).statusCode, bad).toBe(404);
+      expect((await getReview(store, bad, 'internal')).statusCode, bad).toBe(404);
     const noSchema = { ...store, getActiveSchema: async () => undefined };
-    expect((await getReview(noSchema, id)).body).toEqual({ error: 'no active schema' });
+    expect((await getReview(noSchema, id, 'internal')).body).toEqual({ error: 'no active schema' });
   });
 });
 
@@ -402,6 +402,7 @@ describe('review routes', () => {
   const handler = createHandler({
     store: { ...fakeStore([item]), queryChanges: async () => ({ items: [] }) },
     access: { issuer, clientIds: ['web'] },
+    clearance: DEFAULT_CLEARANCE,
     log: silentLog,
   });
   const status = async (e: APIGatewayProxyEventV2) =>

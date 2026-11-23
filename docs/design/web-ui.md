@@ -31,7 +31,7 @@ preference.
 | R7 | **Status is never carried by colour alone.** Every state chip carries an icon and a word. | WCAG 2.1 AA, Section 508 |
 | R8 | **No screen ever offers to edit an observation.** Evidence is immutable; corrections are new observations, new assignments, or manual values. | INV-D1 |
 | R9 | **Every human action takes a reason** and appears in the audit log with actor, time and target: review decisions, manual values, merges, splits, lifecycle changes, configuration changes. | §5 of the requirements |
-| R10 | **Masked fields arrive masked.** A field the caller may not see is masked or omitted by the API, never filtered in the browser, and the same applies to exports. | ADR-0012 (proposed) |
+| R10 | **Masked fields arrive masked.** A field the caller may not see is masked or omitted by the API, never filtered in the browser, and the same applies to exports. | ADR-0012; INV-S7 |
 | R11 | **Keyboard operable, visible focus, real controls.** `button`, `a`, `input` with `label`; tables with real headers and scope; form errors tied to their field and announced. No clickable `div`. | Section 508 |
 | R12 | **Export escaping is server-side.** The browser never builds a CSV. | INV-D6 |
 
@@ -144,8 +144,8 @@ In scope:
   on screen, one row each, asset ID and type first. The picker lists the type's exportable fields
   in schema order with `includeInDefaultExport` ticked; a person can tick others, reorder them,
   choose labels or field names for the header row, and add last observed, last updated and the
-  source count. Confidential and restricted fields are listed disabled, because the API withholds
-  them from every role until ADR-0012 is decided. The API builds and escapes the file
+  source count. Fields above the person's clearance (ADR-0012) are listed disabled, with the
+  reason, because the API refuses them. The API builds and escapes the file
   (`GET /v1/assets.csv`, R12); the browser only saves it. It is synchronous, so a type over
   25,000 assets, a file over 3.75 MB compressed, or an export that would take more than 20
   seconds is refused with a clear message (background exports are Phase 3). Exports run on their
@@ -222,7 +222,7 @@ the per-field problems against their fields, and the request ID for support.
 
 | ADR | Decision | Blocks |
 |---|---|---|
-| [ADR-0012](../decisions/ADR-0012-field-sensitivity-and-role-clearance.md) | How `sensitivity` maps to roles, and where masking is enforced | **Phase 1** — Phase 1 exports a schema that already marks fields confidential |
+| [ADR-0012](../decisions/ADR-0012-field-sensitivity-and-role-clearance.md) | How `sensitivity` maps to roles, and where masking is enforced | Accepted 2026-11-04 and built (#78); blocks nothing now |
 | [ADR-0013](../decisions/ADR-0013-structured-list-fields.md) | Whether a list may contain records (network interfaces) or stays scalar | the asset-detail network section; a schema change |
 | [ADR-0014](../decisions/ADR-0014-finding-scope-and-ingestion-errors.md) | Whether findings gain a scope, or ingestion errors stay separate | the Findings screen's "invalid submission" tab |
 | [ADR-0015](../decisions/ADR-0015-read-api-for-the-web-ui.md) | The read-API shapes above, including facet counts and per-field freshness | Phase 1 inventory and asset detail |
@@ -279,7 +279,7 @@ Recorded so nobody resolves these by accident.
   steward workflows? The requirements put "manual exception workflows" in Phase 3, which would
   leave Phase 2 with a queue you can read but not clear. The table above assumes Phase 3 and
   flags it here rather than deciding quietly.
-- Is masking (ADR-0012) wanted at all for version 1, or is "confidential" documentation-only
-  until there is a customer who needs it? Phase 1 CSV export is what forces the question. As
-  built, exports follow the interim rule (confidential and restricted withheld from every role),
-  so nothing leaks while the question is open.
+- ~~Is masking (ADR-0012) wanted at all for version 1?~~ Settled 2026-11-04: yes, ADR-0012 is
+  accepted with three sensitivity levels and per-role ceilings in deployment configuration, built
+  in #78. The screens learn the person's clearance from `GET /v1/schema` and show a masked or
+  disabled field with the reason.

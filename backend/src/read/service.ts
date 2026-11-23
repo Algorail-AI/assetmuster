@@ -2,11 +2,12 @@
  * The inventory read API (ADR-0015; data-model access patterns A1 and A2): list assets of a type
  * with an opaque cursor, and read one asset with provenance.
  *
- * Masking: until ADR-0012 is accepted, fields marked `confidential` or `restricted` come back as
- * `{"masked": true}` for every role, administrators included (maintainer decision, 2026-10-17).
- * A field the active schema does not define is masked too, so an unknown field fails closed.
+ * Masking (ADR-0012): a field above the caller's clearance comes back as `{"masked": true}`, with
+ * no value and no provenance. The caller's clearance is computed from their roles (clearance.ts)
+ * before any route runs; masking follows the active schema at read time. A field the active
+ * schema does not define is masked for every caller, so an unknown field fails closed.
  */
-import type { CompiledSchema } from '@muster/shared';
+import { isCleared, type CompiledSchema, type Sensitivity } from '@muster/shared';
 import { isUlid } from '../ids.js';
 
 export interface ReadStore {
@@ -54,16 +55,27 @@ export const LIST_FIELDS = 8;
 
 export const MASKED = { masked: true } as const;
 
-export function maskedFields(schema: CompiledSchema): (field: string) => boolean {
+/**
+ * The one masking rule, for every read path: a field is masked when the active schema does not
+ * define it, or when its sensitivity is above the caller's clearance.
+ */
+export function maskedFields(
+  schema: CompiledSchema,
+  clearance: Sensitivity,
+): (field: string) => boolean {
   return (field) => {
     const def = schema.fields.get(field);
-    return !def || def.sensitivity === 'confidential' || def.sensitivity === 'restricted';
+    return !def || !isCleared(def.sensitivity, clearance);
   };
 }
 
-/** The asset as the API presents it: every attribute, masked where its sensitivity requires. */
-export function presentAsset(record: Record<string, unknown>, schema: CompiledSchema) {
-  const isMasked = maskedFields(schema);
+/** The asset as the API presents it: every attribute, masked above the caller's clearance. */
+export function presentAsset(
+  record: Record<string, unknown>,
+  schema: CompiledSchema,
+  clearance: Sensitivity,
+) {
+  const isMasked = maskedFields(schema, clearance);
   const attributes = (record.attributes ?? {}) as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(attributes))
@@ -93,8 +105,9 @@ export function assetSummary(
   r: Record<string, unknown>,
   schema: CompiledSchema,
   columns: string[],
+  clearance: Sensitivity,
 ) {
-  const isMasked = maskedFields(schema);
+  const isMasked = maskedFields(schema, clearance);
   const attributes = (r.attributes ?? {}) as Record<string, { value?: unknown }>;
   const summary: Record<string, unknown> = {};
   for (const c of columns) {
@@ -157,6 +170,7 @@ export function typeProblem(
 export async function listAssets(
   store: ReadStore,
   query: { type?: string; cursor?: string; limit?: string },
+  clearance: Sensitivity,
 ): Promise<ReadResult> {
   const schema = await store.getActiveSchema();
   if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
@@ -196,7 +210,7 @@ export async function listAssets(
     const r = records.get(assetId);
     // Listed but not merged yet (the decision committed; projection is moments behind).
     if (!r) return { assetId, assetType, pending: true };
-    return { ...assetSummary(r, schema, columns), assetId, assetType };
+    return { ...assetSummary(r, schema, columns, clearance), assetId, assetType };
   });
   const last = page.assetIds.at(-1);
   return {
@@ -209,11 +223,15 @@ export async function listAssets(
   };
 }
 
-export async function getAsset(store: ReadStore, assetId: string): Promise<ReadResult> {
+export async function getAsset(
+  store: ReadStore,
+  assetId: string,
+  clearance: Sensitivity,
+): Promise<ReadResult> {
   if (!isUlid(assetId)) return { statusCode: 404, body: { error: `asset '${assetId}' not found` } };
   const schema = await store.getActiveSchema();
   if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
   const record = (await store.getCurrent([assetId])).get(assetId);
   if (!record) return { statusCode: 404, body: { error: `asset '${assetId}' not found` } };
-  return { statusCode: 200, body: { asset: presentAsset(record, schema) } };
+  return { statusCode: 200, body: { asset: presentAsset(record, schema, clearance) } };
 }

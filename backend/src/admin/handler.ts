@@ -5,7 +5,9 @@
  */
 import { CognitoIdentityProviderClient } from '@aws-sdk/client-cognito-identity-provider';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import type { ClearanceMap } from '@muster/shared';
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
+import { clearanceOf, loadClearance } from '../clearance.js';
 import { loadConfig } from '../config.js';
 import {
   json,
@@ -41,6 +43,8 @@ export interface AdminHandlerDeps {
   control: ControlStore;
   identity: CollectorIdentity;
   access: AccessConfig;
+  /** Each role's ceiling (ADR-0012), from MUSTER_CLEARANCE: GET /v1/schema reports and applies it. */
+  clearance: ClearanceMap;
   now: () => Date;
   log?: Logger;
   /** maintenance.configuration (ADR-0018 section 5): refuse every write; reads keep working. */
@@ -122,7 +126,7 @@ export function createHandler(deps: AdminHandlerDeps) {
             : notFound();
           break;
         case 'GET /v1/schema':
-          res = wrap(await getSchema(admin), requestId);
+          res = wrap(await getSchema(admin, clearanceOf(principal, deps.clearance)), requestId);
           break;
         case 'PUT /v1/schema':
           res = await withBody((v) => putSchema(admin, v, actor));
@@ -164,6 +168,8 @@ function missing(name: string): never {
 
 function fromEnvironment() {
   const config = loadConfig();
+  // A missing or malformed setting stops the function: every request gets a 500 (ADR-0012).
+  const clearance = loadClearance();
   const doc = documentClient(new DynamoDBClient({}));
   return createHandler({
     control: new DynamoControlStore(doc, config.controlTable),
@@ -176,6 +182,7 @@ function fromEnvironment() {
       issuer: config.peopleIssuer ?? missing('MUSTER_PEOPLE_ISSUER'),
       clientIds: config.peopleClientIds,
     },
+    clearance,
     now: () => new Date(),
     paused: config.maintenance.configuration,
   });

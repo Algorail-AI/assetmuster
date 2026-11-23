@@ -8,14 +8,17 @@ import { ApiError, SessionExpired } from '../api.js';
 export function Chip({
   tone,
   icon,
+  title,
   children,
 }: {
   tone: 'ok' | 'off' | 'warn' | 'accent';
   icon: 'check' | 'barred' | 'triangle' | 'dot';
+  /** A longer explanation, shown on hover. */
+  title?: string;
   children: ReactNode;
 }) {
   return (
-    <span className={`chip chip-${tone}`}>
+    <span className={`chip chip-${tone}`} {...(title ? { title } : {})}>
       <Icon name={icon} />
       {children}
     </span>

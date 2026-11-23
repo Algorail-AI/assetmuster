@@ -3,9 +3,9 @@
  * type, with the chosen exportable fields in the chosen order. The file is built and escaped
  * here, never in the browser (INV-D6, web-ui.md R12).
  *
- * Masked fields (confidential, restricted, or unknown to the schema; see service.ts) are never
- * exported. They are not offered as columns, and asking for one is refused with 403, the way
- * ADR-0012 (proposed) refuses a predicate on a field the caller cannot read. Fields marked
+ * Fields masked for the caller (above their clearance, or unknown to the schema; see service.ts
+ * and ADR-0012) are never exported. The default column set leaves them out, and asking for one by
+ * name is refused with 403, as a filter on a field the caller cannot read is. Fields marked
  * `exportable: false` are refused too.
  *
  * Phase 1 exports are synchronous, so a file must fit one gateway response: at most
@@ -15,7 +15,7 @@
  * Phase 3 (web-ui.md §3).
  */
 import { constants, createGzip } from 'node:zlib';
-import type { CompiledSchema, FieldDefinition } from '@muster/shared';
+import type { CompiledSchema, FieldDefinition, Sensitivity } from '@muster/shared';
 import type { HttpResponse } from '../http.js';
 import { maskedFields, typeProblem, type ReadResult, type ReadStore } from './service.js';
 
@@ -50,17 +50,25 @@ const SYSTEM_COLUMNS = [
   ['sourceCount', 'Sources'],
 ] as const;
 
-/** The fields of an asset type that may be exported, in schema order. */
-export function exportableFields(schema: CompiledSchema, assetType: string): FieldDefinition[] {
-  const isMasked = maskedFields(schema);
+/** The fields of an asset type this caller may export, in schema order. */
+export function exportableFields(
+  schema: CompiledSchema,
+  assetType: string,
+  clearance: Sensitivity,
+): FieldDefinition[] {
+  const isMasked = maskedFields(schema, clearance);
   return (schema.fieldsByAssetType.get(assetType) ?? []).filter(
     (f) => f.exportable && !isMasked(f.name),
   );
 }
 
 /** The columns an export has when none are named: `includeInDefaultExport`, in schema order. */
-export function defaultExportColumns(schema: CompiledSchema, assetType: string): string[] {
-  return exportableFields(schema, assetType)
+export function defaultExportColumns(
+  schema: CompiledSchema,
+  assetType: string,
+  clearance: Sensitivity,
+): string[] {
+  return exportableFields(schema, assetType, clearance)
     .filter((f) => f.includeInDefaultExport)
     .map((f) => f.name);
 }
@@ -219,11 +227,12 @@ function chooseColumns(
   schema: CompiledSchema,
   assetType: string,
   raw: string | undefined,
+  clearance: Sensitivity,
 ): string[] | ReadResult {
-  if (raw === undefined) return defaultExportColumns(schema, assetType);
+  if (raw === undefined) return defaultExportColumns(schema, assetType, clearance);
   if (raw === '') return [];
   const names = raw.split(',');
-  const isMasked = maskedFields(schema);
+  const isMasked = maskedFields(schema, clearance);
   const applicable = new Set((schema.fieldsByAssetType.get(assetType) ?? []).map((f) => f.name));
   const seen = new Set<string>();
   for (const name of names) {
@@ -276,7 +285,7 @@ const tooSlow = bad(
 export async function exportAssets(
   store: ReadStore,
   query: ExportQuery,
-  options: { now: Date; gzip: boolean; clock?: () => number },
+  options: { now: Date; gzip: boolean; clearance: Sensitivity; clock?: () => number },
 ): Promise<ExportResult> {
   const clock = options.clock ?? Date.now;
   const began = clock();
@@ -290,7 +299,7 @@ export async function exportAssets(
   if (header !== 'label' && header !== 'name') return bad('header', 'header is label or name');
   const system = query.system ?? 'false';
   if (system !== 'true' && system !== 'false') return bad('system', 'system is true or false');
-  const columns = chooseColumns(schema, assetType, query.columns);
+  const columns = chooseColumns(schema, assetType, query.columns, options.clearance);
   if (!Array.isArray(columns)) return columns;
 
   const ids = await listAll(store, assetType, late);

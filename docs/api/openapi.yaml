@@ -294,8 +294,8 @@ paths:
       summary: List or search assets of one type (ADR-0015, data-model access patterns A2 and A3)
       description: >-
         Cursor-paged, no totals. Each asset carries a summary of up to eight display fields
-        (listed in `columns`), without provenance. Fields marked confidential or restricted come
-        back as {"masked": true} for every role until ADR-0012 is accepted.
+        (listed in `columns`), without provenance. A field above the caller's clearance
+        (ADR-0012) comes back as {"masked": true}.
 
 
         Without `where`, `sort` or `order`, every asset of the type in asset-id order; an asset
@@ -357,7 +357,10 @@ paths:
             Missing or unknown type, bad limit, a cursor from another list or search, a filter
             or sort on a field that is not of the type or not searchable (sortable), a bad value,
             more than 4 filters, or an order without a sort
-        '403': { description: A filter or sort on a field the caller may not read (masked) }
+        '403':
+          description: >-
+            A filter or sort on a field above the caller's clearance, refused before the index,
+            the cursor or any record is read
         '404': { description: No active schema }
         '503':
           description: >-
@@ -374,9 +377,10 @@ paths:
         server escapes every cell: RFC 4180 quoting, and an apostrophe before anything a
         spreadsheet could run as a formula, at the start of the cell and after a ; , tab or line
         break. UTF-8 with a byte-order mark, CRLF line endings. Lists are joined with "; ",
-        objects and artifact references are JSON. Confidential and restricted fields are never
-        exported until ADR-0012 is accepted, and fields marked `exportable: false` never are.
-        Each export, and each refusal, is logged as an audit event. Served by its own function:
+        objects and artifact references are JSON. Fields above the caller's clearance
+        (ADR-0012) are left out of the default columns and refused by name, and fields marked
+        `exportable: false` are never exported. Each export, and each refusal, is logged as an
+        audit event with the clearance and roles it ran under. Served by its own function:
         at most two exports run at once, and they start at most once a second (burst 3); a
         caller over either limit gets 429, 503, or 500 without a request id, and should retry
         later.
@@ -409,7 +413,7 @@ paths:
           description: >-
             Missing or unknown type, a column that is not an exportable field of the type or is
             named twice, or a bad header or system value
-        '403': { description: A column the caller may not read (masked) }
+        '403': { description: A column above the caller's clearance }
         '404': { description: No active schema }
         '413':
           description: >-
@@ -423,7 +427,8 @@ paths:
         The current record: every attribute with its value and provenance (source, observation,
         occurrence, rule, schema and registry versions, merge engine version), the asset's
         sources, and artifacts. A record over its size budget is returned as a blocked envelope
-        (`blocked: true`, no attributes). Confidential and restricted fields are masked.
+        (`blocked: true`, no attributes). A field above the caller's clearance (ADR-0012) is
+        `{"masked": true}`: no value and no provenance.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, operator, auditor, reader]
       responses:
@@ -443,8 +448,8 @@ paths:
         `sources` and `artifacts` (`added`, `removed`), `blocked` and `curationState` (`before`,
         `after`) when they changed, and `rules` (the schema, registry and merge engine versions
         applied). A report repeating the same values adds no entry. An entry too large to store
-        whole lists only `changedFields` and carries `truncated: true`. Confidential and
-        restricted fields are masked as on the record: `{field, masked: true}`. Cursor-paged by
+        whole lists only `changedFields` and carries `truncated: true`. Fields above the caller's
+        clearance are masked as on the record: `{field, masked: true}`. Cursor-paged by
         whole entries, no totals; a page may stop before `limit` once about 1 MB has been read.
         An asset with no history yet answers an empty list.
       security: [{ peopleToken: [] }]
@@ -507,10 +512,18 @@ paths:
   /v1/schema:
     get:
       summary: Get the active inventory schema
+      description: >-
+        The active schema's `version`, `activatedAt`, `document`, and the caller's `clearance`:
+        the highest field sensitivity they may read (`internal`, `confidential` or `restricted`;
+        ADR-0012), computed from their roles, or the administrator's on the IAM routes. A field
+        above it keeps only its descriptive settings (name, label, description, type, items,
+        appliesTo, sensitivity, display, exportable, includeInDefaultExport, searchable,
+        sortable); its default, allowed values, validation and every other setting are left
+        out. The stored document is unchanged.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, operator, auditor, reader]
       responses:
-        '200': { description: Active schema with version }
+        '200': { description: "Active schema with version, and the caller's clearance" }
         '404': { description: No active schema }
     put:
       summary: Validate and activate a new schema version

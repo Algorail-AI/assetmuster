@@ -255,6 +255,50 @@ describe('ingestion stack', () => {
     expect(ids['Fn::Join'] ? ids['Fn::Join'][1] : [ids]).toEqual(jwt.Audience);
   });
 
+  it('gives the clearance map to the admin, read and export functions only (ADR-0012)', () => {
+    const fns = Object.values(template.findResources('AWS::Lambda::Function'));
+    const withIt = fns
+      .filter((f) => f.Properties.Environment?.Variables?.MUSTER_CLEARANCE !== undefined)
+      .map((f) => f.Properties.FunctionName)
+      .sort();
+    expect(withIt).toEqual(['muster-test-admin', 'muster-test-export', 'muster-test-read']);
+    for (const f of fns.filter((x) => x.Properties.Environment?.Variables?.MUSTER_CLEARANCE))
+      expect(JSON.parse(f.Properties.Environment.Variables.MUSTER_CLEARANCE)).toEqual({
+        administrator: 'restricted',
+        steward: 'confidential',
+        operator: 'internal',
+        auditor: 'restricted',
+        reader: 'internal',
+      });
+  });
+
+  it('carries a deployment’s own ceilings, and no other stack’s functions get them', () => {
+    const stacks = buildApp(
+      parseConfig({
+        ...base,
+        environment: 'dev',
+        processing: { enabled: true },
+        clearance: { reader: 'confidential', administrator: 'internal' },
+      }),
+    );
+    const read = Object.values(
+      Template.fromStack(stacks.ingestion).findResources('AWS::Lambda::Function'),
+    ).find((f) => f.Properties.FunctionName === 'muster-dev-read')!;
+    expect(JSON.parse(read.Properties.Environment.Variables.MUSTER_CLEARANCE)).toMatchObject({
+      reader: 'confidential',
+      administrator: 'internal',
+      steward: 'confidential',
+    });
+    for (const stack of [stacks.storage, stacks.archive, stacks.processing!]) {
+      const fns = Object.values(Template.fromStack(stack).findResources('AWS::Lambda::Function'));
+      for (const f of fns)
+        expect(
+          f.Properties.Environment?.Variables?.MUSTER_CLEARANCE,
+          stack.stackName,
+        ).toBeUndefined();
+    }
+  }, 120_000);
+
   it('allows no browser origin unless configured', () => {
     const api = Object.values(template.findResources('AWS::ApiGatewayV2::Api'))[0]!;
     expect(api.Properties.CorsConfiguration).toBeUndefined();

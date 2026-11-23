@@ -20,8 +20,10 @@
 # Requires: a checkout with dependencies installed (make install), because the preflight runs the
 # test's own observations through the platform validator against the live schema. That schema
 # must accept a virtual-system observation with vm-id and hostname identifiers and the fields
-# deviceName, hypervisor, cpuCount (2), memoryGiB (4), and environment ("test"), and must reject
-# cpuCount 0 and environment "bogus". The example schema does. Checked before any write.
+# deviceName, hypervisor, cpuCount (2), memoryGiB (4), environment ("test") and
+# pointOfContactEmail (a per-run example.com address), and must reject cpuCount 0 and environment
+# "bogus". The field clearance checks need pointOfContactEmail to be confidential, searchable and
+# exportable for virtual-system. The example schema does all of this. Checked before any write.
 #
 # What it leaves behind, by design:
 #   - Two sources, smoke-test-a and smoke-test-b, left DISABLED. There is no source delete
@@ -41,8 +43,10 @@
 #
 # People sign-in (ADR-0016): in dev and test the deployment must have adminApi.testSignIn on.
 # The run creates one temporary user per role plus one in no group, enrolls each in TOTP MFA,
-# signs them in through the test client, checks every administration route for every role, and
-# deletes the users on exit. Each user is a Cognito monthly active user (Plus plan, about
+# signs them in through the test client, checks every administration route for every role, then,
+# once the smoke asset is published, field clearance (ADR-0012) for each role: who sees, searches
+# and exports the confidential pointOfContactEmail and who gets it masked or refused. It deletes
+# the users on exit. Each user is a Cognito monthly active user (Plus plan, about
 # $0.02 each), so a run costs about 12 cents. Your credentials need the cognito-idp Admin*
 # actions on the people pool. Elsewhere (SMOKE_CONFIRM) the section is skipped and says so.
 #
@@ -203,6 +207,10 @@ export_csv() { # export_csv QUERY: the CSV export, IAM-signed, compressed; file 
   curl -K <(curl_secrets) -sS --proto =https --compressed -D "$TMP/export.h" -o "$TMP/export.csv" \
     -w '%{http_code}' "$API/iam/v1/assets.csv?$1" --aws-sigv4 "aws:amz:$REGION:execute-api"
 }
+person_csv() { # person_csv QUERY TOKEN: the CSV export with a people token, as export_csv
+  curl -K <(curl_secrets "$2") -sS --proto =https --compressed -D "$TMP/export.h" -o "$TMP/export.csv" \
+    -w '%{http_code}' "$API/v1/assets.csv?$1"
+}
 body() { [[ -f "$TMP/body" ]] && redact < "$TMP/body"; }
 error_is() { jq -e --arg p "$1" '(.error // .message // "") | test($p)' "$TMP/body" >/dev/null 2>&1; }
 token_request() { # token_request CLIENT-ID CLIENT-SECRET: body to $TMP/token, status code to stdout
@@ -314,15 +322,16 @@ source_json() { # source_json ID ENABLED
   jq -cn --arg id "$1" --arg marker "$MARKER" --argjson enabled "$2" '{
     displayName: ("Smoke test source " + $id), description: $marker,
     enabled: $enabled, defaultObservationMode: "snapshot", allowedAssetTypes: ["virtual-system"],
-    allowedFields: ["deviceName", "hypervisor", "cpuCount", "memoryGiB", "environment"]}'
+    allowedFields: ["deviceName", "hypervisor", "cpuCount", "memoryGiB", "environment",
+                    "pointOfContactEmail"]}'
 }
 
 observation() { # observation SOURCE OBSERVATION-ID [jq-edit]
-  jq -cn --arg s "$1" --arg o "$2" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{
+  jq -cn --arg s "$1" --arg o "$2" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg e "$SMOKE_EMAIL" '{
     sourceId: $s, observationId: $o, observedAt: $t, assetType: "virtual-system",
     identifiers: { "vm-id": "vm-smoke-0001", hostname: "smoke-vm01.example.com" },
     attributes: { deviceName: "smoke-vm01", hypervisor: "example-hv", cpuCount: 2,
-                  memoryGiB: 4, environment: "test" }}' | jq -c "${3:-.}"
+                  memoryGiB: 4, environment: "test", pointOfContactEmail: $e }}' | jq -c "${3:-.}"
 }
 
 # tamper JWT: same structure, one signature character changed, so the token is well formed
@@ -914,6 +923,108 @@ direct_sign_in() {
   fi
 }
 token_of() { jq -r ".$2" "$TMP/tokens-$1.json"; } # token_of USERNAME AccessToken|IdToken
+# refresh_person USERNAME: fresh tokens from the user's refresh token, since access tokens last 15
+# minutes and a run takes longer. The test client rotates refresh tokens, which rules out the
+# REFRESH_TOKEN_AUTH flow, so this is GetTokensFromRefreshToken; it returns a new refresh token.
+refresh_person() {
+  local r
+  r=$(idp get-tokens-from-refresh-token "$(R=$(token_of "$1" RefreshToken) jq -cn --arg c "$TEST_CLIENT" \
+    '{RefreshToken: env.R, ClientId: $c}')") || { echo "token refresh failed" >&2; return 1; }
+  (umask 077; jq '.AuthenticationResult' <<<"$r" > "$TMP/tokens-$1.json")
+  jq -e '.AccessToken and .RefreshToken' "$TMP/tokens-$1.json" >/dev/null || { echo "no tokens issued" >&2; return 1; }
+}
+
+# clearance_check: field clearance (ADR-0012) for each role, on the published smoke asset, whose
+# pointOfContactEmail ($SMOKE_EMAIL) is confidential. With the default ceilings, administrator,
+# auditor and steward see it with its provenance, in history, find the asset by it and export it;
+# operator and reader see it masked and are refused the search and the export column (403).
+clearance_check() {
+  local role tok want sees code pages next query
+  for role in administrator auditor steward operator reader; do
+    case $role in
+      administrator | auditor) want=restricted sees=1 ;;
+      steward) want=confidential sees=1 ;;
+      *) want=internal sees=0 ;;
+    esac
+    if ! refresh_person "smoke-$RUN-$role" 2>"$TMP/why"; then
+      check "$role: fresh tokens for the clearance checks" ok failed "$(cat "$TMP/why")"
+      continue
+    fi
+    tok=$(token_of "smoke-$RUN-$role" AccessToken)
+    code=$(person GET /v1/schema "$tok")
+    check "$role: GET /v1/schema reports clearance $want" "200:$want" \
+      "$code:$(jq -r '.clearance // "none"' "$TMP/body" 2>/dev/null)" "$(body)"
+    check "$role: the smoke asset's page answers" 200 "$(person GET "/v1/assets/$ASSET_A" "$tok")" "$(body)"
+    if ((sees)); then
+      jq -e --arg e "$SMOKE_EMAIL" '.asset.attributes.pointOfContactEmail
+        | .value == $e and (.provenance | type == "object")' "$TMP/body" >/dev/null
+      expect $? "$role: it shows pointOfContactEmail with its provenance" "$(body)"
+    else
+      jq -e '.asset.attributes.pointOfContactEmail == {masked: true}' "$TMP/body" >/dev/null &&
+        ! grep -qF "$SMOKE_EMAIL" "$TMP/body"
+      expect $? "$role: it shows pointOfContactEmail masked, with no value or provenance" "$(body)"
+    fi
+    # History, newest first: this run's first merge set the value. Page back until the entry.
+    query="/v1/assets/$ASSET_A/changes?limit=50"
+    code=$(person GET "$query" "$tok")
+    pages=1
+    while [[ "$code" == 200 ]] &&
+      ! jq -e '[.changes[].fields[] | select(.field == "pointOfContactEmail")] | length > 0' "$TMP/body" >/dev/null &&
+      ((pages < 5)); do
+      next=$(jq -r '.nextCursor // empty' "$TMP/body")
+      [[ -n "$next" ]] || break
+      code=$(person GET "$query&cursor=$(jq -rn --arg c "$next" '$c | @uri')" "$tok")
+      pages=$((pages + 1))
+    done
+    if ((sees)); then
+      [[ "$code" == 200 ]] && jq -e --arg e "$SMOKE_EMAIL" '[.changes[].fields[]
+        | select(.field == "pointOfContactEmail" and .after.value == $e and (.masked | not))] | length > 0' \
+        "$TMP/body" >/dev/null
+      expect $? "$role: history shows the pointOfContactEmail change ($pages page(s))" "$(head -c 400 "$TMP/body")"
+    else
+      [[ "$code" == 200 ]] && jq -e '[.changes[].fields[] | select(.field == "pointOfContactEmail")]
+        | length > 0 and all(. == {field: "pointOfContactEmail", masked: true})' "$TMP/body" >/dev/null &&
+        ! grep -qF "$SMOKE_EMAIL" "$TMP/body"
+      expect $? "$role: history shows the pointOfContactEmail change masked ($pages page(s))" "$(head -c 400 "$TMP/body")"
+    fi
+    query="/v1/assets?type=virtual-system&where=pointOfContactEmail:equals:$(jq -rn --arg e "$SMOKE_EMAIL" '$e | @uri')"
+    if ((sees)); then
+      # The index is read eventually consistent: a 200 alone is not a pass, the asset must turn up.
+      settle "$role: a search on pointOfContactEmail finds the smoke asset" found "" -- person_found "$query" "$tok"
+      sleep 1 # the export route allows 1 request a second
+      check "$role: the export of pointOfContactEmail downloads" 200 \
+        "$(person_csv 'type=virtual-system&columns=deviceName,pointOfContactEmail&header=name' "$tok")" \
+        "$(redact < "$TMP/export.csv")"
+      grep -qF "\"$ASSET_A\",\"virtual-system\",\"smoke-vm01\",\"$SMOKE_EMAIL\"" "$TMP/export.csv"
+      expect $? "$role: it holds the smoke asset's pointOfContactEmail" \
+        "$(grep -F "$ASSET_A" "$TMP/export.csv" | head -1 | tr -d '\000-\011\013-\037\177')"
+    else
+      check "$role: a search on pointOfContactEmail is refused" 403 "$(person GET "$query" "$tok")" "$(body)"
+      check "$role: a sort on pointOfContactEmail is refused" 403 \
+        "$(person GET '/v1/assets?type=virtual-system&sort=pointOfContactEmail' "$tok")" "$(body)"
+      sleep 1
+      check "$role: the export refuses the pointOfContactEmail column" 403 \
+        "$(person_csv 'type=virtual-system&columns=deviceName,pointOfContactEmail' "$tok")" \
+        "$(redact < "$TMP/export.csv")"
+    fi
+  done
+}
+# admin_found QUERY: "found" when the IAM-signed search answers and lists the smoke asset, else the code.
+admin_found() {
+  local code
+  code=$(admin GET "$1")
+  [[ "$code" == 200 ]] && jq -e --arg a "$ASSET_A" '[.assets[].assetId] | index($a) != null' "$TMP/body" >/dev/null &&
+    { echo found; return; }
+  echo "$code"
+}
+# person_found QUERY TOKEN: "found" when the search answers and lists the smoke asset, else the code.
+person_found() {
+  local code
+  code=$(person GET "$1" "$2")
+  [[ "$code" == 200 ]] && jq -e --arg a "$ASSET_A" '[.assets[].assetId] | index($a) != null' "$TMP/body" >/dev/null &&
+    { echo found; return; }
+  echo "$code"
+}
 
 # The permission table as the smoke test checks it (ADR-0016 decision 3), independent of the
 # code: METHOD|PATH|BODY|ROLES ALLOWED|STATUS FOR AN ALLOWED ROLE. Everyone else gets 403.
@@ -1268,6 +1379,8 @@ case "$ENVIRONMENT" in
 esac
 
 RUN=$(date -u +%Y%m%d%H%M%S)
+# The smoke asset's confidential value: new each run, so this run's merge records it in history.
+SMOKE_EMAIL="smoke-owner-$RUN@example.com"
 ACCESS_FROM_MS=$((($(date +%s) - 300) * 1000))
 COLLECTOR="smoke-$RUN-$(printf '%04x' $((RANDOM % 65536)))"
 TMP=$(mktemp -d)
@@ -1567,6 +1680,8 @@ else
     SHARD=$((16#$(printf '%s' "$ASSET_A" | sha256sum | cut -c1-2) % 8))
     settle "its environment is in the field index, shard $SHARD" found "" -- \
       index_entry "IDX#virtual-system#environment#$SHARD" "=test#ASSET#$ASSET_A"
+    settle "its pointOfContactEmail (confidential) is in the field index" found "" -- \
+      index_entry "IDX#virtual-system#pointOfContactEmail" "=$SMOKE_EMAIL#ASSET#$ASSET_A"
   fi
 
   # Search (search part 3): filters and a sort on the asset list, read from the field index.
@@ -1606,8 +1721,10 @@ else
         "$TMP/body" >/dev/null
       expect $? "its names are in $order order" "$(head -c 300 "$TMP/body")"
     done
-    check "a search on a confidential field is refused" 403 \
-      "$(admin GET '/v1/assets?type=virtual-system&where=pointOfContactEmail:equals:person@example.com')" "$(body)"
+    # The IAM path carries the administrator's clearance (ADR-0012): it may search a confidential
+    # field. The index is read eventually consistent, so wait for the asset, not just a 200.
+    settle "an IAM search on pointOfContactEmail (confidential) finds the smoke asset" found "" -- \
+      admin_found "/v1/assets?type=virtual-system&where=pointOfContactEmail:equals:$(jq -rn --arg e "$SMOKE_EMAIL" '$e | @uri')"
     check "a sort on a field that is not sortable is refused" 400 \
       "$(admin GET '/v1/assets?type=virtual-system&sort=environment')" "$(body)"
   fi
@@ -1647,7 +1764,7 @@ else
   fi
 
   # CSV export (requirements 11.1): the gateway passes the compressed file through unchanged,
-  # the file holds the smoke asset's row, and a masked field cannot be asked for.
+  # the file holds the smoke asset's row, and the IAM path may export a confidential field.
   if [[ -n "$ASSET_A" ]]; then
     sleep 1
     check "the CSV export of virtual-system downloads" 200 \
@@ -1659,15 +1776,20 @@ else
     expect $? "it starts with a byte-order mark and the chosen columns" "$(head -1 "$TMP/export.csv" | od -c | head -2)"
     grep -qF "\"$ASSET_A\",\"virtual-system\",\"smoke-vm01\",\"2\"" "$TMP/export.csv"
     expect $? "it holds the smoke asset's row" "$(grep -F "$ASSET_A" "$TMP/export.csv" | head -1 | tr -d '\000-\011\013-\037\177')"
-    MASKED_FIELD=$(jq -r '[.fields[] | select(.sensitivity == "confidential" or .sensitivity == "restricted")
-      | select((.appliesTo // ["virtual-system"]) | index("virtual-system"))][0].name // empty' "$TMP/schema.json")
-    if [[ -n "$MASKED_FIELD" ]]; then
-      sleep 1
-      check "the export refuses masked field $MASKED_FIELD" 403 \
-        "$(export_csv "type=virtual-system&columns=$MASKED_FIELD")" "$(redact < "$TMP/export.csv")"
-    else
-      echo "SKIPPED: the live schema has no confidential or restricted virtual-system field"
-    fi
+    sleep 1
+    check "the IAM export of pointOfContactEmail (confidential) downloads" 200 \
+      "$(export_csv 'type=virtual-system&columns=pointOfContactEmail&header=name')" "$(redact < "$TMP/export.csv")"
+    grep -qF "\"$ASSET_A\",\"virtual-system\",\"$SMOKE_EMAIL\"" "$TMP/export.csv"
+    expect $? "it holds the smoke asset's pointOfContactEmail" \
+      "$(grep -F "$ASSET_A" "$TMP/export.csv" | head -1 | tr -d '\000-\011\013-\037\177')"
+  fi
+
+  # Field clearance per role (ADR-0012), with the temporary users from the sign-in section.
+  if [[ -n "$ASSET_A" && -n "$TEST_CLIENT" && "${PEOPLE_OK:-0}" == 1 ]]; then
+    echo "--- field clearance per role"
+    clearance_check
+  elif [[ -n "$ASSET_A" ]]; then
+    echo "SKIPPED: field clearance per role needs the test sign-in client"
   fi
 
   if [[ "${SMOKE_TODO_SWEEP:-}" == 1 ]]; then
