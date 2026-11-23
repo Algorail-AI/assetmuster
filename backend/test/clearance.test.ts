@@ -496,38 +496,89 @@ describe.each(CALLERS)('as $name', (caller) => {
   });
 
   it('reports the clearance on the schema route and drops value settings above it', async () => {
-    const control = new FakeControlStore();
-    await control.putSchema(DOCUMENT, '2026-11-04T00:00:00.000Z');
-    const handler = createAdminHandler({
-      control,
-      identity: new FakeIdentity(),
-      access: ACCESS,
-      clearance: DEFAULT_CLEARANCE,
-      now: () => new Date('2026-11-04T00:00:00Z'),
-      log: recordingLog().log,
-    });
-    const r = (await handler({
-      ...event(caller, 'GET /v1/schema'),
-      rawPath: caller.groups ? '/v1/schema' : '/iam/v1/schema',
-    })) as APIGatewayProxyStructuredResultV2;
-    expect(r.statusCode).toBe(200);
-    const body = JSON.parse(r.body!);
-    expect(body.clearance).toBe(caller.expect);
-    const fields = Object.fromEntries(body.document.fields.map((f: any) => [f.name, f]));
+    const { clearance, fields, text, document } = await schemaAs(caller);
+    expect(clearance).toBe(caller.expect);
     const [host, owner, secret] = DOCUMENT.fields;
     expect(fields.hostname).toEqual(host);
-    const descriptive = (f: Record<string, unknown>) =>
-      Object.fromEntries(
-        Object.entries(f).filter(([k]) =>
-          (DESCRIPTIVE_FIELD_KEYS as readonly string[]).includes(k),
-        ),
-      );
-    expect(fields.owner).toEqual(see.owner ? owner : descriptive(owner!));
-    expect(fields.secret).toEqual(see.secret ? secret : descriptive(secret!));
-    expect(r.body!.includes('nobody@example.com')).toBe(see.owner);
-    expect(r.body!.includes('"alpha"')).toBe(see.secret);
+    expect(fields.owner).toEqual(see.owner ? owner : OWNER_SHOWN);
+    expect(fields.secret).toEqual(see.secret ? secret : SECRET_SHOWN);
+    expect(text.includes('nobody@example.com')).toBe(see.owner);
+    expect(text.includes('"alpha"')).toBe(see.secret);
     // Everything else in the document is as stored.
-    expect(body.document.identifierTypes).toEqual(DOCUMENT.identifierTypes);
+    expect(document.identifierTypes).toEqual(DOCUMENT.identifierTypes);
+  });
+});
+
+/** What GET /v1/schema shows of `owner` and `secret` above the caller's clearance, written out. */
+const OWNER_SHOWN = {
+  name: 'owner',
+  label: 'Owner',
+  description: 'Who to call',
+  type: 'email',
+  sensitivity: 'confidential',
+  searchable: true,
+  sortable: true,
+  includeInDefaultExport: true,
+};
+const SECRET_SHOWN = {
+  name: 'secret',
+  label: 'Secret',
+  type: 'enum',
+  sensitivity: 'restricted',
+  searchable: true,
+  sortable: true,
+  includeInDefaultExport: true,
+};
+
+/** GET /v1/schema as this caller, under this map. */
+async function schemaAs(caller: Caller, map: ClearanceMap = DEFAULT_CLEARANCE) {
+  const control = new FakeControlStore();
+  await control.putSchema(DOCUMENT, '2026-11-04T00:00:00.000Z');
+  const handler = createAdminHandler({
+    control,
+    identity: new FakeIdentity(),
+    access: ACCESS,
+    clearance: map,
+    now: () => new Date('2026-11-04T00:00:00Z'),
+    log: recordingLog().log,
+  });
+  const r = (await handler({
+    ...event(caller, 'GET /v1/schema'),
+    rawPath: caller.groups ? '/v1/schema' : '/iam/v1/schema',
+  })) as APIGatewayProxyStructuredResultV2;
+  expect(r.statusCode).toBe(200);
+  const body = JSON.parse(r.body!);
+  return {
+    clearance: body.clearance as string,
+    document: body.document,
+    fields: Object.fromEntries(body.document.fields.map((f: any) => [f.name, f])) as Record<
+      string,
+      Record<string, unknown>
+    >,
+    text: r.body!,
+  };
+}
+
+describe('the schema route’s allow-list', () => {
+  it('names only what a field is, never a setting that holds or narrows its values', () => {
+    expect([...DESCRIPTIVE_FIELD_KEYS].sort()).toEqual(
+      [
+        'appliesTo',
+        'description',
+        'display',
+        'exportable',
+        'includeInDefaultExport',
+        'items',
+        'label',
+        'name',
+        'searchable',
+        'sensitivity',
+        'sortable',
+        'type',
+      ].sort(),
+    );
+    for (const k of ['default', 'allowedValues', 'validation', 'merge', 'normalization'])
+      expect(DESCRIPTIVE_FIELD_KEYS as readonly string[]).not.toContain(k);
   });
 });
 
@@ -550,6 +601,32 @@ describe('a deployment’s own map', () => {
     expect(admin.owner).toEqual({ masked: true });
     const reader = await page({ name: 'r', groups: ['muster-reader'], expect: 'restricted' });
     expect(reader.secret).toMatchObject({ value: SECRET });
+  });
+
+  it('applies the map on the schema route too', async () => {
+    const map: ClearanceMap = {
+      ...DEFAULT_CLEARANCE,
+      administrator: 'internal',
+      reader: 'restricted',
+    };
+    const [, owner, secret] = DOCUMENT.fields;
+    for (const c of [
+      { name: 'IAM', expect: 'internal' },
+      { name: 'a', groups: ['muster-administrator'], expect: 'internal' },
+    ] as Caller[]) {
+      const s = await schemaAs(c, map);
+      expect(s.clearance).toBe('internal');
+      expect(s.fields.owner).toEqual(OWNER_SHOWN);
+      expect(s.fields.secret).toEqual(SECRET_SHOWN);
+      expect(s.text).not.toContain('nobody@example.com');
+    }
+    const reader = await schemaAs(
+      { name: 'r', groups: ['muster-reader'], expect: 'restricted' },
+      map,
+    );
+    expect(reader.clearance).toBe('restricted');
+    expect(reader.fields.owner).toEqual(owner);
+    expect(reader.fields.secret).toEqual(secret);
   });
 });
 

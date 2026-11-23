@@ -182,7 +182,7 @@ describe('exportAssets', () => {
   });
 
   it('refuses masked fields with 403, and unknown, other-type, unexportable and repeated fields with 400', async () => {
-    const { store, reads } = fakeStore(2);
+    const { store, reads, lists } = fakeStore(2);
     const refusal = async (columns: string) => {
       const r = await exportAssets(store, { type: 'server', columns }, OPTS);
       return [r.statusCode, (r as { body: { problems: { path: string }[] } }).body.problems[0]!];
@@ -197,8 +197,9 @@ describe('exportAssets', () => {
     expect((await refusal('internalRef'))[0]).toBe(400);
     expect((await refusal('hostname,hostname'))[0]).toBe(400);
     expect((await refusal('hostname,'))[0]).toBe(400);
-    // Nothing was read for a refused export.
+    // Nothing was read for a refused export: no listing, no record (INV-S7).
     expect(reads).toHaveLength(0);
+    expect(lists).toHaveLength(0);
   });
 
   it('refuses a missing or unknown type, a bad header or system flag, and answers 404 with no schema', async () => {

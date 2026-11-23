@@ -181,8 +181,10 @@ shows only that the field changed, and a search, sort or export column on it is 
 | reader | `internal` | internal fields only |
 
 A person in several roles gets the highest of their ceilings. The IAM routes (`/iam/v1`) get the
-administrator's. To change a ceiling, set it in the deployment configuration and deploy; roles you
-leave out keep their default:
+administrator's, so any IAM principal allowed `execute-api:Invoke` on `/iam/*` can read and export
+every value the administrator can: grant that only to the automation and break-glass roles meant
+to hold administrator authority, or turn `adminApi.iamRoutes` off. To change a ceiling, set it in
+the deployment configuration and deploy; roles you leave out keep their default:
 
 ```json
 "clearance": { "reader": "confidential", "operator": "confidential" }
@@ -193,6 +195,12 @@ admin, read and export functions (environment variable `MUSTER_CLEARANCE`), and 
 start without a valid one: every request then gets a `500` and nothing is shown unmasked. Raising
 a ceiling takes effect at the next request after the deploy. Lowering one cannot take back what
 was already seen or exported; each export's audit line records the ceiling and roles it ran under.
+
+**The administrator's ceiling is not a barrier against administrators.** They control the schema,
+so one could relabel a field `internal` and every role would then read it, history included (the
+activation is audited as `schema.activate`). Lower the administrator's ceiling to keep sensitive
+values off their screens by default, not to keep them from an administrator who sets out to read
+them.
 
 `GET /v1/schema` returns the caller's `clearance`. For a field above it, the schema shows only
 what the field is (name, label, description, type, where it applies, its sensitivity and its

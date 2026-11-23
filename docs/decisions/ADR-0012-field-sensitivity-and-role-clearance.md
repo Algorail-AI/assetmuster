@@ -66,7 +66,11 @@ The maintainer made three decisions; the rest are the agent's routine choices, r
 Routine choices:
 
 - **The IAM routes get the administrator's ceiling**, since ADR-0016 gives them administrator
-  authority. Lowering the administrator's ceiling lowers theirs.
+  authority. Lowering the administrator's ceiling lowers theirs. Any IAM principal that may invoke
+  `/iam/*` can therefore export what an administrator can; the deployment guide says to grant
+  that only to roles meant to hold administrator authority (security review S2). A lowered
+  administrator ceiling is a default view, not a boundary: administrators control the schema and
+  could relabel a field (security review S1).
 - **A person in several roles gets the highest of their ceilings**, the way any one role can open a
   route. A person with no role reaches no read route.
 - **A field the active schema does not define is masked for every caller**, so anything unexpected
