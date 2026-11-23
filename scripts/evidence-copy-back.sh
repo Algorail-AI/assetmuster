@@ -92,7 +92,7 @@ files=$(aws cloudwatch get-metric-statistics --region "$FROM_REGION" --namespace
   --metric-name NumberOfObjects --dimensions Name=BucketName,Value="$FROM" \
   Name=StorageType,Value=AllStorageTypes --start-time "$(date -u -d '-3 days' +%Y-%m-%dT%H:%M:%SZ)" \
   --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --period 86400 --statistics Maximum \
-  --query 'max(Datapoints[].Maximum) || `0`' --output text 2>/dev/null) || files=unknown
+  --query 'max(Datapoints[].Maximum)' --output text 2>/dev/null) || files=unknown
 if [[ "$files" =~ ^[0-9.]+$ ]]; then
   cost=$(awk -v n="$files" -v p="$DOLLARS_PER_MILLION" 'BEGIN { printf "%.2f", n * p / 1e6 }')
   echo "evidence-copy-back: the copy holds about ${files%.*} file versions (S3's daily count): about \$$cost$([[ "$FROM_REGION" != "$INTO_REGION" ]] && echo ', plus $0.02/GB between regions')"

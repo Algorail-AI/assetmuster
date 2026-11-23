@@ -1240,6 +1240,11 @@ region. When only the tables are lost, the evidence restore below is all you nee
    - It reads the copy only as its owner's bucket, `evidenceCopy.account` unless `--from-account`
      says otherwise. A bucket of the same name owned by anyone else is refused.
    - It shows the estimated cost and asks first.
+   - It is not fast. In dev it copied about 200 files a second from one machine, across two
+     regions, and 44,455 files took under 4 minutes. At that rate, each year of evidence takes
+     about 4 hours at 2,000 assets reporting daily, and about 30 hours at 10,000. Run it near the
+     buckets, on a machine that will stay up. It can be stopped and run again: files already
+     copied are skipped.
 
    With a copy in another account, run it with a role listed in `restoreReaders` that can also
    write to the evidence bucket. Remove the role from `restoreReaders` afterwards.

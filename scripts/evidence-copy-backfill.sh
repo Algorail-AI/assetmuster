@@ -81,7 +81,7 @@ if [[ $JOB -eq 1 ]]; then
     --metric-name NumberOfObjects --dimensions Name=BucketName,Value="$BUCKET" \
     Name=StorageType,Value=AllStorageTypes --start-time "$(date -u -d '-3 days' +%Y-%m-%dT%H:%M:%SZ)" \
     --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --period 86400 --statistics Maximum \
-    --query 'max(Datapoints[].Maximum) || `0`' --output text) || objects=unknown
+    --query 'max(Datapoints[].Maximum)' --output text) || objects=unknown
   if [[ "$objects" =~ ^[0-9.]+$ ]]; then
     cost=$(awk -v n="$objects" -v p="$DOLLARS_PER_MILLION" -v j="$JOB_DOLLARS" 'BEGIN { printf "%.2f", j + n * p / 1e6 }')
     echo "evidence-copy-backfill: $BUCKET holds about ${objects%.*} files (S3's daily count); copying all of them would cost about \$$cost"

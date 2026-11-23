@@ -179,7 +179,8 @@ There are also one-off costs:
 - Not yet exercised: a copy in another account, because dev has only one account. Template tests
   cover it, and a follow-up runs the backfill and a drill on the first deployment that uses it.
   The same follow-up covers the KMS copy when built.
-- The copy-back uses one process listing and copying in key order, measured in dev. A very large
-  bucket may want S3 Batch Operations copy instead; that is a follow-up once the dev rate is
-  known.
+- The copy-back uses one process listing and copying in key order. In dev it ran at about 200
+  files a second across two regions: about 4 hours per year of evidence at 2,000 assets daily,
+  and 30 at 10,000. A large deployment may want S3 Batch Operations copy instead; that is a
+  follow-up.
 - DynamoDB backups are unchanged (point-in-time recovery, ADR-0018); the copy covers S3 only.

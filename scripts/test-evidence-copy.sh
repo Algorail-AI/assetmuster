@@ -129,6 +129,10 @@ cli=$(grep PNPM "$AWS_LOG")
   [[ "$out" == *"run scripts/restore.sh next"* ]] &&
   ok "copy-back restores the copy into the evidence bucket by default" || bad "copy-back ($rc): $out / $cli"
 
+STUB_OBJECTS=None run "$COPYBACK" "$TMPD/dev.json" --yes
+[[ $rc -eq 0 && "$out" == *"S3 has not counted the copy yet"* && "$out" != *'$0.00'* ]] &&
+  ok "copy-back says when S3 has not counted a new copy yet, instead of estimating \$0" || bad "uncounted copy ($rc): $out"
+
 run "$COPYBACK" "$TMPD/dev.json" --yes --into scratch-drill
 grep PNPM "$AWS_LOG" | grep -q -- "--into scratch-drill --into-region us-east-1" && ok "--into names a scratch bucket" || bad "--into ($rc)"
 
