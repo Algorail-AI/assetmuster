@@ -1,4 +1,4 @@
-import { Duration, RemovalPolicy } from 'aws-cdk-lib';
+import { Duration, RemovalPolicy, Validations } from 'aws-cdk-lib';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { NodejsFunction, OutputFormat } from 'aws-cdk-lib/aws-lambda-nodejs';
@@ -47,7 +47,7 @@ export function musterFunction(
       }),
     },
   });
-  return new NodejsFunction(scope, id, {
+  const fn = new NodejsFunction(scope, id, {
     functionName: `${config.namePrefix}-${config.environment}-${id.toLowerCase()}`,
     entry: join(BACKEND_SRC, entry),
     handler: 'handler',
@@ -71,6 +71,21 @@ export function musterFunction(
     },
     ...extra,
   });
+  // NODEJS_LATEST is CDK's newest Node.js runtime available in every region; CDK moves it
+  // forward, and the functions follow on the next deploy. cdk-nag's L1 rule instead compares
+  // against the newest runtime CDK lists anywhere, which can be one some regions (GovCloud,
+  // new regions) do not have yet. Acknowledge L1 only for that moving runtime, so a function
+  // pinned to a specific version (through `extra`) is still checked, even one pinned to the
+  // same version (NODEJS_24_X is not variable). The function holds a copy of the runtime
+  // object, not NODEJS_LATEST itself, so compare by value.
+  if (fn.runtime.isVariable && fn.runtime.runtimeEquals(lambda.Runtime.NODEJS_LATEST)) {
+    Validations.of(fn).acknowledge({
+      id: 'AwsSolutions-L1',
+      reason:
+        "Runs on Runtime.NODEJS_LATEST, CDK's newest Node.js runtime available in every region; it moves forward with CDK.",
+    });
+  }
+  return fn;
 }
 
 export function retentionFor(days: number): logs.RetentionDays {
