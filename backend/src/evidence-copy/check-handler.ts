@@ -70,6 +70,7 @@ export function s3Ports(
       return r.ReplicationStatus;
     },
     now,
+    random: Math.random,
   };
 }
 
@@ -92,6 +93,7 @@ export function createHandler(deps: CheckDeps) {
         healthy: false,
         problems: [`the check could not run: ${(err as Error).name ?? 'Error'}`],
         checked: 0,
+        listed: 0,
         statuses: {},
       };
     }

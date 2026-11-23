@@ -100,9 +100,17 @@ There are also one-off costs:
 8. **Two alarms.**
    - `evidence-copy-failed` fires when S3 reports a failed copy.
    - `evidence-copy-stopped` fires when an hourly checker finds a problem in 2 of the last 3
-     clock hours, or does not run. The checker looks for two things: copying switched off,
-     narrowed or redirected; and recent occurrence archives not copied (failed, no status, or
-     pending over 6 hours, among the 20 newest written in the last 26 hours).
+     clock hours, or does not run.
+   - The checker looks for two things. First, copying switched off, narrowed or redirected.
+     Second, occurrence archives not copied. It lists every archive written 15 minutes to 26
+     hours ago and reads two samples:
+     - the 10 newest under 6 hours old, which must be copied or pending;
+     - 10 at random from those 6 to 26 hours old, which must be copied.
+
+     So a stuck copy shows however busy the newest files are. A date folder too big to list in
+     full (over two million archives) fails the check rather than passing unseen.
+   - S3's own latency metric is published in the copy's region, out of reach of the deployment's
+     alarm topic, so the sample stands in for it.
    - The checker's role reads the replication configuration and archive headers only.
 9. **Backfill.** `scripts/evidence-copy-backfill.sh` runs an S3 Batch Replication job.
    - It copies files that predate the copy and retries failed ones. `--all` also re-sends

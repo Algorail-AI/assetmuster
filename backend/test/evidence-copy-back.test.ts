@@ -256,37 +256,55 @@ describe('copy-back', () => {
 });
 
 describe('copy-back command line', () => {
-  it('needs both buckets and regions, and two different buckets', async () => {
+  const full = [
+    '--from',
+    'a',
+    '--from-region',
+    'us-east-1',
+    '--from-account',
+    '111111111111',
+    '--into',
+    'b',
+    '--into-region',
+    'us-east-1',
+    '--into-account',
+    '111111111111',
+  ];
+  const without = (flag: string) => {
+    const i = full.indexOf(flag);
+    return [...full.slice(0, i), ...full.slice(i + 2)];
+  };
+  const run = async (argv: string[]) => {
     const lines: string[] = [];
-    expect(await main([], (l) => lines.push(l))).toBe(2);
-    expect(
-      await main(['--from', 'a', '--from-region', 'us-east-1', '--into', 'b'], (l) =>
-        lines.push(l),
-      ),
-    ).toBe(2);
-    expect(
-      await main(
-        [
-          '--from',
-          'a',
-          '--from-region',
-          'us-east-1',
-          '--into',
-          'b',
-          '--into-region',
-          'us-east-1',
-          '--concurrency',
-          '0',
-        ],
-        (l) => lines.push(l),
-      ),
-    ).toBe(2);
-    expect(
-      await main(['--from', 'a', '--from-region', 'r', '--into', 'a', '--into-region', 'r'], (l) =>
-        lines.push(l),
-      ),
-    ).toBe(2);
-    expect(lines.at(-1)).toBe('copy-back: --from and --into are the same bucket');
-    expect(lines[0]).toMatch(/^usage: copy-back-cli.ts/);
+    return { code: await main(argv, (l) => lines.push(l)), lines };
+  };
+
+  it('needs both buckets, both regions and both owners, before any call to S3', async () => {
+    expect((await run([])).code).toBe(2);
+    for (const flag of [
+      '--from',
+      '--from-region',
+      '--from-account',
+      '--into',
+      '--into-region',
+      '--into-account',
+    ]) {
+      const r = await run(without(flag));
+      expect(r.code, flag).toBe(2);
+      expect(r.lines[0], flag).toMatch(
+        /^usage: copy-back-cli.ts .*--from-account <id>.*--into-account <id>/,
+      );
+    }
+    for (const bad of ['1234', '1111111111111', 'abcdefghijkl', ''])
+      expect((await run([...without('--from-account'), '--from-account', bad])).code, bad).toBe(2);
+    expect((await run([...without('--into-account'), '--into-account', '12345'])).code).toBe(2);
+    expect((await run([...full, '--concurrency', '0'])).code).toBe(2);
+    expect((await run([...full, '--stray'])).code).toBe(2);
+  });
+
+  it('refuses to copy a bucket into itself', async () => {
+    const r = await run([...without('--into'), '--into', 'a']);
+    expect(r.code).toBe(2);
+    expect(r.lines.at(-1)).toBe('copy-back: --from and --into are the same bucket');
   });
 });

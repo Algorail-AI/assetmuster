@@ -1642,7 +1642,7 @@ if [[ "$EVIDENCE_COPY" == 1 ]]; then
   check "occurrence archive copied to the evidence copy ($((SECONDS - COPY_START))s)" COMPLETED "${COPY_STATUS:-none}"
   COPY_CHECKER=$(output archive EvidenceCopyCheckFunctionName 2>/dev/null || true)
   if [[ -n "$COPY_CHECKER" && "$COPY_CHECKER" != None ]] &&
-    aws lambda invoke --region "$REGION" --function-name "$COPY_CHECKER" --cli-read-timeout 330 \
+    aws lambda invoke --region "$REGION" --function-name "$COPY_CHECKER" --cli-read-timeout 630 \
       --payload '{}' --cli-binary-format raw-in-base64-out "$TMP/copy-check.json" >/dev/null 2>"$TMP/why"; then
     check "evidence copy checker finds copying on and recent files copied" true \
       "$(jq -r '.healthy // "error"' "$TMP/copy-check.json" 2>/dev/null)" "$(head -c 400 "$TMP/copy-check.json")"

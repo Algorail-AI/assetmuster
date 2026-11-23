@@ -1186,8 +1186,11 @@ Both go to the [alarm topic](#alarm-notifications) like every other alarm.
 **`<prefix>-<env>-evidence-copy-stopped`**: the hourly checker found a problem in two of the last
 three clock hours, or did not run. Its log, `/muster/<env>/evidencecopycheck`, says which:
 - copying switched off, narrowed, or pointed at another bucket: deploy again;
-- recent occurrence archives not copied (failed, never tried, or pending for more than 6 hours):
-  as for the failure alarm;
+- occurrence archives not copied: failed, never tried, or still pending after 6 hours. The
+  checker reads the 10 newest archives under 6 hours old and 10 at random from those 6 to 26
+  hours old. Act as for the failure alarm;
+- a day's folder too big to list in full (over two million archives): the check cannot vouch for
+  it;
 - the checker could not run.
 
 The checker reads only the replication configuration and archive headers. Expect this alarm for

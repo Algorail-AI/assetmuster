@@ -336,7 +336,8 @@ export class ArchiveStack extends Stack {
         NODE_OPTIONS: '--enable-source-maps',
         ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
       },
-      { timeout: Duration.minutes(5) },
+      // Listing a busy window takes time: 10,000 assets reporting hourly is about 800 pages.
+      { timeout: Duration.minutes(10) },
     );
     checker.addToRolePolicy(
       new iam.PolicyStatement({

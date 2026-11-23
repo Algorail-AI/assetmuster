@@ -110,11 +110,17 @@ export async function main(argv: string[], print: (line: string) => void): Promi
   const fromAccount = args.get('from-account');
   const intoAccount = args.get('into-account');
   const concurrency = Number(args.get('concurrency') ?? '32');
+  // Both owners are required: without them S3 would accept a same-named bucket in any account.
+  const account = /^[0-9]{12}$/;
   if (
     !from ||
     !fromRegion ||
     !into ||
     !intoRegion ||
+    fromAccount === undefined ||
+    intoAccount === undefined ||
+    !account.test(fromAccount) ||
+    !account.test(intoAccount) ||
     !Number.isInteger(concurrency) ||
     concurrency < 1
   )
@@ -125,8 +131,8 @@ export async function main(argv: string[], print: (line: string) => void): Promi
   }
   const report = await copyBack(
     s3CopyBackPorts(
-      { client: new S3Client({ region: fromRegion }), bucket: from, owner: fromAccount! },
-      { client: new S3Client({ region: intoRegion }), bucket: into, owner: intoAccount! },
+      { client: new S3Client({ region: fromRegion }), bucket: from, owner: fromAccount },
+      { client: new S3Client({ region: intoRegion }), bucket: into, owner: intoAccount },
     ),
     concurrency,
   );
