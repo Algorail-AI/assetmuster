@@ -71,15 +71,24 @@ export function musterFunction(
     },
     ...extra,
   });
-  // NODEJS_LATEST is CDK's newest Node.js runtime available in every region; CDK moves it
-  // forward, and the functions follow on the next deploy. cdk-nag's L1 rule instead compares
-  // against the newest runtime CDK lists anywhere, which can be one some regions (GovCloud,
-  // new regions) do not have yet. Acknowledge L1 only for that moving runtime, so a function
-  // pinned to a specific version (through `extra`) is still checked, even one pinned to the
-  // same version (NODEJS_24_X is not variable). The function holds a copy of the runtime
-  // object, not NODEJS_LATEST itself, so compare by value.
+  // Runtime.NODEJS_LATEST is CDK's newest Node.js runtime available in every region; CDK moves
+  // it forward, and the functions follow on the next deploy. cdk-nag's L1 rule instead compares
+  // against the newest runtime CDK lists anywhere, which some regions (GovCloud, new regions)
+  // may not have yet. So acknowledge L1 when the function runs on exactly NODEJS_LATEST.
+  //
+  // CDK resolves NODEJS_LATEST per region from its regional facts (determineLatestNodeRuntime)
+  // and gives the function that new, variable runtime object, so compare by value. Comparing
+  // against the regional pick instead would also exempt a region whose fact lags behind (an
+  // older, perhaps deprecated runtime); against the constant, such a region fails synth and a
+  // person decides. A function pinned to a specific version (through `extra`) is not variable,
+  // so it is still checked, even when pinned to the same version.
+  //
+  // The acknowledgement goes on the function's own CloudFormation resource, not the function
+  // construct: cdk-nag honours acknowledgements on a resource's ancestors, and a function
+  // built inside this one must not inherit it.
+  const cfn = fn.node.defaultChild as lambda.CfnFunction;
   if (fn.runtime.isVariable && fn.runtime.runtimeEquals(lambda.Runtime.NODEJS_LATEST)) {
-    Validations.of(fn).acknowledge({
+    Validations.of(cfn).acknowledge({
       id: 'AwsSolutions-L1',
       reason:
         "Runs on Runtime.NODEJS_LATEST, CDK's newest Node.js runtime available in every region; it moves forward with CDK.",
