@@ -105,6 +105,7 @@ if [[ $JOB -eq 1 ]]; then
     --description "Muster $PREFIX-$ENVIRONMENT evidence copy backfill" --query JobId --output text) ||
     fail "the job was not created"
   echo "evidence-copy-backfill: job $JOB_ID started"
+  nothing=0
   while :; do
     job=$(aws s3control describe-job --region "$REGION" --account-id "$ACCOUNT" --job-id "$JOB_ID" --output json) ||
       fail "cannot read job $JOB_ID"
@@ -113,14 +114,26 @@ if [[ $JOB -eq 1 ]]; then
     case "$status" in
       Complete) break ;;
       Failed | Cancelled)
+        # With nothing left to copy, S3 fails the job because its generated list is empty. That
+        # is success here. Only that exact reason counts; any other failure is reported.
+        if [[ "$status" == Failed && "$total" -eq 0 ]] && jq -e '[.Job.FailureReasons[]?] | length > 0 and
+            all(.FailureCode == "InvalidManifestContent" and (.FailureReason | test("found no keys matching")))' \
+            <<<"$job" >/dev/null; then
+          nothing=1
+          break
+        fi
         fail "job $JOB_ID $status: $(jq -r '[.Job.FailureReasons[]? | "\(.FailureCode) \(.FailureReason)"] | join("; ")' <<<"$job")" ;;
     esac
     echo "evidence-copy-backfill: job $JOB_ID $status: $done of $total copied, $failed failed"
     sleep "$POLL_SECONDS"
   done
-  echo "evidence-copy-backfill: job $JOB_ID complete: $done of $total copied, $failed failed"
-  [[ "$failed" -eq 0 && "$done" -eq "$total" ]] ||
-    fail "$((total - done)) files were not copied: fix the cause (see the evidence-copy-failed alarm in docs/operations/deployment.md) and run this again; a rerun picks up the failed files"
+  if [[ $nothing -eq 1 ]]; then
+    echo "evidence-copy-backfill: job $JOB_ID found nothing to copy: no file has replication status ${statuses//\"/}"
+  else
+    echo "evidence-copy-backfill: job $JOB_ID complete: $done of $total copied, $failed failed"
+    [[ "$failed" -eq 0 && "$done" -eq "$total" ]] ||
+      fail "$((total - done)) files were not copied: fix the cause (see the evidence-copy-failed alarm in docs/operations/deployment.md) and run this again; a rerun picks up the failed files"
+  fi
 fi
 
 # ---- The check: every current evidence file is in the copy at the same size.

@@ -1167,6 +1167,8 @@ The backfill runs an S3 Batch Replication job over the files S3 has never copied
 whose copy failed. It writes no manifest or report files.
 - It shows the estimated cost and asks first.
 - It waits for the job, and fails unless every file was copied.
+- When nothing is left to copy, it says so and succeeds. (S3 itself marks that job failed, with
+  "no keys matching the filter criteria".)
 - `--verify` then lists both buckets and reports any evidence file missing from the copy, or at a
   different size there.
 
@@ -1193,9 +1195,16 @@ three clock hours, or did not run. Its log, `/muster/<env>/evidencecopycheck`, s
   it;
 - the checker could not run.
 
-The checker reads only the replication configuration and archive headers. Expect this alarm for
-up to two hours after the copy is first deployed, until the checker's first runs; the backfill
-does not need to wait for it.
+The checker reads only the replication configuration and archive headers.
+
+Expect this alarm, and its email, as soon as the copy is first deployed. The hours before the
+checker existed count as failures, and the older files it samples are not copied until the
+backfill has run. Run the backfill straight away. The alarm then clears on its own once two
+complete clock hours have passed with the copy healthy: two to three hours after the deploy.
+
+Switching copying off fires the alarm one to three hours later, at the end of the second clock
+hour in which the checker found it off (tested in dev). Once it is back on, the alarm clears after
+two clean clock hours.
 
 ### Moving the copy
 

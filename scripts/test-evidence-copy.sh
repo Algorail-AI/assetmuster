@@ -27,7 +27,8 @@ case "$*" in
     if [[ $n -lt 2 ]]; then status=Active; else status=${STUB_STATUS:-Complete}; fi
     jq -cn --arg s "$status" --argjson t "${STUB_TOTAL:-10}" --argjson d "${STUB_DONE:-10}" --argjson f "${STUB_FAILED:-0}" \
       '{Job: {Status: $s, ProgressSummary: {TotalNumberOfTasks: $t, NumberOfTasksSucceeded: $d, NumberOfTasksFailed: $f},
-        FailureReasons: (if $s == "Failed" then [{FailureCode: "AccessDenied", FailureReason: "no"}] else [] end)}}' ;;
+        FailureReasons: (if $s == "Failed" then [{FailureCode: $code, FailureReason: $why}] else [] end)}}' \
+      --arg code "${STUB_REASON_CODE:-AccessDenied}" --arg why "${STUB_REASON:-no}" ;;
   *"list-objects-v2"*muster-dev-evidence-copy*) printf '%b\n' "${STUB_COPY_LIST:-a\t1\nb\t2}" ;;
   *"list-objects-v2"*) printf '%b\n' "${STUB_EVIDENCE_LIST:-a\t1\nb\t2}" ;;
   *) echo "unexpected aws $*" >&2; exit 99 ;;
@@ -87,6 +88,21 @@ STUB_DONE=8 STUB_FAILED=2 run "$BACKFILL" "$TMPD/dev.json" --yes
 
 STUB_STATUS=Failed run "$BACKFILL" "$TMPD/dev.json" --yes
 [[ $rc -eq 1 && "$out" == *"job job-1 Failed: AccessDenied no"* ]] && ok "a failed job says why" || bad "failed job ($rc): $out"
+
+EMPTY='Manifest generation found no keys matching the filter criteria.'
+STUB_STATUS=Failed STUB_TOTAL=0 STUB_DONE=0 STUB_REASON_CODE=InvalidManifestContent STUB_REASON="$EMPTY" \
+  run "$BACKFILL" "$TMPD/dev.json" --yes --verify
+[[ $rc -eq 0 && "$out" == *"found nothing to copy: no file has replication status NONE,FAILED"* &&
+  "$out" == *"holds all 2 evidence files"* ]] && ok "a job with nothing to copy succeeds and still verifies" ||
+  bad "nothing to copy ($rc): $out"
+
+STUB_STATUS=Failed STUB_TOTAL=0 STUB_DONE=0 STUB_REASON_CODE=InvalidManifestContent STUB_REASON='Manifest is malformed' \
+  run "$BACKFILL" "$TMPD/dev.json" --yes --verify
+[[ $rc -eq 1 && "$out" == *"Failed: InvalidManifestContent Manifest is malformed"* && "$out" != *"holds all"* ]] &&
+  ok "any other manifest failure still fails" || bad "other manifest failure ($rc): $out"
+
+STUB_STATUS=Failed STUB_TOTAL=0 STUB_DONE=0 STUB_REASON="$EMPTY" run "$BACKFILL" "$TMPD/dev.json" --yes
+[[ $rc -eq 1 ]] && ok "the empty-list reason counts only with its own failure code" || bad "wrong code ($rc): $out"
 
 STUB_CREATE_FAIL=1 run "$BACKFILL" "$TMPD/dev.json" --yes
 [[ $rc -eq 1 && "$out" == *"the job was not created"* ]] && ok "a refused job fails" || bad "create fails ($rc): $out"
