@@ -8,7 +8,7 @@ import { SqsDlq } from 'aws-cdk-lib/aws-lambda-event-sources';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import type { Construct } from 'constructs';
-import type { DeploymentConfig } from './config.js';
+import { EVIDENCE_COPY_RULE_ID, type DeploymentConfig } from './config.js';
 import { musterFunction } from './function.js';
 import type { StorageStack } from './storage-stack.js';
 import { liveObservationsStream, liveTables } from './tables.js';
@@ -20,6 +20,8 @@ export interface ArchiveStackProps extends StackProps {
 
 /** Must match backend/src/archive/metrics.ts. */
 export const ARCHIVE_METRIC_NAMESPACE = 'Muster/Archive';
+/** Must match backend/src/evidence-copy/check-handler.ts. */
+export const EVIDENCE_COPY_METRIC_NAMESPACE = 'Muster/EvidenceCopy';
 const SHARD_COUNT = 16;
 /** Every attribute the archiver may name in a write: keys plus housekeeping, never evidence. */
 export const HOUSEKEEPING_ATTRIBUTES = [
@@ -43,6 +45,12 @@ export class ArchiveStack extends Stack {
     'mismatch' | 'backlogAge' | 'heartbeat' | 'incompletePass',
     cloudwatch.Alarm
   >;
+  /** The evidence copy's checker and alarms (ADR-0020); present only with evidenceCopy. */
+  readonly evidenceCopy?: {
+    checker: NodejsFunction;
+    failed: cloudwatch.Alarm;
+    stopped: cloudwatch.Alarm;
+  };
 
   constructor(scope: Construct, id: string, props: ArchiveStackProps) {
     super(scope, id, props);
@@ -301,8 +309,115 @@ export class ArchiveStack extends Stack {
       wallClockWindow: { timezone: 'UTC' },
     };
 
+    if (config.evidenceCopy) this.evidenceCopy = this.copyChecks(config, storage, evidenceArn);
+
     new CfnOutput(this, 'ArchiverFunctionName', { value: fn.functionName });
     new CfnOutput(this, 'ArchiverRoleName', { value: fn.role!.roleName });
     new CfnOutput(this, 'ArchiverDeadLetterQueueUrl', { value: this.deadLetterQueue.queueUrl });
+  }
+
+  /**
+   * The evidence copy's checker, every hour, and its two alarms (ADR-0020). The checker's role
+   * reads the replication configuration and occurrence archives' headers, and nothing else.
+   */
+  private copyChecks(config: DeploymentConfig, storage: StorageStack, evidenceArn: string) {
+    const copy = config.evidenceCopy!;
+    const name = (suffix: string) => `${config.namePrefix}-${config.environment}-${suffix}`;
+    const checker = musterFunction(
+      this,
+      'EvidenceCopyCheck',
+      'evidence-copy/check-handler.ts',
+      config,
+      {
+        MUSTER_ENVIRONMENT: config.environment,
+        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        MUSTER_COPY_RULE_ID: EVIDENCE_COPY_RULE_ID,
+        MUSTER_COPY_BUCKET_ARN: `arn:${this.partition}:s3:::${copy.bucketName}`,
+        NODE_OPTIONS: '--enable-source-maps',
+        ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
+      },
+      // Listing a busy window takes time: 10,000 assets reporting hourly is about 800 pages.
+      { timeout: Duration.minutes(10) },
+    );
+    checker.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadReplicationConfiguration',
+        actions: ['s3:GetReplicationConfiguration'],
+        resources: [evidenceArn],
+      }),
+    );
+    checker.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ListArchives',
+        actions: ['s3:ListBucket'],
+        resources: [evidenceArn],
+        conditions: { StringLike: { 's3:prefix': ['observations/*'] } },
+      }),
+    );
+    checker.addToRolePolicy(
+      new iam.PolicyStatement({
+        // HeadObject needs GetObject; the checker asks for headers only.
+        sid: 'ReadArchiveHeaders',
+        actions: ['s3:GetObject'],
+        resources: [`${evidenceArn}/observations/*`],
+      }),
+    );
+    Validations.of(checker.role as unknown as Construct).acknowledge({
+      id: `AwsSolutions-IAM5[Resource::${storage.evidenceBucketArnExportName}/observations/*]`,
+      reason:
+        "Reading a file's replication status needs an object-level wildcard; it is limited to the observations/ prefix and the checker reads headers only.",
+    });
+    checker.configureAsyncInvoke({ retryAttempts: 0 });
+    new events.Rule(this, 'EvidenceCopyCheckSchedule', {
+      ruleName: name('evidence-copy-check'),
+      description: 'Checks S3 replication is still copying the evidence (ADR-0020)',
+      schedule: events.Schedule.rate(Duration.hours(1)),
+      targets: [new targets.LambdaFunction(checker, { retryAttempts: 0 })],
+    });
+
+    const failed = new cloudwatch.Alarm(this, 'EvidenceCopyFailed', {
+      alarmName: name('evidence-copy-failed'),
+      alarmDescription:
+        'S3 failed to copy one or more evidence files to the evidence copy. Fix the cause (usually permissions on the copy bucket), then run scripts/evidence-copy-backfill.sh to retry them.',
+      metric: new cloudwatch.Metric({
+        namespace: 'AWS/S3',
+        metricName: 'OperationsFailedReplication',
+        dimensionsMap: {
+          SourceBucket: storage.evidenceBucket.bucketName,
+          DestinationBucket: copy.bucketName,
+          RuleId: EVIDENCE_COPY_RULE_ID,
+        },
+        statistic: 'Sum',
+        period: Duration.hours(1),
+      }),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      evaluationPeriods: 1,
+      // S3 publishes nothing when nothing is copied; the stopped alarm covers silence.
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    const stopped = new cloudwatch.Alarm(this, 'EvidenceCopyStopped', {
+      alarmName: name('evidence-copy-stopped'),
+      alarmDescription:
+        'The evidence copy checker found copying switched off or recent evidence not copied, or did not run, in two of the last three clock hours. Its log says which.',
+      metric: new cloudwatch.Metric({
+        namespace: EVIDENCE_COPY_METRIC_NAMESPACE,
+        metricName: 'EvidenceCopyHealthy',
+        dimensionsMap: { Environment: config.environment },
+        statistic: 'Minimum',
+        period: Duration.hours(1),
+      }),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 2,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    (stopped.node.defaultChild as cloudwatch.CfnAlarm).evaluationWindow = {
+      wallClockWindow: { timezone: 'UTC' },
+    };
+    new CfnOutput(this, 'EvidenceCopyCheckFunctionName', { value: checker.functionName });
+    new CfnOutput(this, 'EvidenceCopyCheckRoleName', { value: checker.role!.roleName });
+    return { checker, failed, stopped };
   }
 }

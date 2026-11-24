@@ -2,7 +2,14 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['**/node_modules/**', '**/dist/**', '**/cdk.out/**', '**/coverage/**'],
+    // .claude/worktrees: agent worktrees, each a whole checkout of its own (gitignored).
+    ignores: [
+      '**/node_modules/**',
+      '**/dist/**',
+      '**/cdk.out/**',
+      '**/coverage/**',
+      '.claude/worktrees/**',
+    ],
   },
   ...tseslint.configs.recommended,
   {

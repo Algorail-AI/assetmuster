@@ -563,4 +563,5 @@ acceptance test (R3a); `restore.sh`, `make smoke-restore` and the measured rate 
 any real data is loaded, as ADR-0017 requires.
 
 **Out of scope:** cross-region recovery, recovery of the evidence bucket itself (its versioning
-and the planned AWS Backup plan cover that), and steward state (Phase 3).
+and the evidence copy of ADR-0020 cover that: `scripts/evidence-copy-back.sh` refills the bucket,
+then this restore runs as usual), and steward state (Phase 3).
