@@ -83,6 +83,10 @@
 #            and assignments; any write to the observations table or the bucket; reading the
 #            observations stream.
 #   and:     a read of a missing decision or occurrence archive returns 404, not 403.
+# Evidence copy checker (ADR-0020), when evidenceCopy has it deployed:
+#   allowed: reading the evidence bucket's replication configuration; listing observations/;
+#            reading an occurrence archive's headers.
+#   denied:  listing the whole bucket or raw/; reading raw/ or decisions/; any write or delete.
 # Rebuild runner (ADR-0017 section 13), while rebuild.enabled has it deployed:
 #   trust:   its role trusts only the Lambda service for this one function; your own credentials
 #            cannot assume it; the function has no resource policy, so nothing else may invoke it.
@@ -228,6 +232,7 @@ WORKER_STRAY_INV=("$(key "MANUAL#IAMPROBE-$RUN" probe)" "$(key "ASSET#IAMPROBE-$
   "$(key "CHANGE#IAMPROBE-$RUN" "000000000001#0")" "$(key "CHANGE#IAMPROBE-$RUN" STANDALONE)")
 READ_ROLE=$(optional_output ingestion ReadRoleName) || die "cannot read the ingestion stack's outputs; try again"
 EXPORT_ROLE=$(optional_output ingestion ExportRoleName) || die "cannot read the ingestion stack's outputs; try again"
+COPY_CHECK_ROLE=$(optional_output archive EvidenceCopyCheckRoleName) || die "cannot read the archive stack's outputs; try again"
 WORKER_STRAY_CTL=("$(key "SWEEP#$RUN" worker)" "$(key "REVIEW#IAMPROBE-$RUN" "standalone")")
 REMERGE_ROLE=$(optional_output processing RemergeRoleName) || die "cannot read the processing stack's outputs; try again"
 # The re-merge probes write, or must never write, these; its inventory keys are the worker's.
@@ -1080,6 +1085,30 @@ if [[ -n "$EXPORT_ROLE" && -n "$INVENTORY" && "$INVENTORY" != None ]]; then
     as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
 else
   echo "verify-archiver-iam: export role not found; export probes skipped"
+fi
+
+# ---- The evidence copy checker (ADR-0020): the replication configuration and occurrence archive
+# headers, read only. The archiver's probe above wrote $S3_KEY.
+if [[ -n "$COPY_CHECK_ROLE" ]]; then
+  use_policies "$COPY_CHECK_ROLE" copycheck
+  copy_list() { as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --max-items 1 "$@"; }
+  wait_until as_role s3api get-bucket-replication --region "$REGION" --bucket "$BUCKET"
+  probe "copy checker: read the replication configuration" allowed \
+    as_role s3api get-bucket-replication --region "$REGION" --bucket "$BUCKET"
+  probe "copy checker: list observations/" allowed copy_list --prefix "observations/$RUN/"
+  probe "copy checker: an occurrence archive's headers" allowed \
+    as_role s3api head-object --region "$REGION" --bucket "$BUCKET" --key "$S3_KEY"
+  probe "copy checker: list the whole bucket" denied copy_list
+  probe "copy checker: list raw/" denied copy_list --prefix raw/
+  probe "copy checker: read raw/" denied \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "raw/$RUN/missing.json" "$TMP/out"
+  probe "copy checker: read decisions/" denied \
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "decisions/auto/$RUN/missing.json" "$TMP/out"
+  probe "copy checker: any write" denied put --key "observations/$RUN/checker.json" --if-none-match '*'
+  probe "copy checker: a delete" denied \
+    as_role s3api delete-object --region "$REGION" --bucket "$BUCKET" --key "$S3_KEY"
+else
+  echo "verify-archiver-iam: evidence copy checker not found; its probes skipped"
 fi
 
 # rebuild_trust: the runner's role trusts only Lambda for its function, and nothing else invokes it.

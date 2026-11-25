@@ -56,6 +56,13 @@
 # the API (CORS) and managed login accept the interface's address. Skipped, and says so, when the
 # web stack is not deployed.
 #
+# The evidence copy (ADR-0020), when evidenceCopy is on: the run waits (up to SMOKE_COPY_SECONDS,
+# default 900) for its occurrence archive's replication status to reach COMPLETED, invokes the
+# copy checker once and wants it healthy, and wants the evidence-copy-failed alarm not firing.
+# Needs lambda:InvokeFunction on the checker. The evidence-copy-stopped alarm is only checked for
+# its wiring: it is in ALARM for up to two hours after the copy is first deployed, until the
+# checker's first hourly runs.
+#
 # Alarm notifications (#93): every Muster alarm must send its ALARM and OK changes to
 # alarms.topicArn and nowhere else, or, with the setting off, have no action. With it on, the topic
 # must be encrypted with a customer managed key. In dev and test only (SMOKE_CONFIRM doesn't
@@ -1098,6 +1105,8 @@ access_line_names() {
 # Muster's alarms (#93): the archive and read ones always exist, the processing ones with its stack.
 ALWAYS_ALARMS=(archive-backlog-age archive-content-mismatch archive-heartbeat archive-incomplete-pass
   read-gateway-refusals read-inventory-units read-throttles)
+# The evidence copy's (ADR-0020), when evidenceCopy is on.
+COPY_ALARMS=(evidence-copy-failed evidence-copy-stopped)
 PROCESSING_ALARMS=(processing-archive-mismatches processing-corruption
   processing-decision-archive-age processing-decision-archive-heartbeat processing-failures
   processing-missing-markers processing-projection-age processing-projection-heartbeat
@@ -1127,6 +1136,7 @@ alarms_wired() {
     { echo "cannot tell whether the processing stack is deployed: $(head -c 200 "$TMP/stack-why" 2>/dev/null)"; return 1; }
   local required=("${ALWAYS_ALARMS[@]}") problems
   [[ "$processing" == deployed ]] && required+=("${PROCESSING_ALARMS[@]}")
+  [[ "${EVIDENCE_COPY:-0}" == 1 ]] && required+=("${COPY_ALARMS[@]}")
   problems=$(jq -r --arg p "$p" --arg topic "$topic" '
     ($ARGS.positional | map($p + "-" + .)) as $required
     | [.MetricAlarms[].AlarmName] as $found
@@ -1281,7 +1291,7 @@ probe_report() {
 alarm_notifications() {
   local topic n names=() problems rc encryption hint probe reason from
   topic=$(jq -r '.alarms.topicArn // empty' "$CONFIG")
-  for n in "${ALWAYS_ALARMS[@]}" "${PROCESSING_ALARMS[@]}"; do names+=("$PREFIX-$ENVIRONMENT-$n"); done
+  for n in "${ALWAYS_ALARMS[@]}" "${PROCESSING_ALARMS[@]}" "${COPY_ALARMS[@]}"; do names+=("$PREFIX-$ENVIRONMENT-$n"); done
   if aws cloudwatch describe-alarms --region "$REGION" --output json --alarm-names "${names[@]}" \
     > "$TMP/all-alarms.json" 2> "$TMP/why"; then
     problems=$(alarms_wired "$PREFIX-$ENVIRONMENT" "$topic" "$(stack_state processing)" "$TMP/all-alarms.json")
@@ -1377,6 +1387,8 @@ SCOPE=$(output ingestion IngestScope) || die "cannot read IngestScope"
 OBS_TABLE=$(output storage ObservationsTableName) || die "cannot read stack $PREFIX-$ENVIRONMENT-storage"
 CONTROL_TABLE=$(output storage ControlTableName) || die "cannot read ControlTableName"
 BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
+EVIDENCE_COPY=0
+[[ $(jq -r '.evidenceCopy.enabled // false' "$CONFIG") == true ]] && EVIDENCE_COPY=1
 INVENTORY_TABLE=$(output storage InventoryTableName 2>/dev/null) || INVENTORY_TABLE=""
 [[ "$API" == https://* && "$TOKEN_URL" == https://* ]] || die "stack outputs are not https URLs"
 [[ "$(output ingestion IamRoutes)" == true ]] ||
@@ -1612,6 +1624,38 @@ done
 expect $? "archiver confirmed the observation ($((SECONDS - ARCHIVE_START))s): archivedAt set, no longer pending"
 [[ "$GOT_TTL" == "$WANT_TTL" && "$GOT_TTL" == "$HOT_UNTIL" ]]
 expect $? "expiry is the hotUntil frozen at ingestion ($HOT_DAYS days)" "ttl $GOT_TTL, hotUntil $HOT_UNTIL, want $WANT_TTL"
+
+# The evidence copy (ADR-0020): S3 replication copies the occurrence archive, usually within
+# minutes, and the checker, run now, finds copying on and recent files copied.
+if [[ "$EVIDENCE_COPY" == 1 ]]; then
+  echo "--- evidence copy (ADR-0020)"
+  COPY_DEADLINE=$((SECONDS + ${SMOKE_COPY_SECONDS:-900}))
+  COPY_START=$SECONDS
+  while :; do
+    COPY_STATUS=$(aws s3api head-object --region "$REGION" --bucket "$BUCKET" \
+      --key "observations/${RECEIVED_AT:0:10}/$SRC_A/$OID/$INSTANCE.json" \
+      --query ReplicationStatus --output text 2>/dev/null)
+    [[ "$COPY_STATUS" == COMPLETED || "$COPY_STATUS" == FAILED ]] && break
+    ((SECONDS >= COPY_DEADLINE)) && break
+    sleep 10
+  done
+  check "occurrence archive copied to the evidence copy ($((SECONDS - COPY_START))s)" COMPLETED "${COPY_STATUS:-none}"
+  COPY_CHECKER=$(output archive EvidenceCopyCheckFunctionName 2>/dev/null || true)
+  if [[ -n "$COPY_CHECKER" && "$COPY_CHECKER" != None ]] &&
+    aws lambda invoke --region "$REGION" --function-name "$COPY_CHECKER" --cli-read-timeout 630 \
+      --payload '{}' --cli-binary-format raw-in-base64-out "$TMP/copy-check.json" >/dev/null 2>"$TMP/why"; then
+    check "evidence copy checker finds copying on and recent files copied" true \
+      "$(jq -r '.healthy // "error"' "$TMP/copy-check.json" 2>/dev/null)" "$(head -c 400 "$TMP/copy-check.json")"
+  else
+    check "evidence copy checker finds copying on and recent files copied" true unavailable \
+      "checker ${COPY_CHECKER:-none}: $(head -c 300 "$TMP/why" 2>/dev/null)"
+  fi
+  check "evidence-copy-failed alarm is not firing" "OK INSUFFICIENT_DATA" \
+    "$(aws cloudwatch describe-alarms --region "$REGION" --alarm-names "$PREFIX-$ENVIRONMENT-evidence-copy-failed" \
+      --query 'MetricAlarms[0].StateValue' --output text 2>/dev/null)"
+else
+  echo "skip evidence copy: evidenceCopy is not enabled in $CONFIG"
+fi
 
 check "same observation again is a duplicate (202)" 202 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
 jq -e '.duplicate == 1 and .accepted == 0' "$TMP/body" >/dev/null

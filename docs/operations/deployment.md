@@ -23,7 +23,8 @@ Edit `account`, `region`, `namePrefix`, and `environment`. For anything beyond d
 `fipsEndpoints: true` where FIPS-validated service endpoints are required (GovCloud). Set
 `collectorAuthDomainPrefix` (and `peopleAuthDomainPrefix`) if a default hosted-domain prefix is
 already taken in your region. The `web` and `adminApi` settings are described under
-[People sign-in](#people-sign-in), and `clearance` under [Field clearance](#field-clearance). The file is gitignored; the reference for every setting is
+[People sign-in](#people-sign-in), `clearance` under [Field clearance](#field-clearance), and
+`evidenceCopy` under [Evidence copy](#evidence-copy). The file is gitignored; the reference for every setting is
 `infrastructure/lib/config.ts`.
 
 ## What it costs
@@ -40,8 +41,8 @@ days old (ADR-0019 section 2):
 | 10,000 assets, 3 sources each | about $130 a month | about $3,050 a month |
 
 These assume 5 KB reports sent in batches of 100, and one collector per source, each requesting one
-token per run; smaller reports cost less. Point-in-time recovery of the tables is included. A backup of
-the S3 evidence is **not built yet and not included** (ADR-0019 section 3).
+token per run; smaller reports cost less. Point-in-time recovery of the tables is included. The
+[evidence copy](#evidence-copy) is not: about $3 a month at 2,000 assets and $12 at 10,000.
 
 Collector tokens cost about $0.00225 each: collectors × runs a day × tokens per run × 30 ×
 $0.00225 a month. A token lasts fifteen minutes, so a collector should reuse it until it expires
@@ -1071,6 +1072,204 @@ so a switch can never be blocked by an export still in use. Deploy those two sta
 everything: `pnpm -s cdk deploy <prefix>-<env>-ingestion <prefix>-<env>-processing --exclusively`,
 then `pnpm -s cdk deploy --all`.
 
+## Evidence copy
+
+The evidence bucket is Muster's permanent record. Its versioning keeps a deleted or replaced
+file for 30 days. That does not cover losing the bucket, the region or the account, or someone
+who can delete versions.
+
+The **evidence copy** (ADR-0020) closes that gap:
+- S3 replication copies every new evidence file to a second bucket, usually within minutes.
+- Deletions are never copied.
+- The copy keeps every version, forever.
+- S3 Object Lock can lock each copy for a set number of days.
+
+Turn it on in the configuration:
+
+```json
+"evidenceCopy": {
+  "enabled": true,
+  "region": "us-west-2",
+  "lockDays": 2555,
+  "lockMode": "governance"
+}
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `enabled` | off | Build the copy. `check-config` warns a deployment with `removalPolicy: retain` that has none. |
+| `account` | the deployment's | The copy bucket's account. Another account protects against losing this one, and against anyone who can delete everything in it: in the deployment's own account, its administrators can delete the copy too. |
+| `region` | the deployment's | The copy bucket's region. Another region protects against losing this one. |
+| `bucketName` | `<namePrefix>-<environment>-evidence-copy-<account>-<region>` | Required when that default is longer than 63 characters. |
+| `lockDays` | no lock | Lock each copy with S3 Object Lock for this many days, counted from when the copy is made (1 to 36,500). Refused unless `removalPolicy` is `retain`: dev and test never lock files. |
+| `lockMode` | `governance` | With `governance`, someone holding `s3:BypassGovernanceRetention` can still delete a locked copy. Every administrator of the copy's account holds it, so in the deployment's own account governance stops mistakes but not an administrator. With `compliance`, nobody can delete it, not even the account's root user, until the days run out. Only closing the AWS account removes it sooner. Choose `compliance` only when you mean it: everything written to the evidence bucket, junk included, then stays in the copy, and is paid for, for `lockDays`. |
+| `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). |
+
+For production, keep the copy in another account and region. `check-config` warns a deployment
+with `removalPolicy: retain` whose copy shares its account or its region, or has no lock.
+
+The configuration refuses `evidenceCopy` together with `encryption.customerManagedKey` for now. A
+copy under your own KMS key needs key policies across accounts and regions that are not built
+yet (ADR-0020); a follow-up adds them. Copies are kept forever, like the evidence; there is no
+expiry setting.
+
+### What it costs
+
+Daily reporting, us-east-1 list prices:
+
+| Deployment | A month |
+|---|---|
+| 2,000 assets, 2 sources each | about $3.00, plus $0.06 for each year of evidence kept |
+| 10,000 assets, 3 sources each | about $11.60, plus $0.50 for each year of evidence kept |
+
+The fixed part, about $1.70, is replication metrics ($1.20), the checker's metric and two alarms.
+Each file copied adds $0.005 per thousand, so hourly reporting multiplies that part by 24.
+Storage stays in S3 Standard, the cheapest class for files under 128 KB. A copy in another
+region adds $0.02 per GB transferred, a few cents a month.
+
+One-off costs:
+- **Backfill:** about $6.30 per million files.
+- **Copy-back:** about $10.40 per million files, plus $0.02/GB when the copy is in another region.
+
+AWS Backup is not used: it bills every file under 128 KB as 128 KB, about $138 a month at 10,000
+assets after one year, growing every year.
+
+### Setting it up
+
+**A copy in this account** (any region). The copy is part of the main deployment:
+
+1. Bootstrap the copy's region for CDK once:
+   `pnpm --filter @muster/infrastructure exec cdk bootstrap aws://ACCOUNT/COPY-REGION`.
+2. Deploy as usual: `cdk deploy --all` creates the copy stack, `<prefix>-<env>-evidence-copy`,
+   before the storage stack.
+
+**A copy in another account.** It is deployed on its own, with that account's credentials, so
+the deployment's account never gets access there:
+
+1. In the copy account, bootstrap the copy's region for CDK once, without `--trust`. Trusting
+   the deployment's account would give it administrator access to the copy account, and defeat
+   the point of a second account.
+2. With the copy account's credentials:
+   `MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" deploy`.
+   The copy bucket's policy lets only the deployment's replication role
+   (`<prefix>-<env>-evidence-copy`) write copies, and nothing delete them.
+3. With the deployment's credentials, deploy as usual. The main app never touches the copy
+   account.
+
+**Then, once, copy what already exists.** Replication copies only files written after it is
+switched on. Wait a few minutes after the deploy for S3 to apply the new configuration, then run:
+
+```bash
+scripts/evidence-copy-backfill.sh infrastructure/config/prod.json --verify
+```
+
+The backfill runs an S3 Batch Replication job over the files S3 has never copied, and over any
+whose copy failed. It writes no manifest or report files.
+- It shows the estimated cost and asks first.
+- It waits for the job, and fails unless every file was copied.
+- When nothing is left to copy, it says so and succeeds. (S3 itself marks that job failed, with
+  "no keys matching the filter criteria".)
+- `--verify` then lists both buckets and reports any evidence file missing from the copy, or at a
+  different size there.
+
+Your credentials need `s3:CreateJob`, `s3:DescribeJob`, and `iam:PassRole` on the backfill role
+(stack output `EvidenceBackfillRoleArn`). For `--verify` they also need `s3:ListBucket` on both
+buckets; for a copy in another account, add your role to `restoreReaders`.
+
+### The two alarms
+
+Both go to the [alarm topic](#alarm-notifications) like every other alarm.
+
+**`<prefix>-<env>-evidence-copy-failed`**: S3 failed to copy one or more files in the last hour.
+1. Look at the copy bucket's policy and the replication role. A changed policy, a deleted bucket,
+   or a lock setting that conflicts are the usual causes.
+2. Once the cause is fixed, run `scripts/evidence-copy-backfill.sh` to retry the failed files.
+
+**`<prefix>-<env>-evidence-copy-stopped`**: the hourly checker found a problem in two of the last
+three clock hours, or did not run. Its log, `/muster/<env>/evidencecopycheck`, says which:
+- copying switched off, narrowed, or pointed at another bucket: deploy again;
+- occurrence archives not copied: failed, never tried, or still pending after 6 hours. The
+  checker reads the 10 newest archives under 6 hours old and 10 at random from those 6 to 26
+  hours old. Act as for the failure alarm;
+- a day's folder too big to list in full (over two million archives): the check cannot vouch for
+  it;
+- the checker could not run.
+
+The checker reads only the replication configuration and archive headers.
+
+Expect this alarm, and its email, as soon as the copy is first deployed. The hours before the
+checker existed count as failures, and the older files it samples are not copied until the
+backfill has run. Run the backfill straight away. The alarm then clears on its own once two
+complete clock hours have passed with the copy healthy: two to three hours after the deploy.
+
+Switching copying off fires the alarm one to three hours later, at the end of the second clock
+hour in which the checker found it off (tested in dev). Once it is back on, the alarm clears after
+two clean clock hours.
+
+### Moving the copy
+
+To move the copy to a new bucket, region or account:
+1. Change `evidenceCopy` and deploy (for another account, deploy the copy there first).
+2. Run `scripts/evidence-copy-backfill.sh --all --verify`. `--all` re-sends files already copied
+   to the old copy.
+3. Retire the old copy only after `--verify` passes, and after its lock has run out.
+
+### Restoring the evidence bucket from its copy
+
+Use this when evidence files are lost or damaged: deleted versions, a lost bucket, or a lost
+region. When only the tables are lost, the evidence restore below is all you need.
+
+1. **Pause ingestion.** Set `maintenance.ingestion` (see
+   [Pausing ingestion and configuration](#pausing-ingestion-and-configuration)) and deploy.
+   - **Files lost or damaged in an existing bucket:** that is all.
+   - **The bucket, the region or the deployment is gone:** deploy a fresh deployment and copy back
+     into its empty evidence bucket.
+     - Set its `evidenceCopy` to a **new** copy (another `bucketName`, or no copy for now), never to
+       the surviving one: the copy stack would try to create that bucket again.
+     - The replication and backfill roles have fixed names, and IAM names cover the whole account.
+       In the same account, delete the old `<prefix>-<env>-evidence-copy` and
+       `<prefix>-<env>-evidence-backfill` roles first, or use another `environment` name.
+     - Name the surviving copy with `--from`, `--from-region` and `--from-account` in step 2.
+     - Once the restore is done, run the backfill with `--all --verify` to fill the new copy.
+2. **Copy back:**
+
+   ```bash
+   scripts/evidence-copy-back.sh infrastructure/config/prod.json
+   ```
+
+   It copies each file's **first** version from the copy into the evidence bucket.
+   - Evidence is written once, so a later version in the copy is either an earlier restore's
+     duplicate or tampering. It lists any later version whose content differs.
+   - It writes with `If-None-Match`, so it never overwrites a file already in the bucket. It
+     compares such a file and lists it if it differs, so it is safe on a bucket that is only
+     partly lost.
+   - It restores only files shaped like evidence, and lists anything else. It leaves out the IAM
+     probe's deliberately invalid test files (data-model section 6), never writes to the copy, and
+     checks every file is in place afterwards.
+   - It reads the copy only as its owner's bucket, `evidenceCopy.account` unless `--from-account`
+     says otherwise. A bucket of the same name owned by anyone else is refused.
+   - It shows the estimated cost and asks first.
+   - It is not fast. In dev it copied about 200 files a second from one machine, across two
+     regions, and 44,455 files took under 4 minutes. At that rate, each year of evidence takes
+     about 4 hours at 2,000 assets reporting daily, and about 30 hours at 10,000. Run it near the
+     buckets, on a machine that will stay up. It can be stopped and run again: files already
+     copied are skipped.
+
+   With a copy in another account, run it with a role listed in `restoreReaders` that can also
+   write to the evidence bucket. Remove the role from `restoreReaders` afterwards.
+3. **Look at what it lists.** It exits 1 when anything needs a person. Run it again after fixing
+   a failure; files already copied are skipped.
+4. **Resume ingestion.** If the tables were lost too, run the
+   [evidence restore](#restoring-from-the-evidence) next, which reads the refilled bucket exactly
+   as it read the original.
+
+S3 copies the restored files to the copy again, as identical second versions: a one-off cost. A
+later copy-back still takes the first version.
+
+To **practise** without touching the live evidence, copy back into an empty scratch bucket:
+`--into <bucket> --into-region <region>`. Compare it with the evidence bucket by key and size, then
+delete it.
+
 ## Restoring from the evidence
 
 An **evidence restore** (ADR-0018) rebuilds all three tables (observations, control and
@@ -1175,4 +1374,7 @@ MUSTER_CONFIG=config/dev.json pnpm -s cdk destroy --all
 ```
 
 With `removalPolicy: destroy` (development), this deletes the tables and empties and removes
-the buckets. With `retain`, the data stores survive stack deletion and must be removed by hand.
+the buckets, the evidence copy among them (nothing in a destroyable deployment is ever locked).
+With `retain`, the data stores survive stack deletion and must be removed by hand; a locked
+evidence copy cannot be emptied until its lock runs out. A copy in another account is removed
+from that account, with `cdk -a "npx tsx bin/evidence-copy.ts" destroy`.
