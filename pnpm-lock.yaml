@@ -41,20 +41,20 @@ importers:
   backend:
     dependencies:
       '@aws-sdk/client-cognito-identity-provider':
-        specifier: ^3.1173.0
-        version: 3.1173.0
+        specifier: ^3.1174.0
+        version: 3.1174.0
       '@aws-sdk/client-dynamodb':
-        specifier: ^3.1173.0
-        version: 3.1173.0
+        specifier: ^3.1174.0
+        version: 3.1174.0
       '@aws-sdk/client-s3':
-        specifier: ^3.1173.0
-        version: 3.1173.0
+        specifier: ^3.1174.0
+        version: 3.1174.0
       '@aws-sdk/client-sqs':
-        specifier: ^3.1173.0
-        version: 3.1173.0
+        specifier: ^3.1174.0
+        version: 3.1174.0
       '@aws-sdk/lib-dynamodb':
-        specifier: ^3.1173.0
-        version: 3.1173.0(@aws-sdk/client-dynamodb@3.1173.0)
+        specifier: ^3.1174.0
+        version: 3.1174.0(@aws-sdk/client-dynamodb@3.1174.0)
       '@muster/shared':
         specifier: workspace:*
         version: link:../shared
@@ -112,11 +112,11 @@ importers:
         specifier: workspace:*
         version: link:../shared
       aws-cdk-lib:
-        specifier: ^2.277.0
-        version: 2.277.0(constructs@10.8.1)
+        specifier: ^2.278.0
+        version: 2.278.0(constructs@10.8.1)
       cdk-nag:
-        specifier: ^3.0.2
-        version: 3.0.2(aws-cdk-lib@2.277.0(constructs@10.8.1))(constructs@10.8.1)
+        specifier: ^3.1.0
+        version: 3.1.0(aws-cdk-lib@2.278.0(constructs@10.8.1))(constructs@10.8.1)
       constructs:
         specifier: ^10.8.1
         version: 10.8.1
@@ -151,8 +151,8 @@ packages:
     resolution: {integrity: sha512-A6f1nKy99I6tyoK82U6kBHvQQZmdHmTmPzJYPY/0eaOW0r8/qPmEOwjGHs+hL/vCgOwQTupu4LT1XtXNUuDruA==}
     engines: {node: ^22.22.2 || ^24.15.0 || >=26.0.0}
 
-  '@aws-cdk/asset-awscli-v1@2.2.292':
-    resolution: {integrity: sha512-d4aMFsAFj19FtxVyw8IzlUKv5Zu4sIvgnEjI2IU6IWBJgVbJ4aFnadANqYa+6MwB1CQbGOg0jh8WE77M+Nb/9A==}
+  '@aws-cdk/asset-awscli-v1@2.2.297':
+    resolution: {integrity: sha512-8Fqkqn0ddOQoZHg3nTzwJ+ZZn9sogXy6G9JQO8lH3nbU8ZNSPXwfL+1yXFjwnchuL8AOfU5qrWaLl4JYcN40ZA==}
 
   '@aws-cdk/asset-node-proxy-agent-v6@2.1.3':
     resolution: {integrity: sha512-98We1QWfin9vtuuQtNFhIIAEWb8CreyYTAP0Vn8HqSBoNiFJM9nZgifJeQawT9Wq0NX1HCNFlxCyTccIrK1PSA==}
@@ -168,20 +168,20 @@ packages:
     resolution: {integrity: sha512-OHlfkNzDFjYnwNPABhwAkDTUi0HPjfsKUHJDR0bSMORpCXNzRpInPCNCIT08xKDhjaPlcLJ+2Av+Sk7hHnuC8A==}
     engines: {node: '>=20.0.0'}
 
-  '@aws-sdk/client-cognito-identity-provider@3.1173.0':
-    resolution: {integrity: sha512-Nc8P3Tvo+58/KoN8msDOWxJ6z8C3iYwG6s6gmhojYqUKgt/B3ypr9SkwL9G+SCPNIAaA5+FuX4XiaIt4TZJxQg==}
+  '@aws-sdk/client-cognito-identity-provider@3.1174.0':
+    resolution: {integrity: sha512-jTEVG5T+SbgPcPOHXzQdEwGCXbIAF+K5/cUDTwkcXtvcp2CGmnGkkMbJQP1y+6tJ9AedCtRa1+qO7NRViU5L3w==}
     engines: {node: '>=20.0.0'}
 
-  '@aws-sdk/client-dynamodb@3.1173.0':
-    resolution: {integrity: sha512-CX5LUH6FlPpiRaw9bQmfQ+1PMDyDussTOvIgikjBaoQYFi5Y5St4d3FHbUowl1XrRiidAnATl7QT3IicYyM2tg==}
+  '@aws-sdk/client-dynamodb@3.1174.0':
+    resolution: {integrity: sha512-9yKBRx6G+tzVA+ucU/COIfCHLl/6bmpG27yQRS1UauYQhK0PIFd8FsXjKtBHwG8XWnlMHpGOj2gfHuIH00Nj3A==}
     engines: {node: '>=20.0.0'}
 
-  '@aws-sdk/client-s3@3.1173.0':
-    resolution: {integrity: sha512-eFlCOczCvpv1CN37d0BzUxoHmw2ARrMtqQ4JC0pkh5kx/SU9oUKlNtWkqrNg+QRNob0MAi3+SbQQnP5FCcKpHg==}
+  '@aws-sdk/client-s3@3.1174.0':
+    resolution: {integrity: sha512-1kFTURtzU9v4UBD89B6dnQfFa/z4oJ5HTkL7JQdn7ynuRmu7gk80KE9bjtV4h6Yx6GkEUrJJIRNtefdWTjl5KQ==}
     engines: {node: '>=20.0.0'}
 
-  '@aws-sdk/client-sqs@3.1173.0':
-    resolution: {integrity: sha512-pxQM+amsJusaMSBUS6csalU5lesRmrslJtBhFlFdYvN2sS6EHQD0uTwkrUOTgnHykyGbiSQHEpCALfyj7ojNsw==}
+  '@aws-sdk/client-sqs@3.1174.0':
+    resolution: {integrity: sha512-B1r4MajgM+HaMygUSzPF1LqIo5D4eMoOQLHb7eoUtI/7j/7OgJkOt5dhDb+cde1crwN2PASmTIeQRyY8rbsqXQ==}
     engines: {node: '>=20.0.0'}
 
   '@aws-sdk/core@3.981.0':
@@ -228,11 +228,11 @@ packages:
     resolution: {integrity: sha512-8q1ICxcDjHId3bBryuu/j+1L9y5/3uQnwzLDt5j2ElcjZSoWmFtymdJy7OjLrluSMe0Z4mq5bcH4fxBXvlEHfw==}
     engines: {node: '>=20.0.0'}
 
-  '@aws-sdk/lib-dynamodb@3.1173.0':
-    resolution: {integrity: sha512-neq2IYOKlGymF0n353Bm46xCWGDivFa6YLQbeM/rVvHt6tAoIRw2n9+60wRZvpRqkRqMqGjVupE8lZzCWbZukA==}
+  '@aws-sdk/lib-dynamodb@3.1174.0':
+    resolution: {integrity: sha512-dssP7tZm6YTgZgTm/kHhg1IshPhhBzJ18dkoyziAYVcLANnr9TowrfCt7KFQpAatV/O/y1JeMC7pMqB65Rfc+A==}
     engines: {node: '>=20.0.0'}
     peerDependencies:
-      '@aws-sdk/client-dynamodb': ^3.1173.0
+      '@aws-sdk/client-dynamodb': ^3.1174.0
 
   '@aws-sdk/middleware-endpoint-discovery@3.972.39':
     resolution: {integrity: sha512-AtZS+UK7CciPbdiszPoG08A23kUojFxFnWIv155uPieSPcHR9D9Sovtp19U0j5qmD2DzHpG9OI7mb0Kiyvf3mA==}
@@ -910,8 +910,8 @@ packages:
   ast-v8-to-istanbul@1.0.7:
     resolution: {integrity: sha512-kFL68AG6ajd8fg248zwM9GQrUWEp79gsmjum34OEXjs4yHuUMZfYKwOLW9GMmB4oNvVrj+EAGxsP7ye2UR9UlA==}
 
-  aws-cdk-lib@2.277.0:
-    resolution: {integrity: sha512-xUY16j7p5rsyohZIqxUtk7CswPpagCnDFoYKwwK2w78Of+m2+/EhU5UzI3FbNWeKttKMfwvddhVuah4GGODkAQ==}
+  aws-cdk-lib@2.278.0:
+    resolution: {integrity: sha512-E5OfaAeWGpZk9TWUodhsNLLCPzM8ObydK5BewEgfOGwYt6UA+8po/+SyLLuFr4DoSjw17vMZg9eCNP6nlymNJg==}
     engines: {node: '>= 20.0.0'}
     peerDependencies:
       constructs: ^10.5.0
@@ -955,8 +955,8 @@ packages:
   cacheable@2.5.0:
     resolution: {integrity: sha512-60cyAOytib/OzBw1JNSoSV/boK1AtHryDIjvVBk7XbN4ugfkM3+Sry7fEjNgPMGgOjuaZPAp8ruZ0Cxafwyq9g==}
 
-  cdk-nag@3.0.2:
-    resolution: {integrity: sha512-mmrspXnYRK5RmBTfEu5EQZmTwGxaVCESJ5GXbQq62eOkVFd4vc4MuIfSbav74K4J7irXQVJaY3d5js0kVQMWdA==}
+  cdk-nag@3.1.0:
+    resolution: {integrity: sha512-0zEd3MmIJDEmQ4u9uXBNkjvPrVv7cfDwSQKFcOQXUC03Zx5T/LX+azKufE/L0VQfrKfbqu9dpwfD8BSpNuMJhQ==}
     engines: {node: '>= 18.12.0'}
     peerDependencies:
       aws-cdk-lib: ^2.257.0
@@ -1635,7 +1635,7 @@ snapshots:
       is-potential-custom-element-name: 1.0.1
       lru-cache: 11.5.3
 
-  '@aws-cdk/asset-awscli-v1@2.2.292': {}
+  '@aws-cdk/asset-awscli-v1@2.2.297': {}
 
   '@aws-cdk/asset-node-proxy-agent-v6@2.1.3': {}
 
@@ -1649,7 +1649,7 @@ snapshots:
       '@smithy/types': 4.20.0
       tslib: 2.8.1
 
-  '@aws-sdk/client-cognito-identity-provider@3.1173.0':
+  '@aws-sdk/client-cognito-identity-provider@3.1174.0':
     dependencies:
       '@aws-sdk/core': 3.981.0
       '@aws-sdk/credential-provider-node': 3.972.97
@@ -1660,7 +1660,7 @@ snapshots:
       '@smithy/types': 4.20.0
       tslib: 2.8.1
 
-  '@aws-sdk/client-dynamodb@3.1173.0':
+  '@aws-sdk/client-dynamodb@3.1174.0':
     dependencies:
       '@aws-sdk/core': 3.981.0
       '@aws-sdk/credential-provider-node': 3.972.97
@@ -1673,7 +1673,7 @@ snapshots:
       '@smithy/types': 4.20.0
       tslib: 2.8.1
 
-  '@aws-sdk/client-s3@3.1173.0':
+  '@aws-sdk/client-s3@3.1174.0':
     dependencies:
       '@aws-sdk/checksums': 3.1002.5
       '@aws-sdk/core': 3.981.0
@@ -1687,7 +1687,7 @@ snapshots:
       '@smithy/types': 4.20.0
       tslib: 2.8.1
 
-  '@aws-sdk/client-sqs@3.1173.0':
+  '@aws-sdk/client-sqs@3.1174.0':
     dependencies:
       '@aws-sdk/core': 3.981.0
       '@aws-sdk/credential-provider-node': 3.972.97
@@ -1806,11 +1806,11 @@ snapshots:
       mnemonist: 0.38.3
       tslib: 2.8.1
 
-  '@aws-sdk/lib-dynamodb@3.1173.0(@aws-sdk/client-dynamodb@3.1173.0)':
+  '@aws-sdk/lib-dynamodb@3.1174.0(@aws-sdk/client-dynamodb@3.1174.0)':
     dependencies:
-      '@aws-sdk/client-dynamodb': 3.1173.0
+      '@aws-sdk/client-dynamodb': 3.1174.0
       '@aws-sdk/core': 3.981.0
-      '@aws-sdk/util-dynamodb': 3.996.9(@aws-sdk/client-dynamodb@3.1173.0)
+      '@aws-sdk/util-dynamodb': 3.996.9(@aws-sdk/client-dynamodb@3.1174.0)
       '@smithy/core': 3.41.0
       '@smithy/types': 4.20.0
       tslib: 2.8.1
@@ -1871,9 +1871,9 @@ snapshots:
       '@smithy/types': 4.20.0
       tslib: 2.8.1
 
-  '@aws-sdk/util-dynamodb@3.996.9(@aws-sdk/client-dynamodb@3.1173.0)':
+  '@aws-sdk/util-dynamodb@3.996.9(@aws-sdk/client-dynamodb@3.1174.0)':
     dependencies:
-      '@aws-sdk/client-dynamodb': 3.1173.0
+      '@aws-sdk/client-dynamodb': 3.1174.0
       tslib: 2.8.1
 
   '@aws-sdk/xml-builder@3.972.43':
@@ -2407,9 +2407,9 @@ snapshots:
       estree-walker: 3.0.3
       js-tokens: 10.0.0
 
-  aws-cdk-lib@2.277.0(constructs@10.8.1):
+  aws-cdk-lib@2.278.0(constructs@10.8.1):
     dependencies:
-      '@aws-cdk/asset-awscli-v1': 2.2.292
+      '@aws-cdk/asset-awscli-v1': 2.2.297
       '@aws-cdk/asset-node-proxy-agent-v6': 2.1.3
       '@aws-cdk/cloud-assembly-schema': 55.7.0
       constructs: 10.8.1
@@ -2438,9 +2438,9 @@ snapshots:
       keyv: 5.6.0
       qified: 0.10.1
 
-  cdk-nag@3.0.2(aws-cdk-lib@2.277.0(constructs@10.8.1))(constructs@10.8.1):
+  cdk-nag@3.1.0(aws-cdk-lib@2.278.0(constructs@10.8.1))(constructs@10.8.1):
     dependencies:
-      aws-cdk-lib: 2.277.0(constructs@10.8.1)
+      aws-cdk-lib: 2.278.0(constructs@10.8.1)
       constructs: 10.8.1
 
   chai@6.3.0: {}
