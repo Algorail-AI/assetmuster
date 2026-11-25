@@ -4,10 +4,11 @@
  *
  *   pnpm --dir infrastructure -s exec tsx bin/check-config.ts <config.json>...
  *
- * Prints one line per file. Exit codes: 0 every file is valid, 1 one is not, 2 no files named.
+ * Prints one line per file, then a line for each warning (advice that does not stop a deploy).
+ * Exit codes: 0 every file is valid, 1 one is not, 2 no files named.
  */
 import { basename } from 'node:path';
-import { loadConfig } from '../lib/config.js';
+import { configWarnings, loadConfig } from '../lib/config.js';
 
 export function main(paths: string[], print: (line: string) => void): number {
   if (paths.length === 0) {
@@ -17,8 +18,9 @@ export function main(paths: string[], print: (line: string) => void): number {
   let status = 0;
   for (const path of paths) {
     try {
-      loadConfig(path);
+      const config = loadConfig(path);
       print(`${path}: valid`);
+      for (const warning of configWarnings(config)) print(`${path}: warning: ${warning}`);
     } catch (err) {
       print(`${path}: ${(err as Error).message}`);
       status = 1;

@@ -3,7 +3,8 @@ import { App, Aspects, Validations } from 'aws-cdk-lib';
 import { AwsSolutionsChecks } from 'cdk-nag';
 import { AlarmNotifications } from './alarm-notifications.js';
 import { ArchiveStack } from './archive-stack.js';
-import type { DeploymentConfig } from './config.js';
+import { evidenceCopyStackName, type DeploymentConfig } from './config.js';
+import { EvidenceCopyStack } from './evidence-copy-stack.js';
 import { IngestionStack } from './ingestion-stack.js';
 import { ProcessingStack } from './processing-stack.js';
 import { StorageStack } from './storage-stack.js';
@@ -14,6 +15,12 @@ export interface MusterApp {
   storage: StorageStack;
   ingestion: IngestionStack;
   archive: ArchiveStack;
+  /**
+   * The evidence copy bucket (ADR-0020), when the copy is in the deployment's own account. A copy
+   * in another account is deployed on its own by bin/evidence-copy.ts, with that account's
+   * credentials, so `cdk deploy --all` here never needs access there.
+   */
+  evidenceCopy?: EvidenceCopyStack;
   /** The processing pipeline; present only when processing.enabled is on. */
   processing?: ProcessingStack;
   /** The web interface's hosting; present only when web.hosting is on. */
@@ -57,7 +64,18 @@ export function buildApp(
   };
   const stackName = (suffix: string) => `${config.namePrefix}-${config.environment}-${suffix}`;
 
+  // The copy bucket must exist before replication to it is configured.
+  const copy = config.evidenceCopy;
+  const evidenceCopy =
+    copy && copy.account === config.account
+      ? new EvidenceCopyStack(app, evidenceCopyStackName(config), {
+          config,
+          copy,
+          env: { account: copy.account, region: copy.region },
+        })
+      : undefined;
   const storage = new StorageStack(app, stackName('storage'), { config, env });
+  if (evidenceCopy) storage.addDependency(evidenceCopy);
   const ingestion = new IngestionStack(app, stackName('ingestion'), { config, env, storage });
   ingestion.addDependency(storage);
   const archive = new ArchiveStack(app, stackName('archive'), { config, env, storage });
@@ -92,8 +110,36 @@ export function buildApp(
     storage,
     ingestion,
     archive,
+    ...(evidenceCopy ? { evidenceCopy } : {}),
     ...(processing ? { processing } : {}),
     ...(web ? { web } : {}),
     nag,
   };
+}
+
+/**
+ * The evidence copy bucket alone, for a copy in another account (ADR-0020): deployed with that
+ * account's own credentials, before the main deployment, by bin/evidence-copy.ts. Refused when the
+ * configuration has no copy, or keeps it in the deployment's account (the main app deploys it).
+ */
+export function buildEvidenceCopyApp(
+  config: DeploymentConfig,
+  app = new App(),
+): { app: App; evidenceCopy: EvidenceCopyStack; nag: AwsSolutionsChecks } {
+  const copy = config.evidenceCopy;
+  if (!copy) throw new Error('evidenceCopy is not enabled in this configuration');
+  if (copy.account === config.account)
+    throw new Error(
+      "the copy is in the deployment's own account: the main app deploys it (cdk deploy --all)",
+    );
+  for (const [key, value] of Object.entries(REQUIRED_CONTEXT))
+    if (app.node.tryGetContext(key) === undefined) app.node.setContext(key, value);
+  const evidenceCopy = new EvidenceCopyStack(app, evidenceCopyStackName(config), {
+    config,
+    copy,
+    env: { account: copy.account, region: copy.region },
+  });
+  const nag = new AwsSolutionsChecks(app, { verbose: true });
+  Validations.of(app).addPlugins(nag);
+  return { app, evidenceCopy, nag };
 }
