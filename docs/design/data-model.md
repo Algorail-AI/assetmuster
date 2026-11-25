@@ -339,11 +339,20 @@ conditions.
 | `assignments/<sourceId>/<observationId>/<assignedAt>.json` | Assignment record, written when created or superseded | Retained |
 | `manual/<assetId>/<field>/<ts>.json` | Manual override event | Retained |
 | `artifacts/<assetId>/<sha256>` | Large evidence referenced from DynamoDB | Retained; deduplicated by hash |
-| `exports/<jobId>/...` | Generated export files | Expire per export config |
+| `exports/<jobId>/...` | Generated export files: planned. When built they go to a bucket of their own, because this one is copied in full and kept forever (ADR-0020) | Expire per export config |
 | `audit/<yyyy>/<mm>/<dd>/...` | Audit event stream copy | Per deployment config |
 
 Everything in S3 is encrypted with a customer-managed key when the deployment configures one, and
 bucket policies deny unencrypted writes.
+
+Nothing but evidence is written to this bucket: with `evidenceCopy` on, S3 replication copies all
+of it, forever, to the evidence copy (ADR-0020). One shape of key is **reserved** for the IAM
+probe (`scripts/verify-archiver-iam.sh`): `<area>/iam-check-<yyyymmddHHMMSS>-<4 hex>/<name>.json`
+directly under `observations/`, `raw/` or `decisions/auto/`. Those files are deliberately invalid,
+and the probe deletes them afterwards, but their copies remain. No real key has that shape:
+occurrence archives start with a date, request payloads have four more path parts, and decision
+archives are named by their occurrence. A copy-back leaves them out
+(`backend/src/evidence-copy/copy-back.ts`, `PROBE_KEY`).
 
 ### 6.3 Key patterns
 
@@ -528,9 +537,11 @@ their history.
 ## 9. Backup
 
 Point-in-time recovery is enabled on all three tables when `backups.pointInTimeRecovery` is set,
-as the example configuration does. A daily AWS Backup of the S3 evidence bucket is planned, not
-built: ADR-0019 section 3 requires it to bundle small objects, or use replication instead,
-because AWS Backup bills every object under 128 KB as 128 KB.
+as the example configuration does. The S3 evidence bucket is copied by S3 replication to a second
+bucket, in the account and region `evidenceCopy` names, optionally locked with S3 Object Lock
+(ADR-0020). AWS Backup is not used: it bills every object under 128 KB as 128 KB. An hourly
+checker and two alarms watch the copy. `scripts/evidence-copy-back.sh` refills an evidence
+bucket from it, taking each file's first version and never overwriting.
 
 The **minimum recovery set** is the S3 evidence bucket (observations, assignments, manual
 override events, audit copies) plus the control table (sources, schema versions, source registry

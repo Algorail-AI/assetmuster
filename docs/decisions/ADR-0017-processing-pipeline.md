@@ -1454,6 +1454,8 @@ decision objects alone would bill as about 2.7 TiB of backup storage, about $140
 observation objects as much again. This record does not choose the backup method. The batch
 that builds the evidence backup must account for small-object billing, for example by bundling
 objects or by using replication instead of AWS Backup. It needs the maintainer's decision then.
+*Settled by ADR-0020 (2026-11-23): S3 replication to a second bucket, about $3 a month at 2,000
+assets and $12 at 10,000, daily.*
 
 **Fixed cost.**
 - The re-merge pass reads the `byHead` index hourly: about 6,000 read units per 100,000 assets
