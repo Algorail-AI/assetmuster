@@ -1,0 +1,22 @@
+#!/usr/bin/env node
+/**
+ * The evidence copy bucket on its own, for a copy kept in another AWS account (ADR-0020). Deploy
+ * it with that account's credentials, before the main deployment:
+ *
+ *   MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" deploy
+ *
+ * A copy in the deployment's own account is part of the main app (bin/muster.ts) instead.
+ */
+import { App } from 'aws-cdk-lib';
+import { buildEvidenceCopyApp } from '../lib/app.js';
+import { loadConfig } from '../lib/config.js';
+
+const app = new App();
+const configPath =
+  process.env.MUSTER_CONFIG ?? (app.node.tryGetContext('config') as string | undefined);
+if (!configPath) {
+  throw new Error(
+    'No deployment configuration. Set MUSTER_CONFIG=<path> or pass -c config=<path>. See infrastructure/config/dev.example.json.',
+  );
+}
+buildEvidenceCopyApp(loadConfig(configPath), app);

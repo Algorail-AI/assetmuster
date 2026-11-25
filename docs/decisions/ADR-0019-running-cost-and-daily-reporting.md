@@ -190,7 +190,7 @@ tables, no customer-managed key, and ten people signing in:
 - **Storage** in the hot window costs about $4.10 a month per million observations held,
   including the `bySourceTime` copy and point-in-time recovery. At daily reporting, 2,000 assets
   with two sources hold about 1.6 million at 400 days.
-- **Not included:** the S3 evidence backup, which is not built (section 3), and interactive use
+- **Not included:** the S3 evidence copy (section 3; ADR-0020 gives its cost), and interactive use
   and exports.
 
 **A restore** (ADR-0018) costs about $11.40 per million occurrences, which `scripts/restore.sh`
@@ -205,6 +205,9 @@ per million retained observations: about $20 a month at 2,000 assets daily and $
 more than the rest of the deployment. The batch that builds the evidence backup (data-model
 section 9) must bundle small objects, or use replication instead of AWS Backup, and state its
 cost under section 1's rule. This makes ADR-0017 section 14's warning a requirement.
+
+*Settled by ADR-0020 (2026-11-23): the evidence is copied by S3 replication to a second bucket,
+about $3 a month at 2,000 assets and $12 at 10,000, daily; AWS Backup is not used.*
 
 ### 4. Kept, deferred, and when to revisit
 

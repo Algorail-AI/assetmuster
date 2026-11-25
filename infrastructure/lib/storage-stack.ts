@@ -15,6 +15,9 @@ import * as ssm from 'aws-cdk-lib/aws-ssm';
 import type { Construct } from 'constructs';
 import {
   controlTableName,
+  EVIDENCE_COPY_RULE_ID,
+  evidenceBackfillRoleName,
+  evidenceCopyRoleName,
   inventoryTableName,
   observationsStreamParameter,
   observationsTableName,
@@ -40,6 +43,8 @@ export class StorageStack extends Stack {
   /** The live control generation. Other stacks use liveTables(), never this object. */
   readonly controlTable: dynamodb.Table;
   readonly evidenceBucket: s3.Bucket;
+  /** The role S3 replication uses to copy evidence (ADR-0020); present only with evidenceCopy. */
+  readonly evidenceCopyRole?: iam.Role;
   readonly key?: kms.Key;
   /** Export name of the evidence bucket ARN, for dependent stacks. */
   readonly evidenceBucketArnExportName: string;
@@ -217,7 +222,65 @@ export class StorageStack extends Stack {
       reason: 'This is the access-log bucket itself; logging it to itself would loop.',
     });
 
+    // ----- Evidence copy (ADR-0020) ----------------------------------------------------------
+    // S3 replication copies every new evidence file to the copy bucket, which the copy stack
+    // creates in its own account and region. It is found by its fixed name: no CloudFormation
+    // reference crosses accounts or regions. The role has exactly what AWS documents for
+    // replication: read for replication here, write copies there, and nothing that deletes.
+    const copy = config.evidenceCopy;
+    let replication: Partial<s3.BucketProps> = {};
+    if (copy) {
+      const copyArn = `arn:${this.partition}:s3:::${copy.bucketName}`;
+      const destination = s3.Bucket.fromBucketAttributes(this, 'EvidenceCopyBucket', {
+        bucketName: copy.bucketName,
+        bucketArn: copyArn,
+        account: copy.account,
+        region: copy.region,
+      });
+      const role = new iam.Role(this, 'EvidenceCopyRole', {
+        roleName: evidenceCopyRoleName(config),
+        assumedBy: new iam.ServicePrincipal('s3.amazonaws.com'),
+        description: 'S3 replication of the evidence bucket to its copy (ADR-0020)',
+      });
+      this.evidenceCopyRole = role;
+      const ownedByCopyAccount = { StringEquals: { 'aws:ResourceAccount': copy.account } };
+      role.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'CopyToDestination',
+          actions: ['s3:ReplicateObject', 's3:ReplicateTags'],
+          resources: [`${copyArn}/*`],
+          // Only the copy account's bucket: if it were ever deleted, a bucket of the same name in
+          // anyone else's account would get nothing (S3 bucket names are global and reusable).
+          conditions: ownedByCopyAccount,
+        }),
+      );
+      role.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'CheckDestination',
+          actions: ['s3:GetBucketVersioning', 's3:ListBucket'],
+          resources: [copyArn],
+          conditions: ownedByCopyAccount,
+        }),
+      );
+      replication = {
+        replicationRole: role,
+        replicationRules: [
+          {
+            id: EVIDENCE_COPY_RULE_ID,
+            // S3 requires a priority on every rule of a configuration with filters (V2).
+            priority: 1,
+            destination,
+            // Metrics without Replication Time Control: the failure alarm reads them, and RTC
+            // would add a per-GB charge for a guarantee the evidence does not need.
+            metrics: s3.ReplicationTimeValue.FIFTEEN_MINUTES,
+            deleteMarkerReplication: false,
+          },
+        ],
+      };
+    }
+
     this.evidenceBucket = new s3.Bucket(this, 'Evidence', {
+      ...replication,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: this.key ? s3.BucketEncryption.KMS : s3.BucketEncryption.S3_MANAGED,
       ...(this.key ? { encryptionKey: this.key, bucketKeyEnabled: true } : {}),
@@ -263,6 +326,67 @@ export class StorageStack extends Stack {
         },
       ],
     });
+
+    if (copy && this.evidenceCopyRole) {
+      const role = this.evidenceCopyRole;
+      role.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'ReadReplicationConfiguration',
+          actions: ['s3:GetReplicationConfiguration', 's3:ListBucket'],
+          resources: [this.evidenceBucket.bucketArn],
+        }),
+      );
+      role.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'ReadForReplication',
+          actions: [
+            's3:GetObjectVersionForReplication',
+            's3:GetObjectVersionAcl',
+            's3:GetObjectVersionTagging',
+            // Asked for when the destination uses Object Lock.
+            's3:GetObjectRetention',
+            's3:GetObjectLegalHold',
+          ],
+          resources: [this.evidenceBucket.arnForObjects('*')],
+        }),
+      );
+      // The backfill (scripts/evidence-copy-backfill.sh): an S3 Batch Replication job over a
+      // list S3 generates, with no manifest or report written anywhere. Exactly AWS's documented
+      // policy for a generated manifest, less the manifest and report buckets it does not use.
+      const backfill = new iam.Role(this, 'EvidenceBackfillRole', {
+        roleName: evidenceBackfillRoleName(config),
+        assumedBy: new iam.ServicePrincipal('batchoperations.s3.amazonaws.com'),
+        description: 'S3 Batch Replication of existing evidence to its copy (ADR-0020)',
+      });
+      backfill.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'InitiateReplication',
+          actions: ['s3:InitiateReplication'],
+          resources: [this.evidenceBucket.arnForObjects('*')],
+        }),
+      );
+      backfill.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'GenerateManifest',
+          actions: ['s3:GetReplicationConfiguration', 's3:PutInventoryConfiguration'],
+          resources: [this.evidenceBucket.bucketArn],
+        }),
+      );
+      const evidenceLogicalId = this.getLogicalId(
+        this.evidenceBucket.node.defaultChild as s3.CfnBucket,
+      );
+      const reason =
+        'Replication works object by object across the whole evidence bucket and its copy; the actions are replication-only and none deletes.';
+      for (const [r, resources] of [
+        [role, [`<${evidenceLogicalId}.Arn>/*`, `arn:<AWS::Partition>:s3:::${copy.bucketName}/*`]],
+        [backfill, [`<${evidenceLogicalId}.Arn>/*`]],
+      ] as const)
+        for (const resource of resources)
+          Validations.of(r).acknowledge({ id: `AwsSolutions-IAM5[Resource::${resource}]`, reason });
+      new CfnOutput(this, 'EvidenceCopyBucketName', { value: copy.bucketName });
+      new CfnOutput(this, 'EvidenceCopyRegion', { value: copy.region });
+      new CfnOutput(this, 'EvidenceBackfillRoleArn', { value: backfill.roleArn });
+    }
 
     // With a customer-managed key, refuse uploads that name a different
     // encryption method or key. A Deny must only fire when the header is
