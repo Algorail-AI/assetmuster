@@ -26,12 +26,18 @@
 #   known gap (expected allowed, reported so it stays visible): an update on a key that does not
 #            exist creates an item; IAM cannot tell create from update (see INV-D1).
 # Ingest (ADR-0017 section 11):
-#   allowed: the observation-plus-to-do transaction; a batch receipt; a read of an observation.
+#   allowed: the observation-plus-to-do transaction, proven without writing (below); a batch
+#            receipt; a read of an observation.
 #   denied:  a standalone observation put; a transaction outside SRC#/TODO#; a transaction asking
 #            for the old item on a failed condition; any update or delete of an observation; a
 #            read of a to-do.
 #   known gap (expected allowed, reported): a transactional Put without a condition can overwrite
 #            an observation; IAM cannot require a condition expression (see INV-D1).
+#   No probe writes a to-do (TODO#) to a table the processing worker reads (#101): the to-do's
+#   insert would reach the worker's stream after cleanup removed it, and count as corruption or a
+#   validation failure. A write is proven allowed by a condition that cannot hold, on a key no item
+#   has: IAM is checked before any condition, so a refusal by the condition alone means allowed,
+#   and nothing is written. The observation the later probes need is seeded with your credentials.
 # Admin:
 #   allowed: an ordinary control-table write.
 #   denied:  writes to MERGEENGINE, SWEEP# and REBUILD#, alone or mixed into a transaction.
@@ -100,7 +106,9 @@
 # Restore runner, observations stage (ADR-0018 section 7), when the runner is deployed in it:
 #   trust:   as the rebuild runner's.
 #   allowed: standalone puts and reads of hot items (SRC#), decision items (DECAUTO#) and to-dos
-#            (TODO#) in the fresh observations generation; a transactional review put, schema
+#            (TODO#, proven without writing, as ingest's: a restore's switch reads the fresh
+#            table's stream from its start) in the fresh observations generation; a transactional
+#            review put, schema
 #            reads and its own REBUILD# checkpoint in the fresh control generation.
 #   denied:  every read or write of the live observations, control or inventory tables and of
 #            the target; updates, deletes, scans, transactional puts and other prefixes (BATCH#)
@@ -598,8 +606,36 @@ item() { # item PK SK: a minimal observation-shaped item for TransactItems
 # The probe observation carries archivedAt, so the deployed archiver's stream handler leaves it
 # alone instead of logging a missing instance.
 PROBE_OBS=$(printf '{"pk":{"S":"SRC#%s"},"sk":{"S":"OBS#ingest"},"archivedAt":{"S":"2026-01-01T00:00:00.000Z"},"note":{"S":"synthetic IAM probe"}}' "$RUN")
-INGEST_TX=$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)"}},{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)"}}]' \
+# Ingestion's transaction, with a condition neither put can meet: both keys are this run's and
+# nothing holds them yet. It proves the grant without committing a to-do (#101).
+INGEST_TX=$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_exists(pk)"}},{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_exists(pk)"}}]' \
   "$TABLE" "$PROBE_OBS" "$TABLE" "$(item "TODO#$RUN#ingest" "$INSTANCE")")
+# refused_by_condition COMMAND...: 0 when the write got past IAM and was refused by its condition
+# alone: a ConditionalCheckFailedException, or a cancelled transaction whose reasons are all
+# ConditionalCheckFailed or None, with at least one ConditionalCheckFailed. Otherwise 1, printing
+# the answer so wait_until can name it; a write that succeeded is a failure too (its condition
+# held, so something was written).
+refused_by_condition() {
+  local out reasons
+  if out=$("$@" 2>&1); then
+    echo "the write succeeded (its condition held)"
+    return 1
+  fi
+  if [[ "$out" != *AccessDenied* ]]; then
+    [[ "$out" == *"(ConditionalCheckFailedException)"* ]] && return 0
+    if [[ "$out" == *"(TransactionCanceledException)"* ]]; then
+      reasons=$(grep -oE 'reasons \[[^]]*\]' <<<"$out" | head -1)
+      reasons=${reasons#reasons [}
+      reasons=${reasons%]}
+      if [[ "$reasons" == *ConditionalCheckFailed* &&
+        -z "$(tr ',' '\n' <<<"$reasons" | tr -d ' ' | grep -vxE 'ConditionalCheckFailed|None')" ]]; then
+        return 0
+      fi
+    fi
+  fi
+  echo "$out"
+  return 1
+}
 # result NAME ok|failed [DETAIL]: record a check that is not a single allowed/denied command.
 result() {
   skipped "$1" && return 0
@@ -616,18 +652,28 @@ exists() {
   aws dynamodb get-item --region "$REGION" --table-name "$TABLE" --consistent-read --key "$1" \
     --output json 2>/dev/null | jq -e '.Item' >/dev/null
 }
-if wait_until transact "$INGEST_TX" && exists "$INGEST_OBS_KEY" && exists "$INGEST_TODO_KEY"; then
-  result "ingest: observation and to-do committed in one transaction" ok
+# read_fails KEY: whether that read itself fails, so a failed read is never taken for "absent".
+read_fails() {
+  ! aws dynamodb get-item --region "$REGION" --table-name "$TABLE" --consistent-read --key "$1" \
+    --output json >/dev/null 2>&1
+}
+if wait_until refused_by_condition transact "$INGEST_TX"; then
+  result "ingest: observation and to-do pass IAM in one transaction" ok
 else
-  result "ingest: observation and to-do committed in one transaction" failed "not permitted, or not both committed"
+  result "ingest: observation and to-do pass IAM in one transaction" failed \
+    "not refused by its condition alone: $(refused_by_condition transact "$INGEST_TX" | head -c 200)"
 fi
-# The repeat must get past IAM and fail exactly its observation condition.
-out=$(transact "$INGEST_TX" 2>&1)
-if [[ "$out" == *TransactionCanceledException* && "$out" == *"[ConditionalCheckFailed"* && "$out" != *AccessDenied* ]]; then
-  result "ingest: the repeat is refused by its condition, not by IAM" ok
+# Nothing reached the table, so no to-do insert reaches the processing worker's stream. A failed
+# read is not taken for an absent item.
+if ! read_fails "$INGEST_OBS_KEY" && ! read_fails "$INGEST_TODO_KEY" &&
+  ! exists "$INGEST_OBS_KEY" && ! exists "$INGEST_TODO_KEY"; then
+  result "ingest: that transaction wrote nothing (no to-do reaches the stream)" ok
 else
-  result "ingest: the repeat is refused by its condition, not by IAM" failed "${out:0:200}"
+  result "ingest: that transaction wrote nothing (no to-do reaches the stream)" failed \
+    "an item is there, or it could not be read"
 fi
+# The observation the probes below need, seeded with your credentials; its to-do never is.
+seed "$PROBE_OBS"
 probe "ingest: standalone observation put" denied \
   as_role dynamodb put-item --region "$REGION" --table-name "$TABLE" --item "$(item "SRC#$RUN" "OBS#standalone")"
 probe "ingest: transaction writing outside SRC#/TODO# (DECAUTO#)" denied \
@@ -1145,8 +1191,11 @@ if [[ -n "$REBUILD_ROLE" && "$RESTORE_STAGE" == observations ]]; then
   wait_until rput "$RESTORE_OBS" "$RESTORE_HOT" --condition-expression 'attribute_not_exists(pk)'
   probe "restore: a put conditioned on absence finds the hot item" ConditionalCheckFailedException \
     rput "$RESTORE_OBS" "$RESTORE_HOT" --condition-expression 'attribute_not_exists(pk)'
-  probe "restore: to-do put in the fresh observations table" allowed \
-    rput "$RESTORE_OBS" "$(item "TODO#$RUN#restore" "$INSTANCE")" --condition-expression 'attribute_not_exists(pk)'
+  # Proven without writing (#101): a restore's switch reads the fresh table's stream from its
+  # start, so a probe to-do here would reach the processing worker too.
+  probe "restore: to-do put in the fresh observations table (refused by its condition alone)" \
+    ConditionalCheckFailedException \
+    rput "$RESTORE_OBS" "$(item "TODO#$RUN#restore" "$INSTANCE")" --condition-expression 'attribute_exists(pk)'
   probe "restore: decision item put in the fresh observations table" allowed \
     rput "$RESTORE_OBS" "$(item "DECAUTO#$RUN#restore" "$INSTANCE")" --condition-expression 'attribute_not_exists(pk)'
   probe "restore: read of a hot item in the fresh table" allowed get --table-name "$RESTORE_OBS" --key "$(key "SRC#$RUN" "OBS#restore")"

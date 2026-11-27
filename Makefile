@@ -1,4 +1,4 @@
-.PHONY: install setup lint format typecheck test web synth test-hooks portability validate-config json-schema check-json-schema audit smoke smoke-quick smoke-todo-sweep smoke-unfinished smoke-restore seed-dev ci
+.PHONY: install setup lint format typecheck test web synth test-hooks portability validate-config json-schema check-json-schema audit smoke smoke-quick smoke-todo-sweep smoke-unfinished smoke-saturation smoke-restore seed-dev ci
 
 install:
 	pnpm install --frozen-lockfile
@@ -94,6 +94,13 @@ smoke-unfinished:
 # to two hours.
 smoke-restore:
 	bash scripts/smoke-restore.sh
+
+# smoke-quick, plus the saturated stream consumer's live test (ADR-0017 section 12): it holds a
+# stream backlog for over half an hour and shows the to-do sweep still working. It sends tens of
+# thousands of reports, so point MUSTER_CONFIG at a temporary deployment (see
+# docs/operations/deployment.md, "The saturation test"). About 90 to 120 extra minutes.
+smoke-saturation:
+	SMOKE_SATURATION=1 bash scripts/smoke-dev.sh
 
 seed-dev:
 	bash scripts/seed-dev.sh

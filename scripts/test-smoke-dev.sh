@@ -917,5 +917,197 @@ clearance_api() {
   [[ $? -eq 1 ]]
 ) && ok "a run whose checks pass still fails when cleanup fails" || bad "on_exit exit code"
 
+# ---- The saturated-consumer test (scripts/smoke-saturation.sh).
+# sat_fixture: a passing sat_verdict input. Samples every minute for 70 minutes, the oldest to-do
+# arriving at B+60 (eligible from B+960); a run before that (r0), two qualifying runs (r1
+# B+1200..B+1800, r2 B+2100..B+2700), one decided load report in r1; the checkpoint after each.
+B=999999960
+sat_fixture() {
+  jq -n --argjson b "$B" '
+    def ev($t; $s; $m): {t: ($t * 1000), stream: $s, message: $m};
+    def app($t; $s; $o): ev($t; $s; ($o | tojson));
+    def lra($t): if $t > $b + 2700 then $b + 2690 elif $t > $b + 1800 then $b + 1790 elif $t > $b + 420 then $b + 410 else null end;
+    {reserved: 2, cutoff: 900, maxGap: 150, prefix: "smoke-R-load-",
+     samples: [range($b; $b + 4201; 60) | {t: ., count: 5000, oldest: ($b + 60), lastRunAt: lra(.)}],
+     events: [
+       ev($b + 300; "s1"; "START RequestId: r0 Version: $LATEST"),
+       app($b + 420; "s1"; {message: "to-do sweep finished", completed: true}),
+       ev($b + 1200; "s1"; "START RequestId: r1 Version: $LATEST"),
+       app($b + 1500; "s1"; {message: "decided", observationId: "smoke-R-load-r1-0001", kind: "assigned"}),
+       app($b + 1800; "s1"; {message: "to-do sweep finished", completed: true}),
+       ev($b + 2100; "s1"; "START RequestId: r2 Version: $LATEST"),
+       app($b + 2700; "s1"; {message: "to-do sweep finished", completed: true})],
+     iteratorAge: [range($b; $b + 4201; 60) | {t: ., v: 120000}],
+     concurrency: [range($b; $b + 4201; 60) | {t: ., v: 2}],
+     throttles: [range($b; $b + 4201; 60) | {t: ., v: 3}],
+     heartbeats: [{t: ($b + 420), v: 1}, {t: ($b + 1800), v: 1}, {t: ($b + 2700), v: 1}],
+     counters: {Corruption: 0, ValidationFailures: 0, ArchiveMismatches: 0, MissingMarkers: 0}}'
+}
+# sat_case NAME JQ-EDIT WANT: the verdict on the fixture after the edit fails with WANT in a failure.
+sat_case() {
+  local v
+  v=$(sat_fixture | jq -c --argjson b "$B" "$2" | sat_verdict)
+  if jq -e --arg w "$3" '.pass == false and any(.failures[]; contains($w))' <<<"$v" >/dev/null; then
+    ok "saturation verdict: $1"
+  else
+    bad "saturation verdict: $1 ($(jq -c '.failures' <<<"$v" | head -c 300))"
+  fi
+}
+(
+  lib
+  v=$(sat_fixture | sat_verdict)
+  jq -e --argjson b "$B" '.pass and .eligibleAt == $b + 960 and .interval == {from: ($b + 1200), to: ($b + 2700)}
+    and ([.runs[].id] == ["r0", "r1", "r2"]) and .runs[1].decided == 1 and .maxConcurrency == 2' <<<"$v" >/dev/null || {
+    echo "$v" >&2
+    exit 1
+  }
+) && ok "saturation verdict: the fixture passes, with its interval and runs" || bad "saturation verdict: the fixture"
+(
+  lib
+  sat_case "a gap in the backlog samples fails" 'del(.samples[] | select(.t > $b + 1400 and .t < $b + 1600))' "gap longer than"
+  sat_case "a backlog that emptied in the interval fails" '(.samples[] | select(.t == $b + 1500) | .count) = 0' "emptied inside"
+  sat_case "a failed backlog read in the interval fails" '(.samples[] | select(.t == $b + 1500) | .count) = null' "could not be read"
+  sat_case "a missing IteratorAge minute fails" 'del(.iteratorAge[] | select(.t == $b + 1500))' "IteratorAge is missing for 1 of"
+  sat_case "an IteratorAge of a minute or less fails" '(.iteratorAge[] | select(.t == $b + 1500) | .v) = 60000' "60 seconds or less in 1"
+  sat_case "an unreadable IteratorAge fails" '.iteratorAge = null' "IteratorAge could not be read"
+  sat_case "a single qualifying run fails" 'del(.events[] | select(.t >= ($b + 2100) * 1000))' "fewer than two sweep runs"
+  sat_case "two finished lines from one invocation are one run" 'del(.events[] | select(.t == ($b + 2100) * 1000))' "fewer than two sweep runs"
+  sat_case "a run with no committed decision for the load fails" \
+    '(.events[] | select(.t == ($b + 1500) * 1000) | .message) = ({message: "to-do handled", observationId: "smoke-R-load-r1-0001", outcome: "done"} | tojson)' \
+    "committed no decision"
+  sat_case "a decision for another report does not count" \
+    '(.events[] | select(.t == ($b + 1500) * 1000) | .message) = ({message: "decided", observationId: "smoke-other-1"} | tojson)' \
+    "committed no decision"
+  sat_case "a run in the interval that did not complete fails" \
+    '.events += [{t: (($b + 1500) * 1000), stream: "s2", message: "START RequestId: rx Version: $LATEST"}]' "did not complete: rx"
+  sat_case "a missing heartbeat fails" 'del(.heartbeats[] | select(.t == $b + 2700))' "no TodoSweepRuns heartbeat"
+  sat_case "an unreadable heartbeat fails" '.heartbeats = null' "TodoSweepRuns could not be read"
+  sat_case "a worker below its reserved concurrency fails" '.concurrency |= map(.v = 1)' "never reached its reserved concurrency"
+  sat_case "a checkpoint that did not advance past the first run fails" \
+    '(.samples[] | select(.t > $b + 2700) | .lastRunAt) = ($b + 1790)' "does not fall inside that run"
+  sat_case "a checkpoint not read after a run fails" '(.samples[] | select(.t > $b + 1800) | .lastRunAt) = null' "no checkpoint was read"
+  sat_case "a backlog that never passed the cutoff fails" '.samples |= map(.oldest = .t)' "never reached the sweep"
+  sat_case "a nonzero integrity counter fails" '.counters.Corruption = 2' "Corruption summed to 2"
+  sat_case "unreadable integrity counters fail" '.counters = null' "integrity counters could not be read"
+)
+(
+  lib
+  ENVIRONMENT=dev
+  sat_metric() { [[ "$2" == ValidationFailures ]] && { echo '[{"t":60,"v":1},{"t":120,"v":2}]'; return 0; }; echo '[]'; }
+  [[ $(sat_counters 0 600) == '{"Corruption":0,"ValidationFailures":3,"ArchiveMismatches":0,"MissingMarkers":0}' ]] || exit 1
+  sat_metric() { [[ "$2" == ArchiveMismatches ]] && return 1; echo '[]'; }
+  ! sat_counters 0 600 >/dev/null
+) && ok "integrity counters: a missing datapoint is zero, the datapoints are summed, a failed read fails" ||
+  bad "sat_counters (case $?)"
+(
+  lib
+  sleep() { :; }
+  echo 0 > "$TMPD/metric.calls"
+  sat_metric() {
+    local n; n=$(($(cat "$TMPD/metric.calls") + 1)); echo "$n" > "$TMPD/metric.calls"
+    ((n >= 3)) && echo '[{"t":600,"v":120000}]' || echo '[]'
+  }
+  [[ $(sat_metric_until ns m d Maximum 0 900 600 $(($(date +%s) + 600))) == '[{"t":600,"v":120000}]' ]] || exit 1
+  [[ $(cat "$TMPD/metric.calls") == 3 ]] || exit 2
+  echo 0 > "$TMPD/metric.calls"
+  sat_metric() { echo '[]'; }
+  [[ $(sat_metric_until ns m d Maximum 0 900 600 $(($(date +%s) - 1))) == '[]' ]] || exit 3
+  sat_metric() { return 1; }
+  ! sat_metric_until ns m d Maximum 0 900 600 $(($(date +%s) + 600)) >/dev/null
+) && ok "a late metric is read again until it arrives; one that never does is returned missing; a failed read fails" ||
+  bad "sat_metric_until (case $?)"
+(
+  lib
+  TMP="$TMPD/sat-round"; mkdir -p "$TMP"; SRC_A=smoke-test-a; RUN=R; SAT_ASSETS=250; SMOKE_EMAIL=o@example.com
+  sat_batch() { case "$1" in *b1.json) echo "200 100 0 0" ;; *b2.json) echo "200 60 40 0" ;; *) echo "200 50 0 0" ;; esac; }
+  [[ $(sat_round 3) == "250 250" ]] || exit 1
+  jq -e -s 'add | length == 250 and (map(.observationId) | unique | length) == 250
+    and .[0].observationId == "smoke-R-load-r3-0000" and .[249].identifiers["vm-id"] == "vm-smoke-load-0249"
+    and all(.attributes.deviceName == "smoke-load-R-r3") and all(.sourceId == "smoke-test-a")' \
+    "$TMP"/sat-r3/b1.json "$TMP"/sat-r3/b2.json "$TMP"/sat-r3/b3.json >/dev/null || exit 2
+  sat_batch() { case "$1" in *b2.json) echo "200 99 0 1" ;; *) echo "200 100 0 0" ;; esac; }
+  [[ $(sat_round 4) == "250 200" ]] || exit 3
+  sat_batch() { case "$1" in *b3.json) echo "503 0 0 0" ;; *) echo "200 100 0 0" ;; esac; }
+  [[ $(sat_round 5) == "250 200" ]]
+) && ok "a load round sends every asset once, and a rejection or a refused batch is not counted as taken" ||
+  bad "sat_round (case $?)"
+(
+  lib
+  TMP="$TMPD"; API=https://api.example.com; TOKEN=t; sleep() { :; }
+  echo 0 > "$TMPD/curl.calls"
+  curl() {
+    local n out; n=$(($(cat "$TMPD/curl.calls") + 1)); echo "$n" > "$TMPD/curl.calls"
+    while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && out=$2; shift; done
+    if ((n == 1)); then printf '%s' 429; else echo '{"accepted":60,"duplicate":40,"rejected":0}' > "$out"; printf '%s' 200; fi
+  }
+  echo '[]' > "$TMPD/b.json"
+  [[ $(sat_batch "$TMPD/b.json") == "200 60 40 0" && $(cat "$TMPD/curl.calls") == 2 ]] || exit 1
+  echo 0 > "$TMPD/curl.calls"
+  curl() { echo 1 > "$TMPD/curl.calls"; printf '%s' 400; }
+  [[ $(sat_batch "$TMPD/b.json") == "400 0 0 0" ]]
+) && ok "a load batch is retried after a throttle, and a refusal is not retried" || bad "sat_batch (case $?)"
+(
+  lib
+  PASS=0; FAIL=0
+  sat_unavailable >/dev/null; [[ $FAIL -eq 0 ]] || exit 1
+  SMOKE_SATURATION=1 sat_unavailable >/dev/null; [[ $FAIL -eq 1 ]] || exit 2
+  awk '/skip processing: stack/ { s = 1 } s && /sat_unavailable/ { found = 1; exit } /^else$/ && s { exit } END { exit !found }' "$SMOKE" || exit 3
+  # The token is renewed after the test, which outlasts its 15-minute lifetime.
+  awk '/^    saturation_check$/ { s = 1; next } s && /TOKEN=\$\(token_for/ { found = 1 } s && /^  else$/ { exit } END { exit !found }' "$SMOKE"
+) && ok "the saturation test fails when asked for without a processing stack, and renews the token after" ||
+  bad "sat_unavailable (case $?)"
+(
+  lib
+  TMP=$TMPD; REGION=example-region-1; PREFIX=muster; PROCESSING=muster-dev-processworker; sleep() { :; }
+  : > "$TMPD/sat.calls"
+  output() { case "$2" in TodoSweepFunctionName) echo muster-dev-todosweep ;; Paused) echo "${STUB_PAUSED:-false}" ;; esac; }
+  aws() {
+    echo "$*" >> "$TMPD/sat.calls"
+    case "$*" in
+      *list-event-source-mappings*) printf '%b\n' "${STUB_MAPPINGS:-u-5\tEnabled\tarn:stream}" ;;
+      *get-function-concurrency*) echo "${STUB_RESERVED:-2}" ;;
+    esac
+    return 0
+  }
+  sat_open_shards() { echo "${STUB_SHARDS:-4}"; }
+  sat_todos() { echo "${STUB_TODOS:-0 0}"; }
+  sat_round() { echo "SENT" >> "$TMPD/sat.calls"; echo "0 0"; }
+  ENVIRONMENT=prod; out=$(saturation_check 2>&1); [[ "$out" == *"SKIPPED"*"only in dev or test"* ]] || exit 1
+  ENVIRONMENT=dev
+  out=$(STUB_PAUSED=true saturation_check 2>&1); [[ "$out" == *FAIL*"paused true"* ]] || exit 2
+  out=$(STUB_MAPPINGS='u-5\tDisabled\tarn:stream' saturation_check 2>&1); [[ "$out" == *FAIL*"u-5 Disabled"* ]] || exit 3
+  out=$(STUB_MAPPINGS='u-5\tEnabled\tarn:a\nu-6\tEnabled\tarn:b' saturation_check 2>&1); [[ "$out" == *FAIL*"u-6 Enabled"* ]] || exit 4
+  out=$(STUB_RESERVED=None saturation_check 2>&1); [[ "$out" == *FAIL*"reserved concurrency"*"None"* ]] || exit 5
+  out=$(STUB_SHARDS=2 saturation_check 2>&1); [[ "$out" == *FAIL*"more open shards"*"got 2"* ]] || exit 6
+  out=$(STUB_TODOS="7 1000" saturation_check 2>&1); [[ "$out" == *FAIL*"no to-dos are outstanding"*"got 7"* ]] || exit 7
+  out=$(SMOKE_LOAD_ASSETS='1+1' saturation_check 2>&1); [[ "$out" == *FAIL*"whole numbers"* ]] || exit 8
+  ! grep -q "SENT" "$TMPD/sat.calls"
+) && ok "the saturation test sends nothing outside dev and test, or when a precondition is missing" ||
+  bad "saturation_check preconditions (case $?)"
+(
+  # Reaching the cap before two qualifying runs fails the test. A fake clock: sleep moves it on.
+  lib
+  TMP="$TMPD/sat-cap"; mkdir -p "$TMP"; REGION=example-region-1; PREFIX=muster; PROCESSING=muster-dev-processworker
+  ENVIRONMENT=dev RUN=R SRC_A=smoke-test-a PASS=0 FAIL=0
+  FAKE=1000000000
+  date() { if [[ "$*" == "+%s" ]]; then echo "$FAKE"; else command date "$@"; fi; }
+  sleep() { FAKE=$((FAKE + ${1%%.*})); }
+  output() { case "$2" in TodoSweepFunctionName) echo muster-dev-todosweep ;; Paused) echo false ;; esac; }
+  aws() { case "$*" in *list-event-source-mappings*) printf 'u-5\tEnabled\tarn:stream\n' ;; *get-function-concurrency*) echo 2 ;; esac; return 0; }
+  sat_open_shards() { echo 4; }
+  sat_todos() { echo "0 0"; }
+  echo 0 > "$TMP/rounds"
+  sat_round() { echo $(($(cat "$TMP/rounds") + 1)) > "$TMP/rounds"; echo "2000 2000"; }
+  sat_sweep_events() { echo '[]'; }
+  sat_metric() { echo '[]'; }
+  sweep_last_run() { :; }
+  token_for() { echo token; }
+  instance_of() { :; }
+  out=$(SMOKE_LOAD_MAX_REPORTS=4000 SMOKE_METRIC_SETTLE_SECONDS=1 saturation_check 2>&1)
+  [[ "$out" == *"FAIL the load stayed under SMOKE_LOAD_MAX_REPORTS (4000)"* &&
+    "$out" == *"FAIL two qualifying sweep runs completed within 75 minutes"* &&
+    "$out" == *"stopped: cap"* && $(cat "$TMP/rounds") == 2 ]] || { echo "$out" | head -40 >&2; exit 1; }
+) && ok "the saturation test stops at the report cap and fails" || bad "saturation cap (case $?)"
+
 [[ $fails -eq 0 ]] || { echo "test-smoke-dev: $fails failure(s)"; exit 1; }
 echo "test-smoke-dev: all passed"

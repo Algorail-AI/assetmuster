@@ -1192,6 +1192,26 @@ every walk and the age read finished). In detail:
   shows each sweep finishing its half of a report left undone, and replays the report's stream
   record to show it changes nothing.
 
+**As built (2026-11-27, #87 part 1): the gate is lifted, and the isolation live test ran.**
+- **Gate.** `processing.enabled` may be set in any environment; it still defaults to false. The
+  dev-only refusal (maintainer decision, 2026-10-17) waited for the release checks, the three
+  sweeps, the change log, the evidence copy and field clearance (#74 to #78), all built.
+- **Isolation live test** (the saturated consumer, above). It is `make smoke-saturation`
+  (`scripts/smoke-saturation.sh`), run in a temporary `test` deployment, because its load stays
+  as evidence that every later rebuild and restore test would replay.
+  - *The load.* Ordinary batches of reports keep the backlog about 20 minutes deep, at the
+    measured drain rate.
+  - *Pass conditions.* While the backlog lasts, in every minute from the first sweep run that
+    starts with work past its cutoff until a second such run completes:
+    - to-dos are outstanding;
+    - the worker's `IteratorAge` is above a minute;
+    - its concurrency reaches its reservation at least once.
+
+    Both runs must complete with a heartbeat and a checkpoint inside the run, and commit
+    decisions for the load. Once the backlog drains, sampled reports and assets must be fully
+    processed, and the integrity counters must be zero.
+  - *Result.* RESULT-PENDING.
+
 ### 13. Rebuild
 
 `rebuild` regenerates every projection from evidence (INV-D2) while the tables are intact. It ships

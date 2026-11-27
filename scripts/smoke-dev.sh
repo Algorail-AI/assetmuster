@@ -106,6 +106,14 @@
 # stream consumer and both sweeps, and logs:FilterLogEvents. SMOKE_IAM_SETTLE_SECONDS (default
 # 90) is the wait for IAM to apply the deny.
 #
+# A saturated stream consumer (ADR-0017 section 12): with SMOKE_SATURATION=1 (make
+# smoke-saturation), in dev and test only, the run also holds a stream backlog deep enough that
+# the processing worker stays at its reserved concurrency for over half an hour, and shows the
+# to-do sweep's scheduled runs still completing, advancing their checkpoint and deciding reports.
+# It sends tens of thousands of ordinary reports, so run it in a temporary deployment; about 90
+# to 120 extra minutes. The details, settings and pass conditions are in
+# scripts/smoke-saturation.sh.
+#
 # Not exercised here (unit-tested in backend/test/ingest.test.ts instead):
 #   - 404 "source not registered": unreachable live, because a collector can only be scoped
 #     to registered sources and sources cannot be deleted.
@@ -1345,6 +1353,10 @@ alarm_notifications() {
 }
 
 # Everything above defines functions only; scripts/test-smoke-dev.sh sources it to test them.
+# The saturated-consumer test's functions (make smoke-saturation).
+# shellcheck source=scripts/smoke-saturation.sh
+source "$ROOT/scripts/smoke-saturation.sh"
+
 [[ "${SMOKE_LIB_ONLY:-}" == 1 ]] && return 0 2>/dev/null
 
 case "${1:-}" in -h | --help)
@@ -1666,6 +1678,7 @@ if [[ -z "$PROCESSING" || "$PROCESSING" == None ]]; then
   echo "skip processing: stack $PREFIX-$ENVIRONMENT-processing is not deployed"
   todo_sweep_unavailable
   unfinished_unavailable
+  sat_unavailable
 else
   echo "--- processing: observations become assets (ADR-0017)"
   D=$(decision_of "$SRC_A" "$OID" "$INSTANCE") || D=""
@@ -1884,6 +1897,15 @@ else
     expect $? "a fresh collector token after the unfinished-work test"
   else
     echo "     (the decision-archive and projection sweeps' live test runs with make smoke-unfinished)"
+  fi
+  if [[ "${SMOKE_SATURATION:-}" == 1 ]]; then
+    saturation_check
+    # The test runs for over an hour; the checks after it need a live collector token.
+    TOKEN=$(token_for "$CLIENT_ID" "$CLIENT_SECRET")
+    [[ -n "$TOKEN" ]]
+    expect $? "a fresh collector token after the saturation test"
+  else
+    echo "     (the saturated-consumer live test runs with make smoke-saturation, in a temporary deployment)"
   fi
 fi
 

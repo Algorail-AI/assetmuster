@@ -648,11 +648,12 @@ describe('processing gate', () => {
     expect(buildApp(parseConfig(base)).processing).toBeUndefined();
   });
 
-  it('is refused outside dev until the release checks land', () => {
-    for (const environment of ['test', 'staging', 'prod'])
-      expect(() => parseConfig({ ...base, environment, processing: { enabled: true } })).toThrow(
-        /processing.enabled may be true only when environment is 'dev'/,
-      );
+  it('is allowed in every environment since the release checks landed (#87)', () => {
+    for (const environment of ['dev', 'test', 'staging', 'prod']) {
+      const config = parseConfig({ ...base, environment, processing: { enabled: true } });
+      expect(config.processing.enabled).toBe(true);
+      expect(buildApp(config).processing).toBeDefined();
+    }
     expect(() => parseConfig({ ...base, processing: { enabled: 'yes' } })).toThrow(
       /processing.enabled/,
     );

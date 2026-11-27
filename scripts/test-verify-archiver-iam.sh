@@ -40,14 +40,20 @@ case "$*" in
     [[ -n "${STUB_ROLE_GONE:-}" ]] && { echo "An error occurred (NoSuchEntity) when calling the ListRolePolicies operation" >&2; exit 254; } || true ;;
   *"create-role"*) [[ -n "${STUB_CREATE_FAILS:-}" ]] && { echo "An error occurred (EntityAlreadyExists)" >&2; exit 254; } || true ;;
   *"sts assume-role"*) echo '{"AccessKeyId":"AK","SecretAccessKey":"SK","SessionToken":"ST"}' ;;
+  # The ingest probe's items are never written (#101): a read finds nothing, unless
+  # STUB_INGEST_WRITTEN says one is there. A missing item is a successful read with no output.
+  *"dynamodb get-item"*"#ingest"*) [[ -n "${STUB_INGEST_WRITTEN:-}" ]] && echo '{"Item":{"pk":{"S":"x"}}}' || true ;;
   *"dynamodb get-item"*) echo '{"Item":{"pk":{"S":"x"}}}' ;;
-  *transact-write-items*)
-    # STUB_TX_REPEAT: the first transaction commits; every later one is cancelled this way.
-    n=$(($(cat "$TX_COUNT" 2>/dev/null || echo 0) + 1)); echo "$n" > "$TX_COUNT"
-    if [[ $n -gt 1 && -n "${STUB_TX_REPEAT:-}" ]]; then
-      echo "An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [$STUB_TX_REPEAT]" >&2
-      exit 254
-    fi ;;
+  # A write conditioned on an item that is not there is refused by its condition, as DynamoDB
+  # would: STUB_TX_CONDITION gives a transaction's cancellation reasons; STUB_TX_COMMITS makes the
+  # transaction succeed instead.
+  *transact-write-items*attribute_exists*)
+    [[ -n "${STUB_TX_COMMITS:-}" ]] && exit 0
+    echo "An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [${STUB_TX_CONDITION:-ConditionalCheckFailed, ConditionalCheckFailed}]" >&2
+    exit 254 ;;
+  *"put-item"*"attribute_exists(pk)"*)
+    echo "An error occurred (ConditionalCheckFailedException) when calling the PutItem operation: The conditional request failed" >&2
+    exit 254 ;;
   *IngestRoleName*) echo "muster-dev-ingestrole" ;;
   *AdminRoleName*) echo "muster-dev-adminrole" ;;
   *ReadRoleName*) echo "None" ;;
@@ -68,7 +74,7 @@ case "$*" in
 esac
 EOF
 chmod +x "$TMPD/bin/aws"
-export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" TX_COUNT="$TMPD/tx.count" DENY_COUNT="$TMPD/deny.count"
+export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" DENY_COUNT="$TMPD/deny.count"
 cfg() { printf '{"namePrefix":"muster","environment":"%s","region":"example-region-1","account":"123456789012"}\n' "$1" > "$TMPD/cfg.json"; }
 
 bash -n "$SCRIPT" && ok "parses" || bad "syntax error"
@@ -105,26 +111,48 @@ out=$(STUB_ARN=arn:aws:sts::123456789012:federated-user/x bash "$SCRIPT" "$TMPD/
 [[ $rc -eq 2 && "$out" == *"IAM user or an assumed role"* ]] && ! grep -q "create-role" "$AWS_LOG" &&
   ok "an unsupported caller identity is refused" || bad "federated caller (rc=$rc)"
 
-# The repeated ingest transaction must be refused by its own condition. A cancellation for any
-# other reason (throttling, a conflict) proves nothing about IAM and must fail the check.
-for reason in "ThrottlingError, None" "TransactionConflict, None"; do
-  : > "$AWS_LOG"; rm -f "$TX_COUNT"
-  out=$(STUB_TX_REPEAT="$reason" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
-  grep -q "^FAIL ingest: the repeat is refused by its condition, not by IAM" <<<"$out" &&
-    ok "a repeat cancelled by '$reason' fails the transaction check" ||
-    bad "a repeat cancelled by '$reason' was accepted"
+# The ingest transaction is proven without writing (#101): it must be refused by its condition
+# alone. A cancellation for any other reason (throttling, a conflict, none at all) proves nothing
+# about IAM and must fail the check, as must a transaction that committed.
+for reason in "ThrottlingError, None" "TransactionConflict, None" "None, None" "ConditionalCheckFailed, ThrottlingError"; do
+  : > "$AWS_LOG"
+  out=$(MUSTER_IAM_WAIT_SECONDS=3 STUB_TX_CONDITION="$reason" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+  grep -q "^FAIL ingest: observation and to-do pass IAM in one transaction" <<<"$out" &&
+    ok "a transaction cancelled by '$reason' fails the ingest check" ||
+    bad "a transaction cancelled by '$reason' was accepted"
 done
-: > "$AWS_LOG"; rm -f "$TX_COUNT"
-out=$(STUB_TX_REPEAT="ConditionalCheckFailed, None" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
-grep -q "^ok   ingest: the repeat is refused by its condition, not by IAM" <<<"$out" &&
-  ok "a repeat cancelled by its condition passes the transaction check" ||
-  bad "a conditional cancellation was not accepted"
+: > "$AWS_LOG"
+out=$(MUSTER_IAM_WAIT_SECONDS=3 STUB_TX_COMMITS=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL ingest: observation and to-do pass IAM in one transaction" <<<"$out" &&
+  ok "a conditioned transaction that committed fails the ingest check" || bad "a committed transaction was accepted"
+for reason in "ConditionalCheckFailed, ConditionalCheckFailed" "ConditionalCheckFailed, None"; do
+  : > "$AWS_LOG"
+  out=$(STUB_TX_CONDITION="$reason" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+  grep -q "^ok   ingest: observation and to-do pass IAM in one transaction" <<<"$out" &&
+    grep -q "^ok   ingest: that transaction wrote nothing (no to-do reaches the stream)" <<<"$out" &&
+    ok "a transaction cancelled by '$reason' passes the ingest check" ||
+    bad "a conditional cancellation '$reason' was not accepted"
+done
+# Only the observation is seeded, with your credentials; no command writes the ingest to-do
+# except the conditioned transaction, and no write commits one.
+grep -q "put-item .*SRC#iam-check-[^\"]*\"},\"sk\":{\"S\":\"OBS#ingest" "$AWS_LOG" &&
+  ! grep -E "put-item|batch-write" "$AWS_LOG" | grep -q "TODO#iam-check-[^\"]*#ingest" &&
+  [[ $(grep "transact-write-items" "$AWS_LOG" | grep -c "TODO#iam-check-[^\"]*#ingest") -ge 1 ]] &&
+  ! grep "transact-write-items" "$AWS_LOG" | grep "TODO#iam-check-[^\"]*#ingest" | grep -qv 'attribute_exists(pk)' &&
+  ok "the ingest observation is seeded, and its to-do is only ever written under a failing condition" ||
+  bad "ingest fixture: $(grep -E 'OBS#ingest|#ingest' "$AWS_LOG" | head -3 | cut -c1-160)"
+: > "$AWS_LOG"
+out=$(STUB_INGEST_WRITTEN=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL ingest: that transaction wrote nothing (no to-do reaches the stream)" <<<"$out" &&
+  ok "an ingest item found after the transaction fails the nothing-written check" || bad "a written ingest item was not caught"
 
 # A restore's observations stage is probed against its fresh tables, never with fresh = live.
-: > "$AWS_LOG"; rm -f "$TX_COUNT"
+: > "$AWS_LOG"
 out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
 grep -q "put-item --region example-region-1 --table-name muster-dev-observations-g2" "$AWS_LOG" &&
-  grep -q "^ok   restore: to-do put in the fresh observations table" <<<"$out" &&
+  grep -q "^ok   restore: to-do put in the fresh observations table (refused by its condition alone)" <<<"$out" &&
+  grep -q "put-item --region example-region-1 --table-name muster-dev-observations-g2 .*TODO#.*attribute_exists(pk)" "$AWS_LOG" &&
+  ! grep "put-item" "$AWS_LOG" | grep "TODO#iam-check-[^\"]*#restore" | grep -qv 'attribute_exists(pk)' &&
   ! grep -q "^ok   rebuild: standalone head put in the target" <<<"$out" &&
   ok "the restore observations stage is probed on the fresh tables" || bad "restore observations stage probes"
 grep -q "delete-item --region example-region-1 --table-name muster-dev-control-g2" "$AWS_LOG" &&
@@ -138,7 +166,7 @@ out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations S
 # A role whose copied policies never take effect within the wait is one timeout failure, with the
 # error. Its allowed probes are skipped, an action allowed where it should be denied still fails,
 # and the roles after it (here the rebuild runner, and its trust check) are probed as usual.
-fresh() { : > "$AWS_LOG"; rm -f "$TX_COUNT" "$DENY_COUNT"; }
+fresh() { : > "$AWS_LOG"; rm -f "$DENY_COUNT"; }
 ADMIN_PUT="--table-name muster-dev-control --item"
 fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="$ADMIN_PUT" STUB_REBUILD_ROLE=muster-dev-rebuildrole \
@@ -165,8 +193,8 @@ grep -q "^FAIL rebuild: timed out waiting for its policies" <<<"$out" && ! grep 
 fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=3 STUB_DENY="transact-write-items" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
 grep -q "^FAIL ingest: timed out waiting for its policies .*after 3s" <<<"$out" &&
-  grep -q "^skip ingest: observation and to-do committed in one transaction" <<<"$out" &&
-  grep -q "^skip ingest: the repeat is refused by its condition, not by IAM" <<<"$out" &&
+  grep -q "^skip ingest: observation and to-do pass IAM in one transaction" <<<"$out" &&
+  grep -q "^skip ingest: that transaction wrote nothing (no to-do reaches the stream)" <<<"$out" &&
   ok "a positive wait times out, and the role's compound checks are skipped" || bad "ingest timeout: $(grep ingest <<<"$out" | head -3)"
 fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_DENY="SET #t = :e" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
