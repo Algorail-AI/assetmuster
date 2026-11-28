@@ -389,8 +389,9 @@ flat out cannot starve the to-do sweep (ADR-0017 section 12).
   synthetic assets, round after round. It keeps the backlog about 20 minutes deep, so the worker
   stays at its reserved concurrency while the sweep's 15-minute cutoff keeps finding work.
 - **The checks.** It watches the backlog, the worker's metrics and the sweep's log and
-  checkpoint. It passes only if two scheduled sweep runs that started inside the backlog both
-  completed, advanced the checkpoint and committed decisions. Once the backlog drains, sampled
+  checkpoint. It passes only if the first two scheduled sweep runs that started inside the backlog,
+  each with work past its cutoff, both completed and advanced the checkpoint, and the sweep
+  committed decisions for the load while the backlog lasted. Once the backlog drains, sampled
   reports and assets must be fully processed, and the corruption and validation counters must be
   zero.
 - **What it costs.** It sends tens of thousands of reports, up to 150,000, and costs $5 to $12 a

@@ -964,6 +964,7 @@ sat_case() {
 ) && ok "saturation verdict: the fixture passes, with its interval and runs" || bad "saturation verdict: the fixture"
 (
   lib
+  fails=0 # this subshell's own count: bad here cannot reach the parent's
   sat_case "a gap in the backlog samples fails" 'del(.samples[] | select(.t > $b + 1400 and .t < $b + 1600))' "gap longer than"
   sat_case "a backlog that emptied in the interval fails" '(.samples[] | select(.t == $b + 1500) | .count) = 0' "emptied inside"
   sat_case "a failed backlog read in the interval fails" '(.samples[] | select(.t == $b + 1500) | .count) = null' "could not be read"
@@ -978,8 +979,8 @@ sat_case() {
   sat_case "a decision for another report does not count" \
     '(.events[] | select(.t == ($b + 1500) * 1000) | .message) = ({message: "decided", observationId: "smoke-other-1"} | tojson)' \
     "committed no decision"
-  sat_case "a run in the interval that did not complete fails" \
-    '.events += [{t: (($b + 1500) * 1000), stream: "s2", message: "START RequestId: rx Version: $LATEST"}]' "did not complete: rx"
+  sat_case "another run in the interval that did not complete fails" \
+    '.events += [{t: (($b + 2400) * 1000), stream: "s2", message: "START RequestId: rx Version: $LATEST"}]' "did not complete: rx"
   sat_case "a missing heartbeat fails" 'del(.heartbeats[] | select(.t == $b + 2700))' "no TodoSweepRuns heartbeat"
   sat_case "an unreadable heartbeat fails" '.heartbeats = null' "TodoSweepRuns could not be read"
   sat_case "a worker below its reserved concurrency fails" '.concurrency |= map(.v = 1)' "never reached its reserved concurrency"
@@ -989,7 +990,16 @@ sat_case() {
   sat_case "a backlog that never passed the cutoff fails" '.samples |= map(.oldest = .t)' "never reached the sweep"
   sat_case "a nonzero integrity counter fails" '.counters.Corruption = 2' "Corruption summed to 2"
   sat_case "unreadable integrity counters fail" '.counters = null' "integrity counters could not be read"
-)
+  sat_case "a qualifying run that crashed fails, even if later runs completed" \
+    '.events += [{t: (($b + 3000) * 1000), stream: "s1", message: "START RequestId: r3 Version: $LATEST"},
+                 {t: (($b + 3600) * 1000), stream: "s1", message: ({message: "to-do sweep finished", completed: true} | tojson)}]
+     | del(.events[] | select(.t == ($b + 1800) * 1000))' "did not complete"
+  sat_case "a run that started with no load to-do past its cutoff fails" \
+    '(.samples[] | select(.t >= $b + 1980 and .t <= $b + 2100) | .oldest) = ($b + 1900)' "started with no load to-do past its cutoff"
+  sat_case "a run with no backlog sample before it fails" \
+    'del(.samples[] | select(.t >= $b + 1900 and .t <= $b + 2100))' "no backlog sample shortly before sweep run r2"
+  exit $((fails > 0))
+) || bad "saturation verdict: a case above failed"
 (
   lib
   ENVIRONMENT=dev
@@ -1007,13 +1017,20 @@ sat_case() {
     local n; n=$(($(cat "$TMPD/metric.calls") + 1)); echo "$n" > "$TMPD/metric.calls"
     ((n >= 3)) && echo '[{"t":600,"v":120000}]' || echo '[]'
   }
-  [[ $(sat_metric_until ns m d Maximum 0 900 600 $(($(date +%s) + 600))) == '[{"t":600,"v":120000}]' ]] || exit 1
+  [[ $(sat_metric_until ns m d Maximum 0 900 600 600 $(($(date +%s) + 600))) == '[{"t":600,"v":120000}]' ]] || exit 1
   [[ $(cat "$TMPD/metric.calls") == 3 ]] || exit 2
   echo 0 > "$TMPD/metric.calls"
   sat_metric() { echo '[]'; }
-  [[ $(sat_metric_until ns m d Maximum 0 900 600 $(($(date +%s) - 1))) == '[]' ]] || exit 3
+  [[ $(sat_metric_until ns m d Maximum 0 900 600 600 $(($(date +%s) - 1))) == '[]' ]] || exit 3
   sat_metric() { return 1; }
-  ! sat_metric_until ns m d Maximum 0 900 600 $(($(date +%s) + 600)) >/dev/null
+  ! sat_metric_until ns m d Maximum 0 900 600 600 $(($(date +%s) + 600)) >/dev/null || exit 4
+  # An earlier minute published late is waited for too, not only the last one.
+  echo 0 > "$TMPD/metric.calls"
+  sat_metric() {
+    local n; n=$(($(cat "$TMPD/metric.calls") + 1)); echo "$n" > "$TMPD/metric.calls"
+    ((n >= 2)) && echo '[{"t":540,"v":1},{"t":600,"v":1},{"t":660,"v":1}]' || echo '[{"t":540,"v":1},{"t":660,"v":1}]'
+  }
+  [[ $(sat_metric_until ns m d Maximum 0 900 540 660 $(($(date +%s) + 600)) | jq length) == 3 && $(cat "$TMPD/metric.calls") == 2 ]]
 ) && ok "a late metric is read again until it arrives; one that never does is returned missing; a failed read fails" ||
   bad "sat_metric_until (case $?)"
 (
@@ -1140,6 +1157,7 @@ sat_case() {
 (
   lib
   AWS_ACCESS_KEY_ID=AKIDEXAMPLE AWS_SECRET_ACCESS_KEY=secretexample AWS_SESSION_TOKEN=sess
+  export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
   out=$(curl_secrets bearer ""); rc=$?
   [[ $rc -ne 0 && -z "$out" ]] || exit 1
   [[ $(curl_secrets bearer tok) == 'header = "Authorization: Bearer tok"' ]] || exit 2
@@ -1171,6 +1189,32 @@ sat_case() {
   [[ $(sat_round 1) == "100 0" ]] || exit 4
   [[ ! -e "$TMPD/pwned" ]]
 ) && ok "a load batch needs a token, and only whole numbers from a response are counted" || bad "sat_batch numbers (case $?)"
+(
+  lib
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+  TMP="$TMPD/creds"; mkdir -p "$TMP"; echo 0 > "$TMPD/export.calls"
+  aws() {
+    [[ "$*" == *export-credentials* ]] || return 0
+    echo $(($(cat "$TMPD/export.calls") + 1)) > "$TMPD/export.calls"
+    [[ -n "${STUB_EXPORT_FAILS:-}" ]] && return 255
+    jq -cn --arg e "$(command date -u -d "@$(($(command date +%s) + ${STUB_LIFE:-3600}))" +%Y-%m-%dT%H:%M:%SZ)" \
+      --arg k "AK$(cat "$TMPD/export.calls")" '{Version: 1, AccessKeyId: $k, SecretAccessKey: "sk", SessionToken: "st", Expiration: $e}'
+  }
+  [[ $(curl_secrets iam | head -1) == 'user = "AK1:sk"' ]] || exit 1
+  [[ $(curl_secrets iam | head -1) == 'user = "AK1:sk"' && $(cat "$TMPD/export.calls") == 1 ]] || exit 2
+  [[ $(stat -c %a "$TMP/iam-creds") == 600 ]] || exit 3
+  # Within 10 minutes of expiry: renewed.
+  rm -f "$TMP/iam-creds"; STUB_LIFE=300 curl_secrets iam >/dev/null
+  [[ $(curl_secrets iam | head -1) == 'user = "AK3:sk"' ]] || exit 4
+  # A renewal that fails keeps the old copy; with no copy at all, nothing is sent.
+  rm -f "$TMP/iam-creds"; STUB_LIFE=300 curl_secrets iam >/dev/null
+  [[ $(STUB_EXPORT_FAILS=1 curl_secrets iam | head -1) == 'user = "AK4:sk"' ]] || exit 5
+  rm -f "$TMP/iam-creds"
+  out=$(STUB_EXPORT_FAILS=1 curl_secrets iam); [[ $? -ne 0 && -z "$out" ]] || exit 6
+  # The CLI is not handed a frozen copy: the main flow exports no AWS keys.
+  ! grep -qE '^export AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)' "$SMOKE"
+) && ok "curl's AWS credentials are renewed before they expire, kept private, and never frozen for the CLI" ||
+  bad "iam_creds (case $?)"
 (
   # A run's sweep log is far larger than one command-line argument may be (128 KiB on Linux).
   lib

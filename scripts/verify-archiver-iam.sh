@@ -670,10 +670,13 @@ exists() {
   aws dynamodb get-item --region "$REGION" --table-name "$TABLE" --consistent-read --key "$1" \
     --output json 2>/dev/null | jq -e '.Item' >/dev/null
 }
-# read_fails KEY: whether that read itself fails, so a failed read is never taken for "absent".
-read_fails() {
-  ! aws dynamodb get-item --region "$REGION" --table-name "$TABLE" --consistent-read --key "$1" \
-    --output json >/dev/null 2>&1
+# absent KEY: 0 only when one strongly consistent read succeeds and finds no item, so a failed
+# read is never taken for "absent" (a missing item is a successful read with no output).
+absent() {
+  local out
+  out=$(aws dynamodb get-item --region "$REGION" --table-name "$TABLE" --consistent-read --key "$1" \
+    --output json 2>/dev/null) || return 1
+  [[ -z "$out" ]] || jq -e 'has("Item") | not' <<<"$out" >/dev/null 2>&1
 }
 if wait_until refused_by_condition transact "$INGEST_TX"; then
   result "ingest: observation and to-do pass IAM in one transaction" ok
@@ -683,8 +686,7 @@ else
 fi
 # Nothing reached the table, so no to-do insert reaches the processing worker's stream. A failed
 # read is not taken for an absent item.
-if ! read_fails "$INGEST_OBS_KEY" && ! read_fails "$INGEST_TODO_KEY" &&
-  ! exists "$INGEST_OBS_KEY" && ! exists "$INGEST_TODO_KEY"; then
+if absent "$INGEST_OBS_KEY" && absent "$INGEST_TODO_KEY"; then
   result "ingest: that transaction wrote nothing (no to-do reaches the stream)" ok
 else
   result "ingest: that transaction wrote nothing (no to-do reaches the stream)" failed \

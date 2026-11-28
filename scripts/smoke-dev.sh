@@ -189,16 +189,47 @@ redact() {
 
 # HTTP helpers. Each writes the response body to $TMP/body and prints the status code.
 # Credentials go to curl through a config file on a pipe, never on its command line.
+# iam_creds: the AWS credentials curl signs with, as export-credentials JSON. Keys already in the
+# environment are used as they are. Otherwise they live in $TMP/iam-creds (mode 600), renewed
+# from the AWS CLI's credential chain once they are within 10 minutes of expiring, so a run longer
+# than a session keeps working; a file is used because every caller runs in a subshell. Fails,
+# printing nothing, when there are none.
+iam_creds() {
+  local f="${TMP:-}/iam-creds" exp
+  if [[ -n "${AWS_ACCESS_KEY_ID:-}" ]]; then
+    jq -cn --arg a "$AWS_ACCESS_KEY_ID" --arg s "${AWS_SECRET_ACCESS_KEY:-}" --arg t "${AWS_SESSION_TOKEN:-}" \
+      '{AccessKeyId: $a, SecretAccessKey: $s} + (if $t == "" then {} else {SessionToken: $t} end)'
+    return 0
+  fi
+  [[ -n "${TMP:-}" ]] || return 1
+  if [[ -s "$f" ]]; then
+    exp=$(jq -r '.Expiration // empty' "$f" 2>/dev/null)
+    if [[ -z "$exp" ]] || (($(date -u -d "$exp" +%s 2>/dev/null || echo 0) - $(date +%s) > 600)); then
+      cat "$f"
+      return 0
+    fi
+  fi
+  if (umask 077 && aws configure export-credentials --format process > "$f.new" 2>/dev/null) &&
+    jq -e '.AccessKeyId and .SecretAccessKey' "$f.new" >/dev/null 2>&1; then
+    mv "$f.new" "$f"
+  else
+    rm -f "$f.new"
+    [[ -s "$f" ]] || return 1 # nothing newer: the old copy may still have minutes left
+  fi
+  cat "$f"
+}
+
 # curl_secrets iam | bearer TOKEN: curl config lines for one kind of credential. "iam" is for a
 # request curl signs (--aws-sigv4); "bearer" with an empty token prints nothing and fails, so a
 # missing token sends no credentials at all, never the AWS keys (which an unsigned request would
 # carry as plain Basic authentication).
 curl_secrets() {
+  local creds
   case "${1:-}" in
     iam)
-      printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
-      [[ -n "${AWS_SESSION_TOKEN:-}" ]] && printf 'header = "x-amz-security-token: %s"\n' "$AWS_SESSION_TOKEN"
-      return 0
+      creds=$(iam_creds) || return 1
+      jq -r '"user = \"\(.AccessKeyId):\(.SecretAccessKey)\"",
+        (.SessionToken // empty | "header = \"x-amz-security-token: \(.)\"")' <<<"$creds"
       ;;
     bearer)
       [[ -n "${2:-}" ]] || return 1
@@ -1388,12 +1419,10 @@ case "$ENVIRONMENT" in
     die "refusing to smoke-test environment '$ENVIRONMENT'; it writes permanent observations. Set SMOKE_CONFIRM=$ENVIRONMENT to proceed." ;;
 esac
 
-creds=$(aws configure export-credentials --format process 2>/dev/null) || die "no AWS credentials"
-AWS_ACCESS_KEY_ID=$(jq -er .AccessKeyId <<<"$creds") || die "credentials have no access key"
-AWS_SECRET_ACCESS_KEY=$(jq -er .SecretAccessKey <<<"$creds") || die "credentials have no secret key"
-AWS_SESSION_TOKEN=$(jq -r '.SessionToken // empty' <<<"$creds")
-export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-unset creds
+# The AWS CLI keeps its own credential chain, which renews itself (an SSO or assumed-role session
+# can expire during a long run); curl signs with iam_creds, renewed the same way.
+aws configure export-credentials --format process 2>/dev/null | jq -e '.AccessKeyId and .SecretAccessKey' >/dev/null ||
+  die "no AWS credentials"
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "cannot identify your AWS account"
 [[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG is for $ACCOUNT"
 

@@ -165,6 +165,12 @@ grep -q "put-item .*SRC#iam-check-[^\"]*\"},\"sk\":{\"S\":\"OBS#ingest" "$AWS_LO
 out=$(STUB_INGEST_WRITTEN=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
 grep -q "^FAIL ingest: that transaction wrote nothing (no to-do reaches the stream)" <<<"$out" &&
   ok "an ingest item found after the transaction fails the nothing-written check" || bad "a written ingest item was not caught"
+# A read of an ingest key that fails is never taken for "absent".
+: > "$AWS_LOG"
+out=$(STUB_DENY='get-item --region example-region-1 --table-name muster-dev-observations --consistent-read --key {"pk":{"S":"TODO#' \
+  STUB_DENY_CODE=InternalServerError bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL ingest: that transaction wrote nothing (no to-do reaches the stream)" <<<"$out" &&
+  ok "a failed read of an ingest key fails the nothing-written check" || bad "a failed read passed for absent"
 
 # A restore's observations stage is probed against its fresh tables, never with fresh = live.
 : > "$AWS_LOG"

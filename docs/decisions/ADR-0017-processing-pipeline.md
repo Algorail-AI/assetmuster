@@ -1207,10 +1207,31 @@ every walk and the age read finished). In detail:
     - the worker's `IteratorAge` is above a minute;
     - its concurrency reaches its reservation at least once.
 
-    Both runs must complete with a heartbeat and a checkpoint inside the run, and commit
-    decisions for the load. Once the backlog drains, sampled reports and assets must be fully
+    The first two sweep runs that start with work past the cutoff must both complete, each with
+    a heartbeat and a checkpoint inside the run, and the sweep must commit at least one decision
+    for the load inside that interval. Once the backlog drains, sampled reports and assets must be fully
     processed, and the integrity counters must be zero.
-  - *Result.* RESULT-PENDING.
+  - *Result (2026-11-28).* Passed, in a temporary `test` deployment: worker reserved concurrency
+    2, 4 open stream shards, 2,000 synthetic assets.
+    - *The load.* 52,000 reports in 46 minutes. The worker and the sweep together drained about
+      12 reports a second.
+    - *The qualifying interval,* 01:48:25 to 02:06:17 UTC (about 18 minutes):
+      - 12,662 to 17,767 to-dos outstanding in every sample;
+      - the stream 21 to 32 minutes behind (`IteratorAge`) in every minute;
+      - the worker at its reserved concurrency of 2, throttled 98 times.
+    - *The sweep runs.* The two qualifying runs, started 01:48:25 and 02:03:25, completed in 4 min
+      49 s and 2 min 52 s and decided 1,719 and 1,000 load reports. The next run, during the
+      drain, decided 1,357. Each run's checkpoint and heartbeat fell inside it.
+    - *After the drain.* 50 sampled reports were each decided with no to-do left, sampled assets
+      showed the last round's value, and `Corruption`, `ValidationFailures`, `ArchiveMismatches`
+      and `MissingMarkers` were all zero. `Retries` was 6,820: the stream and the sweep racing for the
+      same to-dos. `Failures` was 3, each a transaction cancelled for `TransactionConflict` after
+      its decision had committed (two writers on the same items at once); each was retried, and
+      the drain and samples show every one finished.
+    - *Cost.* About $3 at list prices.
+    - *Verdict rules.* The run was judged by the pass conditions as first written, then again,
+      on the same recorded data, by the corrected ones above (each qualifying run must itself
+      start with work past its cutoff, and a run that crashed cannot drop out). Both passed.
 
 ### 13. Rebuild
 

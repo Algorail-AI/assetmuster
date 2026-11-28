@@ -197,15 +197,17 @@ sat_metric() {
     jq -ce --arg s "$4" '[.Datapoints[]? | {t: (.Timestamp | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601), v: .[$s]}] | sort_by(.t)'
 }
 
-# sat_metric_until NAMESPACE METRIC DIMENSION STAT FROM TO LAST-MINUTE DEADLINE: sat_metric, read
-# again every 30 seconds until it has a datapoint for LAST-MINUTE or the deadline passes (a
-# metric can be published minutes late). Prints the last read; fails only when a read fails.
+# sat_metric_until NAMESPACE METRIC DIMENSION STAT FROM TO FIRST-MINUTE LAST-MINUTE DEADLINE:
+# sat_metric, read again every 30 seconds until it has a datapoint for every minute from
+# FIRST-MINUTE to LAST-MINUTE or the deadline passes (a metric can be published minutes late).
+# Prints the last read; fails only when a read fails.
 sat_metric_until() {
   local got
   while :; do
     got=$(sat_metric "$1" "$2" "$3" "$4" "$5" "$6") || return 1
-    jq -e --argjson m "$7" 'any(.[]; .t == $m)' <<<"$got" >/dev/null && break
-    (($(date +%s) >= $8)) && break
+    jq -e --argjson a "$7" --argjson b "$8" '([.[].t] | map({key: tostring, value: true}) | from_entries) as $have
+      | all(range($a; $b + 1; 60); $have[tostring] == true)' <<<"$got" >/dev/null && break
+    (($(date +%s) >= $9)) && break
     sleep 30
   done
   echo "$got"
@@ -249,12 +251,22 @@ sat_verdict() {
           | ([$lines[] | select(.id == $s.id and .j.message == "decided"
                 and ((.j.observationId // "") | startswith($in.prefix))) | .t]) as $dec
           | $s + {finish: $fin, decided: ($dec | length), decidedAt: $dec}]) as $runs
-    | (if $eligible == null then [] else
-        [$runs[] | select(.start >= $eligible and .finish != null)] | .[0:2] end) as $q
-    | (if ($q | length) == 2 then {from: $q[0].start, to: $q[1].finish} else null end) as $iv
+    # The qualifying runs: the first two to start once the backlog had passed the cutoff, whether
+    # or not they completed, so a run that crashed cannot drop out of the interval.
+    | (if $eligible == null then [] else [$runs[] | select(.start >= $eligible)] | .[0:2] end) as $q
+    | (if ($q | length) == 2 and $q[1].finish != null then {from: $q[0].start, to: $q[1].finish} else null end) as $iv
     | [
         (if $eligible == null then "the backlog never reached the sweep'"'"'s cutoff: no sample had an outstanding to-do older than \($in.cutoff) seconds" else empty end),
-        (if $eligible != null and ($q | length) < 2 then "fewer than two sweep runs started after the backlog reached the cutoff and completed (\($q | length))" else empty end),
+        (if $eligible != null and ($q | length) < 2 then "fewer than two sweep runs started after the backlog reached the cutoff (\($q | length))" else empty end),
+        ($q[] | select(.finish == null) | "sweep run \(.id), one of the two qualifying runs, did not complete"),
+        # Each qualifying run had work past its own cutoff when it started: the last sample before
+        # its start, at most maxGap earlier, had a load to-do older than the cutoff.
+        ($q[] | . as $r
+          | ([$samples[] | select(.t <= $r.start and .t >= $r.start - $in.maxGap)] | last) as $b
+          | if $b == null or $b.count == null then "no backlog sample shortly before sweep run \($r.id) started"
+            elif ($b.count <= 0 or $b.oldest == null or $b.oldest <= 0 or $b.oldest > $r.start - $in.cutoff) then
+              "sweep run \($r.id) started with no load to-do past its cutoff"
+            else empty end),
         (if $iv != null then
           ([$runs[] | select(.start >= $iv.from and .start <= $iv.to and .finish == null) | .id] as $bad
             | if ($bad | length) > 0 then "a sweep run in the interval did not complete: \($bad | join(", "))" else empty end),
@@ -274,10 +286,11 @@ sat_verdict() {
             ([$in.concurrency[] | select(.t >= ($iv.from | minute) and .t <= $iv.to) | .v] | max // 0) as $c
             | if $c < $in.reserved then "the worker never reached its reserved concurrency (\($in.reserved)) in the interval; at most \($c)" else empty end end),
           (if $in.heartbeats == null then "the sweep'"'"'s TodoSweepRuns could not be read" else
-            ($q[] | . as $r | ($r.finish | minute) as $m
+            ($q[] | select(.finish != null) | . as $r | ($r.finish | minute) as $m
               | if any($in.heartbeats[]; (.t == $m or .t == $m + 60) and .v >= 1) then empty
                 else "sweep run \($r.id) has no TodoSweepRuns heartbeat for the minute it finished" end) end),
-          ($q | to_entries[] | .key as $k | .value as $r
+          # A run that did not complete is reported above; it has no finish to read after.
+          ($q | to_entries[] | select(.value.finish != null) | .key as $k | .value as $r
             | ([$samples[] | select(.t > $r.finish)] | first) as $after
             | if $after == null or $after.lastRunAt == null then "no checkpoint was read after sweep run \($r.id) finished"
               elif $after.lastRunAt < ($r.start - 1) or $after.lastRunAt > ($r.finish + 5) then "the checkpoint read after sweep run \($r.id) finished does not fall inside that run"
@@ -290,6 +303,7 @@ sat_verdict() {
           ($in.counters | to_entries[] | select(.value != 0) | "\(.key) summed to \(.value) over the run") end)
       ] as $failures
     | {pass: ($failures | length == 0), failures: $failures, eligibleAt: $eligible, interval: $iv,
+       qualifying: [$q[] | {id, start, finish}],
        runs: [$runs[] | {id, start, finish, decided}],
        maxConcurrency: (if $iv != null and $in.concurrency != null then ([$in.concurrency[] | select(.t >= ($iv.from | minute) and .t <= $iv.to) | .v] | max) else null end),
        throttles: (if $iv != null and $in.throttles != null then ([$in.throttles[] | select(.t >= ($iv.from | minute) and .t <= $iv.to) | .v] | add // 0) else null end)}'
@@ -397,8 +411,8 @@ saturation_check() {
       next_look=$((next_look + 300))
       if sat_sweep_events $(((t0 - 60) * 1000)) "$TMP/sat-events.json"; then
         read -r qualified second_finish < <(sat_input "$TMP/sat-events.json" '[]' '[]' '[]' '[]' '{}' | sat_verdict |
-          jq -r '[.eligibleAt as $e | .runs[] | select($e != null and .start >= $e and .finish != null)] | .[0:2]
-            | "\(length) \(if length == 2 then (.[1].finish | floor) else 0 end)"')
+          jq -r '.qualifying | [.[] | select(.finish != null)] as $done
+            | "\($done | length) \(if ($done | length) == 2 then (.[1].finish | floor) else 0 end)"')
       fi
       echo "     $(date -u +%H:%M) backlog $SAT_COUNT to-dos, drain ~${rate}/s, $sent sent, ${qualified:-0} of 2 qualifying sweep runs done"
     fi
@@ -453,14 +467,15 @@ saturation_check() {
 
   from=$((t0 - 60))
   local fn_dim="Name=FunctionName,Value=$PROCESSING" env_dim="Name=Environment,Value=$ENVIRONMENT" counters
-  local ia conc thr hb settle_deadline=$(($(date +%s) + SAT_SETTLE)) last_minute
+  local ia conc thr hb settle_deadline=$(($(date +%s) + SAT_SETTLE)) minutes
   events=ok
   sat_sweep_events $((from * 1000)) "$TMP/sat-events.json" || events=null
-  # Every minute of the load is read, and the verdict picks the interval's minutes out of it. The
-  # interval's last minute is waited for: the worker is busy then, so a datapoint must come.
-  last_minute=$(sat_input "$TMP/sat-events.json" '[]' '[]' '[]' '[]' '{}' | sat_verdict |
-    jq -r 'if .interval then (.interval.to / 60 | floor) * 60 else empty end')
-  ia=$(sat_metric_until AWS/Lambda IteratorAge "$fn_dim" Maximum "$from" "$to" "${last_minute:-0}" "$settle_deadline") || ia=null
+  # Every minute of the load is read, and the verdict picks the interval's minutes out of it. All
+  # of the interval's minutes are waited for: the worker is busy then, so each must have a
+  # datapoint.
+  minutes=$(sat_input "$TMP/sat-events.json" '[]' '[]' '[]' '[]' '{}' | sat_verdict |
+    jq -r 'if .interval then "\((.interval.from / 60 | floor) * 60) \((.interval.to / 60 | floor) * 60)" else "0 0" end')
+  ia=$(sat_metric_until AWS/Lambda IteratorAge "$fn_dim" Maximum "$from" "$to" ${minutes:-0 0} "$settle_deadline") || ia=null
   conc=$(sat_metric AWS/Lambda ConcurrentExecutions "$fn_dim" Maximum "$from" "$to") || conc=null
   thr=$(sat_metric AWS/Lambda Throttles "$fn_dim" Sum "$from" "$to") || thr=null
   hb=$(sat_metric Muster/Processing TodoSweepRuns "$env_dim" Sum "$from" "$to") || hb=null
