@@ -67,6 +67,11 @@ And these, which the configuration accepts but you will want to change:
   out for the first deploy and add it afterwards.
 - `alarms.topicArn`: create the topic first, as [Alarm notifications](#alarm-notifications)
   describes, so the alarms reach someone from the start.
+- `adminApi.iamRoutes`, the IAM-signed administration routes, is on by default. `make smoke` and
+  the curl steps in [First-time setup](#first-time-setup-after-deploy) need it. Production
+  advice is to turn it off (see [People sign-in](#people-sign-in)). Either keep it on until the
+  first smoke run has passed, then turn it off and deploy again, or turn it off from the start
+  and do the first-time setup in the browser as an administrator.
 
 Then check the file, exactly as the deployment will read it, without deploying anything:
 
@@ -708,9 +713,10 @@ has arrived.** Until then, treat them as silent.
   with processing on, the to-do, projection, decision-archive and re-merge sweeps') treat silence
   as breaching, so they start in ALARM and clear only after their scheduled runs succeed and are
   evaluated. In a fresh production install on 2026-11-28 they cleared after about 5 minutes
-  (decision archive), 15 minutes (to-do and projection), an hour (re-merge) and two hours
-  (archive). Longer means a run is failing.
-- **Turning the evidence copy on** sets off `evidence-copy-stopped` straight away. It clears two to
+  (decision archive), 15 minutes (to-do and projection), an hour (re-merge) and two hours and
+  twenty minutes (archive, which needs runs in two of its last three clock hours). Over three
+  hours means a run is failing.
+- **Turning the evidence copy on** sets off `evidence-copy-stopped` straight away. It clears one to
   three hours later (see [The two alarms](#the-two-alarms)).
 - **Pausing processing** for three hours sets off `processing-remerge-heartbeat`. That is expected
   during a pause, a rebuild or a restore.
@@ -1294,22 +1300,32 @@ assets after one year, growing every year.
 
 ### Setting it up
 
+Run these from `infrastructure/`, as in [Deploy](#deploy).
+
 **A copy in this account** (any region). The copy is part of the main deployment:
 
-1. Bootstrap the copy's region for CDK once:
-   `pnpm --filter @muster/infrastructure exec cdk bootstrap aws://ACCOUNT/COPY-REGION`.
+1. If the copy's region differs from the deployment's, bootstrap it for CDK once:
+   `MUSTER_CONFIG=config/prod.json pnpm -s cdk bootstrap aws://ACCOUNT/COPY-REGION`.
 2. Deploy as usual: `cdk deploy --all` creates the copy stack, `<prefix>-<env>-evidence-copy`,
    before the storage stack.
 
 **A copy in another account.** It is deployed on its own, with that account's credentials, so
-the deployment's account never gets access there:
+the deployment's account never gets access there. Set `evidenceCopy.account` to the copy
+account first.
 
-1. In the copy account, bootstrap the copy's region for CDK once, without `--trust`. Trusting
-   the deployment's account would give it administrator access to the copy account, and defeat
-   the point of a second account.
+1. With the copy account's credentials, bootstrap the copy's region for CDK once, without
+   `--trust`:
+
+   ```bash
+   MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" bootstrap aws://COPY-ACCOUNT/COPY-REGION
+   ```
+
+   `-a "npx tsx bin/evidence-copy.ts"` runs the copy's own small app instead of the main one.
+   Trusting the deployment's account would give it administrator access to the copy account, and
+   defeat the point of a second account.
 2. With the copy account's credentials:
    `MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" deploy`.
-   The copy bucket's policy lets only the deployment's replication role
+   It takes under a minute. The copy bucket's policy lets only the deployment's replication role
    (`<prefix>-<env>-evidence-copy`) write copies, and nothing delete them.
 3. With the deployment's credentials, deploy as usual. The main app never touches the copy
    account.
@@ -1323,7 +1339,9 @@ scripts/evidence-copy-backfill.sh infrastructure/config/prod.json --verify
 
 The backfill runs an S3 Batch Replication job over the files S3 has never copied, and over any
 whose copy failed. It writes no manifest or report files.
-- It shows the estimated cost and asks first.
+- It shows the estimated cost and asks first. S3 counts a bucket's files once a day, so on a new
+  deployment it says "S3 has not counted" the bucket yet and gives the price per million files.
+  At a few hundred files the job costs about $0.25.
 - It waits for the job, and fails unless every file was copied.
 - When nothing is left to copy, it says so and succeeds. (S3 itself marks that job failed, with
   "no keys matching the filter criteria".)
@@ -1357,8 +1375,9 @@ The checker reads only the replication configuration and archive headers.
 
 Expect this alarm, and its email, as soon as the copy is first deployed. The hours before the
 checker existed count as failures, and the older files it samples are not copied until the
-backfill has run. Run the backfill straight away. The alarm then clears on its own once two
-complete clock hours have passed with the copy healthy: two to three hours after the deploy.
+backfill has run. Run the backfill straight away. The alarm then clears on its own at the end of
+the second clock hour with a clean check: one to three hours after the deploy (an hour and forty
+minutes in the 2026 install test).
 
 Switching copying off fires the alarm one to three hours later, at the end of the second clock
 hour in which the checker found it off (tested in dev). Once it is back on, the alarm clears after
@@ -1424,9 +1443,29 @@ region. When only the tables are lost, the evidence restore below is all you nee
 S3 copies the restored files to the copy again, as identical second versions: a one-off cost. A
 later copy-back still takes the first version.
 
-To **practise** without touching the live evidence, copy back into an empty scratch bucket:
-`--into <bucket> --into-region <region>`. Compare it with the evidence bucket by key and size, then
-delete it.
+To **practise** without touching the live evidence, copy back into an empty scratch bucket in the
+deployment's account, compare it with the evidence bucket, then delete it. Use the same role as
+for a real copy-back:
+
+```bash
+REGION=us-east-1
+SCRATCH=muster-prod-drill-$(date +%Y%m%d%H%M)   # any unused bucket name
+aws s3api create-bucket --region "$REGION" --bucket "$SCRATCH"
+# outside us-east-1, add: --create-bucket-configuration LocationConstraint="$REGION"
+scripts/evidence-copy-back.sh infrastructure/config/prod.json --into "$SCRATCH" --into-region "$REGION"
+
+EVIDENCE=$(aws cloudformation describe-stacks --region "$REGION" --stack-name muster-prod-storage \
+  --query "Stacks[0].Outputs[?OutputKey=='EvidenceBucketName'].OutputValue" --output text)
+list() { aws s3api list-objects-v2 --bucket "$1" --query 'Contents[].[Key,Size]' --output text | sort; }
+diff <(list "$EVIDENCE") <(list "$SCRATCH")     # no output: every file, at the same size
+
+aws s3 rb "s3://$SCRATCH" --force               # delete the scratch bucket and its files
+```
+
+Lines from `diff` starting with `<` are files only in the evidence bucket: usually evidence
+written after the copy-back started. The IAM probe's test files never show: the probe deletes
+them from the evidence bucket afterwards, and the copy-back leaves out the copies that remain. In the 2026 install test,
+111 files took five seconds and matched exactly, and a byte-for-byte check of every file agreed.
 
 ## Restoring from the evidence
 
@@ -1527,12 +1566,91 @@ code assumes a partition.
 
 ## Remove
 
+Removing a deployment deletes its inventory and its evidence. Export what you want to keep first.
+
 ```bash
-MUSTER_CONFIG=config/dev.json pnpm -s cdk destroy --all
+cd infrastructure
+MUSTER_CONFIG=config/prod.json pnpm -s cdk destroy --all     # asks first; --force does not
+cd ..
 ```
 
 With `removalPolicy: destroy` (development), this deletes the tables and empties and removes
 the buckets, the evidence copy among them (nothing in a destroyable deployment is ever locked).
-With `retain`, the data stores survive stack deletion and must be removed by hand; a locked
-evidence copy cannot be emptied until its lock runs out. A copy in another account is removed
-from that account, with `cdk -a "npx tsx bin/evidence-copy.ts" destroy`.
+It took seven minutes in the 2026 install test.
+
+**With `retain`, the data stores survive**, by design, and you delete them by hand:
+- the tables: observations, control and every inventory generation, each with deletion
+  protection on;
+- both Cognito user pools, collectors and people, with deletion protection on, and everyone in
+  them;
+- the evidence bucket and its access-log bucket and, with web hosting, the site bucket and its
+  log bucket. They are versioned, so every version and delete marker must go;
+- the log groups: `/muster/<env>/...`, `/aws/vendedlogs/muster/<env>/people-auth-events`, and the
+  web deployment helper's under `/aws/lambda/<prefix>-<env>-web-`.
+
+Each command below lists what it found and deleted. Replace `REGION` and `P` (your
+`<prefix>-<env>`) first:
+
+```bash
+REGION=us-east-1; P=muster-prod; ENV=prod
+
+# Tables
+for t in $(aws dynamodb list-tables --region "$REGION" --query "TableNames[?starts_with(@, '$P-')]" --output text); do
+  aws dynamodb update-table --region "$REGION" --table-name "$t" --no-deletion-protection-enabled >/dev/null &&
+    aws dynamodb delete-table --region "$REGION" --table-name "$t" >/dev/null && echo "deleted table $t"
+done
+
+# User pools (changing a pool's settings resets the ones not named, which no longer matters)
+for id in $(aws cognito-idp list-user-pools --region "$REGION" --max-results 60 \
+    --query "UserPools[?starts_with(Name, '$P-')].Id" --output text); do
+  aws cognito-idp update-user-pool --region "$REGION" --user-pool-id "$id" --deletion-protection INACTIVE &&
+    aws cognito-idp delete-user-pool --region "$REGION" --user-pool-id "$id" && echo "deleted user pool $id"
+done
+
+# Buckets: every version and delete marker, 500 of each at a time, then the bucket
+empty_bucket() {
+  local page errors
+  while page=$(aws s3api list-object-versions --bucket "$1" --max-items 500 --output json \
+      --query '{Objects: [Versions, DeleteMarkers][][].{Key: Key, VersionId: VersionId}}') &&
+    [[ $(jq '.Objects | length' <<<"$page") -gt 0 ]]; do
+    errors=$(aws s3api delete-objects --bucket "$1" --delete "$page" \
+      --query 'length(Errors || `[]`)' --output text) && [[ $errors == 0 ]] ||
+      { echo "could not delete every file in $1" >&2; return 1; }
+  done
+}
+for b in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, '$P-')].Name" --output text); do
+  echo "bucket $b"   # check each one is this deployment's before you go on
+done
+for b in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, '$P-')].Name" --output text); do
+  empty_bucket "$b" && aws s3api delete-bucket --bucket "$b" && echo "deleted bucket $b"
+done
+
+# Log groups
+for prefix in "/muster/$ENV/" "/aws/vendedlogs/muster/$ENV/" "/aws/lambda/$P-"; do
+  for g in $(aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$prefix" \
+      --query 'logGroups[].logGroupName' --output text); do
+    aws logs delete-log-group --region "$REGION" --log-group-name "$g" && echo "deleted log group $g"
+  done
+done
+```
+
+Bucket names are global across AWS accounts, so check the list the first loop prints before the
+second deletes them. Another deployment in the same account and region whose `<prefix>-<env>`
+starts the same way (`muster-prod` and `muster-prod2`) is matched too: narrow the prefix if you
+have one.
+
+**A copy in another account** is removed from that account, with its credentials: from
+`infrastructure/`, `MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" destroy`.
+Under `retain` that leaves the copy bucket and its access-log bucket: delete them with the bucket
+commands above, run with the copy account's credentials. A locked copy cannot be emptied until its
+lock runs out.
+
+**What stays:**
+- DynamoDB keeps a system backup of each deleted table for 35 days, at no charge, and then deletes
+  it. `aws dynamodb list-backups --backup-type SYSTEM` lists them.
+- What you made yourself:
+  - the alarm topic: delete it. If `aws sns list-subscriptions` still shows its email
+    subscription, remove that with `aws sns unsubscribe`;
+  - the topic's key: delete its alias, and schedule the key's deletion with the 7-day minimum wait;
+  - the CDK bootstrap stack. Other CDK apps in the account and region use it too. Delete it only
+    when none do, then its staging bucket, which the stack keeps (empty it with `empty_bucket`).
