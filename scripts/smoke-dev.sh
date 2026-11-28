@@ -935,12 +935,20 @@ delete_person() { # prints deleted, absent, or failed
 new_person() {
   local user=$1 group=${2:-} pw r session secret code
   pw="$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')Aa1!"
-  if ! idp admin-create-user "$(jq -cn --arg p "$PEOPLE_POOL" --arg u "$user" \
-    '{UserPoolId: $p, Username: $u, MessageAction: "SUPPRESS"}')" >/dev/null 2>"$TMP/create-$user.err"; then
-    # A name that already exists belongs to someone else: never record it, so cleanup leaves it
-    # alone. Any other failure may still have created the user, and the run's random ID means
-    # nobody else could have, so it is recorded for cleanup.
-    grep -q UsernameExistsException "$TMP/create-$user.err" || PEOPLE_USERS+=("$user")
+  # The user carries this run's marker, so after an uncertain answer the run can prove whether
+  # the user is its own before it ever deletes it.
+  local marker="muster-smoke ${RUN:-}" found
+  if ! idp admin-create-user "$(jq -cn --arg p "$PEOPLE_POOL" --arg u "$user" --arg m "$marker" \
+    '{UserPoolId: $p, Username: $u, MessageAction: "SUPPRESS", UserAttributes: [{Name: "nickname", Value: $m}]}')" \
+    >/dev/null 2>"$TMP/create-$user.err"; then
+    # Recorded for cleanup only on proof: the user exists and carries this run's marker. A name
+    # that already exists, a call that never reached Cognito, or a user that cannot be read is
+    # never recorded, so cleanup can never delete someone else's user.
+    if ! grep -q UsernameExistsException "$TMP/create-$user.err" &&
+      found=$(idp admin-get-user "$(jq -cn --arg p "$PEOPLE_POOL" --arg u "$user" '{UserPoolId: $p, Username: $u}')" 2>/dev/null) &&
+      [[ "$(jq -r '.UserAttributes[]? | select(.Name == "nickname") | .Value' <<<"$found" 2>/dev/null)" == "$marker" ]]; then
+      PEOPLE_USERS+=("$user")
+    fi
     echo "create failed: $(cat "$TMP/create-$user.err")" >&2
     return 1
   fi
@@ -1882,7 +1890,12 @@ else
   # The re-merge pass (ADR-0017 section 7). The deploy that adds its index leaves DynamoDB
   # building it; wait for that once. Then re-saving a source changes the rules without a new
   # report, and one run on demand must merge the smoke asset under the new registry version.
-  REMERGE=$(output processing RemergeFunctionName 2>/dev/null || true)
+  # The processing stack is deployed (checked above), and it always names its re-merge function:
+  # a failed lookup stops the run, and a missing name fails a check, rather than skipping these.
+  REMERGE=$(output processing RemergeFunctionName) ||
+    die "cannot read RemergeFunctionName from stack $PREFIX-$ENVIRONMENT-processing"
+  [[ -n "$REMERGE" && "$REMERGE" != None ]] && found=yes || found=no
+  check "the processing stack names its re-merge function" yes "$found"
   if [[ -n "$REMERGE" && "$REMERGE" != None && -n "$ASSET_A" ]]; then
     status=$(index_status)
     deadline=$((SECONDS + ${SMOKE_INDEX_SECONDS:-1800}))

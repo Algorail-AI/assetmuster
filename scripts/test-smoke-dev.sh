@@ -6,6 +6,8 @@ SMOKE="$HERE/smoke-dev.sh"
 TMPD="$(mktemp -d)" || { echo "test-smoke-dev: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
 # Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
 for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
+# Nor do the AWS config and credentials files or the instance role: a call a stub misses fails.
+export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
 fails=0
 ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }
@@ -19,6 +21,10 @@ echo "AWS $*" >> "${AWS_LOG:-/dev/null}"
 for a in "$@"; do [[ "$a" == file://* ]] && { printf 'INPUT '; cat "${a#file://}"; echo; } >> "${AWS_LOG:-/dev/null}"; done
 [[ "$*" == *admin-delete-user* && -n "${DELETE_USER_FAILS:-}" ]] && { echo "An error occurred (InternalErrorException)" >&2; exit 254; }
 [[ "$*" == *admin-create-user* && -n "${CREATE_USER_FAILS:-}" ]] && { echo "An error occurred ($CREATE_USER_FAILS)" >&2; exit 254; }
+if [[ "$*" == *admin-get-user* && -n "${GET_USER_MARKER+set}" ]]; then
+  [[ -z "$GET_USER_MARKER" ]] && { echo "An error occurred (UserNotFoundException)" >&2; exit 254; }
+  jq -cn --arg m "$GET_USER_MARKER" '{Username: "u", UserAttributes: [{Name: "nickname", Value: $m}]}'; exit 0
+fi
 [[ "$*" == *describe-stacks* && -n "${DESCRIBE_FAILS:-}" ]] && { echo "An error occurred ($DESCRIBE_FAILS) when calling the DescribeStacks operation: ${DESCRIBE_WHY:-Rate exceeded}" >&2; exit 254; }
 case "$*" in
   *export-credentials*) echo '{"Version":1,"AccessKeyId":"AKIDEXAMPLE","SecretAccessKey":"fakefakefake","SessionToken":"faketokenfake"}' ;;
@@ -819,14 +825,24 @@ esm_stub() {
 ) && ok "a created user stays recorded for cleanup (not lost in a subshell)" || bad "new_person records users"
 (
   lib
-  # Someone else's user with the same name: never recorded, so cleanup never deletes it. An
-  # uncertain failure may have created this run's user, so that one is recorded.
-  TMP=$TMPD; REGION=example-region-1; PEOPLE_POOL=pool-1; TEST_CLIENT=client-1; PEOPLE_USERS=()
-  CREATE_USER_FAILS=UsernameExistsException new_person smoke-3-reader muster-reader 2>/dev/null >/dev/null
+  # After a failed create, a user is recorded for cleanup only on proof that it is this run's:
+  # it exists and carries this run's marker. Someone else's same-named user, a user that does not
+  # exist, or one that cannot be read is never recorded, so cleanup never deletes it.
+  TMP=$TMPD; REGION=example-region-1; PEOPLE_POOL=pool-1; TEST_CLIENT=client-1; PEOPLE_USERS=(); RUN=r1
+  export AWS_LOG=$TMPD/aws-np.log; : > "$AWS_LOG"
+  CREATE_USER_FAILS=UsernameExistsException GET_USER_MARKER="muster-smoke r1" new_person smoke-3-reader muster-reader 2>/dev/null >/dev/null
   [[ ${#PEOPLE_USERS[@]} -eq 0 ]] || exit 1
-  CREATE_USER_FAILS=InternalErrorException new_person smoke-4-reader muster-reader 2>/dev/null >/dev/null
-  [[ "${PEOPLE_USERS[*]}" == smoke-4-reader ]]
-) && ok "cleanup never claims a user another run already holds" || bad "new_person records a user it did not create"
+  CREATE_USER_FAILS=InternalErrorException GET_USER_MARKER="" new_person smoke-4-reader muster-reader 2>/dev/null >/dev/null
+  [[ ${#PEOPLE_USERS[@]} -eq 0 ]] || exit 2
+  CREATE_USER_FAILS=InternalErrorException GET_USER_MARKER="muster-smoke other-run" new_person smoke-5-reader muster-reader 2>/dev/null >/dev/null
+  [[ ${#PEOPLE_USERS[@]} -eq 0 ]] || exit 3
+  CREATE_USER_FAILS=InternalErrorException new_person smoke-6-reader muster-reader 2>/dev/null >/dev/null   # unreadable
+  [[ ${#PEOPLE_USERS[@]} -eq 0 ]] || exit 4
+  CREATE_USER_FAILS=InternalErrorException GET_USER_MARKER="muster-smoke r1" new_person smoke-7-reader muster-reader 2>/dev/null >/dev/null
+  [[ "${PEOPLE_USERS[*]}" == smoke-7-reader ]] || exit 5
+  # The marker goes in with the create call.
+  grep -q '"nickname","Value":"muster-smoke r1"' "$AWS_LOG"
+) && ok "after a failed create, only a user proven to be this run's is recorded for cleanup" || bad "new_person records a user it did not prove ($?)"
 # A configured stack is never skipped on a failed lookup: an error stops the run, and a stack the
 # configuration turns on must be there. Only an absent stack the configuration leaves off is skipped.
 stackcase() { # stackcase PROCESSING-ENABLED: runs configured_stack processing in a fresh lib shell
@@ -847,8 +863,16 @@ out=$(DESCRIBE_FAILS=ValidationError DESCRIBE_WHY="Stack with id muster-dev-proc
 [[ $rc -eq 0 && -z "$out" ]] && ok "an absent stack the configuration leaves off is skipped" || bad "absent stack ($rc): $out"
 out=$(stackcase true 2>&1); rc=$?
 [[ $rc -eq 0 && "$out" == stub-value ]] && ok "a deployed stack gives its output" || bad "deployed stack ($rc): $out"
+# The run itself uses the strict lookups, not the old "empty means absent" form.
+grep -qF 'PROCESSING=$(configured_stack processing .processing.enabled WorkerFunctionName) || exit 2' "$SMOKE" &&
+  grep -qF 'WEB=$(configured_stack web .web.hosting WebUrl) || exit 2' "$SMOKE" &&
+  grep -qF 'REMERGE=$(output processing RemergeFunctionName) ||' "$SMOKE" &&
+  ! grep -qE '(WorkerFunctionName|WebUrl|RemergeFunctionName) 2>/dev/null \|\| true' "$SMOKE" &&
+  ok "the processing, web and re-merge lookups stop the run on failure" || bad "a lookup still falls back to skipping"
 RUNLINE=$(grep -m1 '^RUN=' "$SMOKE")
-( eval "$RUNLINE"; [[ "$RUN" =~ ^[0-9]{14}-[0-9a-f]{6}$ ]] ) && ok "run IDs carry random bits, not just the second" || bad "run ID format"
+( eval "$RUNLINE"; a=$RUN; eval "$RUNLINE"; b=$RUN; eval "$RUNLINE"; c=$RUN
+  [[ "$a" =~ ^[0-9]{14}-[0-9a-f]{6}$ && "$b" =~ ^[0-9]{14}-[0-9a-f]{6}$ && ( "$a" != "$b" || "$b" != "$c" ) ]] ) &&
+  ok "run IDs carry random bits, not just the second" || bad "run ID format or randomness"
 (
   lib
   SRC_A=smoke-test-a; ABSENT_COLLECTOR=smoke-1-absent-beef; ABSENT_ASSET=01ZZZZZZZZZZZZZZZZZZZZZZZZ

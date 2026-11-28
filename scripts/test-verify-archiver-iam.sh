@@ -6,6 +6,8 @@ SCRIPT="$HERE/verify-archiver-iam.sh"
 TMPD="$(mktemp -d)" || { echo "test-verify-archiver-iam: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
 # Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
 for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
+# Nor do the AWS config and credentials files or the instance role: a call a stub misses fails.
+export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
 fails=0
 ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }
@@ -34,13 +36,14 @@ case "$*" in
   *ObservationsTableName*) echo "muster-dev-observations" ;;
   *EvidenceBucketName*) echo "muster-dev-evidence" ;;
   *"iam get-role --role-name r "*) echo "arn:aws:iam::123456789012:role/r" ;;
+  *"iam get-role-policy"*) echo '{"Version":"2012-10-17","Statement":[]}' ;;
   *"iam get-role"*) [[ -n "${STUB_ROLE_EXISTS:-}" ]] && echo '{}' || exit 254 ;;
   *ControlTableName*) echo "muster-dev-control" ;;
   *InventoryTableName*) echo "${STUB_INVENTORY:-}" ;;
   *list-attached-role-policies*) echo "" ;;
   *"list-role-policies --role-name muster-dev-iam-check"*)
     [[ -n "${STUB_ROLE_GONE:-}" ]] && { echo "An error occurred (NoSuchEntity) when calling the ListRolePolicies operation" >&2; exit 254; } || true ;;
-  *"list-role-policies"*) echo "${STUB_INLINE:-}" ;; # the real role's inline policy names
+  *"list-role-policies"*) echo "${STUB_INLINE_JSON:-[]}" ;; # the real role's inline policy names
   *"create-role"*) [[ -n "${STUB_CREATE_FAILS:-}" ]] && { echo "An error occurred (EntityAlreadyExists)" >&2; exit 254; } || true ;;
   *"sts assume-role"*) echo '{"AccessKeyId":"AK","SecretAccessKey":"SK","SessionToken":"ST"}' ;;
   # The ingest probe's items are never written (#101): a read finds nothing, unless
@@ -480,10 +483,22 @@ out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_ROLE_GONE=1 bash "$SCRIPT" "$TMPD/cfg.json"
 # before any probe, rather than probing a copy that lacks a policy.
 for call in list-attached-role-policies "list-role-policies --role-name muster-dev-archiverrole" "get-role-policy --role-name muster-dev-archiverrole"; do
   fresh
-  out=$(STUB_INLINE=archive-access STUB_DENY="$call" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+  out=$(STUB_INLINE_JSON='["archive-access"]' STUB_DENY="$call" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+  # Its synthetic DynamoDB items are already written by then; they are removed on the way out.
   [[ $rc -eq 2 && "$out" == *"cannot "*"muster-dev-archiverrole"* ]] && ! grep -q "create-role\|sts assume-role" "$AWS_LOG" &&
-    ok "a refused '${call%% *}' stops the run before any change" || bad "refused $call ($rc): ${out: -200}"
+    [[ $(grep -c 'put-item' "$AWS_LOG") -gt 0 && $(grep -c 'delete-item' "$AWS_LOG") -ge $(grep -c 'put-item' "$AWS_LOG") ]] &&
+    ok "a refused '${call%% *}' stops the run before any role is created, and removes its seeded items" || bad "refused $call ($rc): ${out: -200}"
 done
+# A policy literally named "None" is still a policy: read and installed on the copy.
+fresh
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_INLINE_JSON='["None"]' bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q 'get-role-policy --role-name muster-dev-archiverrole --policy-name None' "$AWS_LOG" &&
+  grep -q 'put-role-policy --role-name muster-dev-iam-check-archiver --policy-name None' "$AWS_LOG" &&
+  ok "a policy named None is copied, not taken for an empty list" || bad "policy named None: $(grep -c role-policy "$AWS_LOG")"
+fresh
+out=$(STUB_INLINE_JSON='not json' bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"cannot read the inline policy names"* ]] && ! grep -q create-role "$AWS_LOG" &&
+  ok "an unreadable policy list stops the run before any role is created" || bad "bad policy list ($rc)"
 fresh
 out=$(STUB_CREATE_FAILS=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
 [[ $rc -eq 2 && "$out" == *"cannot create muster-dev-iam-check-archiver"* ]] && ! grep -q "iam delete-role\|list-role-policies --role-name muster-dev-iam" "$AWS_LOG" &&

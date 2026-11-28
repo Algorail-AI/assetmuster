@@ -26,6 +26,9 @@ PATTERNS=(
 while IFS= read -r seg; do
   [[ -n "${seg// }" ]] || continue
   gcp_parse_segment "$seg" || continue
+  if [[ "$GCP_UNSURE" == true ]] && { gcp_has_word add || gcp_has_word commit; }; then
+    block "a git option the guard does not know comes before the subcommand; cannot verify what is staged. Run it without that option."
+  fi
   [[ "$GCP_SUBCOMMAND" == "add" || "$GCP_SUBCOMMAND" == "commit" ]] || continue
 
   argstr="${GCP_ARGS[*]:-}"

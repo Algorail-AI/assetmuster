@@ -33,7 +33,15 @@ while IFS= read -r -d '' f; do
   [[ "$f" =~ \.(ts|tsx|js|mjs|json|ya?ml)$ ]] || continue
   # Tests and sample data may use literal regions and ids as fixtures; they do not ship.
   [[ "$f" =~ (\.test\.[tj]sx?$|/test/|/tests/|/__tests__/|^config/example-observations/|^examples/[^/]+/samples/) ]] && continue
-  [[ -f "$f" ]] && files+=("$f")
+  if [[ ! -f "$f" ]]; then
+    # Deleted in the working tree, though git still lists it, or not a regular file: nothing to
+    # read. Anything else that cannot be inspected, such as a directory on its path that cannot be
+    # entered, stops the check: a file is never silently left out.
+    err=$(LC_ALL=C stat -L -- "$f" 2>&1 >/dev/null) && continue
+    [[ "$err" == *"No such file or directory"* ]] && continue
+    cannot "$f: ${err:-cannot be inspected}"
+  fi
+  files+=("$f")
 done < "$LIST"
 [[ ${#files[@]} -gt 0 ]] || { echo "portability: no files to check"; exit 0; }
 

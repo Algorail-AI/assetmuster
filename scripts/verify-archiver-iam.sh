@@ -387,18 +387,21 @@ use_policies() {
   LABEL=$2
   temp="$TEMP_BASE-$LABEL"
   UNSETTLED=""
-  local attached names
+  local attached names_json names=()
   # Each listing must succeed: an empty answer from a refused call would look like "no policies",
   # and the copy would then be probed without a policy the real role has.
   attached=$(aws iam list-attached-role-policies --role-name "$source" --query 'AttachedPolicies[].PolicyArn' --output text) ||
     die "cannot list the managed policies of $source"
   [[ -z "$attached" || "$attached" == None ]] ||
     die "$source has managed policies attached; this script copies inline policies only"
-  names=$(aws iam list-role-policies --role-name "$source" --query PolicyNames --output text) ||
+  # As JSON, so every name survives as itself: in text output a policy literally named "None"
+  # would look like an empty list.
+  names_json=$(aws iam list-role-policies --role-name "$source" --query PolicyNames --output json) ||
     die "cannot list the inline policies of $source"
-  [[ "$names" == None ]] && names=""
-  # Every document is read before anything is created, so a refused read changes nothing.
-  for p in $names; do
+  mapfile -t names < <(jq -r 'if type == "array" then .[] else error("not a list") end' <<<"$names_json") &&
+    jq -e 'type == "array"' <<<"$names_json" >/dev/null || die "cannot read the inline policy names of $source"
+  # Every document is read before any role is created or assumed, so a refused read creates nothing.
+  for p in ${names[@]+"${names[@]}"}; do
     [[ "$p" =~ ^[A-Za-z0-9+=,.@_-]+$ ]] || die "unexpected policy name on $source: $p"
     aws iam get-role-policy --role-name "$source" --policy-name "$p" --query PolicyDocument --output json > "$TMP/policy-$p.json" ||
       die "cannot read policy $p of $source"
@@ -410,7 +413,7 @@ use_policies() {
     unset 'CREATED_ROLES[-1]' # not ours: it may be another run's
     die "cannot create $temp"
   fi
-  for p in $names; do
+  for p in ${names[@]+"${names[@]}"}; do
     aws iam put-role-policy --role-name "$temp" --policy-name "$p" --policy-document "file://$TMP/policy-$p.json" ||
       die "cannot copy policy $p"
   done

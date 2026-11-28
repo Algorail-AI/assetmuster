@@ -83,36 +83,75 @@ LIVE_GEN=$(jq -r '.inventory.tableGeneration // 1' "$CONFIG")
 TARGET_GEN=$(jq -r '[.inventory.tableGeneration // 1, (.inventory.retainedGenerations // [])[]] | max + 1' "$CONFIG")
 LIVE="$PREFIX-$ENVIRONMENT-inventory-g$LIVE_GEN"
 TARGET="$PREFIX-$ENVIRONMENT-inventory-g$TARGET_GEN"
-# The configuration's generations must be the deployed ones. A stale file (one from before a switch
-# to a new generation, say) would otherwise choose the live table as "the next one", and the
-# refusal below would then call the live table a leftover.
-STACK_TABLES=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-storage" \
+# The configuration's generations must be the deployed ones, for all three table families, because
+# the paused deploy below redeploys the whole storage stack from this file. A stale file (one from
+# before a switch to a new generation, say) would otherwise drop a live table under removalPolicy
+# destroy, or choose the live inventory table as "the next one" and call it a leftover.
+STORAGE="$PREFIX-$ENVIRONMENT-storage"
+STACK_TABLES=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$STORAGE" \
   --query "StackResourceSummaries[?ResourceType=='AWS::DynamoDB::Table'].PhysicalResourceId" --output text) ||
-  die "cannot list the tables of stack $PREFIX-$ENVIRONMENT-storage"
-DEPLOYED_GENS=$(tr '\t' '\n' <<<"$STACK_TABLES" | awk -v p="$PREFIX-$ENVIRONMENT-inventory-g" \
-  'index($0, p) == 1 { s = substr($0, length(p) + 1); if (s ~ /^[0-9]+$/) print s }' | sort -n | paste -sd' ')
-CONFIG_GENS=$(jq -r '[.inventory.tableGeneration // 1, (.inventory.retainedGenerations // [])[]] | sort | map(tostring) | join(" ")' "$CONFIG")
-[[ "$DEPLOYED_GENS" == "$CONFIG_GENS" ]] ||
-  die "$CONFIG names inventory generations [$CONFIG_GENS], but stack $PREFIX-$ENVIRONMENT-storage has [$DEPLOYED_GENS]; bring the configuration up to date before a rebuild"
-LIVE_DEPLOYED=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-storage" \
-  --query "Stacks[0].Outputs[?OutputKey=='InventoryTableName'].OutputValue" --output text) ||
-  die "cannot read the live inventory table of stack $PREFIX-$ENVIRONMENT-storage"
-[[ "$LIVE_DEPLOYED" == "$LIVE" ]] ||
-  die "$CONFIG says the live inventory table is $LIVE, but the deployed one is $LIVE_DEPLOYED; bring the configuration up to date before a rebuild"
+  die "cannot list the tables of stack $STORAGE"
+STORAGE_OUTPUTS=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STORAGE" \
+  --query "Stacks[0].[StackId, Outputs[?OutputKey=='ObservationsTableName'].OutputValue | [0], Outputs[?OutputKey=='ControlTableName'].OutputValue | [0], Outputs[?OutputKey=='InventoryTableName'].OutputValue | [0]]" \
+  --output text) || die "cannot read stack $STORAGE"
+read -r STORAGE_ID LIVE_OBSERVATIONS LIVE_CONTROL LIVE_INVENTORY <<<"$STORAGE_OUTPUTS"
+[[ "$STORAGE_ID" == arn:* ]] || die "cannot read the id of stack $STORAGE"
+# gens FAMILY: the generations of FAMILY's tables in the stack. Generation 1 of observations and
+# control keeps the bare name; every inventory table, and later generations, end in -gN.
+gens() {
+  tr '\t' '\n' <<<"$STACK_TABLES" | awk -v b="$PREFIX-$ENVIRONMENT-$1" -v family="$1" '
+    $0 == b && family != "inventory" { print 1; next }
+    index($0, b "-g") == 1 { s = substr($0, length(b) + 3); if (s ~ /^[0-9]+$/) print s }' | sort -n | paste -sd' '
+}
+# name FAMILY GENERATION: that table's name, as infrastructure/lib/config.ts makes it.
+name() { [[ "$1" != inventory && "$2" == 1 ]] && echo "$PREFIX-$ENVIRONMENT-$1" || echo "$PREFIX-$ENVIRONMENT-$1-g$2"; }
+for family in observations control inventory; do
+  deployed=$(gens "$family")
+  configured=$(jq -r --arg f "$family" '[.[$f].tableGeneration // 1, (.[$f].retainedGenerations // [])[]] | sort | map(tostring) | join(" ")' "$CONFIG")
+  [[ "$deployed" == "$configured" ]] ||
+    die "$CONFIG names $family generations [$configured], but stack $STORAGE has [$deployed]; bring the configuration up to date before a rebuild"
+  live=$(name "$family" "$(jq -r --arg f "$family" '.[$f].tableGeneration // 1' "$CONFIG")")
+  case "$family" in observations) actual=$LIVE_OBSERVATIONS ;; control) actual=$LIVE_CONTROL ;; *) actual=$LIVE_INVENTORY ;; esac
+  [[ "$actual" == "$live" ]] ||
+    die "$CONFIG says the live $family table is $live, but the deployed one is $actual; bring the configuration up to date before a rebuild"
+done
+DEPLOYED_GENS=$(gens inventory)
 # Under removalPolicy retain, an earlier cycle leaves its target table and the runner's log group
-# behind, and this cycle would collide with both. Refuse before pausing anything.
-LEFT_BEHIND="docs/operations/deployment.md, \"Rebuilding the inventory\", says how to delete it"
-if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableStatus --output text 2>&1); then
-  die "$TARGET already exists but is none of the deployed stack's inventory generations [$DEPLOYED_GENS], so an earlier rebuild left it; check it holds nothing you need, then delete it ($LEFT_BEHIND)"
+# behind, and this cycle would collide with both. Refuse before pausing anything. Something is
+# called a leftover only on positive proof that an earlier rebuild of this deployment made it:
+# the table's muster:rebuild-target and muster:stack-id tags (lib/storage-stack.ts), the log
+# group's CloudFormation tags. Anything else with the same name is not ours to delete.
+LEFT_BEHIND="docs/operations/deployment.md, \"Rebuilding the inventory\", says how to confirm and delete it"
+NOT_OURS="stop and find out what it is: this script will not call it a leftover"
+if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableArn --output text 2>&1); then
+  tags=$(aws dynamodb list-tags-of-resource --region "$REGION" --resource-arn "$left" \
+    --query "[Tags[?Key=='muster:rebuild-target'].Value | [0], Tags[?Key=='muster:stack-id'].Value | [0]]" --output text) ||
+    die "$TARGET already exists, and its tags cannot be read; $NOT_OURS"
+  read -r tag_target tag_stack <<<"$tags"
+  if [[ "$tag_target" == "g$TARGET_GEN" && "$tag_stack" == "$STORAGE_ID" ]]; then
+    die "$TARGET already exists: its tags show it was the target of an earlier, discarded rebuild of this deployment; delete it first ($LEFT_BEHIND)"
+  fi
+  die "$TARGET already exists, outside stack $STORAGE, without the tags an earlier rebuild of this deployment leaves; $NOT_OURS"
 elif ! grep -q ResourceNotFoundException <<<"$left"; then
   die "cannot tell whether $TARGET exists: ${left:0:160}"
 fi
 RUNNER_LOGS="/muster/$ENVIRONMENT/rebuild"
 left=$(aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$RUNNER_LOGS" \
   --query "length(logGroups[?logGroupName=='$RUNNER_LOGS'])" --output text) || die "cannot list the log groups"
-[[ "$left" == 0 ]] || die "log group $RUNNER_LOGS already exists, left by an earlier rebuild; delete it first ($LEFT_BEHIND)"
+if [[ "$left" != 0 ]]; then
+  PROCESSING_ID=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+    --query 'Stacks[0].StackId' --output text) || die "log group $RUNNER_LOGS already exists, and stack $PREFIX-$ENVIRONMENT-processing cannot be read; $NOT_OURS"
+  tags=$(aws logs list-tags-log-group --region "$REGION" --log-group-name "$RUNNER_LOGS" \
+    --query "[tags.\"aws:cloudformation:stack-id\", tags.\"aws:cloudformation:logical-id\"]" --output text) ||
+    die "log group $RUNNER_LOGS already exists, and its tags cannot be read; $NOT_OURS"
+  read -r tag_stack tag_logical <<<"$tags"
+  if [[ "$tag_stack" == "$PROCESSING_ID" && "$tag_logical" == RebuildLogs* ]]; then
+    die "log group $RUNNER_LOGS already exists: its tags show an earlier rebuild of this deployment left it; delete it first ($LEFT_BEHIND)"
+  fi
+  die "log group $RUNNER_LOGS already exists, without the tags an earlier rebuild of this deployment leaves; $NOT_OURS"
+fi
 if [[ $PREFLIGHT -eq 1 ]]; then
-  echo "smoke-rebuild: preflight passed: the configuration matches the deployed generations [$DEPLOYED_GENS]; a cycle would rebuild $LIVE into $TARGET"
+  echo "smoke-rebuild: preflight passed: the configuration matches every deployed table generation; a cycle would rebuild $LIVE into $TARGET"
   exit 0
 fi
 STACKS=("$PREFIX-$ENVIRONMENT-storage" "$PREFIX-$ENVIRONMENT-processing")

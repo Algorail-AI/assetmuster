@@ -7,6 +7,8 @@ SMOKE="$HERE/smoke-rebuild.sh"
 TMPD="$(mktemp -d)" || { echo "test-rebuild: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
 # Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
 for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
+# Nor do the AWS config and credentials files or the instance role: a call a stub misses fails.
+export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
 fails=0
 ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }
@@ -17,6 +19,12 @@ cat > "$TMPD/bin/aws" <<'EOF'
 echo "$*" >> "$AWS_LOG"
 case "$*" in
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
+  *"Stacks[0].[StackId"*)
+    printf '%s\t%s\t%s\t%s\n' "${STUB_STORAGE_ID:-arn:aws:cloudformation:example-region-1:123456789012:stack/muster-dev-storage/s1}" \
+      "${STUB_LIVE_OBS:-muster-dev-observations}" "${STUB_LIVE_CONTROL:-muster-dev-control}" "${STUB_LIVE_TABLE:-muster-dev-inventory-g1}" ;;
+  *muster-dev-processing*"Stacks[0].StackId"*) echo "arn:aws:cloudformation:example-region-1:123456789012:stack/muster-dev-processing/p1" ;;
+  *list-tags-of-resource*) printf '%s\t%s\n' "${STUB_TAG_TARGET:-None}" "${STUB_TAG_STACK:-None}" ;;
+  *list-tags-log-group*) printf '%s\t%s\n' "${STUB_LOG_STACK:-None}" "${STUB_LOG_LOGICAL:-None}" ;;
   *RebuildMode*) echo "${STUB_MODE:-None}" ;;
   *RestoreStage*) echo "${STUB_STAGE:-None}" ;;
   *RestoreControlTable*) echo "muster-dev-control-g2" ;;
@@ -68,10 +76,10 @@ case "$*" in
   *get-metric-statistics*) echo "${STUB_BUSY:-0.0}" ;;
   *"dynamodb get-item"*) [[ -n "${STUB_RUN_EXISTS:-}" ]] && echo "{\"Item\":{\"phase\":{\"S\":\"views\"},\"shards\":{\"N\":\"${STUB_RUN_SHARDS:-1}\"}}}" || echo '{}' ;;
   *"dynamodb scan"*) echo "${STUB_TARGET_COUNT:-0}" ;;
-  *describe-table*Table.TableStatus*)
+  *describe-table*Table.TableArn*)
     # smoke-rebuild's check for a target table an earlier cycle left behind.
     [[ -n "${STUB_TARGET_ERR:-}" ]] && { echo "An error occurred (AccessDeniedException) when calling the DescribeTable operation" >&2; exit 254; }
-    [[ -n "${STUB_TARGET_LEFT:-}" ]] && { echo ACTIVE; exit 0; }
+    [[ -n "${STUB_TARGET_LEFT:-}" ]] && { echo "arn:aws:dynamodb:example-region-1:123456789012:table/muster-dev-inventory-g2"; exit 0; }
     echo "An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found" >&2; exit 254 ;;
   *describe-log-groups*) echo "${STUB_RUNNER_LOGS:-0}" ;;
   *describe-table*) echo "${STUB_ITEMS:-1000}" ;;
@@ -238,24 +246,52 @@ scfg prod; SMOKE_CONFIRM=prod srun
 scfg dev; STUB_TARGET_LEFT=1 srun
 [[ $rc -eq 2 && "$out" == *"muster-dev-inventory-g2 already exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses a target table left by an earlier cycle" || bad "smoke left table ($rc): $out"
 scfg dev '.inventory = {tableGeneration: 2, retainedGenerations: [1]}'
-STUB_STACK_TABLES='muster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 STUB_TARGET_LEFT=1 srun
+STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 STUB_TARGET_LEFT=1 srun
 [[ $rc -eq 2 && "$out" == *"muster-dev-inventory-g3 already exists"* ]] && ok "smoke-rebuild checks the generation it would create" || bad "smoke left table g3 ($rc): $out"
 scfg dev; STUB_TARGET_ERR=1 srun
 [[ $rc -eq 2 && "$out" == *"cannot tell whether muster-dev-inventory-g2 exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses when it cannot read the target table" || bad "smoke table error ($rc): $out"
 scfg dev; STUB_RUNNER_LOGS=1 srun
 [[ $rc -eq 2 && "$out" == *"log group /muster/dev/rebuild already exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses the runner's log group left by an earlier cycle" || bad "smoke left logs ($rc): $out"
 
+# Something is called a leftover, with the guide's deletion steps, only on positive proof that an
+# earlier rebuild of this deployment made it. A same-named table or log group without that proof
+# is not ours: the run stops without suggesting deletion.
+P=arn:aws:cloudformation:example-region-1:123456789012:stack
+scfg dev; STUB_TARGET_LEFT=1 STUB_TAG_TARGET=g2 STUB_TAG_STACK="$P/muster-dev-storage/s1" srun
+[[ $rc -eq 2 && "$out" == *"earlier, discarded rebuild of this deployment; delete it first"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+  ok "a tagged target of this deployment's earlier rebuild is named a leftover" || bad "tagged leftover ($rc): $out"
+for tags in "STUB_TAG_TARGET=None STUB_TAG_STACK=None" "STUB_TAG_TARGET=g2 STUB_TAG_STACK=$P/muster-dev-storage/OTHER" \
+            "STUB_TAG_TARGET=g3 STUB_TAG_STACK=$P/muster-dev-storage/s1"; do
+  scfg dev; env $tags STUB_TARGET_LEFT=1 bash "$SMOKE" "$TMPD/s.json" > "$TMPD/o" 2>&1; rc=$?; out=$(cat "$TMPD/o")
+  [[ $rc -eq 2 && "$out" == *"will not call it a leftover"* && "$out" != *"delete it first"* ]] &&
+    ok "a same-named table without matching tags ($tags) is not called a leftover" || bad "untagged table ($rc): $out"
+done
+scfg dev; STUB_RUNNER_LOGS=1 STUB_LOG_STACK="$P/muster-dev-processing/p1" STUB_LOG_LOGICAL=RebuildLogs1A2B3C4D srun
+[[ $rc -eq 2 && "$out" == *"an earlier rebuild of this deployment left it; delete it first"* ]] &&
+  ok "the runner's log group from this deployment's earlier rebuild is named a leftover" || bad "tagged logs ($rc): $out"
+scfg dev; STUB_RUNNER_LOGS=1 STUB_LOG_STACK="$P/muster-dev-processing/OTHER" STUB_LOG_LOGICAL=RebuildLogs1A2B3C4D srun
+[[ $rc -eq 2 && "$out" == *"will not call it a leftover"* ]] && ok "a same-named log group from another stack is not called a leftover" || bad "foreign logs ($rc): $out"
+# The paused deploy redeploys the whole storage stack, so every table family is checked.
+scfg dev '.control = {tableGeneration: 1}'
+STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-control-g2\tmuster-dev-inventory-g1' STUB_LIVE_CONTROL=muster-dev-control-g2 srun
+[[ $rc -eq 2 && "$out" == *"names control generations [1], but stack muster-dev-storage has [1 2]"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+  ok "smoke-rebuild refuses a configuration whose control generations lag the deployment" || bad "stale control ($rc): $out"
+scfg dev '.observations = {tableGeneration: 1, retainedGenerations: [2]}'
+STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-observations-g2\tmuster-dev-control\tmuster-dev-inventory-g1' STUB_LIVE_OBS=muster-dev-observations-g2 srun
+[[ $rc -eq 2 && "$out" == *"the live observations table is muster-dev-observations, but the deployed one is muster-dev-observations-g2"* ]] &&
+  ok "smoke-rebuild refuses a configuration whose live observations table is not the deployed one" || bad "stale observations ($rc): $out"
+
 # A configuration older than the deployment never names the live table as a leftover: the run
 # stops before choosing a target, and before any deploy.
-scfg dev; STUB_STACK_TABLES='muster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 STUB_TARGET_LEFT=1 srun
+scfg dev; STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 STUB_TARGET_LEFT=1 srun
 [[ $rc -eq 2 && "$out" == *"has [1 2]; bring the configuration up to date"* && "$out" != *"already exists"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ok "smoke-rebuild refuses a configuration that lags the deployed generations" || bad "smoke stale config ($rc): $out"
 scfg dev '.inventory = {tableGeneration: 1, retainedGenerations: [2]}'
-STUB_STACK_TABLES='muster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 srun
+STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 srun
 [[ $rc -eq 2 && "$out" == *"the deployed one is muster-dev-inventory-g2"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ok "smoke-rebuild refuses a configuration whose live generation is not the deployed one" || bad "smoke live mismatch ($rc): $out"
 scfg dev; : > "$AWS_LOG"; out=$(bash "$SMOKE" --preflight "$TMPD/s.json" 2>&1); rc=$?
-[[ $rc -eq 0 && "$out" == *"preflight passed"*"rebuild muster-dev-inventory-g1 into muster-dev-inventory-g2"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+[[ $rc -eq 0 && "$out" == *"preflight passed: the configuration matches every deployed table generation"*"rebuild muster-dev-inventory-g1 into muster-dev-inventory-g2"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ! grep -qE 'update-|put-|delete-|create-|invoke' "$AWS_LOG" && ok "smoke-rebuild --preflight checks and changes nothing" || bad "smoke preflight ($rc): $out"
 scfg dev; STUB_STACK_FAIL=1 srun
 [[ $rc -eq 2 && "$out" == *"cannot list the tables of stack muster-dev-storage"* ]] && ! grep -q PNPM "$AWS_LOG" &&

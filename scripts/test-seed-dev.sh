@@ -6,6 +6,8 @@ SCRIPT="$HERE/seed-dev.sh"
 TMPD="$(mktemp -d)" || { echo "test-seed-dev: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
 # Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
 for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
+# Nor do the AWS config and credentials files or the instance role: a call a stub misses fails.
+export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
 fails=0
 ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }
@@ -46,17 +48,20 @@ case "$method $url" in
   "DELETE "*/iam/v1/collectors/*) reply 204 '' ;;
   *oauth2/token) n=$(($(cat "$TOKEN_CALLS" 2>/dev/null || echo 0) + 1)); echo "$n" > "$TOKEN_CALLS"
     [[ -n "${STUB_TOKEN_ONCE:-}" && $n -gt 1 ]] && { reply 400 '{"error":"invalid_client"}'; exit 0; }
+    [[ -n "${STUB_TOKEN_BODY:-}" ]] && { reply "${STUB_TOKEN_CODE:-200}" "$STUB_TOKEN_BODY"; exit 0; }
     reply 200 '{"access_token":"t1"}' ;;
   "POST "*/v1/observations/batch)
     f=${data#@}; n=$(ls "$BATCHES" | wc -l); cp "$f" "$BATCHES/$n.json"
     { echo "--- batch $n"; [[ -n "$kfile" ]] && cat "$kfile"; } >> "$BATCH_AUTH"
     count=$(jq length "$f")
     if [[ -n "${STUB_COUNTS:-}" ]]; then reply 200 "$STUB_COUNTS"
+    elif [[ -n "${STUB_SPELLING:-}" ]]; then reply 200 "{\"accepted\":$count$STUB_SPELLING,\"duplicate\":0,\"rejected\":0}"
     elif [[ -n "${STUB_REJECT:-}" ]]; then reply 200 "{\"accepted\":0,\"duplicate\":0,\"rejected\":$count}"
     else reply 200 "{\"accepted\":$count,\"duplicate\":0,\"rejected\":0}"; fi ;;
   *) reply 404 '{}' ;;
 esac
 EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMPD/bin/sleep" # retries wait for nothing
 chmod +x "$TMPD/bin/"*
 export PATH="$TMPD/bin:$PATH" CURL_LOG="$TMPD/curl.log" BATCHES="$TMPD/batches" BATCH_AUTH="$TMPD/batch-auth.log" TOKEN_CALLS="$TMPD/token-calls" AWS_ACCESS_KEY_ID=AKIDEXAMPLE AWS_SECRET_ACCESS_KEY=example
 cfg() { jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012"}' > "$TMPD/cfg.json"; }
@@ -99,6 +104,20 @@ for counts in '{"accepted":"1+1","duplicate":0,"rejected":0}' '{}' '{"accepted":
   STUB_COUNTS=$counts run
   [[ $rc -eq 1 && "$out" == *"does not account for its"* ]] && grep -q 'DELETE .*/collectors/' "$CURL_LOG" &&
     ok "a batch answer of $counts is not believed" || bad "counts $counts ($rc): $(tail -2 <<<"$out")"
+done
+# A token is only what a 200 answer gives as a string of token characters: anything else means
+# no token, and no batch is sent.
+for body in '{"access_token":42}' '{"access_token":"t1\"\noutput = /tmp/x"}' '{"access_token":""}' '{}'; do
+  STUB_TOKEN_BODY=$body run
+  [[ $rc -eq 2 && "$out" == *"no token for the new collector"* && $(ls "$TMPD/batches" | wc -l) -eq 0 ]] &&
+    ok "a token answer of $body is not a token" || bad "token $body ($rc): $(tail -1 <<<"$out")"
+done
+STUB_TOKEN_BODY='{"access_token":"t1"}' STUB_TOKEN_CODE=500 run
+[[ $rc -eq 2 && $(ls "$TMPD/batches" | wc -l) -eq 0 ]] && ok "a token from a failed request is not used" || bad "token on HTTP 500 ($rc)"
+# Counts spelled 100.0 or 1e2 are the same whole numbers, and reach the totals as plain integers.
+for spelling in .0 e0; do
+  STUB_SPELLING=$spelling run
+  [[ $rc -eq 0 && "$out" == *"21360 accepted"* ]] && ok "counts spelled like 37$spelling add up" || bad "spelling $spelling ($rc): $(tail -2 <<<"$out")"
 done
 if command -v pnpm >/dev/null && [[ -f "$HERE/../config/example-schema.yaml" && -d "$HERE/../node_modules" ]]; then
   mkdir -p "$TMPD/sample"

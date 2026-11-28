@@ -98,8 +98,18 @@ RENEW_AFTER=${SEED_TOKEN_RENEW_SECONDS:-600} # tests shorten it
 [[ "$RENEW_AFTER" =~ ^[0-9]+$ ]] || die "SEED_TOKEN_RENEW_SECONDS must be a whole number of seconds"
 refresh_token() { # sets TOKEN, a collector token renewed after 10 of its 15 minutes; empty on failure
   if [[ -z "$TOKEN" || $((SECONDS - TOKEN_AT)) -ge $RENEW_AFTER ]]; then
-    TOKEN=$(curl -sS --proto =https -K <(printf 'user = "%s:%s"\n' "$CLIENT_ID" "$CLIENT_SECRET") \
-      -d "grant_type=client_credentials&scope=$SCOPE" "$TOKEN_URL" | jq -r '.access_token // empty')
+    # Only an HTTP 200 whose access_token is a string of token characters counts. Anything else
+    # leaves TOKEN empty: a number, a quote or a newline would otherwise reach curl's config.
+    local code
+    TOKEN=""
+    code=$(curl -sS --proto =https -o "$TMP/token" -w '%{http_code}' \
+      -K <(printf 'user = "%s:%s"\n' "$CLIENT_ID" "$CLIENT_SECRET") \
+      -d "grant_type=client_credentials&scope=$SCOPE" "$TOKEN_URL") || code=000
+    if [[ "$code" == 200 ]]; then
+      TOKEN=$(jq -r 'if (.access_token | type) == "string" then .access_token else empty end' "$TMP/token" 2>/dev/null) || TOKEN=""
+      [[ "$TOKEN" =~ ^[A-Za-z0-9._~+/=-]+$ ]] || TOKEN=""
+    fi
+    rm -f "$TMP/token"
     TOKEN_AT=$SECONDS
   fi
 }
@@ -197,7 +207,7 @@ submit() { # submit BODY-FILE COUNT: one batch, retried on 429, 503 and 5xx; pri
       # anything else would reach the shell's arithmetic, or count a batch nobody accounted for.
       200) jq -er --argjson n "$2" '[.accepted, .duplicate, .rejected] as $c
              | if ($c | all(type == "number" and . >= 0 and . == floor and . <= 1000000)) and ($c | add) == $n
-               then "\($c[0]) \($c[1]) \($c[2])" else error("bad counts") end' "$TMP/body" 2>/dev/null ||
+               then $c | map(floor | tostring) | join(" ") else error("bad counts") end' "$TMP/body" 2>/dev/null ||
              { echo "seed-dev: the batch response does not account for its $2 observations: $(head -c 300 "$TMP/body")" >&2; return 1; }
            return 0 ;;
       429 | 5??) sleep $((tries * 5)) ;;
@@ -239,7 +249,9 @@ code=$(admin POST /v1/collectors "$(jq -cn --arg c "$COLLECTOR" '{collectorId: $
 CLIENT_ID=$(jq -r '.credentials.clientId // empty' "$TMP/body")
 CLIENT_SECRET=$(jq -r '.credentials.clientSecret // empty' "$TMP/body")
 rm -f "$TMP/body"
-[[ -n "$CLIENT_ID" && -n "$CLIENT_SECRET" ]] || die "the collector came back without credentials"
+# They go into curl's config, so they must be plain token characters (no quote or newline).
+[[ "$CLIENT_ID" =~ ^[A-Za-z0-9._~+/=-]+$ && "$CLIENT_SECRET" =~ ^[A-Za-z0-9._~+/=-]+$ ]] ||
+  die "the collector came back without credentials it can use"
 # A new app client can take a few seconds before Cognito issues tokens for it.
 for _ in $(seq 1 12); do refresh_token; [[ -n "$TOKEN" ]] && break; sleep 5; done
 [[ -n "$TOKEN" ]] || die "no token for the new collector"

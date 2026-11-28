@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Tests that the script tests themselves are safe to run anywhere:
+#   1. every temporary directory a script or test makes is checked, so a failed mktemp stops it
+#      instead of leaving an empty path that later commands would treat as /;
+#   2. the offline tests use none of the developer's AWS settings: run with fake inherited keys,
+#      the smoke test still sees only its own test values.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+fails=0
+ok()  { echo "ok: $1"; }
+bad() { echo "FAIL: $1"; fails=$((fails+1)); }
+
+# 1a. Every `$(mktemp -d)` assignment is followed on its line by a stop on failure.
+unchecked=$(grep -n -E '=\$?\(?"?\$\(mktemp -d\)' "$ROOT"/scripts/*.sh "$ROOT"/scripts/claude-hooks/*.sh "$ROOT"/Makefile | grep -v '||' || true)
+[[ -z "$unchecked" ]] && ok "every mktemp -d is checked" || bad "unchecked mktemp: $unchecked"
+# 1b. With a temporary directory that cannot be made, every test that makes one stops (some run
+# a few checks first that need none) and fails, rather than carrying on with an empty path.
+for t in "$HERE"/test-*.sh "$HERE"/claude-hooks/test-*.sh; do
+  [[ "$t" == "$HERE/test-hermetic.sh" ]] && continue
+  grep -q 'mktemp -d' "$t" || continue
+  out=$(TMPDIR=/nonexistent/muster-hermetic timeout 60 bash "$t" 2>&1); rc=$?
+  [[ $rc -ne 0 && ( "$out" == *"cannot create a temporary directory"* || "$out" == *"mktemp: failed to create"* ) &&
+     $(grep -c '^ok' <<<"$(sed -n '/mktemp/,$p' <<<"$out")") -eq 0 ]] &&
+    ok "$(basename "$t") stops when it cannot make its temporary directory" || bad "$(basename "$t") ($rc): ${out:0:200}"
+done
+
+# 2. Fake inherited AWS settings never reach the offline smoke test's stubs or logs.
+out=$(AWS_ACCESS_KEY_ID=AKIAINHERITEDEXAMPLE AWS_SECRET_ACCESS_KEY=inherited-secret-example AWS_SESSION_TOKEN=inherited-token \
+  AWS_PROFILE=inherited-profile bash "$HERE/test-smoke-dev.sh" 2>&1); rc=$?
+[[ $rc -eq 0 && "$out" != *AKIAINHERITEDEXAMPLE* && "$out" != *inherited-secret-example* ]] &&
+  ok "inherited AWS keys and profile do not reach the offline smoke test" || bad "inherited AWS settings ($rc): $(grep FAIL <<<"$out" | head -3)"
+
+if [[ $fails -eq 0 ]]; then echo "PASS hermetic"; else echo "FAIL hermetic ($fails)"; exit 1; fi

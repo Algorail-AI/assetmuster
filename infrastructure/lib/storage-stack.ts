@@ -1,4 +1,5 @@
 import {
+  Aws,
   CfnOutput,
   Duration,
   RemovalPolicy,
@@ -173,8 +174,19 @@ export class StorageStack extends Stack {
     };
     this.inventoryTable = inventory(config.inventory.tableGeneration);
     for (const g of config.inventory.retainedGenerations) inventory(g);
-    if (config.rebuild.enabled && config.rebuild.targetGeneration !== undefined)
+    if (config.rebuild.enabled && config.rebuild.targetGeneration !== undefined) {
       this.rebuildTargetTable = inventory(config.rebuild.targetGeneration);
+      // Positive proof for later cleanup: under removalPolicy retain, a discarded rebuild leaves
+      // this table behind, and CloudFormation does not tag DynamoDB tables with their stack. These
+      // tags say which generation it was the target of, and for which stack, so a leftover can be
+      // told apart from a table someone else created under the same name. The tags go when the
+      // table becomes live, because the switch deploy no longer marks it as the target.
+      Tags.of(this.rebuildTargetTable).add(
+        'muster:rebuild-target',
+        `g${config.rebuild.targetGeneration}`,
+      );
+      Tags.of(this.rebuildTargetTable).add('muster:stack-id', Aws.STACK_ID);
+    }
 
     // Configuration and workflow state: sources, schemas, exports, review queue, audit. Generations
     // as for observations; an evidence restore copies a fresh one (ADR-0018 section 3).

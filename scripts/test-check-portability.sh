@@ -72,4 +72,16 @@ out=$(bash "$TMP/repo/scripts/check-portability.sh" 2>&1); rc=$?; chmod 644 "$TM
 if [[ $(id -u) -eq 0 ]]; then ok "unreadable file (skipped: root can read anything)"
 else [[ $rc -eq 2 && "$out" == *"cannot check"* ]] && ok "an unreadable file fails the check" || bad "unreadable file ($rc): $out"; fi
 
+# A tracked file under a directory that cannot be entered stops the check too.
+mk; ( cd "$TMP/repo" && git init -q ); mkdir -p "$TMP/repo/backend/src/locked"
+printf 'const acct = "444455556666";\n' > "$TMP/repo/backend/src/locked/a.ts"
+( cd "$TMP/repo" && git add -A >/dev/null 2>&1 ); chmod 000 "$TMP/repo/backend/src/locked"
+out=$(bash "$TMP/repo/scripts/check-portability.sh" 2>&1); rc=$?; chmod 755 "$TMP/repo/backend/src/locked"
+if [[ $(id -u) -eq 0 ]]; then ok "unreadable directory (skipped: root can read anything)"
+else [[ $rc -eq 2 && "$out" == *"cannot check"*"locked/a.ts"* ]] && ok "a file under an unreadable directory fails the check" || bad "unreadable directory ($rc): $out"; fi
+# A tracked file deleted from the working tree is simply not there to check.
+mk; ( cd "$TMP/repo" && git init -q ); printf 'export const ok = 1;\n' > "$TMP/repo/backend/src/gone.ts"
+( cd "$TMP/repo" && git add -A >/dev/null 2>&1 ); rm -f "$TMP/repo/backend/src/gone.ts"; printf 'export const ok = 1;\n' > "$TMP/repo/backend/src/a.ts"
+bash "$TMP/repo/scripts/check-portability.sh" >/dev/null 2>&1 && ok "a tracked file deleted in the working tree is skipped" || bad "deleted tracked file"
+
 [[ $fails -eq 0 ]] && { echo "PASS check-portability"; exit 0; } || { echo "FAILED check-portability: $fails"; exit 1; }
