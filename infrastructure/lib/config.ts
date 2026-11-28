@@ -532,6 +532,11 @@ export function configWarnings(config: DeploymentConfig): string[] {
         'the evidence copy has no lock, so anyone who can delete in its account can delete it: set evidenceCopy.lockDays',
       );
   }
+  // Processing on in a deployment that keeps its data, with nowhere for its alarms to go.
+  if (config.processing.enabled && config.removalPolicy === 'retain' && !config.alarms.topicArn)
+    warnings.push(
+      'processing is on, but its alarms notify no one: set alarms.topicArn (docs/operations/deployment.md, Alarm notifications)',
+    );
   return warnings;
 }
 

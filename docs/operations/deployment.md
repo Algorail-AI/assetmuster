@@ -397,7 +397,10 @@ flat out cannot starve the to-do sweep (ADR-0017 section 12).
   run. `scripts/smoke-saturation.sh` lists the pass conditions and the settings.
 
 The reports stay in the deployment as evidence, and every later rebuild and restore test there
-would replay them, so run it in a temporary deployment:
+would replay them, so run it in a temporary deployment, environment `test`. It refuses a `dev`
+deployment unless `SMOKE_SATURATION_CONFIRM=<prefix>-dev` names it, and skips every other
+environment.
+
 1. Copy your configuration to `infrastructure/config/sat.json` (ignored by git). Set
    `environment` to `test`, `namePrefix` to a prefix nothing else in the account uses,
    `removalPolicy` to `destroy`, `adminApi` to `{"iamRoutes": true, "testSignIn": true}`, and
@@ -440,7 +443,10 @@ No probe writes a to-do the processing worker could read, because the worker wou
 after cleanup and count corruption. The ingest role's observation-and-to-do transaction, and the
 restore runner's to-do put, are proven with a condition that cannot hold. IAM is checked before
 any condition, so a refusal by the condition alone means the grant is there, and nothing is
-written.
+written. Outside dev and test (with `VERIFY_CONFIRM`), the processing roles' probes that commit
+a synthetic item to the live inventory or review queue are skipped, each with a `skip` line: they
+would briefly show a fake asset or review item, and delete a change-log entry (#132 is to prove
+them without writing).
 
 ## Alarm notifications
 

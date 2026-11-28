@@ -11,7 +11,9 @@
 #
 # The load is tens of thousands of reports, which stay in the deployment as evidence, and which
 # every later rebuild and restore test there replays. Run it in a temporary deployment (see
-# docs/operations/deployment.md, "The saturation test"), not in a long-lived dev one.
+# docs/operations/deployment.md, "The saturation test"), environment test. A dev deployment is
+# refused unless SMOKE_SATURATION_CONFIRM names it (<namePrefix>-dev); every other environment is
+# skipped, whatever SMOKE_CONFIRM says.
 #
 # The load. Reports go to a fixed set of synthetic assets (SMOKE_LOAD_ASSETS, default 2,000:
 # vm-id vm-smoke-load-0000 and up), one round at a time, one report per asset per round, with
@@ -144,7 +146,7 @@ sat_round() {
   for f in "$dir"/b*.json; do
     sent=$((sent + $(jq 'length' "$f")))
     read -r c a d x < "${f%.json}.res" || continue
-    [[ "$c" == 200 && "$x" == 0 ]] && taken=$((taken + a + d))
+    [[ "$c" == 200 && "$x" == 0 && "$a" =~ ^[0-9]{1,6}$ && "$d" =~ ^[0-9]{1,6}$ ]] && taken=$((taken + a + d))
   done
   echo "$sent $taken"
 }
@@ -153,13 +155,17 @@ sat_round() {
 # 5xx and transport errors; a retry's duplicates are this run's own reports, already taken.
 sat_batch() {
   local code tries
+  # No token, no request: never send a batch without its bearer token (see curl_secrets).
+  [[ -n "${TOKEN:-}" ]] || { echo "no-token 0 0 0"; return 0; }
   for tries in 1 2 3 4 5; do
-    code=$(curl -K <(curl_secrets "$TOKEN") -sS --proto =https -o "$1.out" -w '%{http_code}' \
+    code=$(curl -K <(curl_secrets bearer "$TOKEN") -sS --proto =https -o "$1.out" -w '%{http_code}' \
       -X POST "$API/v1/observations/batch" -H 'Content-Type: application/json' \
       --data-binary "@$1" 2>/dev/null) || code=transport-error
     case "$code" in
       200)
-        jq -r '"200 \(.accepted // 0) \(.duplicate // 0) \(.rejected // 0)"' "$1.out" 2>/dev/null ||
+        # The body is untrusted: only whole numbers leave here, since the caller adds them up.
+        jq -er 'def n: (. // 0) | if type == "number" and . >= 0 and . == floor then tostring else error end;
+          "200 \(.accepted | n) \(.duplicate | n) \(.rejected | n)"' "$1.out" 2>/dev/null ||
           echo "200 0 0 unreadable"
         return 0
         ;;
@@ -170,12 +176,15 @@ sat_batch() {
   echo "$code 0 0 0"
 }
 
-# sat_sweep_events SINCE-MS: the to-do sweep's START, finished and decided lines since then, as
-# [{t, stream, message}]; fails when the log cannot be read.
+# sat_sweep_events SINCE-MS FILE: the to-do sweep's START, finished and decided lines since then,
+# as [{t, stream, message}], written to FILE (a run's log is far larger than one command-line
+# argument may be); fails, leaving FILE as "null", when the log cannot be read.
 sat_sweep_events() {
   aws logs filter-log-events --region "$REGION" --log-group-name "/muster/$ENVIRONMENT/todosweep" \
     --start-time "$1" --filter-pattern '?START ?finished ?decided' --output json 2>/dev/null |
-    jq -ce '[.events[]? | {t: .timestamp, stream: .logStreamName, message}]'
+    jq -ce '[.events[]? | {t: .timestamp, stream: .logStreamName, message}]' > "$2" && return 0
+  echo null > "$2"
+  return 1
 }
 
 # sat_metric NAMESPACE METRIC DIMENSION STAT FROM TO: one-minute datapoints as [{t, v}], t the
@@ -296,12 +305,13 @@ sat_sample() {
     '{t: $t, count: $c, oldest: $o, lastRunAt: $l}' >> "$SAT_SAMPLES"
 }
 
-# sat_input EVENTS IA CONC THR HB COUNTERS: sat_verdict's input, from $SAT_SAMPLES and the reads.
+# sat_input EVENTS-FILE IA CONC THR HB COUNTERS: sat_verdict's input, from $SAT_SAMPLES, the
+# events file (sat_sweep_events) and the metric reads.
 sat_input() {
-  jq -n --slurpfile s "$SAT_SAMPLES" --argjson e "$1" --argjson r "$SAT_RESERVED" \
+  jq -n --slurpfile s "$SAT_SAMPLES" --slurpfile ef "$1" --argjson r "$SAT_RESERVED" \
     --argjson c "$SAT_CUTOFF_SECONDS" --argjson g "$SAT_MAX_GAP_SECONDS" --arg p "$SAT_PREFIX" \
     --argjson ia "$2" --argjson conc "$3" --argjson thr "$4" --argjson hb "$5" --argjson k "$6" \
-    '{reserved: $r, cutoff: $c, maxGap: $g, prefix: $p, samples: $s, events: ($e // []),
+    '{reserved: $r, cutoff: $c, maxGap: $g, prefix: $p, samples: $s, events: ($ef[0] // []),
       iteratorAge: $ia, concurrency: $conc, throttles: $thr, heartbeats: $hb, counters: $k}'
 }
 
@@ -313,6 +323,14 @@ saturation_check() {
   echo "--- a saturated stream consumer does not stop the to-do sweep (ADR-0017 section 12)"
   if ! probe_allowed "$ENVIRONMENT"; then
     echo "SKIPPED: the saturation test loads the pipeline for over an hour, so it runs only in dev or test"
+    return 0
+  fi
+  # Its reports stay as evidence that every later rebuild and restore replays, so it is meant for
+  # a temporary deployment (environment test). Anywhere else it must be named.
+  if [[ "$ENVIRONMENT" != test && "${SMOKE_SATURATION_CONFIRM:-}" != "$PREFIX-$ENVIRONMENT" ]]; then
+    false
+    expect $? "the saturation test runs in a temporary deployment (environment test)" \
+      "$PREFIX-$ENVIRONMENT is not one; set SMOKE_SATURATION_CONFIRM=$PREFIX-$ENVIRONMENT if you mean it"
     return 0
   fi
   SAT_ASSETS=$(sat_number SMOKE_LOAD_ASSETS "${SMOKE_LOAD_ASSETS:-}" 2000) || { check "the load settings are whole numbers" ok invalid; return 0; }
@@ -377,8 +395,8 @@ saturation_check() {
     # Every 5 minutes: progress, and whether two qualifying runs have completed.
     if ((now >= next_look)); then
       next_look=$((next_look + 300))
-      if events=$(sat_sweep_events $(((t0 - 60) * 1000))); then
-        read -r qualified second_finish < <(sat_input "$events" '[]' '[]' '[]' '[]' '{}' | sat_verdict |
+      if sat_sweep_events $(((t0 - 60) * 1000)) "$TMP/sat-events.json"; then
+        read -r qualified second_finish < <(sat_input "$TMP/sat-events.json" '[]' '[]' '[]' '[]' '{}' | sat_verdict |
           jq -r '[.eligibleAt as $e | .runs[] | select($e != null and .start >= $e and .finish != null)] | .[0:2]
             | "\(length) \(if length == 2 then (.[1].finish | floor) else 0 end)"')
       fi
@@ -399,6 +417,7 @@ saturation_check() {
       if (($(date +%s) - token_at > 600)); then
         TOKEN=$(token_for "$CLIENT_ID" "$CLIENT_SECRET")
         token_at=$(date +%s)
+        [[ -n "$TOKEN" ]] || { send_failed="the collector token could not be renewed"; break; }
       fi
       round=$((round + 1))
       read -r a r < <(sat_round "$round") || { a=0 r=0; }
@@ -435,10 +454,11 @@ saturation_check() {
   from=$((t0 - 60))
   local fn_dim="Name=FunctionName,Value=$PROCESSING" env_dim="Name=Environment,Value=$ENVIRONMENT" counters
   local ia conc thr hb settle_deadline=$(($(date +%s) + SAT_SETTLE)) last_minute
-  events=$(sat_sweep_events $((from * 1000))) || events=null
+  events=ok
+  sat_sweep_events $((from * 1000)) "$TMP/sat-events.json" || events=null
   # Every minute of the load is read, and the verdict picks the interval's minutes out of it. The
   # interval's last minute is waited for: the worker is busy then, so a datapoint must come.
-  last_minute=$(sat_input "${events:-null}" '[]' '[]' '[]' '[]' '{}' | sat_verdict |
+  last_minute=$(sat_input "$TMP/sat-events.json" '[]' '[]' '[]' '[]' '{}' | sat_verdict |
     jq -r 'if .interval then (.interval.to / 60 | floor) * 60 else empty end')
   ia=$(sat_metric_until AWS/Lambda IteratorAge "$fn_dim" Maximum "$from" "$to" "${last_minute:-0}" "$settle_deadline") || ia=null
   conc=$(sat_metric AWS/Lambda ConcurrentExecutions "$fn_dim" Maximum "$from" "$to") || conc=null
@@ -449,7 +469,7 @@ saturation_check() {
     out=$(sat_metric Muster/Processing "$name" "$env_dim" Sum "$from" "$to") &&
       echo "     $name over the run: $(jq '[.[].v] | add // 0' <<<"$out")"
   done
-  verdict=$(sat_input "${events:-null}" "$ia" "$conc" "$thr" "$hb" "$counters" | sat_verdict) ||
+  verdict=$(sat_input "$TMP/sat-events.json" "$ia" "$conc" "$thr" "$hb" "$counters" | sat_verdict) ||
     verdict='{"pass":false,"failures":["the verdict could not be computed"]}'
   [[ "$events" != null ]]
   expect $? "the to-do sweep's log can be read"

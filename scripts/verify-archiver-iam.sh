@@ -501,6 +501,24 @@ wait_until() {
     waited=$((waited + 3))
   done
 }
+# Some allowed probes prove a grant by committing a synthetic item to the live inventory or review
+# queue, then deleting it. Outside dev and test that would briefly show a fake asset or review item
+# to readers, and delete a change-log entry, which is append-only (INV-D8). Processing ran only in
+# dev until the release batch (#87), so those probes never reached any other environment; they
+# still don't (#132 is to prove them without writing).
+LIVE_WRITES=0
+[[ "$ENVIRONMENT" == dev || "$ENVIRONMENT" == test ]] && LIVE_WRITES=1
+# live_probe NAME COMMAND...: probe NAME, wanted allowed, in dev and test; elsewhere a skip.
+live_probe() {
+  local name=$1
+  shift
+  if ((LIVE_WRITES)); then
+    probe "$name" allowed "$@"
+    return
+  fi
+  SKIP=$((SKIP + 1))
+  printf 'skip %-62s %s\n' "$name" "writes to the live inventory or review queue: dev and test only (#132)"
+}
 # skipped NAME: true, after printing a skip, while the current role is unsettled.
 skipped() {
   [[ -n "$UNSETTLED" ]] || return 1
@@ -743,14 +761,14 @@ resolver_probes() { # resolver_probes WHO TAG
     transact "$(printf '[{"ConditionCheck":{"TableName":"%s","Key":%s,"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}}]' \
       "$TABLE" "$WORKER_DEC_KEY")"
   if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
-    probe "$who: transactional head put" allowed put_tx "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
+    live_probe "$who: transactional head put" put_tx "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
     probe "$who: standalone head put" denied \
       as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
     probe "$who: a manual value (MANUAL#)" denied put_tx "$INVENTORY" "$(item "MANUAL#IAMPROBE-$RUN" probe)"
     for p in "ID#IAMPROBE-$RUN CLAIM" "TYPE#IAMPROBE-$RUN ASSET#probe" "PENDING#IAMPROBE-$RUN 000000000001" \
       "IDX#IAMPROBE-$RUN ASSET#probe" "CHANGE#IAMPROBE-$RUN 000000000001#0"; do
       read -r ppk psk <<<"$p"
-      probe "$who: transactional ${ppk%%#*}# put" allowed put_tx "$INVENTORY" "$(item "$ppk" "$psk")"
+      live_probe "$who: transactional ${ppk%%#*}# put" put_tx "$INVENTORY" "$(item "$ppk" "$psk")"
       probe "$who: standalone ${ppk%%#*}# put" denied \
         as_role dynamodb put-item --region "$REGION" --table-name "$INVENTORY" --item "$(item "$ppk" STANDALONE)"
     done
@@ -769,7 +787,7 @@ resolver_probes() { # resolver_probes WHO TAG
     probe "$who: a projection shard (Q00) of the byProjectPending index" denied \
       index_query byProjectPending projectPendingShard Q00
   fi
-  probe "$who: transactional review put" allowed put_tx "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" probe)"
+  live_probe "$who: transactional review put" put_tx "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" probe)"
   probe "$who: standalone review put" denied \
     as_role dynamodb put-item --region "$REGION" --table-name "$CONTROL" --item "$(item "REVIEW#IAMPROBE-$RUN" standalone)"
   probe "$who: a sweep checkpoint (SWEEP#)" denied put_tx "$CONTROL" "$(item "SWEEP#$RUN" worker)"
@@ -905,11 +923,11 @@ projection_probes() { # projection_probes WHO TAG OWN
   for c in P00 T00 D00; do
     probe "$who: a shard ($c) of the observations' pending index" denied query_shard "$c"
   done
-  probe "$who: transactional head put" allowed put_tx "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
+  live_probe "$who: transactional head put" put_tx "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
   probe "$who: standalone head put" denied standalone "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" STANDALONE)"
-  probe "$who: transactional IDX# put" allowed put_tx "$INVENTORY" "$(item "IDX#IAMPROBE-$RUN" "ASSET#probe")"
+  live_probe "$who: transactional IDX# put" put_tx "$INVENTORY" "$(item "IDX#IAMPROBE-$RUN" "ASSET#probe")"
   probe "$who: transactional IDX# delete" allowed tx_delete "$INVENTORY" "$(key "IDX#IAMPROBE-$RUN" "ASSET#probe")"
-  probe "$who: transactional CHANGE# put" allowed put_tx "$INVENTORY" "$(item "CHANGE#IAMPROBE-$RUN" "000000000001#0")"
+  live_probe "$who: transactional CHANGE# put" put_tx "$INVENTORY" "$(item "CHANGE#IAMPROBE-$RUN" "000000000001#0")"
   probe "$who: standalone CHANGE# put" denied standalone "$INVENTORY" "$(item "CHANGE#IAMPROBE-$RUN" STANDALONE)"
   probe "$who: transactional CHANGE# delete" denied tx_delete "$INVENTORY" "$(key "CHANGE#IAMPROBE-$RUN" "000000000001#0")"
   probe "$who: transactional pending-marker delete" allowed \

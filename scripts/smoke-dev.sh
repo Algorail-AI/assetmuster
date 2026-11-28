@@ -189,42 +189,51 @@ redact() {
 
 # HTTP helpers. Each writes the response body to $TMP/body and prints the status code.
 # Credentials go to curl through a config file on a pipe, never on its command line.
-curl_secrets() { # curl_secrets [BEARER-TOKEN]: curl config lines for the current credentials
-  if [[ -n "${1:-}" ]]; then
-    printf 'header = "Authorization: Bearer %s"\n' "$1"
-  else
-    printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
-    [[ -n "${AWS_SESSION_TOKEN:-}" ]] && printf 'header = "x-amz-security-token: %s"\n' "$AWS_SESSION_TOKEN"
-  fi
-  return 0
+# curl_secrets iam | bearer TOKEN: curl config lines for one kind of credential. "iam" is for a
+# request curl signs (--aws-sigv4); "bearer" with an empty token prints nothing and fails, so a
+# missing token sends no credentials at all, never the AWS keys (which an unsigned request would
+# carry as plain Basic authentication).
+curl_secrets() {
+  case "${1:-}" in
+    iam)
+      printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
+      [[ -n "${AWS_SESSION_TOKEN:-}" ]] && printf 'header = "x-amz-security-token: %s"\n' "$AWS_SESSION_TOKEN"
+      return 0
+      ;;
+    bearer)
+      [[ -n "${2:-}" ]] || return 1
+      printf 'header = "Authorization: Bearer %s"\n' "$2"
+      ;;
+    *) return 1 ;;
+  esac
 }
 admin() { # admin METHOD PATH [JSON]: IAM-signed, on the /iam prefix (ADR-0016)
   local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X "$1" "$API/iam$2"
     --aws-sigv4 "aws:amz:$REGION:execute-api" -H 'Content-Type: application/json')
   [[ $# -ge 3 ]] && args+=(--data "$3")
-  curl -K <(curl_secrets) "${args[@]}"
+  curl -K <(curl_secrets iam) "${args[@]}"
 }
 person() { # person METHOD PATH TOKEN [JSON]: a call with a people-pool token
   local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X "$1" "$API$2"
     -H 'Content-Type: application/json')
   [[ $# -ge 4 ]] && args+=(--data "$4")
-  curl -K <(curl_secrets "$3") "${args[@]}"
+  curl -K <(curl_secrets bearer "$3") "${args[@]}"
 }
 ingest() { # ingest PATH BODY-FILE [TOKEN]
   local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X POST "$API$1"
     -H 'Content-Type: application/json' --data-binary "@$2")
   if [[ -n "${3:-}" ]]; then
-    curl -K <(curl_secrets "$3") "${args[@]}"
+    curl -K <(curl_secrets bearer "$3") "${args[@]}"
   else
     curl "${args[@]}"
   fi
 }
 export_csv() { # export_csv QUERY: the CSV export, IAM-signed, compressed; file and headers in $TMP
-  curl -K <(curl_secrets) -sS --proto =https --compressed -D "$TMP/export.h" -o "$TMP/export.csv" \
+  curl -K <(curl_secrets iam) -sS --proto =https --compressed -D "$TMP/export.h" -o "$TMP/export.csv" \
     -w '%{http_code}' "$API/iam/v1/assets.csv?$1" --aws-sigv4 "aws:amz:$REGION:execute-api"
 }
 person_csv() { # person_csv QUERY TOKEN: the CSV export with a people token, as export_csv
-  curl -K <(curl_secrets "$2") -sS --proto =https --compressed -D "$TMP/export.h" -o "$TMP/export.csv" \
+  curl -K <(curl_secrets bearer "$2") -sS --proto =https --compressed -D "$TMP/export.h" -o "$TMP/export.csv" \
     -w '%{http_code}' "$API/v1/assets.csv?$1"
 }
 body() { [[ -f "$TMP/body" ]] && redact < "$TMP/body"; }

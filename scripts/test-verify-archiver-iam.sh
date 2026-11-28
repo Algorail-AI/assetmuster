@@ -89,6 +89,26 @@ out=$(bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
 [[ $rc -eq 2 && "$out" == *"VERIFY_CONFIRM=prod"* ]] && ! grep -q "create-role\|put-item" "$AWS_LOG" &&
   ok "a non-dev environment is refused before any change" || bad "non-dev environment (rc=$rc)"
 
+# Outside dev and test (VERIFY_CONFIRM), no probe commits to the live inventory or review queue
+# (#132): those allowed probes are skipped, and the denials still run (the stub allows every
+# call, so here a denial only shows that it ran).
+: > "$AWS_LOG"; cfg prod
+out=$(VERIFY_CONFIRM=prod STUB_INVENTORY=muster-prod-inventory STUB_WORKER_ROLE=muster-prod-workerrole \
+  STUB_PROJSWEEP_ROLE=muster-prod-projectionsweeprole bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^skip worker: transactional head put .*dev and test only (#132)" <<<"$out" &&
+  grep -q "^skip worker: transactional CHANGE# put" <<<"$out" && grep -q "^skip worker: transactional review put" <<<"$out" &&
+  grep -q "^skip projection sweep: transactional IDX# put" <<<"$out" &&
+  grep -q "^[A-Z]* *worker: standalone head put " <<<"$out" &&
+  ! grep -q "^ok   .*transactional \(head\|CHANGE#\|IDX#\|ID#\|TYPE#\|PENDING#\|review\) put" <<<"$out" &&
+  ! grep "transact-write-items" "$AWS_LOG" | grep -q "IAMPROBE.*HEAD\"}}}]\|CHANGE#IAMPROBE[^S]*000000000001#0\"}}}]" &&
+  ok "outside dev and test, no probe writes to the live inventory or review queue" ||
+  bad "live-write probes outside dev: $(grep -E 'transactional (head|CHANGE#|review) put' <<<"$out" | head -3)"
+cfg dev
+: > "$AWS_LOG"
+out=$(STUB_INVENTORY=muster-dev-inventory STUB_WORKER_ROLE=muster-dev-workerrole bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^ok   worker: transactional head put .*allowed" <<<"$out" && ! grep -q "(#132)" <<<"$out" &&
+  ok "in dev the live-write probes run" || bad "live-write probes in dev"
+
 : > "$AWS_LOG"; cfg dev
 out=$(STUB_ACCOUNT=999999999999 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
 [[ $rc -eq 2 && "$out" == *"not for account"* ]] && ! grep -q "create-role" "$AWS_LOG" &&

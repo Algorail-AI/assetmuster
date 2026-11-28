@@ -1073,7 +1073,12 @@ sat_case() {
   sat_todos() { echo "${STUB_TODOS:-0 0}"; }
   sat_round() { echo "SENT" >> "$TMPD/sat.calls"; echo "0 0"; }
   ENVIRONMENT=prod; out=$(saturation_check 2>&1); [[ "$out" == *"SKIPPED"*"only in dev or test"* ]] || exit 1
-  ENVIRONMENT=dev
+  # A long-lived dev deployment is refused unless named, before anything is read.
+  ENVIRONMENT=dev; : > "$TMPD/sat.calls"
+  out=$(saturation_check 2>&1)
+  [[ "$out" == *FAIL*"temporary deployment"* && "$out" == *"SMOKE_SATURATION_CONFIRM=muster-dev"* && ! -s "$TMPD/sat.calls" ]] || exit 9
+  out=$(SMOKE_SATURATION_CONFIRM=muster-dev STUB_PAUSED=true saturation_check 2>&1); [[ "$out" == *FAIL*"paused true"* ]] || exit 10
+  ENVIRONMENT=test
   out=$(STUB_PAUSED=true saturation_check 2>&1); [[ "$out" == *FAIL*"paused true"* ]] || exit 2
   out=$(STUB_MAPPINGS='u-5\tDisabled\tarn:stream' saturation_check 2>&1); [[ "$out" == *FAIL*"u-5 Disabled"* ]] || exit 3
   out=$(STUB_MAPPINGS='u-5\tEnabled\tarn:a\nu-6\tEnabled\tarn:b' saturation_check 2>&1); [[ "$out" == *FAIL*"u-6 Enabled"* ]] || exit 4
@@ -1088,7 +1093,7 @@ sat_case() {
   # Reaching the cap before two qualifying runs fails the test. A fake clock: sleep moves it on.
   lib
   TMP="$TMPD/sat-cap"; mkdir -p "$TMP"; REGION=example-region-1; PREFIX=muster; PROCESSING=muster-dev-processworker
-  ENVIRONMENT=dev RUN=R SRC_A=smoke-test-a PASS=0 FAIL=0
+  ENVIRONMENT=test RUN=R SRC_A=smoke-test-a PASS=0 FAIL=0
   FAKE=1000000000
   date() { if [[ "$*" == "+%s" ]]; then echo "$FAKE"; else command date "$@"; fi; }
   sleep() { FAKE=$((FAKE + ${1%%.*})); }
@@ -1098,7 +1103,7 @@ sat_case() {
   sat_todos() { echo "0 0"; }
   echo 0 > "$TMP/rounds"
   sat_round() { echo $(($(cat "$TMP/rounds") + 1)) > "$TMP/rounds"; echo "2000 2000"; }
-  sat_sweep_events() { echo '[]'; }
+  sat_sweep_events() { echo '[]' > "$2"; }
   sat_metric() { echo '[]'; }
   sweep_last_run() { :; }
   token_for() { echo token; }
@@ -1108,6 +1113,77 @@ sat_case() {
     "$out" == *"FAIL two qualifying sweep runs completed within 75 minutes"* &&
     "$out" == *"stopped: cap"* && $(cat "$TMP/rounds") == 2 ]] || { echo "$out" | head -40 >&2; exit 1; }
 ) && ok "the saturation test stops at the report cap and fails" || bad "saturation cap (case $?)"
+
+(
+  # A collector token that cannot be renewed stops the load; nothing is sent without one.
+  lib
+  TMP="$TMPD/sat-token"; mkdir -p "$TMP"; REGION=example-region-1; PREFIX=muster; PROCESSING=muster-test-processworker
+  ENVIRONMENT=test RUN=R SRC_A=smoke-test-a PASS=0 FAIL=0
+  FAKE=1000000000
+  date() { if [[ "$*" == "+%s" ]]; then echo "$FAKE"; else command date "$@"; fi; }
+  sleep() { FAKE=$((FAKE + ${1%%.*})); }
+  output() { case "$2" in TodoSweepFunctionName) echo muster-test-todosweep ;; Paused) echo false ;; esac; }
+  aws() { case "$*" in *list-event-source-mappings*) printf 'u-5\tEnabled\tarn:stream\n' ;; *get-function-concurrency*) echo 2 ;; esac; return 0; }
+  sat_open_shards() { echo 4; }
+  sat_todos() { echo "0 0"; }
+  echo 0 > "$TMP/rounds"
+  sat_round() { echo $(($(cat "$TMP/rounds") + 1)) > "$TMP/rounds"; echo "2000 2000"; }
+  sat_sweep_events() { echo '[]' > "$2"; }
+  sat_metric() { echo '[]'; }
+  sweep_last_run() { :; }
+  token_for() { :; }
+  instance_of() { :; }
+  out=$(SMOKE_METRIC_SETTLE_SECONDS=1 saturation_check 2>&1)
+  [[ "$out" == *"FAIL every load batch was taken whole"*"the collector token could not be renewed"* &&
+    "$out" == *"stopped: send-failed"* ]] || { echo "$out" | head -30 >&2; exit 1; }
+) && ok "a collector token that cannot be renewed stops the saturation load" || bad "saturation token renewal (case $?)"
+(
+  lib
+  AWS_ACCESS_KEY_ID=AKIDEXAMPLE AWS_SECRET_ACCESS_KEY=secretexample AWS_SESSION_TOKEN=sess
+  out=$(curl_secrets bearer ""); rc=$?
+  [[ $rc -ne 0 && -z "$out" ]] || exit 1
+  [[ $(curl_secrets bearer tok) == 'header = "Authorization: Bearer tok"' ]] || exit 2
+  out=$(curl_secrets iam); [[ "$out" == *'user = "AKIDEXAMPLE:secretexample"'* && "$out" == *"x-amz-security-token: sess"* ]] || exit 3
+  out=$(curl_secrets); [[ $? -ne 0 && -z "$out" ]] || exit 4
+  # A person call with no token sends no credentials at all.
+  TMP=$TMPD; API=https://api.example.com; : > "$CURL_LOG"
+  person GET /v1/assets "" >/dev/null
+  ! grep -q "secretexample\|AKIDEXAMPLE" "$CURL_LOG"
+) && ok "an empty bearer token sends no credentials, never the AWS keys" || bad "curl_secrets (case $?)"
+(
+  lib
+  TMP="$TMPD"; API=https://api.example.com; TOKEN=""; sleep() { :; }
+  echo 0 > "$TMPD/curl.calls"
+  curl() { echo 1 > "$TMPD/curl.calls"; printf '%s' 200; }
+  echo '[]' > "$TMPD/b.json"
+  [[ $(sat_batch "$TMPD/b.json") == "no-token 0 0 0" && $(cat "$TMPD/curl.calls") == 0 ]] || exit 1
+  # Numbers in a response are untrusted: anything but a whole number is unreadable, never run.
+  TOKEN=t
+  curl() {
+    local out; while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && out=$2; shift; done
+    printf '{"accepted":"x[$(touch %s/pwned)]","duplicate":0,"rejected":0}' "$TMPD" > "$out"; printf '%s' 200
+  }
+  [[ $(sat_batch "$TMPD/b.json") == "200 0 0 unreadable" ]] || exit 2
+  curl() { local out; while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && out=$2; shift; done; echo '{"accepted":1.5}' > "$out"; printf '%s' 200; }
+  [[ $(sat_batch "$TMPD/b.json") == "200 0 0 unreadable" ]] || exit 3
+  TMP="$TMPD/sat-num"; mkdir -p "$TMP"; SRC_A=smoke-test-a; RUN=R; SAT_ASSETS=100; SMOKE_EMAIL=o@example.com
+  sat_batch() { printf '200 x[$(touch %s/pwned)] 0 0\n' "$TMPD"; }
+  [[ $(sat_round 1) == "100 0" ]] || exit 4
+  [[ ! -e "$TMPD/pwned" ]]
+) && ok "a load batch needs a token, and only whole numbers from a response are counted" || bad "sat_batch numbers (case $?)"
+(
+  # A run's sweep log is far larger than one command-line argument may be (128 KiB on Linux).
+  lib
+  SAT_SAMPLES="$TMPD/big-samples.jsonl"; : > "$SAT_SAMPLES"; SAT_RESERVED=2; SAT_PREFIX=smoke-R-load-
+  jq -cn '[range(0; 3000) | {t: (1000000000000 + .), stream: "s1", message: ({message: "decided", observationId: "smoke-R-load-r1-\(.)", padding: ("x" * 100)} | tojson)}]' > "$TMPD/big-events.json"
+  (($(stat -c %s "$TMPD/big-events.json") > 300000)) || exit 1
+  sat_input "$TMPD/big-events.json" '[]' '[]' '[]' '[]' '{}' | jq -e '.events | length == 3000' >/dev/null || exit 2
+  # And a log that could not be read is "null" in the file, not an old copy.
+  REGION=example-region-1; ENVIRONMENT=test
+  aws() { return 254; }
+  echo '[1]' > "$TMPD/stale-events.json"
+  ! sat_sweep_events 0 "$TMPD/stale-events.json" && [[ $(cat "$TMPD/stale-events.json") == null ]]
+) && ok "the sweep log goes to the verdict through a file, whatever its size" || bad "sat_input size (case $?)"
 
 [[ $fails -eq 0 ]] || { echo "test-smoke-dev: $fails failure(s)"; exit 1; }
 echo "test-smoke-dev: all passed"

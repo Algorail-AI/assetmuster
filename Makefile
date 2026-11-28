@@ -47,6 +47,8 @@ portability:
 validate-config:
 	pnpm -s muster-config validate config/example-schema.yaml
 	pnpm -s muster-config validate-observations --schema config/example-schema.yaml config/example-observations/valid/*.json
+	@# The upload body (muster-config json) is the schema itself, as JSON.
+	pnpm -s muster-config json config/example-schema.yaml | jq -e '.schemaVersion and (.assetTypes | length > 0)' >/dev/null
 
 # Regenerate the machine-readable schemas under docs/schema/ (commit the result).
 json-schema:
@@ -97,7 +99,7 @@ smoke-restore:
 
 # smoke-quick, plus the saturated stream consumer's live test (ADR-0017 section 12): it holds a
 # stream backlog for over half an hour and shows the to-do sweep still working. It sends tens of
-# thousands of reports, so point MUSTER_CONFIG at a temporary deployment (see
+# thousands of reports, so point MUSTER_CONFIG at a temporary deployment, environment test (see
 # docs/operations/deployment.md, "The saturation test"). About 90 to 120 extra minutes.
 smoke-saturation:
 	SMOKE_SATURATION=1 bash scripts/smoke-dev.sh
