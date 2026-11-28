@@ -124,7 +124,11 @@ Each gap was fixed in the release's part-2 pull request.
 ### Removed
 
 Following the branch's "Remove" section, every command as written: `cdk destroy --all` (seven
-minutes), the copy stack from the copy account, then by hand what `retain` keeps:
+minutes), the copy stack from the copy account, then by hand what `retain` keeps. That draft
+chose what to delete by name prefix. Review then found that a prefix can also match another
+deployment's resources, so the section now records exact names before `cdk destroy` and deletes
+only those. Its delete step was run as written on one throwaway resource of each kind. What
+was deleted:
 - 3 tables, after a rebuild cycle's leftover table and log group were deleted with the commands
   in "Rebuilding the inventory";
 - both user pools;

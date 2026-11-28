@@ -193,11 +193,13 @@ Use your stack's name in place of `muster-prod-ingestion` (`<prefix>-<env>-inges
 3. **Register a collector.** The answer holds its credentials, which are never shown again, so
    write it straight to a file only you can read:
    ```bash
+   rm -f ~/example-collector.json    # a file that already exists would keep its old permissions
    (umask 077; admin POST /v1/collectors \
      --data '{"collectorId":"example-collector","displayName":"Example collector","sourceIds":["example-cmdb"]}' \
      > ~/example-collector.json)
    ```
-   The credentials are `credentials.clientId` and `credentials.clientSecret` in that file.
+   The credentials are `credentials.clientId` and `credentials.clientSecret` in that file. Delete
+   the file once the collector holds them.
 4. Hand the collector its client id, secret, `TokenUrl`, `ApiUrl`, and scope (`IngestScope`). See
    `docs/collectors/guide.md`, which shows how it gets a token and submits reports.
 
@@ -1214,7 +1216,9 @@ file. `make smoke-quick` skips it.
 Under `removalPolicy: retain`, discarding a rebuild (by hand or by `make smoke`) removes the
 runner and its role, but leaves two things for you to delete: the target table and the runner's
 log group, `/muster/<env>/rebuild`. `make smoke` refuses to start while either exists, because
-its next cycle would create both again. Delete them once you no longer need the table:
+its next cycle would create both again. Delete them once you no longer need the table. `gN` is
+the generation named in `make smoke`'s refusal, never the live `inventory.tableGeneration` or one
+in `retainedGenerations`:
 
 ```bash
 aws dynamodb update-table --region REGION --table-name <prefix>-<env>-inventory-gN --no-deletion-protection-enabled
@@ -1267,7 +1271,7 @@ Turn it on in the configuration:
 | `bucketName` | `<namePrefix>-<environment>-evidence-copy-<account>-<region>` | Required when that default is longer than 63 characters. |
 | `lockDays` | no lock | Lock each copy with S3 Object Lock for this many days, counted from when the copy is made (1 to 36,500). Refused unless `removalPolicy` is `retain`: dev and test never lock files. |
 | `lockMode` | `governance` | With `governance`, someone holding `s3:BypassGovernanceRetention` can still delete a locked copy. Every administrator of the copy's account holds it, so in the deployment's own account governance stops mistakes but not an administrator. With `compliance`, nobody can delete it, not even the account's root user, until the days run out. Only closing the AWS account removes it sooner. Choose `compliance` only when you mean it: everything written to the evidence bucket, junk included, then stays in the copy, and is paid for, for `lockDays`. |
-| `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). Give each role's full ARN, exactly, never a wildcard. For a role you sign in to through IAM Identity Center, that is the `AWSReservedSSO_…` role's ARN, path included (`role/aws-reserved/sso.amazonaws.com/…`), as `aws iam get-role` shows it; not the session ARN `aws sts get-caller-identity` prints. That ARN changes if the permission set is removed from the account and assigned again; update `restoreReaders` and redeploy the copy then. |
+| `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). Give each role's full ARN, exactly, never a wildcard. For a role you sign in to through IAM Identity Center, that is the `AWSReservedSSO_…` role's ARN, path included (`role/aws-reserved/sso.amazonaws.com/…`), as `aws iam get-role` shows it; not the session ARN `aws sts get-caller-identity` prints. That ARN changes if the permission set is removed from the account and assigned again; update `restoreReaders` and redeploy the copy then. S3 does not check that a listed role exists, so prove each one: run `scripts/evidence-copy-backfill.sh <config> --verify-only` as that role. |
 
 For production, keep the copy in another account and region. `check-config` warns a deployment
 with `removalPolicy: retain` whose copy shares its account or its region, or has no lock.
@@ -1300,7 +1304,8 @@ assets after one year, growing every year.
 
 ### Setting it up
 
-Run these from `infrastructure/`, as in [Deploy](#deploy).
+Run the `cdk` commands below from `infrastructure/`, as in [Deploy](#deploy), and the backfill
+from the top of the repository.
 
 **A copy in this account** (any region). The copy is part of the main deployment:
 
@@ -1331,9 +1336,11 @@ account first.
    account.
 
 **Then, once, copy what already exists.** Replication copies only files written after it is
-switched on. Wait a few minutes after the deploy for S3 to apply the new configuration, then run:
+switched on. Wait a few minutes after the deploy for S3 to apply the new configuration, then run,
+from the top of the repository:
 
 ```bash
+cd ..                                # back from infrastructure/
 scripts/evidence-copy-backfill.sh infrastructure/config/prod.json --verify
 ```
 
@@ -1449,17 +1456,20 @@ for a real copy-back:
 
 ```bash
 REGION=us-east-1
-SCRATCH=muster-prod-drill-$(date +%Y%m%d%H%M)   # any unused bucket name
-aws s3api create-bucket --region "$REGION" --bucket "$SCRATCH"
-# outside us-east-1, add: --create-bucket-configuration LocationConstraint="$REGION"
-scripts/evidence-copy-back.sh infrastructure/config/prod.json --into "$SCRATCH" --into-region "$REGION"
+SCRATCH=muster-prod-drill-$(date +%Y%m%d%H%M%S)  # a new name, never a bucket you already have
+CREATED=
+# Only a name no bucket has. Outside us-east-1, add to create-bucket:
+#   --create-bucket-configuration LocationConstraint="$REGION"
+aws s3api head-bucket --bucket "$SCRATCH" 2>&1 | grep -q '(404)' &&
+  aws s3api create-bucket --region "$REGION" --bucket "$SCRATCH" >/dev/null && CREATED=$SCRATCH &&
+  scripts/evidence-copy-back.sh infrastructure/config/prod.json --into "$CREATED" --into-region "$REGION"
 
 EVIDENCE=$(aws cloudformation describe-stacks --region "$REGION" --stack-name muster-prod-storage \
   --query "Stacks[0].Outputs[?OutputKey=='EvidenceBucketName'].OutputValue" --output text)
 list() { aws s3api list-objects-v2 --bucket "$1" --query 'Contents[].[Key,Size]' --output text | sort; }
-diff <(list "$EVIDENCE") <(list "$SCRATCH")     # no output: every file, at the same size
+diff <(list "$EVIDENCE") <(list "$CREATED")     # no output: every file, at the same size
 
-aws s3 rb "s3://$SCRATCH" --force               # delete the scratch bucket and its files
+[[ -n $CREATED ]] && aws s3 rb "s3://$CREATED" --force   # delete the scratch bucket and its files
 ```
 
 Lines from `diff` starting with `<` are files only in the evidence bucket: usually evidence
@@ -1568,14 +1578,16 @@ code assumes a partition.
 
 Removing a deployment deletes its inventory and its evidence. Export what you want to keep first.
 
+With `removalPolicy: destroy` (development), `cdk destroy` is all it takes. It deletes the tables
+and empties and removes the buckets, the evidence copy among them (nothing in a destroyable
+deployment is ever locked):
+
 ```bash
 cd infrastructure
 MUSTER_CONFIG=config/prod.json pnpm -s cdk destroy --all     # asks first; --force does not
 cd ..
 ```
 
-With `removalPolicy: destroy` (development), this deletes the tables and empties and removes
-the buckets, the evidence copy among them (nothing in a destroyable deployment is ever locked).
 It took seven minutes in the 2026 install test.
 
 **With `retain`, the data stores survive**, by design, and you delete them by hand:
@@ -1585,72 +1597,103 @@ It took seven minutes in the 2026 install test.
   them;
 - the evidence bucket and its access-log bucket and, with web hosting, the site bucket and its
   log bucket. They are versioned, so every version and delete marker must go;
-- the log groups: `/muster/<env>/...`, `/aws/vendedlogs/muster/<env>/people-auth-events`, and the
-  web deployment helper's under `/aws/lambda/<prefix>-<env>-web-`.
+- the log groups under `/muster/<env>/`, and `/aws/vendedlogs/<prefix>/<env>/people-auth-events`;
+- with `encryption.customerManagedKey`, the data key.
 
-Each command below lists what it found and deleted. Replace `REGION` and `P` (your
-`<prefix>-<env>`) first:
+So that nothing else is deleted, record their exact names **before** `cdk destroy`, and delete
+only those. Run these from the top of the repository. The first lines read the names from your
+configuration file:
 
 ```bash
-REGION=us-east-1; P=muster-prod; ENV=prod
+CONFIG=infrastructure/config/prod.json
+REGION=$(jq -er .region "$CONFIG") && ENV=$(jq -er .environment "$CONFIG") &&
+  P=$(jq -er '.namePrefix + "-" + .environment' "$CONFIG") && echo "removing $P in $REGION"
+RECORD=~/$P-retained.txt   # keep it until the removal is finished
 
-# Tables
-for t in $(aws dynamodb list-tables --region "$REGION" --query "TableNames[?starts_with(@, '$P-')]" --output text); do
-  aws dynamodb update-table --region "$REGION" --table-name "$t" --no-deletion-protection-enabled >/dev/null &&
-    aws dynamodb delete-table --region "$REGION" --table-name "$t" >/dev/null && echo "deleted table $t"
-done
+# 1. Record what the stacks keep. A stack you never deployed prints an error; ignore it.
+for s in storage ingestion archive processing web; do
+  aws cloudformation list-stack-resources --region "$REGION" --stack-name "$P-$s" --output text \
+    --query 'StackResourceSummaries[?contains([`AWS::DynamoDB::Table`, `AWS::Cognito::UserPool`, `AWS::S3::Bucket`, `AWS::Logs::LogGroup`, `AWS::KMS::Key`], ResourceType)].[ResourceType, PhysicalResourceId]'
+done > "$RECORD"
+cat "$RECORD"
 
-# User pools (changing a pool's settings resets the ones not named, which no longer matters)
-for id in $(aws cognito-idp list-user-pools --region "$REGION" --max-results 60 \
-    --query "UserPools[?starts_with(Name, '$P-')].Id" --output text); do
-  aws cognito-idp update-user-pool --region "$REGION" --user-pool-id "$id" --deletion-protection INACTIVE &&
-    aws cognito-idp delete-user-pool --region "$REGION" --user-pool-id "$id" && echo "deleted user pool $id"
-done
+# 2. Delete the stacks.
+cd infrastructure
+MUSTER_CONFIG=config/prod.json pnpm -s cdk destroy --all
+cd ..
 
-# Buckets: every version and delete marker, 500 of each at a time, then the bucket
-empty_bucket() {
-  local page errors
-  while page=$(aws s3api list-object-versions --bucket "$1" --max-items 500 --output json \
-      --query '{Objects: [Versions, DeleteMarkers][][].{Key: Key, VersionId: VersionId}}') &&
-    [[ $(jq '.Objects | length' <<<"$page") -gt 0 ]]; do
-    errors=$(aws s3api delete-objects --bucket "$1" --delete "$page" \
-      --query 'length(Errors || `[]`)' --output text) && [[ $errors == 0 ]] ||
-      { echo "could not delete every file in $1" >&2; return 1; }
-  done
+# 3. Delete what the record names. Each line printed says what was deleted.
+delete_table() {
+  aws dynamodb update-table --region "$REGION" --table-name "$1" --no-deletion-protection-enabled >/dev/null &&
+    aws dynamodb delete-table --region "$REGION" --table-name "$1" >/dev/null && echo "deleted table $1"
 }
-for b in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, '$P-')].Name" --output text); do
-  echo "bucket $b"   # check each one is this deployment's before you go on
-done
-for b in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, '$P-')].Name" --output text); do
-  empty_bucket "$b" && aws s3api delete-bucket --bucket "$b" && echo "deleted bucket $b"
-done
-
-# Log groups
-for prefix in "/muster/$ENV/" "/aws/vendedlogs/muster/$ENV/" "/aws/lambda/$P-"; do
-  for g in $(aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$prefix" \
-      --query 'logGroups[].logGroupName' --output text); do
-    aws logs delete-log-group --region "$REGION" --log-group-name "$g" && echo "deleted log group $g"
+delete_pool() {  # changing a pool's settings resets the ones not named, which no longer matters
+  aws cognito-idp update-user-pool --region "$REGION" --user-pool-id "$1" --deletion-protection INACTIVE &&
+    aws cognito-idp delete-user-pool --region "$REGION" --user-pool-id "$1" && echo "deleted user pool $1"
+}
+delete_bucket() {  # every version and delete marker, 1,000 per request, then the bucket
+  local page count errors
+  while :; do
+    page=$(aws s3api list-object-versions --bucket "$1" --no-paginate --max-keys 1000 --output json \
+      --query '{Objects: [Versions, DeleteMarkers][][].{Key: Key, VersionId: VersionId}}') || return 1
+    count=$(jq '.Objects | length' <<<"$page")
+    [[ $count -gt 0 ]] || break
+    errors=$(aws s3api delete-objects --bucket "$1" --delete "$page" \
+      --query 'length(Errors || `[]`)' --output text) || return 1
+    [[ $errors == 0 ]] || { echo "could not delete every file in $1" >&2; return 1; }
   done
+  aws s3api delete-bucket --bucket "$1" && echo "deleted bucket $1"
+}
+delete_logs() {
+  aws logs delete-log-group --region "$REGION" --log-group-name "$1" && echo "deleted log group $1"
+}
+while read -r type id <&3; do
+  case $type in
+    AWS::DynamoDB::Table) delete_table "$id" ;;
+    AWS::Cognito::UserPool) delete_pool "$id" ;;
+    AWS::S3::Bucket) delete_bucket "$id" ;;
+    AWS::Logs::LogGroup) delete_logs "$id" ;;
+    AWS::KMS::Key) echo "kept data key $id (see below)" ;;
+  esac
+done 3< "$RECORD"
+
+# 4. List what no stack held at the end: inventory generations retired from the configuration,
+#    a discarded rebuild's table and log group, and log groups Lambda made itself (the web
+#    deployment helper's). These only list; delete each one that is this deployment's by its
+#    exact name, with the functions above.
+aws dynamodb list-tables --region "$REGION" --query "TableNames[?starts_with(@, '$P-')]" --output text
+for prefix in "/muster/$ENV/" "/aws/lambda/$P-"; do
+  aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$prefix" \
+    --query 'logGroups[].logGroupName' --output text
 done
 ```
 
-Bucket names are global across AWS accounts, so check the list the first loop prints before the
-second deletes them. Another deployment in the same account and region whose `<prefix>-<env>`
-starts the same way (`muster-prod` and `muster-prod2`) is matched too: narrow the prefix if you
-have one.
+Step 4 matches names by prefix, so it can also list another deployment's resources: one whose
+`<prefix>-<env>` starts the same way (`muster-prod` and `muster-prod-test`), or another
+deployment with the same `environment` name. That is why it only lists.
 
-**A copy in another account** is removed from that account, with its credentials: from
-`infrastructure/`, `MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" destroy`.
-Under `retain` that leaves the copy bucket and its access-log bucket: delete them with the bucket
-commands above, run with the copy account's credentials. A locked copy cannot be emptied until its
-lock runs out.
+**A copy in this account** is part of the stacks above, in the copy's region: before step 2, add
+its record with `--region COPY-REGION --stack-name "$P-evidence-copy"` (`>> "$RECORD"`).
+`delete_bucket` works in any region.
+
+**A copy in another account** is removed from that account, with that account's credentials.
+Under `retain` its stack leaves the copy bucket and its access-log bucket, so record them first,
+the same way, with `--region COPY-REGION --stack-name "$P-evidence-copy"`. Then, from
+`infrastructure/`, run `MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" destroy`,
+and delete the two recorded buckets with `delete_bucket`. A locked copy cannot be emptied until
+its lock runs out.
 
 **What stays:**
-- DynamoDB keeps a system backup of each deleted table for 35 days, at no charge, and then deletes
-  it. `aws dynamodb list-backups --backup-type SYSTEM` lists them.
+- With `backups.pointInTimeRecovery` on, DynamoDB keeps a system backup of each deleted table for
+  35 days, at no charge, and then deletes it. `aws dynamodb list-backups --region "$REGION" --backup-type SYSTEM` lists them.
+- The data key, with `encryption.customerManagedKey`. Those backups, and anything else encrypted
+  with it, cannot be read without it. Once nothing needs it, delete its alias
+  (`alias/<prefix>-<env>-data`) if it is still there, and schedule its deletion:
+  `aws kms schedule-key-deletion --region "$REGION" --key-id KEY-ID --pending-window-in-days 7`.
+  It costs $1 a month until then.
 - What you made yourself:
   - the alarm topic: delete it. If `aws sns list-subscriptions` still shows its email
     subscription, remove that with `aws sns unsubscribe`;
   - the topic's key: delete its alias, and schedule the key's deletion with the 7-day minimum wait;
   - the CDK bootstrap stack. Other CDK apps in the account and region use it too. Delete it only
-    when none do, then its staging bucket, which the stack keeps (empty it with `empty_bucket`).
+    when none do, then its staging bucket, which the stack keeps (`delete_bucket` removes it).
