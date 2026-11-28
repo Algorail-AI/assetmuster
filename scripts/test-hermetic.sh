@@ -13,7 +13,13 @@ bad() { echo "FAIL: $1"; fails=$((fails+1)); }
 
 # 1a. Every `$(mktemp -d)` assignment is followed on its line by a stop on failure.
 unchecked=$(grep -n -E '=\$?\(?"?\$\(mktemp -d\)' "$ROOT"/scripts/*.sh "$ROOT"/scripts/claude-hooks/*.sh "$ROOT"/Makefile | grep -v '||' || true)
-[[ -z "$unchecked" ]] && ok "every mktemp -d is checked" || bad "unchecked mktemp: $unchecked"
+if [[ -z "$unchecked" ]]; then ok "every mktemp -d is checked"
+else
+  # Stop here: running a test whose allocation is unchecked with a failing TMPDIR is exactly the
+  # destructive case (an empty path where the directory should be).
+  bad "unchecked mktemp: $unchecked"
+  echo "FAIL hermetic (stopped before running any test with a failing TMPDIR)"; exit 1
+fi
 # 1b. With a temporary directory that cannot be made, every test that makes one stops (some run
 # a few checks first that need none) and fails, rather than carrying on with an empty path.
 for t in "$HERE"/test-*.sh "$HERE"/claude-hooks/test-*.sh; do

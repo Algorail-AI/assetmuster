@@ -34,12 +34,16 @@ run 2 "git push https://github.com/example/repo.git HEAD:refs/heads/master"
 run 0 "git push https://github.com/example/repo.git feature-branch"
 run 0 "git push git@github.com:example/repo.git feature:feature"
 run 0 "echo not a push command"
+# An expansion in a destination is refused even when it names no protected branch.
+run 2 'git push origin $(echo feature)'
+run 2 'git push origin `echo feature`'
+run 2 'git push origin "$BRANCH"'
 
 # Fixtures: one repository on main, one on a feature branch, under a path with a space in it.
 TOP="$(mktemp -d)" || { echo "test-guard-git-push: cannot create a temporary directory" >&2; exit 1; }
 trap 'rm -rf "$TOP"' EXIT
 FIX="$TOP/with space"
-for r in onmain:main onfeature:feature; do
+for r in onmain:main onfeature:feature 'semi;colon:main'; do
   git init -q -b "${r#*:}" "$FIX/${r%%:*}" &&
     git -C "$FIX/${r%%:*}" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init ||
     { echo "test-guard-git-push: cannot make fixtures" >&2; exit 1; }
@@ -81,6 +85,9 @@ run 0 "cd $F && git push"
 # directory the command names, so this is blocked too (fail closed; name the destination).
 run 2 "(cd $M; git status); git push"
 run 0 "(cd $M; git status); git push origin feature"
+# A separator inside quotes is part of the word: the directory is "semi;colon", on main.
+run 2 "git -C \"$FIX/semi;colon\" push"
+run 2 "cd \"$FIX/semi;colon\" && git push"
 
 # On main itself: HEAD and @ push main; an explicit other destination does not.
 cd "$FIX/onmain" || exit 1
@@ -90,6 +97,12 @@ run 2 "git push -u origin HEAD"
 run 2 "git push origin @"
 run 2 "(cd $F; git status); git push"
 run 0 "git push origin HEAD:feature"
+# An export inside a finished subshell, or an untaken branch, does not reach the push: the
+# repository here (main) is checked too.
+run 2 "(export GIT_DIR=$F/.git); git push"
+run 2 "false && export GIT_DIR=$F/.git; git push"
+# A backslash-newline joins lines; it is not an argument.
+run 2 $'git push \\\n  origin'
 
 # Options the parser does not know may take a value that hides the subcommand: blocked.
 run 2 "git --config-env user.name=HOME push origin main"

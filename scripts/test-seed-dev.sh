@@ -107,7 +107,8 @@ for counts in '{"accepted":"1+1","duplicate":0,"rejected":0}' '{}' '{"accepted":
 done
 # A token is only what a 200 answer gives as a string of token characters: anything else means
 # no token, and no batch is sent.
-for body in '{"access_token":42}' '{"access_token":"t1\"\noutput = /tmp/x"}' '{"access_token":""}' '{}'; do
+for body in '{"access_token":42}' '{"access_token":"t1\"\noutput = /tmp/x"}' '{"access_token":""}' '{}' \
+            '{"access_token":"t1\n"}' '{"access_token":"t1\n\n"}' '{"access_token":"t=1"}'; do
   STUB_TOKEN_BODY=$body run
   [[ $rc -eq 2 && "$out" == *"no token for the new collector"* && $(ls "$TMPD/batches" | wc -l) -eq 0 ]] &&
     ok "a token answer of $body is not a token" || bad "token $body ($rc): $(tail -1 <<<"$out")"

@@ -10,8 +10,11 @@
 # Usage:
 #   source "$(dirname "$0")/lib/git-command-parse.sh"
 #   gcp_parse_segment "<one shell segment>"
-#   # -> sets GCP_SUBCOMMAND (string, lowercased), GCP_ARGS (array, raw),
-#   #    GCP_GLOBAL (array: what chooses the repository, in order: -C DIR,
+#   # -> sets GCP_SUBCOMMAND (string, lowercased), GCP_ARGS (array: the words after
+#   #    the subcommand, without a closing ) } or backtick of shell grouping),
+#   #    GCP_RAW_ARGS (the same words exactly as written, so a guard can see `$(`
+#   #    and backticks and refuse them),
+#   #    GCP_GLOBAL (array, values as written: what chooses the repository, in order: -C DIR,
 #   #    --git-dir=X and --work-tree=X, including GIT_DIR= and GIT_WORK_TREE=
 #   #    prefixes and env -C/--chdir), GCP_WORDS (every word of the segment), and
 #   #    GCP_UNSURE (true when a git option was not recognised, so the subcommand
@@ -42,6 +45,7 @@ gcp_parse_segment() {
   local seg="$1"
   GCP_SUBCOMMAND=""
   GCP_ARGS=()
+  GCP_RAW_ARGS=()
   GCP_GLOBAL=()
   GCP_WORDS=()
   GCP_UNSURE=false
@@ -50,11 +54,15 @@ gcp_parse_segment() {
   [[ "$seg" == *g*i*t* ]] || return 1
   sw_tokenize "$seg"
   GCP_WORDS=(${SW_WORDS[@]+"${SW_WORDS[@]}"})
-  local -a tokens=()
+  # tokens: the bare words, for recognising wrappers, git, options and the subcommand. raw: the
+  # words as written, for every value a guard judges, so an expansion stays visible.
+  local -a tokens=() raw=()
   local t
   for t in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
     sw_bare "$t"
     tokens+=("$SW_BARE")
+    while [[ "$t" == *')' || "$t" == *'}' ]]; do t="${t%?}"; done
+    raw+=("$t")
   done
 
   local i=0 n=${#tokens[@]}
@@ -66,8 +74,8 @@ gcp_parse_segment() {
     case "|$SW_LEADING_WORDS|" in *"|$t|"*) i=$((i+1)); continue ;; esac
     case "$t" in
       '') i=$((i+1)); continue ;;
-      GIT_DIR=*) GCP_GLOBAL+=("--git-dir=${t#GIT_DIR=}"); i=$((i+1)); continue ;;
-      GIT_WORK_TREE=*) GCP_GLOBAL+=("--work-tree=${t#GIT_WORK_TREE=}"); i=$((i+1)); continue ;;
+      GIT_DIR=*) GCP_GLOBAL+=("--git-dir=${raw[$i]#*GIT_DIR=}"); i=$((i+1)); continue ;;
+      GIT_WORK_TREE=*) GCP_GLOBAL+=("--work-tree=${raw[$i]#*GIT_WORK_TREE=}"); i=$((i+1)); continue ;;
       [A-Za-z_]*=*) i=$((i+1)); continue ;;      # FOO=bar prefix
       sudo|doas) i=$((i+1))
         # sudo's own options; those that take a value consume the next word.
@@ -78,8 +86,8 @@ gcp_parse_segment() {
       env) i=$((i+1))
         while (( i < n )) && [[ "${tokens[$i]}" == -* ]]; do
           case "${tokens[$i]}" in
-            -C|--chdir) GCP_GLOBAL+=(-C "${tokens[$((i+1))]:-}"); i=$((i+2)) ;;
-            --chdir=*) GCP_GLOBAL+=(-C "${tokens[$i]#--chdir=}"); i=$((i+1)) ;;
+            -C|--chdir) GCP_GLOBAL+=(-C "${raw[$((i+1))]:-}"); i=$((i+2)) ;;
+            --chdir=*) GCP_GLOBAL+=(-C "${raw[$i]#--chdir=}"); i=$((i+1)) ;;
             -u|--unset|-S|--split-string) i=$((i+2)) ;;
             *) i=$((i+1)) ;;
           esac
@@ -103,10 +111,10 @@ gcp_parse_segment() {
   # GCP_UNSURE tells the guard so.
   while (( i < n )); do
     case "${tokens[$i]}" in
-      -C) GCP_GLOBAL+=(-C "${tokens[$((i+1))]:-}"); i=$((i+2)); continue ;;
+      -C) GCP_GLOBAL+=(-C "${raw[$((i+1))]:-}"); i=$((i+2)); continue ;;
       -c|--config-env|--attr-source|--namespace|--exec-path) i=$((i+2)); continue ;;
-      --git-dir|--work-tree) GCP_GLOBAL+=("${tokens[$i]}=${tokens[$((i+1))]:-}"); i=$((i+2)); continue ;;
-      --git-dir=*|--work-tree=*) GCP_GLOBAL+=("${tokens[$i]}"); i=$((i+1)); continue ;;
+      --git-dir|--work-tree) GCP_GLOBAL+=("${tokens[$i]}=${raw[$((i+1))]:-}"); i=$((i+2)); continue ;;
+      --git-dir=*|--work-tree=*) GCP_GLOBAL+=("${raw[$i]}"); i=$((i+1)); continue ;;
       --config-env=*|--attr-source=*|--namespace=*|--exec-path=*|--list-cmds=*) i=$((i+1)); continue ;;
       -p|--paginate|-P|--no-pager|--bare|--no-replace-objects|--no-lazy-fetch|--no-optional-locks|\
       --no-advice|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs)
@@ -120,13 +128,12 @@ gcp_parse_segment() {
 
   GCP_SUBCOMMAND="${tokens[$i],,}"
   i=$((i+1))
-  while (( i < n )); do GCP_ARGS+=("${tokens[$i]}"); i=$((i+1)); done
+  while (( i < n )); do
+    t="${SW_WORDS[$i]}"
+    GCP_RAW_ARGS+=("$t")
+    while [[ "$t" == *')' || "$t" == *'}' || "$t" == *'`' ]]; do t="${t%?}"; done
+    GCP_ARGS+=("$t")
+    i=$((i+1))
+  done
   return 0
-}
-
-# Split a full command string into segments on shell separators ; & | and newlines.
-# Prints one segment per line.
-gcp_split_segments() {
-  # Trailing newline guarantees the final segment is delivered to `read`.
-  printf '%s\n' "$1" | tr ';&|' '\n\n\n'
 }

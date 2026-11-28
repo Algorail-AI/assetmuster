@@ -55,13 +55,27 @@ looks_like_host() {
 extract_hosts() {
   local cmd="$1"
   grep -oE '[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9._:@/-]+' <<<"$cmd" | while read -r u; do url_host "$u"; done
-  grep -oE '[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:' <<<"$cmd" | sed -E 's/^[^@]*@//; s/:$//'
+  # Segments split at ; & | and newlines outside quotes (lib/shell-words.sh).
+  sw_split "$cmd"
+  local segs=("${SW_SEGMENTS[@]}") seg tok first
+  # user@host: addresses (git, ssh and the rest), except in an scp or rsync command, whose
+  # operands are read below with their option values skipped.
+  for seg in "${segs[@]}"; do
+    sw_tokenize "$seg"; first=""
+    for tok in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
+      sw_bare "$tok"
+      case "|$SW_LEADING_WORDS|" in *"|$SW_BARE|"*) continue ;; esac
+      first="${SW_BARE##*/}"; break
+    done
+    case "$first" in scp|rsync) continue ;; esac
+    grep -oE '[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:' <<<"$seg" | sed -E 's/^[^@]*@//; s/:$//'
+  done
   # Bare host arguments: for each network tool, take its first non-flag,
   # non-URL argument and keep it only if it has the shape of a hostname or IP.
   # Words are split without expansion (lib/shell-words.sh): quotes and backslashes are resolved
   # as the shell would, and a wildcard is never matched against the filesystem.
-  local seg tok tool
-  while IFS= read -r seg; do
+  local tool
+  for seg in "${segs[@]}"; do
     sw_tokenize "$seg"
     tool=""; skip=false
     for tok in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
@@ -95,14 +109,14 @@ extract_hosts() {
       looks_like_host "$tok" && printf '%s\n' "$tok"
       break
     done
-  done < <(printf '%s\n' "$cmd" | tr ';&|' '\n\n\n')
+  done
   # scp and rsync: any operand, at either end of the transfer, with a colon before its first slash
   # is remote: host:path, user@host:path, [v6-address]:path, or rsync's host::module. The host is
   # not held to a name shape (an ssh alias, an underscore, a trailing dot all reach a real host);
   # the result is only ever "ask". Options that take a value consume it, so `--exclude 'a:*'` is
   # not a host; scp's -J names jump hosts, which are hosts too.
   local op valflags
-  while IFS= read -r seg; do
+  for seg in "${segs[@]}"; do
     sw_tokenize "$seg"
     tool=""; skip=false
     for op in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
@@ -126,7 +140,7 @@ extract_hosts() {
       [[ "$op" == *://* ]] && continue   # a URL: the URL scan above has it
       if [[ "$op" =~ ^([^@/:]+@)?(\[[^]/]*\]|[^/:]+): ]]; then remote_hosts "${BASH_REMATCH[2]}"; fi
     done
-  done < <(printf '%s\n' "$cmd" | tr ';&|' '\n\n\n')
+  done
 }
 
 # remote_hosts LIST: print each host in a comma-separated list of [user@]host[:port] or

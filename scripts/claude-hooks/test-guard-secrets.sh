@@ -31,5 +31,12 @@ run 2 "git --no-such-option value add .env"
 run 2 "( git add \".env\" )"
 run 2 "sudo git add .env"
 run 2 "git add 'my dir/.env'"
+# The guard expands no wildcard, so it cannot see what one matches: a wildcard add is refused.
+run 2 "git add sec*"
+run 2 "git add '*.ts'"
+run 2 "git add src/file?.ts"
+run 0 "git commit -m 'fix *bold* text'"
+# A separator inside quotes does not hide the add.
+run 2 "git add 'a;b' .env"
 
 [[ $fails -eq 0 ]] && { echo "PASS guard-secrets"; exit 0; } || { echo "FAILED guard-secrets: $fails"; exit 1; }

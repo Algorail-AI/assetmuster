@@ -79,6 +79,14 @@ printf 'const acct = "444455556666";\n' > "$TMP/repo/backend/src/locked/a.ts"
 out=$(bash "$TMP/repo/scripts/check-portability.sh" 2>&1); rc=$?; chmod 755 "$TMP/repo/backend/src/locked"
 if [[ $(id -u) -eq 0 ]]; then ok "unreadable directory (skipped: root can read anything)"
 else [[ $rc -eq 2 && "$out" == *"cannot check"*"locked/a.ts"* ]] && ok "a file under an unreadable directory fails the check" || bad "unreadable directory ($rc): $out"; fi
+# The decision never rests on error text: a directory whose name reads like a "not found" message
+# is still a directory that cannot be entered.
+mk; ( cd "$TMP/repo" && git init -q ); mkdir -p "$TMP/repo/backend/src/No such file or directory"
+printf 'const acct = "444455556666";\n' > "$TMP/repo/backend/src/No such file or directory/a.ts"
+( cd "$TMP/repo" && git add -A >/dev/null 2>&1 ); chmod 000 "$TMP/repo/backend/src/No such file or directory"
+out=$(bash "$TMP/repo/scripts/check-portability.sh" 2>&1); rc=$?; chmod 755 "$TMP/repo/backend/src/No such file or directory"
+if [[ $(id -u) -eq 0 ]]; then ok "misleading directory name (skipped: root)"
+else [[ $rc -eq 2 ]] && ok "a directory named like an error message is not mistaken for a deleted file" || bad "misleading name ($rc): $out"; fi
 # A tracked file deleted from the working tree is simply not there to check.
 mk; ( cd "$TMP/repo" && git init -q ); printf 'export const ok = 1;\n' > "$TMP/repo/backend/src/gone.ts"
 ( cd "$TMP/repo" && git add -A >/dev/null 2>&1 ); rm -f "$TMP/repo/backend/src/gone.ts"; printf 'export const ok = 1;\n' > "$TMP/repo/backend/src/a.ts"

@@ -244,33 +244,37 @@ scfg dev; STUB_ACCOUNT=999999999999 srun; [[ $rc -eq 2 && "$out" == *"9999999999
 scfg prod; SMOKE_CONFIRM=prod srun
 [[ $rc -eq 2 && "$out" == *"VERIFY_CONFIRM=prod"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild asks for VERIFY_CONFIRM up front in prod" || bad "smoke verify confirm ($rc): $out"
 scfg dev; STUB_TARGET_LEFT=1 srun
-[[ $rc -eq 2 && "$out" == *"muster-dev-inventory-g2 already exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses a target table left by an earlier cycle" || bad "smoke left table ($rc): $out"
+[[ $rc -eq 2 && "$out" == *"table muster-dev-inventory-g2 exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses a target table left by an earlier cycle" || bad "smoke left table ($rc): $out"
 scfg dev '.inventory = {tableGeneration: 2, retainedGenerations: [1]}'
 STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 STUB_TARGET_LEFT=1 srun
-[[ $rc -eq 2 && "$out" == *"muster-dev-inventory-g3 already exists"* ]] && ok "smoke-rebuild checks the generation it would create" || bad "smoke left table g3 ($rc): $out"
+[[ $rc -eq 2 && "$out" == *"table muster-dev-inventory-g3 exists"* ]] && ok "smoke-rebuild checks the generation it would create" || bad "smoke left table g3 ($rc): $out"
 scfg dev; STUB_TARGET_ERR=1 srun
 [[ $rc -eq 2 && "$out" == *"cannot tell whether muster-dev-inventory-g2 exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses when it cannot read the target table" || bad "smoke table error ($rc): $out"
 scfg dev; STUB_RUNNER_LOGS=1 srun
-[[ $rc -eq 2 && "$out" == *"log group /muster/dev/rebuild already exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses the runner's log group left by an earlier cycle" || bad "smoke left logs ($rc): $out"
+[[ $rc -eq 2 && "$out" == *"log group /muster/dev/rebuild exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses the runner's log group left by an earlier cycle" || bad "smoke left logs ($rc): $out"
 
 # Something is called a leftover, with the guide's deletion steps, only on positive proof that an
 # earlier rebuild of this deployment made it. A same-named table or log group without that proof
 # is not ours: the run stops without suggesting deletion.
 P=arn:aws:cloudformation:example-region-1:123456789012:stack
 scfg dev; STUB_TARGET_LEFT=1 STUB_TAG_TARGET=g2 STUB_TAG_STACK="$P/muster-dev-storage/s1" srun
-[[ $rc -eq 2 && "$out" == *"earlier, discarded rebuild of this deployment; delete it first"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+[[ $rc -eq 2 && "$out" == *"earlier, discarded rebuild of this deployment; delete it"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ok "a tagged target of this deployment's earlier rebuild is named a leftover" || bad "tagged leftover ($rc): $out"
 for tags in "STUB_TAG_TARGET=None STUB_TAG_STACK=None" "STUB_TAG_TARGET=g2 STUB_TAG_STACK=$P/muster-dev-storage/OTHER" \
             "STUB_TAG_TARGET=g3 STUB_TAG_STACK=$P/muster-dev-storage/s1"; do
   scfg dev; env $tags STUB_TARGET_LEFT=1 bash "$SMOKE" "$TMPD/s.json" > "$TMPD/o" 2>&1; rc=$?; out=$(cat "$TMPD/o")
-  [[ $rc -eq 2 && "$out" == *"will not call it a leftover"* && "$out" != *"delete it first"* ]] &&
+  [[ $rc -eq 2 && "$out" == *"will not call it a leftover"* && "$out" != *"delete it ("* ]] &&
     ok "a same-named table without matching tags ($tags) is not called a leftover" || bad "untagged table ($rc): $out"
 done
 scfg dev; STUB_RUNNER_LOGS=1 STUB_LOG_STACK="$P/muster-dev-processing/p1" STUB_LOG_LOGICAL=RebuildLogs1A2B3C4D srun
-[[ $rc -eq 2 && "$out" == *"an earlier rebuild of this deployment left it; delete it first"* ]] &&
+[[ $rc -eq 2 && "$out" == *"an earlier rebuild of this deployment left it; delete it"* ]] &&
   ok "the runner's log group from this deployment's earlier rebuild is named a leftover" || bad "tagged logs ($rc): $out"
 scfg dev; STUB_RUNNER_LOGS=1 STUB_LOG_STACK="$P/muster-dev-processing/OTHER" STUB_LOG_LOGICAL=RebuildLogs1A2B3C4D srun
 [[ $rc -eq 2 && "$out" == *"will not call it a leftover"* ]] && ok "a same-named log group from another stack is not called a leftover" || bad "foreign logs ($rc): $out"
+# Both resources are judged, each on its own proof: a proven table does not vouch for a log group.
+scfg dev; STUB_TARGET_LEFT=1 STUB_TAG_TARGET=g2 STUB_TAG_STACK="$P/muster-dev-storage/s1" STUB_RUNNER_LOGS=1 STUB_LOG_STACK="$P/muster-dev-processing/OTHER" srun
+[[ $rc -eq 2 && "$out" == *"table muster-dev-inventory-g2: its tags show"* && "$out" == *"log group /muster/dev/rebuild exists without the tags"* ]] &&
+  ok "a proven table and an unproven log group are each reported as what they are" || bad "mixed proof ($rc): $out"
 # The paused deploy redeploys the whole storage stack, so every table family is checked.
 scfg dev '.control = {tableGeneration: 1}'
 STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-control-g2\tmuster-dev-inventory-g1' STUB_LIVE_CONTROL=muster-dev-control-g2 srun
@@ -284,7 +288,7 @@ STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-observations-g2\tmuster-d
 # A configuration older than the deployment never names the live table as a leftover: the run
 # stops before choosing a target, and before any deploy.
 scfg dev; STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 STUB_TARGET_LEFT=1 srun
-[[ $rc -eq 2 && "$out" == *"has [1 2]; bring the configuration up to date"* && "$out" != *"already exists"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+[[ $rc -eq 2 && "$out" == *"has [1 2]; bring the configuration up to date"* && "$out" != *"table muster-dev-inventory"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ok "smoke-rebuild refuses a configuration that lags the deployed generations" || bad "smoke stale config ($rc): $out"
 scfg dev '.inventory = {tableGeneration: 1, retainedGenerations: [2]}'
 STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 srun

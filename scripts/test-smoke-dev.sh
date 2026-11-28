@@ -25,6 +25,7 @@ if [[ "$*" == *admin-get-user* && -n "${GET_USER_MARKER+set}" ]]; then
   [[ -z "$GET_USER_MARKER" ]] && { echo "An error occurred (UserNotFoundException)" >&2; exit 254; }
   jq -cn --arg m "$GET_USER_MARKER" '{Username: "u", UserAttributes: [{Name: "nickname", Value: $m}]}'; exit 0
 fi
+[[ "$*" == *RemergeFunctionName* && -n "${REMERGE_FAILS:-}" ]] && { echo "An error occurred (Throttling) when calling the DescribeStacks operation: Rate exceeded" >&2; exit 254; }
 [[ "$*" == *describe-stacks* && -n "${DESCRIBE_FAILS:-}" ]] && { echo "An error occurred ($DESCRIBE_FAILS) when calling the DescribeStacks operation: ${DESCRIBE_WHY:-Rate exceeded}" >&2; exit 254; }
 case "$*" in
   *export-credentials*) echo '{"Version":1,"AccessKeyId":"AKIDEXAMPLE","SecretAccessKey":"fakefakefake","SessionToken":"faketokenfake"}' ;;
@@ -866,12 +867,20 @@ out=$(stackcase true 2>&1); rc=$?
 # The run itself uses the strict lookups, not the old "empty means absent" form.
 grep -qF 'PROCESSING=$(configured_stack processing .processing.enabled WorkerFunctionName) || exit 2' "$SMOKE" &&
   grep -qF 'WEB=$(configured_stack web .web.hosting WebUrl) || exit 2' "$SMOKE" &&
-  grep -qF 'REMERGE=$(output processing RemergeFunctionName) ||' "$SMOKE" &&
+  grep -qF 'REMERGE=$(remerge_function) || exit 2' "$SMOKE" &&
   ! grep -qE '(WorkerFunctionName|WebUrl|RemergeFunctionName) 2>/dev/null \|\| true' "$SMOKE" &&
   ok "the processing, web and re-merge lookups stop the run on failure" || bad "a lookup still falls back to skipping"
+# With the worker found, a throttled re-merge lookup stops the run; it does not skip the checks.
+out=$( ( lib; TMP=$TMPD; REGION=example-region-1; PREFIX=muster; ENVIRONMENT=dev; CONFIG=$TMPD/stack-cfg.json
+         printf '{"processing":{"enabled":true}}' > "$CONFIG"
+         w=$(configured_stack processing .processing.enabled WorkerFunctionName) || exit 9
+         [[ "$w" == stub-value ]] || exit 8
+         REMERGE_FAILS=1 remerge_function ) 2>&1 ); rc=$?
+[[ $rc -eq 2 && "$out" == *"cannot read RemergeFunctionName"* ]] &&
+  ok "a throttled re-merge lookup after a good worker lookup stops the run" || bad "re-merge lookup ($rc): $out"
 RUNLINE=$(grep -m1 '^RUN=' "$SMOKE")
-( eval "$RUNLINE"; a=$RUN; eval "$RUNLINE"; b=$RUN; eval "$RUNLINE"; c=$RUN
-  [[ "$a" =~ ^[0-9]{14}-[0-9a-f]{6}$ && "$b" =~ ^[0-9]{14}-[0-9a-f]{6}$ && ( "$a" != "$b" || "$b" != "$c" ) ]] ) &&
+( eval "$RUNLINE"; a=${RUN#*-}; eval "$RUNLINE"; b=${RUN#*-}; eval "$RUNLINE"; c=${RUN#*-}
+  [[ "$RUN" =~ ^[0-9]{14}-[0-9a-f]{6}$ && ( "$a" != "$b" || "$b" != "$c" ) ]] ) &&
   ok "run IDs carry random bits, not just the second" || bad "run ID format or randomness"
 (
   lib

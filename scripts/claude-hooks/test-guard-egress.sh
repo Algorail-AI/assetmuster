@@ -57,7 +57,7 @@ for c in 'scp f evil.example.net.:/tmp/' 'scp f evil.example.net\:/tmp/' 'scp f 
   [[ "$(decision "$(bash_ "$c")")" == ask ]] && ok "$c → ask" || bad "missed: $c"
 done
 # Option values and local paths are not hosts
-for c in "rsync -a --exclude 'cache:*' ./a ./b" 'rsync -a -e ssh ./a ./b' 'scp a.txt box.example.com.:/tmp/' \
+for c in "rsync -a --exclude 'cache:*' ./a ./b" "rsync -a --exclude 'me@cache:x' ./a ./b" 'rsync -a -e ssh ./a ./b' 'scp a.txt box.example.com.:/tmp/' \
          "scp -o 'ProxyCommand none' a.txt box.example.com:/tmp/"; do
   [[ "$(decision "$(bash_ "$c")")" == allow ]] && ok "$c → allow" || bad "false ask: $c"
 done

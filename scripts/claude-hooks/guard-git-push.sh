@@ -44,7 +44,8 @@ resolve() { # resolve DIR FROM: an absolute path for DIR, given relative to FROM
 }
 literal() { [[ -n "$1" && "$1" != *'$'* && "$1" != *'`'* && "$1" != "-" ]]; }
 
-while IFS= read -r seg; do
+sw_split "$CMD"
+for seg in "${SW_SEGMENTS[@]}"; do
   [[ -n "${seg//[[:space:]]/}" ]] || continue
   sw_tokenize "$seg"
   [[ ${#SW_WORDS[@]} -gt 0 ]] || continue
@@ -91,8 +92,8 @@ while IFS= read -r seg; do
   fi
   [[ "$GCP_SUBCOMMAND" == "push" ]] || continue
 
-  # Fail closed on shell expansion anywhere in the push args.
-  for a in ${GCP_ARGS[@]+"${GCP_ARGS[@]}"}; do
+  # Fail closed on shell expansion anywhere in the push args, as written.
+  for a in ${GCP_RAW_ARGS[@]+"${GCP_RAW_ARGS[@]}"}; do
     if [[ "$a" == *'$'* || "$a" == *'`'* ]]; then
       block "push target contains an unresolved shell expansion; cannot verify it isn't main."
     fi
@@ -130,12 +131,18 @@ while IFS= read -r seg; do
   if [[ "$saw_refspec" == false || "$from_checkout" == true ]]; then
     [[ -n "$UNSURE_DIR" ]] &&
       block "a push that takes its branch from the checkout follows $UNSURE_DIR; name an explicit destination (git push origin <branch>)."
-    globals=(${EXPORTED[@]+"${EXPORTED[@]}"})
     for a in ${GCP_GLOBAL[@]+"${GCP_GLOBAL[@]}"}; do
       [[ "$a" == *'$'* || "$a" == *'`'* ]] &&
         block "the push's repository is chosen by an unresolved shell expansion; cannot verify it isn't main."
-      globals+=("$a")
     done
+    # An exported GIT_DIR may not reach this push (it may sit in a finished subshell or an untaken
+    # branch), so each directory is checked both with and without it.
+    variants=(without)
+    [[ ${#EXPORTED[@]} -gt 0 ]] && variants+=(with)
+    for variant in "${variants[@]}"; do
+    globals=()
+    [[ "$variant" == with ]] && globals=("${EXPORTED[@]}")
+    globals+=(${GCP_GLOBAL[@]+"${GCP_GLOBAL[@]}"})
     for d in "${DIRS[@]}"; do
       # Passed on in order after the start directory, so git resolves relative values exactly as
       # the command would; only a -C directory gets the shell's ~ expansion.
@@ -156,7 +163,8 @@ while IFS= read -r seg; do
       [[ "$cur" == "main" || "$cur" == "master" ]] &&
         block "this push would push $cur (checked out in $d); switch to a feature branch or name an explicit destination."
     done
+    done
   fi
-done < <(gcp_split_segments "$CMD")
+done
 
 exit 0

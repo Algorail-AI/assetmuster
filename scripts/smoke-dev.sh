@@ -1183,6 +1183,16 @@ output() { # output STACK-SUFFIX OUTPUT-KEY
   aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-$1" \
     --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
 }
+# remerge_function: the deployed processing stack's re-merge function. A failed lookup stops the
+# run (exit 2), so its checks are never skipped on a throttled call; a missing name prints nothing,
+# and the caller's check fails.
+remerge_function() {
+  local name
+  name=$(output processing RemergeFunctionName) ||
+    die "cannot read RemergeFunctionName from stack $PREFIX-$ENVIRONMENT-processing"
+  [[ "$name" == None ]] && name=""
+  printf '%s' "$name"
+}
 # stack_state STACK-SUFFIX: deployed, absent, or failed. Only CloudFormation's own "does not
 # exist" answer means absent; any other error is a failure, never read as "not deployed".
 stack_state() {
@@ -1892,9 +1902,8 @@ else
   # report, and one run on demand must merge the smoke asset under the new registry version.
   # The processing stack is deployed (checked above), and it always names its re-merge function:
   # a failed lookup stops the run, and a missing name fails a check, rather than skipping these.
-  REMERGE=$(output processing RemergeFunctionName) ||
-    die "cannot read RemergeFunctionName from stack $PREFIX-$ENVIRONMENT-processing"
-  [[ -n "$REMERGE" && "$REMERGE" != None ]] && found=yes || found=no
+  REMERGE=$(remerge_function) || exit 2
+  [[ -n "$REMERGE" ]] && found=yes || found=no
   check "the processing stack names its re-merge function" yes "$found"
   if [[ -n "$REMERGE" && "$REMERGE" != None && -n "$ASSET_A" ]]; then
     status=$(index_status)

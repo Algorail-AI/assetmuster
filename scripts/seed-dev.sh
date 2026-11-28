@@ -106,8 +106,9 @@ refresh_token() { # sets TOKEN, a collector token renewed after 10 of its 15 min
       -K <(printf 'user = "%s:%s"\n' "$CLIENT_ID" "$CLIENT_SECRET") \
       -d "grant_type=client_credentials&scope=$SCOPE" "$TOKEN_URL") || code=000
     if [[ "$code" == 200 ]]; then
-      TOKEN=$(jq -r 'if (.access_token | type) == "string" then .access_token else empty end' "$TMP/token" 2>/dev/null) || TOKEN=""
-      [[ "$TOKEN" =~ ^[A-Za-z0-9._~+/=-]+$ ]] || TOKEN=""
+      # Checked in jq, on the string as sent: the shell's $(...) would drop trailing newlines first.
+      TOKEN=$(jq -r 'if (.access_token | type) == "string" and (.access_token | test("\\A[A-Za-z0-9._~+/-]+=*\\z"))
+        then .access_token else empty end' "$TMP/token" 2>/dev/null) || TOKEN=""
     fi
     rm -f "$TMP/token"
     TOKEN_AT=$SECONDS
@@ -246,11 +247,12 @@ code=$(admin POST /v1/collectors "$(jq -cn --arg c "$COLLECTOR" '{collectorId: $
 # may have created it, and the clean-up deletes it.
 [[ "$code" == 400 || "$code" == 409 ]] && REGISTERED=0
 [[ "$code" == 201 ]] || die "cannot register the collector (HTTP $code): $(head -c 300 "$TMP/body")"
-CLIENT_ID=$(jq -r '.credentials.clientId // empty' "$TMP/body")
-CLIENT_SECRET=$(jq -r '.credentials.clientSecret // empty' "$TMP/body")
+# Checked in jq, on the strings as sent (see refresh_token).
+CLIENT_ID=$(jq -r '.credentials.clientId | if type == "string" and test("\\A[A-Za-z0-9._~+/-]+=*\\z") then . else empty end' "$TMP/body" 2>/dev/null)
+CLIENT_SECRET=$(jq -r '.credentials.clientSecret | if type == "string" and test("\\A[A-Za-z0-9._~+/-]+=*\\z") then . else empty end' "$TMP/body" 2>/dev/null)
 rm -f "$TMP/body"
 # They go into curl's config, so they must be plain token characters (no quote or newline).
-[[ "$CLIENT_ID" =~ ^[A-Za-z0-9._~+/=-]+$ && "$CLIENT_SECRET" =~ ^[A-Za-z0-9._~+/=-]+$ ]] ||
+[[ -n "$CLIENT_ID" && -n "$CLIENT_SECRET" ]] ||
   die "the collector came back without credentials it can use"
 # A new app client can take a few seconds before Cognito issues tokens for it.
 for _ in $(seq 1 12); do refresh_token; [[ -n "$TOKEN" ]] && break; sleep 5; done

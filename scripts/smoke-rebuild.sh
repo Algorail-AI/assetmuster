@@ -122,16 +122,22 @@ DEPLOYED_GENS=$(gens inventory)
 # the table's muster:rebuild-target and muster:stack-id tags (lib/storage-stack.ts), the log
 # group's CloudFormation tags. Anything else with the same name is not ours to delete.
 LEFT_BEHIND="docs/operations/deployment.md, \"Rebuilding the inventory\", says how to confirm and delete it"
-NOT_OURS="stop and find out what it is: this script will not call it a leftover"
+NOT_OURS="find out what it is: this script will not call it a leftover"
+# Each resource is judged on its own proof, and both are reported before the run stops, so a
+# proven table never stands in for an unproven log group, or the other way round.
+LEFTOVERS=()
 if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableArn --output text 2>&1); then
-  tags=$(aws dynamodb list-tags-of-resource --region "$REGION" --resource-arn "$left" \
-    --query "[Tags[?Key=='muster:rebuild-target'].Value | [0], Tags[?Key=='muster:stack-id'].Value | [0]]" --output text) ||
-    die "$TARGET already exists, and its tags cannot be read; $NOT_OURS"
-  read -r tag_target tag_stack <<<"$tags"
-  if [[ "$tag_target" == "g$TARGET_GEN" && "$tag_stack" == "$STORAGE_ID" ]]; then
-    die "$TARGET already exists: its tags show it was the target of an earlier, discarded rebuild of this deployment; delete it first ($LEFT_BEHIND)"
+  if tags=$(aws dynamodb list-tags-of-resource --region "$REGION" --resource-arn "$left" \
+    --query "[Tags[?Key=='muster:rebuild-target'].Value | [0], Tags[?Key=='muster:stack-id'].Value | [0]]" --output text); then
+    read -r tag_target tag_stack <<<"$tags"
+    if [[ "$tag_target" == "g$TARGET_GEN" && "$tag_stack" == "$STORAGE_ID" ]]; then
+      LEFTOVERS+=("table $TARGET: its tags show it was the target of an earlier, discarded rebuild of this deployment; delete it ($LEFT_BEHIND)")
+    else
+      LEFTOVERS+=("table $TARGET exists outside stack $STORAGE without the tags an earlier rebuild of this deployment leaves; $NOT_OURS")
+    fi
+  else
+    LEFTOVERS+=("table $TARGET exists, and its tags cannot be read; $NOT_OURS")
   fi
-  die "$TARGET already exists, outside stack $STORAGE, without the tags an earlier rebuild of this deployment leaves; $NOT_OURS"
 elif ! grep -q ResourceNotFoundException <<<"$left"; then
   die "cannot tell whether $TARGET exists: ${left:0:160}"
 fi
@@ -139,16 +145,23 @@ RUNNER_LOGS="/muster/$ENVIRONMENT/rebuild"
 left=$(aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$RUNNER_LOGS" \
   --query "length(logGroups[?logGroupName=='$RUNNER_LOGS'])" --output text) || die "cannot list the log groups"
 if [[ "$left" != 0 ]]; then
-  PROCESSING_ID=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
-    --query 'Stacks[0].StackId' --output text) || die "log group $RUNNER_LOGS already exists, and stack $PREFIX-$ENVIRONMENT-processing cannot be read; $NOT_OURS"
-  tags=$(aws logs list-tags-log-group --region "$REGION" --log-group-name "$RUNNER_LOGS" \
-    --query "[tags.\"aws:cloudformation:stack-id\", tags.\"aws:cloudformation:logical-id\"]" --output text) ||
-    die "log group $RUNNER_LOGS already exists, and its tags cannot be read; $NOT_OURS"
-  read -r tag_stack tag_logical <<<"$tags"
-  if [[ "$tag_stack" == "$PROCESSING_ID" && "$tag_logical" == RebuildLogs* ]]; then
-    die "log group $RUNNER_LOGS already exists: its tags show an earlier rebuild of this deployment left it; delete it first ($LEFT_BEHIND)"
+  if PROCESSING_ID=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+      --query 'Stacks[0].StackId' --output text) &&
+    tags=$(aws logs list-tags-log-group --region "$REGION" --log-group-name "$RUNNER_LOGS" \
+      --query "[tags.\"aws:cloudformation:stack-id\", tags.\"aws:cloudformation:logical-id\"]" --output text); then
+    read -r tag_stack tag_logical <<<"$tags"
+    if [[ "$tag_stack" == "$PROCESSING_ID" && "$tag_logical" == RebuildLogs* ]]; then
+      LEFTOVERS+=("log group $RUNNER_LOGS: its tags show an earlier rebuild of this deployment left it; delete it ($LEFT_BEHIND)")
+    else
+      LEFTOVERS+=("log group $RUNNER_LOGS exists without the tags an earlier rebuild of this deployment leaves; $NOT_OURS")
+    fi
+  else
+    LEFTOVERS+=("log group $RUNNER_LOGS exists, and its owner cannot be read; $NOT_OURS")
   fi
-  die "log group $RUNNER_LOGS already exists, without the tags an earlier rebuild of this deployment leaves; $NOT_OURS"
+fi
+if [[ ${#LEFTOVERS[@]} -gt 0 ]]; then
+  printf 'smoke-rebuild: %s\n' "${LEFTOVERS[@]}" >&2
+  die "an earlier cycle's resources are in the way (above); nothing was changed"
 fi
 if [[ $PREFLIGHT -eq 1 ]]; then
   echo "smoke-rebuild: preflight passed: the configuration matches every deployed table generation; a cycle would rebuild $LIVE into $TARGET"

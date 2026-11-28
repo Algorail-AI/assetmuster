@@ -29,6 +29,8 @@ sw_tokenize() {
     case "$c" in
       "'" | '"') q="$c"; have=true ;;
       '\')
+        # A backslash-newline joins lines and is not part of any word.
+        if ((i + 1 < n)) && [[ "${s:i+1:1}" == $'\n' ]]; then i=$((i + 1)); continue; fi
         if ((i + 1 < n)); then i=$((i + 1)); word+="${s:i:1}"; fi
         have=true ;;
       ' ' | $'\t')
@@ -51,6 +53,34 @@ sw_bare() {
   w="${w##*\`}"
   while [[ "$w" == '('* || "$w" == '{'* ]]; do w="${w:1}"; done
   SW_BARE="$w"
+}
+
+# sw_split TEXT: split TEXT into command segments at ; & | and newlines that are outside quotes
+# (a quoted "a;b" stays one word of one segment). Quotes are kept, for sw_tokenize. Sets SW_SEGMENTS.
+sw_split() {
+  local LC_ALL=C
+  local s="$1" n=${#1} i c seg="" q=""
+  SW_SEGMENTS=()
+  for ((i = 0; i < n; i++)); do
+    c="${s:i:1}"
+    if [[ -n "$q" ]]; then
+      seg+="$c"
+      if [[ "$c" == "$q" ]]; then
+        q=""
+      elif [[ "$q" == '"' && "$c" == '\' ]] && ((i + 1 < n)); then
+        i=$((i + 1)); seg+="${s:i:1}"
+      fi
+      continue
+    fi
+    case "$c" in
+      "'" | '"') q="$c"; seg+="$c" ;;
+      '\') seg+="$c"; if ((i + 1 < n)); then i=$((i + 1)); seg+="${s:i:1}"; fi ;;
+      ';' | '&' | '|' | $'\n') SW_SEGMENTS+=("$seg"); seg="" ;;
+      *) seg+="$c" ;;
+    esac
+  done
+  SW_SEGMENTS+=("$seg")
+  return 0
 }
 
 # Words that can come before a command in the same segment without being the command:

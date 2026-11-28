@@ -34,12 +34,14 @@ while IFS= read -r -d '' f; do
   # Tests and sample data may use literal regions and ids as fixtures; they do not ship.
   [[ "$f" =~ (\.test\.[tj]sx?$|/test/|/tests/|/__tests__/|^config/example-observations/|^examples/[^/]+/samples/) ]] && continue
   if [[ ! -f "$f" ]]; then
-    # Deleted in the working tree, though git still lists it, or not a regular file: nothing to
-    # read. Anything else that cannot be inspected, such as a directory on its path that cannot be
-    # entered, stops the check: a file is never silently left out.
-    err=$(LC_ALL=C stat -L -- "$f" 2>&1 >/dev/null) && continue
-    [[ "$err" == *"No such file or directory"* ]] && continue
-    cannot "$f: ${err:-cannot be inspected}"
+    # Not a regular file (a directory, a link to nothing): nothing to read. Deleted in the working
+    # tree, though git still lists it: its directory can be entered and it is not there. Anything
+    # else, such as a directory on its path that cannot be entered, stops the check: a file is
+    # never silently left out. (Decided by the filesystem, never by the text of an error.)
+    [[ -e "$f" || -L "$f" ]] && continue
+    d=$(dirname -- "$f")
+    [[ -d "$d" && -x "$d" ]] && continue
+    cannot "$f: a directory on its path cannot be entered"
   fi
   files+=("$f")
 done < "$LIST"

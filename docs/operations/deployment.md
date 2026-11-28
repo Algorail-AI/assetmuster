@@ -1242,11 +1242,26 @@ ARN=$(aws dynamodb describe-table --region REGION --table-name <prefix>-<env>-in
 ```
 
 If the second prints `None`, nothing, or another stack's id, stop: that table is not a leftover of
-this deployment's rebuild. Otherwise:
+this deployment's rebuild. Otherwise delete the table:
 
 ```bash
 aws dynamodb update-table --region REGION --table-name <prefix>-<env>-inventory-gN --no-deletion-protection-enabled
 aws dynamodb delete-table --region REGION --table-name <prefix>-<env>-inventory-gN
+```
+
+The log group needs its own proof; the table's does not cover it. Both commands must succeed, the
+first line of the second must equal the first's, and its second line must start with `RebuildLogs`:
+
+```bash
+aws cloudformation describe-stacks --region REGION --stack-name <prefix>-<env>-processing \
+  --query 'Stacks[0].StackId' --output text
+aws logs list-tags-log-group --region REGION --log-group-name /muster/<env>/rebuild \
+  --query '[tags."aws:cloudformation:stack-id", tags."aws:cloudformation:logical-id"]' --output text | tr '\t' '\n'
+```
+
+Then, and only then:
+
+```bash
 aws logs delete-log-group --region REGION --log-group-name /muster/<env>/rebuild
 ```
 

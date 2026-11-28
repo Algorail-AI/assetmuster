@@ -479,6 +479,17 @@ fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_ROLE_GONE=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
 [[ "$out" != *"cleanup incomplete"* ]] && ! grep -q "iam delete-role " "$AWS_LOG" &&
   ok "cleanup passes over a temporary role that was never created" || bad "role gone: $(grep -c 'delete-role ' "$AWS_LOG")"
+# seeded_items_removed: every item the run seeded (table, pk, sk) has a matching delete.
+seeded_items_removed() {
+  local line table item pk sk
+  while IFS= read -r line; do
+    table=$(sed -E 's/.*--table-name ([^ ]+).*/\1/' <<<"$line")
+    item=${line#*--item }
+    pk=$(jq -r '.pk.S' <<<"$item") && sk=$(jq -r '.sk.S' <<<"$item") || return 1
+    grep -F 'delete-item' "$AWS_LOG" | grep -F -- "--table-name $table " |
+      grep -qF "\"pk\":{\"S\":\"$pk\"},\"sk\":{\"S\":\"$sk\"}" || { echo "not removed: $table $pk $sk" >&2; return 1; }
+  done < <(grep 'put-item' "$AWS_LOG")
+}
 # The copy must hold every policy the real role has: a refused listing or read stops the run
 # before any probe, rather than probing a copy that lacks a policy.
 for call in list-attached-role-policies "list-role-policies --role-name muster-dev-archiverrole" "get-role-policy --role-name muster-dev-archiverrole"; do
@@ -486,7 +497,7 @@ for call in list-attached-role-policies "list-role-policies --role-name muster-d
   out=$(STUB_INLINE_JSON='["archive-access"]' STUB_DENY="$call" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
   # Its synthetic DynamoDB items are already written by then; they are removed on the way out.
   [[ $rc -eq 2 && "$out" == *"cannot "*"muster-dev-archiverrole"* ]] && ! grep -q "create-role\|sts assume-role" "$AWS_LOG" &&
-    [[ $(grep -c 'put-item' "$AWS_LOG") -gt 0 && $(grep -c 'delete-item' "$AWS_LOG") -ge $(grep -c 'put-item' "$AWS_LOG") ]] &&
+    [[ $(grep -c 'put-item' "$AWS_LOG") -gt 0 ]] && seeded_items_removed &&
     ok "a refused '${call%% *}' stops the run before any role is created, and removes its seeded items" || bad "refused $call ($rc): ${out: -200}"
 done
 # A policy literally named "None" is still a policy: read and installed on the copy.
