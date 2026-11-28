@@ -19,8 +19,11 @@ After 1.0, the supported-version policy will be published here.
 
 - Dependencies are pinned. Dependabot proposes updates, and dependency review checks each pull
   request's changes.
-- CI runs static analysis (CodeQL), a secret scan of the full history (gitleaks), a dependency
-  audit, and infrastructure rule checks (cdk-nag).
+- CI runs a secret scan of the full history (gitleaks), a dependency audit, and infrastructure
+  rule checks (cdk-nag).
+- CI also runs static analysis (CodeQL) and dependency review when the repository variable
+  `GHAS_ENABLED` is `true`. Both need GitHub code scanning, which is free on public repositories.
+  A fork without it leaves the variable unset, and skips them.
 - GitHub secret scanning and push protection are on for the repository.
 - Security-sensitive changes get a dedicated review before merge.
 - Releases will ship with a software bill of materials and artifact hashes.

@@ -21,19 +21,20 @@ conflicting, is the next part of the roadmap.
 
 - **Collectors** register, get their own client credentials, and send single reports or batches
   over HTTPS ([collector guide](docs/collectors/guide.md)).
-- **Every report is kept as evidence**, in DynamoDB and S3. The evidence can be copied to another
-  AWS account or region, and copied back.
+- **Every report is kept as evidence**, permanently, in S3. DynamoDB holds recent reports while
+  they are processed. The evidence can be copied to another AWS account or region, and copied
+  back.
 - **The processing pipeline** matches reports to assets by your schema's identifiers, and merges
-  each field by your precedence rules. It records which source and observation supplied each value
-  and keeps a change history for each asset. It never merges two existing assets on its own:
+  each field by your precedence rules. It records which source and observation supplied each value,
+  or that it is the schema's default, and keeps a change history for each asset. It never merges two existing assets on its own:
   ambiguous matches wait in a review queue.
 - **People sign in** through Amazon Cognito with an authenticator app, in five fixed roles. Fields
   above a role's clearance are masked.
 - **The web interface** has an inventory list with search, filters and sort; asset detail with
   each value's source and the change history; the review queue (read-only for now); sources,
   collectors and schema administration; and CSV export of one asset type.
-- **Recovery:** the whole inventory can be rebuilt from the evidence, or restored after a table
-  is lost.
+- **Recovery:** the current inventory can be rebuilt from the evidence, or restored after a table
+  is lost. A restore from the evidence starts each asset's change history again (#102).
 - **Alarms** on the pipeline, reads and the evidence copy go to an email or paging topic you
   choose.
 
@@ -48,7 +49,7 @@ conflicting, is the next part of the roadmap.
 
 - **Every input is evidence.** Observations are immutable and attributed. The inventory you see is
   a projection rebuilt from them by deterministic rules, and every field says which source and
-  observation supplied it.
+  observation supplied it, or that it is the schema's default.
 - **Configuration, not customization.** Fields, asset types, identifiers, validation, source
   precedence and the default export columns are version-controlled YAML. The application code is
   generic.
@@ -64,7 +65,7 @@ conflicting, is the next part of the roadmap.
 ## How it works
 
 ```
-collectors / imports / UI edits
+collectors  (imports and UI edits: planned)
         |
         v
    observation  (immutable, attributed, timestamped)
