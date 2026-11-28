@@ -994,10 +994,16 @@ sat_case() {
     '.events += [{t: (($b + 3000) * 1000), stream: "s1", message: "START RequestId: r3 Version: $LATEST"},
                  {t: (($b + 3600) * 1000), stream: "s1", message: ({message: "to-do sweep finished", completed: true} | tojson)}]
      | del(.events[] | select(.t == ($b + 1800) * 1000))' "did not complete"
-  sat_case "a run that started with no load to-do past its cutoff fails" \
-    '(.samples[] | select(.t >= $b + 1980 and .t <= $b + 2100) | .oldest) = ($b + 1900)' "started with no load to-do past its cutoff"
-  sat_case "a run with no backlog sample before it fails" \
-    'del(.samples[] | select(.t >= $b + 1900 and .t <= $b + 2100))' "no backlog sample shortly before sweep run r2"
+  sat_case "a run that started with no load to-do past its cutoff does not qualify" \
+    '(.samples[] | select(.t >= $b + 1980 and .t <= $b + 2100) | .oldest) = ($b + 1900)' "fewer than two sweep runs started with a load to-do"
+  sat_case "a run with no backlog sample just before it does not qualify" \
+    'del(.samples[] | select(.t >= $b + 1900 and .t <= $b + 2100))' "fewer than two sweep runs started with a load to-do"
+  # A run that starts with aged work between two samples, then crashes, still qualifies, so it
+  # fails the test rather than dropping out (the first eligible sample comes after it).
+  sat_case "a crashed run that started between samples with aged work fails" \
+    '.samples |= map(.oldest = $b + 40)
+     | .events += [{t: (($b + 950) * 1000), stream: "s3", message: "START RequestId: rc Version: $LATEST"}]' \
+    "sweep run rc, one of the two qualifying runs, did not complete"
   exit $((fails > 0))
 ) || bad "saturation verdict: a case above failed"
 (
@@ -1118,17 +1124,23 @@ sat_case() {
   aws() { case "$*" in *list-event-source-mappings*) printf 'u-5\tEnabled\tarn:stream\n' ;; *get-function-concurrency*) echo 2 ;; esac; return 0; }
   sat_open_shards() { echo 4; }
   sat_todos() { echo "0 0"; }
-  echo 0 > "$TMP/rounds"
-  sat_round() { echo $(($(cat "$TMP/rounds") + 1)) > "$TMP/rounds"; echo "2000 2000"; }
+  echo 0 > "$TMP/rounds"; : > "$TMP/order"
+  sat_round() { echo $(($(cat "$TMP/rounds") + 1)) > "$TMP/rounds"; echo round >> "$TMP/order"; echo "2000 2000"; }
   sat_sweep_events() { echo '[]' > "$2"; }
   sat_metric() { echo '[]'; }
   sweep_last_run() { :; }
-  token_for() { echo token; }
+  token_for() { echo token >> "$TMP/order"; echo token; }
   instance_of() { :; }
   out=$(SMOKE_LOAD_MAX_REPORTS=4000 SMOKE_METRIC_SETTLE_SECONDS=1 saturation_check 2>&1)
   [[ "$out" == *"FAIL the load stayed under SMOKE_LOAD_MAX_REPORTS (4000)"* &&
     "$out" == *"FAIL two qualifying sweep runs completed within 75 minutes"* &&
     "$out" == *"stopped: cap"* && $(cat "$TMP/rounds") == 2 ]] || { echo "$out" | head -40 >&2; exit 1; }
+  # The load starts with a token fetched for it, not the one the smoke test was holding.
+  [[ $(head -1 "$TMP/order") == token ]] || exit 2
+  # No token for the load: nothing is sent.
+  : > "$TMP/order"; token_for() { :; }
+  out=$(saturation_check 2>&1)
+  [[ "$out" == *"FAIL a fresh collector token for the load"* && ! -s "$TMP/order" ]] || exit 3
 ) && ok "the saturation test stops at the report cap and fails" || bad "saturation cap (case $?)"
 
 (
@@ -1148,7 +1160,9 @@ sat_case() {
   sat_sweep_events() { echo '[]' > "$2"; }
   sat_metric() { echo '[]'; }
   sweep_last_run() { :; }
-  token_for() { :; }
+  # One token for the load's start, then none: the renewal ten minutes in fails.
+  echo 0 > "$TMP/tokens"
+  token_for() { local n; n=$(($(cat "$TMP/tokens") + 1)); echo "$n" > "$TMP/tokens"; ((n == 1)) && echo token; return 0; }
   instance_of() { :; }
   out=$(SMOKE_METRIC_SETTLE_SECONDS=1 saturation_check 2>&1)
   [[ "$out" == *"FAIL every load batch was taken whole"*"the collector token could not be renewed"* &&
@@ -1162,6 +1176,12 @@ sat_case() {
   [[ $rc -ne 0 && -z "$out" ]] || exit 1
   [[ $(curl_secrets bearer tok) == 'header = "Authorization: Bearer tok"' ]] || exit 2
   out=$(curl_secrets iam); [[ "$out" == *'user = "AKIDEXAMPLE:secretexample"'* && "$out" == *"x-amz-security-token: sess"* ]] || exit 3
+  # No key reaches an external command's arguments (visible to ps): a jq that logs its arguments.
+  mkdir -p "$TMPD/argv-bin"; real_jq=$(command -v jq)
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/argv.log"\nexec "%s" "$@"\n' "$TMPD" "$real_jq" > "$TMPD/argv-bin/jq"
+  chmod +x "$TMPD/argv-bin/jq"; : > "$TMPD/argv.log"
+  PATH="$TMPD/argv-bin:$PATH" curl_secrets iam >/dev/null
+  [[ -s "$TMPD/argv.log" ]] && ! grep -q "secretexample\|sess" "$TMPD/argv.log" || exit 7
   out=$(curl_secrets); [[ $? -ne 0 && -z "$out" ]] || exit 4
   # A person call with no token sends no credentials at all.
   TMP=$TMPD; API=https://api.example.com; : > "$CURL_LOG"

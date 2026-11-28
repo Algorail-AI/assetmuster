@@ -409,8 +409,10 @@ environment.
 2. Deploy it: `MUSTER_CONFIG=config/sat.json pnpm -s cdk deploy --all`. Then activate the example
    schema, as in [First-time setup after deploy](#first-time-setup-after-deploy).
 3. Run `MUSTER_CONFIG=infrastructure/config/sat.json make smoke-saturation`.
-4. [Remove](#remove) it: `MUSTER_CONFIG=config/sat.json pnpm -s cdk destroy --all`. The function
-   log groups, `/muster/test/...`, may need deleting by hand.
+4. [Remove](#remove) it: `MUSTER_CONFIG=config/sat.json pnpm -s cdk destroy --all`. With
+   `removalPolicy` `destroy` it removes everything: the stacks, tables, buckets (emptied first,
+   which takes a few minutes after a run), user pools, functions, alarms and the function log
+   groups `/muster/test/...`.
 
 The script always deletes its collector. If cleanup can't finish, the run fails and says what to
 delete by hand. It leaves two disabled sources (`smoke-test-a`, `smoke-test-b`; there is no source

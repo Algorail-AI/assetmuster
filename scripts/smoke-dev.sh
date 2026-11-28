@@ -197,8 +197,11 @@ redact() {
 iam_creds() {
   local f="${TMP:-}/iam-creds" exp
   if [[ -n "${AWS_ACCESS_KEY_ID:-}" ]]; then
-    jq -cn --arg a "$AWS_ACCESS_KEY_ID" --arg s "${AWS_SECRET_ACCESS_KEY:-}" --arg t "${AWS_SESSION_TOKEN:-}" \
-      '{AccessKeyId: $a, SecretAccessKey: $s} + (if $t == "" then {} else {SessionToken: $t} end)'
+    # Read from jq's environment, so no key is ever on a command line (visible to ps).
+    AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-} \
+      AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN:-} jq -cn '{AccessKeyId: env.AWS_ACCESS_KEY_ID,
+        SecretAccessKey: env.AWS_SECRET_ACCESS_KEY}
+        + (if (env.AWS_SESSION_TOKEN // "") == "" then {} else {SessionToken: env.AWS_SESSION_TOKEN} end)'
     return 0
   fi
   [[ -n "${TMP:-}" ]] || return 1

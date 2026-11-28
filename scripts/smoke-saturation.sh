@@ -251,22 +251,18 @@ sat_verdict() {
           | ([$lines[] | select(.id == $s.id and .j.message == "decided"
                 and ((.j.observationId // "") | startswith($in.prefix))) | .t]) as $dec
           | $s + {finish: $fin, decided: ($dec | length), decidedAt: $dec}]) as $runs
-    # The qualifying runs: the first two to start once the backlog had passed the cutoff, whether
-    # or not they completed, so a run that crashed cannot drop out of the interval.
-    | (if $eligible == null then [] else [$runs[] | select(.start >= $eligible)] | .[0:2] end) as $q
+    # The qualifying runs: the first two that started with a load to-do past their own cutoff (the
+    # last sample before the start, at most maxGap earlier, had one), whether or not they
+    # completed, so a run that crashed cannot drop out of the interval.
+    | ([$runs[] | . as $r
+          | ([$samples[] | select(.t <= $r.start and .t >= $r.start - $in.maxGap)] | last) as $b
+          | select($b != null and $b.count != null and $b.count > 0 and $b.oldest != null
+              and $b.oldest > 0 and $b.oldest <= $r.start - $in.cutoff)] | .[0:2]) as $q
     | (if ($q | length) == 2 and $q[1].finish != null then {from: $q[0].start, to: $q[1].finish} else null end) as $iv
     | [
         (if $eligible == null then "the backlog never reached the sweep'"'"'s cutoff: no sample had an outstanding to-do older than \($in.cutoff) seconds" else empty end),
-        (if $eligible != null and ($q | length) < 2 then "fewer than two sweep runs started after the backlog reached the cutoff (\($q | length))" else empty end),
+        (if $eligible != null and ($q | length) < 2 then "fewer than two sweep runs started with a load to-do past their cutoff (\($q | length))" else empty end),
         ($q[] | select(.finish == null) | "sweep run \(.id), one of the two qualifying runs, did not complete"),
-        # Each qualifying run had work past its own cutoff when it started: the last sample before
-        # its start, at most maxGap earlier, had a load to-do older than the cutoff.
-        ($q[] | . as $r
-          | ([$samples[] | select(.t <= $r.start and .t >= $r.start - $in.maxGap)] | last) as $b
-          | if $b == null or $b.count == null then "no backlog sample shortly before sweep run \($r.id) started"
-            elif ($b.count <= 0 or $b.oldest == null or $b.oldest <= 0 or $b.oldest > $r.start - $in.cutoff) then
-              "sweep run \($r.id) started with no load to-do past its cutoff"
-            else empty end),
         (if $iv != null then
           ([$runs[] | select(.start >= $iv.from and .start <= $iv.to and .finish == null) | .id] as $bad
             | if ($bad | length) > 0 then "a sweep run in the interval did not complete: \($bad | join(", "))" else empty end),
@@ -395,7 +391,14 @@ saturation_check() {
   : > "$SAT_SAMPLES"
   t0=$(date +%s)
   deadline=$((t0 + SAT_MINUTES * 60))
-  local token_at=$t0 next_look=$t0 qualified=0 second_finish=0 cap_hit="" last_round=0 send_failed="" backlog
+  # A fresh collector token: the one the smoke test holds may be most of its 15 minutes old.
+  TOKEN=$(token_for "${CLIENT_ID:-}" "${CLIENT_SECRET:-}")
+  if [[ -z "$TOKEN" ]]; then
+    false
+    expect $? "a fresh collector token for the load" "none was issued"
+    return 0
+  fi
+  local token_at=$(date +%s) next_look=$t0 qualified=0 second_finish=0 cap_hit="" last_round=0 send_failed="" backlog
   prev_count=0 prev_t=$t0 prev_sent=0 rate=0
   while :; do
     now=$(date +%s)
@@ -429,7 +432,7 @@ saturation_check() {
     while ((deficit > 0 && n < 3)); do
       if ((sent + SAT_ASSETS > SAT_MAX_REPORTS)); then cap_hit=1; break; fi
       if (($(date +%s) - token_at > 600)); then
-        TOKEN=$(token_for "$CLIENT_ID" "$CLIENT_SECRET")
+        TOKEN=$(token_for "${CLIENT_ID:-}" "${CLIENT_SECRET:-}")
         token_at=$(date +%s)
         [[ -n "$TOKEN" ]] || { send_failed="the collector token could not be renewed"; break; }
       fi
