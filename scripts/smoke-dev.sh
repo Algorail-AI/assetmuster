@@ -2027,6 +2027,8 @@ names() {
 }
 if [[ -n "$TEST_CLIENT" ]]; then
   check "the reader's list request names their Cognito id" named "$(names "${READER_REQUEST:-}" personId "${READER_SUB:-}")"
+else
+  echo "skip the reader's identity in the access log: it needs the test sign-in client"
 fi
 check "an IAM-signed request names this script's principal id" named "$(names "${IAM_REQUEST:-}" iamCaller "${IAM_CALLER:-}")"
 

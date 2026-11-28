@@ -438,6 +438,11 @@ describe('evidence copy, dev: another region of the same account, no lock', () =
   });
 });
 
+/** An account principal as CDK renders it: the account's root ARN in the stack's partition. */
+const accountRoot = (account: string) => ({
+  'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, `:iam::${account}:root`]],
+});
+
 describe('evidence copy, production: locked', () => {
   it('sets the default retention, keeps the bucket, and passes cdk-nag', () => {
     for (const mode of ['governance', 'compliance'] as const) {
@@ -481,8 +486,50 @@ describe('evidence copy, production: locked', () => {
       ['s3:ListBucket', 's3:ListBucketVersions'],
       ['s3:GetObject', 's3:GetObjectVersion'],
     ]);
-    for (const s of statements)
-      expect(s.Principal).toEqual({ AWS: 'arn:aws:iam::111111111111:role/restore' });
+    for (const s of statements) {
+      expect(s.Principal).toEqual({ AWS: accountRoot('111111111111') });
+      expect(s.Condition).toEqual({
+        ArnEquals: { 'aws:PrincipalArn': ['arn:aws:iam::111111111111:role/restore'] },
+      });
+    }
+  });
+
+  it('names Identity Center readers by account and exact role ARN, as AWS requires', () => {
+    const sso =
+      'arn:aws:iam::222222222222:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_AdministratorAccess_0123456789abcdef';
+    const plain = 'arn:aws:iam::333333333333:role/restore';
+    const other = 'arn:aws:iam::222222222222:role/second';
+    const app = buildApp(
+      parseConfig({ ...prod, evidenceCopy: { enabled: true, restoreReaders: [sso, plain, other] } }),
+    );
+    const statements = Object.values(
+      Template.fromStack(app.evidenceCopy!).findResources('AWS::S3::BucketPolicy'),
+    )
+      .flatMap((p) => p.Properties.PolicyDocument.Statement as Statement[])
+      .filter((s) => s.Sid?.startsWith('RestoreReaders'));
+    expect(statements.map((s) => [s.Sid, acts(s)])).toEqual([
+      ['RestoreReadersList', ['s3:ListBucket', 's3:ListBucketVersions']],
+      ['RestoreReadersRead', ['s3:GetObject', 's3:GetObjectVersion']],
+    ]);
+    for (const s of statements) {
+      // Each account once, and no statement without the exact-ARN condition.
+      expect(s.Principal).toEqual({
+        AWS: [accountRoot('222222222222'), accountRoot('333333333333')],
+      });
+      expect(s.Condition).toEqual({ ArnEquals: { 'aws:PrincipalArn': [sso, plain, other] } });
+    }
+  });
+
+  it('refuses a wildcard in a restore reader', () => {
+    expect(() =>
+      parseConfig({
+        ...prod,
+        evidenceCopy: {
+          enabled: true,
+          restoreReaders: ['arn:aws:iam::222222222222:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_*'],
+        },
+      }),
+    ).toThrow(/restoreReaders\[0\] must be an IAM role ARN/);
   });
 });
 

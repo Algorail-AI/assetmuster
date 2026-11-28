@@ -285,18 +285,28 @@ Leave `adminApi.iamRoutes` unset or `true` through the upgrade. Collector routes
 
 ## Verify
 
-Run the smoke test after every deploy:
+Run the smoke test after every deploy, from the repository root (not `infrastructure/`):
 
 ```bash
-make smoke                                   # uses infrastructure/config/dev.json
-MUSTER_CONFIG=config/other.json make smoke   # or name another deployment configuration
+make smoke                                                  # uses infrastructure/config/dev.json
+MUSTER_CONFIG=infrastructure/config/prod.json make smoke    # or name another deployment configuration
 ```
+
+`make smoke` is `make smoke-quick` followed, when processing is on, by the rebuild cycle described
+under [Rebuilding the inventory](#rebuilding-the-inventory). That cycle pauses processing for
+about 30 minutes and deploys twice. In a deployment people rely on, run `make smoke-quick` after
+each deploy and the full `make smoke` only when a pause is acceptable.
 
 It needs the same AWS credentials as the deploy, plus `curl` 7.75 or later, `jq`, and `pnpm`. Before it
 changes anything, it checks four things and stops if any fails:
 
 - The configuration's environment is `dev` or `test`. For any other environment, set
-  `SMOKE_CONFIRM=<environment>`, since the run writes permanent observations.
+  `SMOKE_CONFIRM=<environment>`, since the run writes permanent observations. The rebuild cycle
+  also runs the live permission checks, which ask separately: set `VERIFY_CONFIRM=<environment>`
+  as well. Outside dev and test, those checks skip the probes that would write to the live
+  inventory or the review queue, and `make smoke` skips the checks that need the test sign-in
+  client (temporary people in each role, per-role field clearance, the reader's identity in the
+  access log) and the forced alarm publication. Each skip prints a line.
 - Your credentials are for the configuration's account.
 - The active schema accepts and rejects the test's own observations as expected. The repository's
   validator checks this, so run it from a checkout after `make install`. The example schema
@@ -1101,6 +1111,17 @@ and deploys your configuration again, checking that the runner, its role and the
 gone and the pipeline is running. It takes about 30 minutes and never edits your configuration
 file. `make smoke-quick` skips it.
 
+Under `removalPolicy: retain`, discarding a rebuild (by hand or by `make smoke`) removes the
+runner and its role, but leaves two things for you to delete: the target table and the runner's
+log group, `/muster/<env>/rebuild`. `make smoke` refuses to start while either exists, because
+its next cycle would create both again. Delete them once you no longer need the table:
+
+```bash
+aws dynamodb update-table --region REGION --table-name <prefix>-<env>-inventory-gN --no-deletion-protection-enabled
+aws dynamodb delete-table --region REGION --table-name <prefix>-<env>-inventory-gN
+aws logs delete-log-group --region REGION --log-group-name /muster/<env>/rebuild
+```
+
 Not rebuilt yet, because they do not exist yet: steward decisions, findings.
 
 **Change history is copied, not rebuilt**, because it records beliefs that later reports corrected
@@ -1146,7 +1167,7 @@ Turn it on in the configuration:
 | `bucketName` | `<namePrefix>-<environment>-evidence-copy-<account>-<region>` | Required when that default is longer than 63 characters. |
 | `lockDays` | no lock | Lock each copy with S3 Object Lock for this many days, counted from when the copy is made (1 to 36,500). Refused unless `removalPolicy` is `retain`: dev and test never lock files. |
 | `lockMode` | `governance` | With `governance`, someone holding `s3:BypassGovernanceRetention` can still delete a locked copy. Every administrator of the copy's account holds it, so in the deployment's own account governance stops mistakes but not an administrator. With `compliance`, nobody can delete it, not even the account's root user, until the days run out. Only closing the AWS account removes it sooner. Choose `compliance` only when you mean it: everything written to the evidence bucket, junk included, then stays in the copy, and is paid for, for `lockDays`. |
-| `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). |
+| `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). Give each role's full ARN, exactly, never a wildcard. For a role you sign in to through IAM Identity Center, that is the `AWSReservedSSO_…` role's ARN, path included (`role/aws-reserved/sso.amazonaws.com/…`), as `aws iam get-role` shows it; not the session ARN `aws sts get-caller-identity` prints. That ARN changes if the permission set is removed from the account and assigned again; update `restoreReaders` and redeploy the copy then. |
 
 For production, keep the copy in another account and region. `check-config` warns a deployment
 with `removalPolicy: retain` whose copy shares its account or its region, or has no lock.

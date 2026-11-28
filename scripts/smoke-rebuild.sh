@@ -66,18 +66,32 @@ ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
 case "$ENVIRONMENT" in
   dev | test) ;;
   *) [[ "${SMOKE_CONFIRM:-}" == "$ENVIRONMENT" ]] ||
-    die "refusing environment '$ENVIRONMENT'; it deploys and pauses processing. Set SMOKE_CONFIRM=$ENVIRONMENT to proceed." ;;
+    die "refusing environment '$ENVIRONMENT'; it deploys and pauses processing. Set SMOKE_CONFIRM=$ENVIRONMENT to proceed."
+    # Asked here, before anything is paused, rather than by the verifier halfway through.
+    [[ "${VERIFY_CONFIRM:-}" == "$ENVIRONMENT" ]] ||
+      die "refusing environment '$ENVIRONMENT'; the cycle runs the live permission checks (scripts/verify-archiver-iam.sh), which also need VERIFY_CONFIRM=$ENVIRONMENT" ;;
 esac
 [[ $(jq -r '.processing.enabled // false' "$CONFIG") == true ]] || die "$CONFIG does not have processing.enabled; there is nothing to rebuild"
 [[ $(jq -r '.processing.paused // false' "$CONFIG") != true ]] || die "$CONFIG already pauses processing; deploy it unpaused first"
 [[ $(jq -r '.rebuild.enabled // false' "$CONFIG") != true ]] || die "$CONFIG already enables a rebuild; finish or remove it first"
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "no AWS credentials"
 [[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG is for $ACCOUNT"
-
 LIVE_GEN=$(jq -r '.inventory.tableGeneration // 1' "$CONFIG")
 TARGET_GEN=$(jq -r '[.inventory.tableGeneration // 1, (.inventory.retainedGenerations // [])[]] | max + 1' "$CONFIG")
 LIVE="$PREFIX-$ENVIRONMENT-inventory-g$LIVE_GEN"
 TARGET="$PREFIX-$ENVIRONMENT-inventory-g$TARGET_GEN"
+# Under removalPolicy retain, an earlier cycle leaves its target table and the runner's log group
+# behind, and this cycle would collide with both. Refuse before pausing anything.
+LEFT_BEHIND="docs/operations/deployment.md, \"Rebuilding the inventory\", says how to delete it"
+if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableStatus --output text 2>&1); then
+  die "$TARGET already exists, left by an earlier rebuild; delete it first ($LEFT_BEHIND)"
+elif ! grep -q ResourceNotFoundException <<<"$left"; then
+  die "cannot tell whether $TARGET exists: ${left:0:160}"
+fi
+RUNNER_LOGS="/muster/$ENVIRONMENT/rebuild"
+left=$(aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$RUNNER_LOGS" \
+  --query "length(logGroups[?logGroupName=='$RUNNER_LOGS'])" --output text) || die "cannot list the log groups"
+[[ "$left" == 0 ]] || die "log group $RUNNER_LOGS already exists, left by an earlier rebuild; delete it first ($LEFT_BEHIND)"
 STACKS=("$PREFIX-$ENVIRONMENT-storage" "$PREFIX-$ENVIRONMENT-processing")
 RUN_ID="smoke-$(date -u +%Y%m%d%H%M%S)"
 TMP=$(mktemp -d)

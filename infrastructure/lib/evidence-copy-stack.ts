@@ -102,14 +102,21 @@ export class EvidenceCopyStack extends Stack {
         conditions: fromRole,
       }),
     );
+    // Restore readers, in the same form: each reader's account, narrowed to the listed role ARNs
+    // by aws:PrincipalArn. AWS requires this form for IAM Identity Center roles, whose ARN carries
+    // the aws-reserved/sso.amazonaws.com/ path; naming such a role directly does not work. Exact
+    // ARNs only (config.ts refuses wildcards), so a caller must still be one of the listed roles.
     if (copy.restoreReaders.length > 0) {
-      const readers = copy.restoreReaders.map((arn) => new iam.ArnPrincipal(arn));
+      const accounts = [...new Set(copy.restoreReaders.map((arn) => arn.split(':')[4]!))];
+      const readers = accounts.map((account) => new iam.AccountPrincipal(account));
+      const asReader = { ArnEquals: { 'aws:PrincipalArn': copy.restoreReaders } };
       this.bucket.addToResourcePolicy(
         new iam.PolicyStatement({
           sid: 'RestoreReadersList',
           principals: readers,
           actions: ['s3:ListBucket', 's3:ListBucketVersions'],
           resources: [this.bucket.bucketArn],
+          conditions: asReader,
         }),
       );
       this.bucket.addToResourcePolicy(
@@ -118,6 +125,7 @@ export class EvidenceCopyStack extends Stack {
           principals: readers,
           actions: ['s3:GetObject', 's3:GetObjectVersion'],
           resources: [this.bucket.arnForObjects('*')],
+          conditions: asReader,
         }),
       );
     }
