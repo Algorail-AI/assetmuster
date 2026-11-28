@@ -103,9 +103,11 @@ export class EvidenceCopyStack extends Stack {
       }),
     );
     // Restore readers, in the same form: each reader's account, narrowed to the listed role ARNs
-    // by aws:PrincipalArn. AWS requires this form for IAM Identity Center roles, whose ARN carries
-    // the aws-reserved/sso.amazonaws.com/ path; naming such a role directly does not work. Exact
-    // ARNs only (config.ts refuses wildcards), so a caller must still be one of the listed roles.
+    // by aws:PrincipalArn. The IAM reference says a resource policy must name an IAM Identity
+    // Center role (ARN path aws-reserved/sso.amazonaws.com/) this way, with its ARN in the
+    // condition. S3 accepted and honoured a direct name in the 2026 install test, but that is not
+    // the documented form. Exact ARNs only (config.ts refuses wildcards), so a caller must still
+    // be one of the listed roles.
     if (copy.restoreReaders.length > 0) {
       const accounts = [...new Set(copy.restoreReaders.map((arn) => arn.split(':')[4]!))];
       const readers = accounts.map((account) => new iam.AccountPrincipal(account));

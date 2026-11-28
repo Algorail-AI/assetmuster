@@ -7,25 +7,76 @@ configuration file that is never committed.
 
 - An AWS account and credentials with permission to create the resources (the deploying
   principal needs CloudFormation, IAM, DynamoDB, S3, SQS, Lambda, API Gateway, Cognito, and
-  CloudWatch Logs rights; a dedicated deployment role is recommended).
-- Node.js 22.13 or later, pnpm 11 (`corepack enable`), and `make`.
-- The account and region **bootstrapped** for CDK once: `pnpm --filter @muster/infrastructure exec cdk bootstrap aws://ACCOUNT/REGION`.
-  Bootstrapping creates the staging bucket and roles CDK deploys through.
+  CloudWatch Logs rights; a dedicated deployment role is recommended). An administrator role
+  from IAM Identity Center works.
+- Node.js 22.13 or later, pnpm 11 (`corepack enable`), `make`, the AWS CLI version 2, `curl` 7.75
+  or later (it signs the administration calls itself, with `--aws-sigv4`), and `jq`.
+- **Enough Lambda concurrency.** Muster reserves some of the account's concurrent executions for
+  its own functions, and AWS keeps at least 100 unreserved. With the defaults
+  (`ingestConcurrency` 20, processing on) Muster reserves 38. While a
+  [rebuild](#rebuilding-the-inventory) is deployed it reserves 65, with the default 32 runners.
+  `make smoke` runs a rebuild, so the account's limit in the deployment's region must be at least 165.
+  New accounts can start lower. Read the limit, and ask for more if it is short:
+
+  ```bash
+  aws service-quotas get-service-quota --region REGION --service-code lambda \
+    --quota-code L-B99A9384 --query Quota.Value
+  aws service-quotas request-service-quota-increase --region REGION --service-code lambda \
+    --quota-code L-B99A9384 --desired-value 1000
+  ```
+
+Run every command in this guide from the top of the repository, unless it says to change
+directory. Install the dependencies once, after cloning:
+
+```bash
+make install
+```
 
 ## Configure
 
+Copy the example and name the copy after the environment, such as `prod.json`:
+
 ```bash
-cp infrastructure/config/dev.example.json infrastructure/config/dev.json
+cp infrastructure/config/dev.example.json infrastructure/config/prod.json
 ```
 
 Edit `account`, `region`, `namePrefix`, and `environment`. For anything beyond development set
 `removalPolicy` to `retain` and consider `encryption.customerManagedKey: true`. Set
-`fipsEndpoints: true` where FIPS-validated service endpoints are required (GovCloud). Set
-`collectorAuthDomainPrefix` (and `peopleAuthDomainPrefix`) if a default hosted-domain prefix is
-already taken in your region. The `web` and `adminApi` settings are described under
-[People sign-in](#people-sign-in), `clearance` under [Field clearance](#field-clearance), and
-`evidenceCopy` under [Evidence copy](#evidence-copy). The file is gitignored; the reference for every setting is
-`infrastructure/lib/config.ts`.
+`fipsEndpoints: true` where FIPS-validated service endpoints are required (GovCloud). The `web`
+and `adminApi` settings are described under [People sign-in](#people-sign-in), `clearance` under
+[Field clearance](#field-clearance), and `evidenceCopy` under [Evidence copy](#evidence-copy).
+The file is gitignored; the reference for every setting is `infrastructure/lib/config.ts`.
+
+The example is written for a developer's machine. For any environment other than `dev` or
+`test`, change these too, or the configuration is refused:
+
+- `adminApi.testSignIn`: `false`. It creates the smoke test's sign-in client, which only `dev`
+  and `test` may have.
+- `web.allowedOrigins`, `web.callbackUrls` and `web.logoutUrls`: remove the `localhost`
+  addresses. With `web.hosting` on, leave the three lists empty for the first deploy (see
+  [web-interface.md](web-interface.md), "First deployment: two passes").
+
+And these, which the configuration accepts but you will want to change:
+
+- `collectorAuthDomainPrefix` and `peopleAuthDomainPrefix` are placeholders. Delete both to use
+  the defaults, `<namePrefix>-<environment>-auth` and `-signin`, or choose your own. A prefix
+  must be unused in the region across every AWS account, and there is no way to check that
+  beforehand: a taken one fails the deploy, and you then choose another.
+- `evidenceCopy` in the example copies the evidence to another region of the same account. For
+  production, put it in another account, as [Evidence copy](#evidence-copy) describes, or leave it
+  out for the first deploy and add it afterwards.
+- `alarms.topicArn`: create the topic first, as [Alarm notifications](#alarm-notifications)
+  describes, so the alarms reach someone from the start.
+
+Then check the file, exactly as the deployment will read it, without deploying anything:
+
+```bash
+pnpm --dir infrastructure -s exec tsx bin/check-config.ts config/prod.json
+```
+
+It prints `valid` or the reason it is not, then a line for each warning: advice that does not
+stop a deploy, such as a production deployment with no evidence copy or no alarm topic. The path
+is relative to `infrastructure/`.
 
 ## What it costs
 
@@ -70,9 +121,18 @@ What moves the bill:
 make ci                                                        # everything must be green first
 make web                                                       # only with web.hosting on
 cd infrastructure
-MUSTER_CONFIG=config/dev.json pnpm -s cdk diff                 # read-only preview
-MUSTER_CONFIG=config/dev.json pnpm -s cdk deploy --all         # storage first, then ingestion
+MUSTER_CONFIG=config/prod.json pnpm -s cdk bootstrap aws://ACCOUNT/REGION   # once per account and region
+MUSTER_CONFIG=config/prod.json pnpm -s cdk diff                # read-only preview
+MUSTER_CONFIG=config/prod.json pnpm -s cdk deploy --all        # storage first, then ingestion
+cd ..
 ```
+
+Bootstrapping creates the staging bucket and roles CDK deploys through. It comes after
+`make web` because CDK reads the whole app first, even to bootstrap, and with `web.hosting` on
+the app needs the built interface. `cdk deploy` stops to ask before it creates IAM permissions;
+answer `y`, or add `--require-approval never` to an unattended deploy you have already previewed
+with `cdk diff`. A first deploy takes about fifteen minutes, most of it the CloudFront
+distribution.
 
 Stacks: `<prefix>-<env>-storage` (tables, evidence bucket), `<prefix>-<env>-ingestion`
 (collector and people user pools, API, functions), `<prefix>-<env>-archive`, with
@@ -90,27 +150,54 @@ Activate a new version, Sources → Add a source, and Collectors → Register a 
 below do the same through the IAM-signed administration routes under `/iam/v1/...`
 (`adminApi.iamRoutes`, on unless you turn it off).
 
+`curl` signs these calls with your AWS credentials. Set up two shell variables and a small
+function once per shell. The function hands curl the credentials through a pipe, so they never
+appear on a command line. It prints the response, and the HTTP status on the terminal:
+
+```bash
+REGION=us-east-1
+API_URL=$(aws cloudformation describe-stacks --region "$REGION" --stack-name muster-prod-ingestion \
+  --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+API_URL=${API_URL%/}                          # the output ends in a slash
+admin_creds() {
+  aws configure export-credentials --format process | jq -r \
+    '"user = \"\(.AccessKeyId):\(.SecretAccessKey)\"", (.SessionToken // empty | "header = \"x-amz-security-token: \(.)\"")'
+}
+admin() { # admin METHOD PATH [curl options]
+  curl -sS --proto =https -K <(admin_creds) --aws-sigv4 "aws:amz:$REGION:execute-api" \
+    -H 'Content-Type: application/json' -w '\n%{stderr}%{http_code}\n' -X "$1" "$API_URL/iam$2" "${@:3}"
+}
+```
+
+Use your stack's name in place of `muster-prod-ingestion` (`<prefix>-<env>-ingestion`).
+
 1. **Activate a schema.** Start from the example and edit it outside the repository.
    ```bash
-   pnpm muster-config validate my-schema.yaml
-   pnpm muster-config json-schema >/dev/null   # (optional) editor support
-   aws apigatewayv2 ... # see docs/api/README.md for the curl-free path below
+   cp config/example-schema.yaml ~/my-schema.yaml
+   pnpm muster-config validate ~/my-schema.yaml
+   admin PUT /v1/schema --data "$(pnpm -s muster-config json ~/my-schema.yaml)"
    ```
-   Until a signing helper ships with the collector SDK batch, the simplest way to call the admin
-   routes is `awscurl` (`pip install awscurl`):
+   `pnpm muster-config json-schema` prints a JSON Schema for editor support, if your editor
+   uses one. A 201 answer carries the new schema `version`.
+2. **Register a source.** The fields are `SourceInput` in `docs/api/openapi.yaml`; these two are
+   required.
    ```bash
-   awscurl --service execute-api --region REGION -X PUT "$API_URL/iam/v1/schema" \
-     -H 'Content-Type: application/json' --data "$(pnpm -s muster-config json my-schema.yaml)"
+   admin PUT /v1/sources/example-cmdb \
+     --data '{"displayName":"Example CMDB","defaultObservationMode":"snapshot","expectedUpdateFrequencyHours":24}'
    ```
-2. **Register a source.** `PUT /iam/v1/sources/<source-id>` with the source body from
-   `docs/api/openapi.yaml`.
-3. **Register a collector.** `POST /iam/v1/collectors`. Save the returned secret immediately; it is
-   not shown again.
-4. Hand the collector its client id, secret, `TokenUrl`, `ApiUrl`, and scope. See
-   `docs/collectors/guide.md`.
+3. **Register a collector.** The answer holds its credentials, which are never shown again, so
+   write it straight to a file only you can read:
+   ```bash
+   (umask 077; admin POST /v1/collectors \
+     --data '{"collectorId":"example-collector","displayName":"Example collector","sourceIds":["example-cmdb"]}' \
+     > ~/example-collector.json)
+   ```
+   The credentials are `credentials.clientId` and `credentials.clientSecret` in that file.
+4. Hand the collector its client id, secret, `TokenUrl`, `ApiUrl`, and scope (`IngestScope`). See
+   `docs/collectors/guide.md`, which shows how it gets a token and submits reports.
 
-To stop a collector, `PUT /iam/v1/collectors/<id>` with `{"enabled": false}` (takes effect
-within five minutes), then `DELETE /iam/v1/collectors/<id>` to remove its credentials.
+To stop a collector, `admin PUT /v1/collectors/<id> --data '{"enabled": false}'` (takes effect
+within five minutes), then `admin DELETE /v1/collectors/<id>` to remove its credentials.
 
 ## People sign-in
 
@@ -548,8 +635,11 @@ Replace `<partition>` (`aws`, or `aws-us-gov` in GovCloud), `<region>`, `<accoun
    "alarms": { "topicArn": "arn:<partition>:sns:<region>:<account>:<prefix>-<env>-alarms" }
    ```
 
-   The deploy only adds the topic to each alarm. It doesn't change any alarm's state, so it sends
-   nothing by itself.
+   On a deployment that already exists, the deploy only adds the topic to each alarm. It doesn't
+   change any alarm's state, so it sends nothing by itself. On a **first deploy**, or one that
+   adds alarms, each new alarm sends one message as it settles into its first state: expect about
+   20 emails within ten minutes, five of them ALARM, followed by an OK for each of those five over
+   the next two hours (see [What to expect](#what-to-expect)).
 
 6. Test it (below).
 
@@ -614,10 +704,14 @@ has arrived.** Until then, treat them as silent.
 ### What to expect
 
 - **A new deployment:** a new alarm starts in INSUFFICIENT_DATA and settles into OK or ALARM when
-  first evaluated, which sends that change. The two heartbeat alarms treat silence as breaching,
-  so they can start in ALARM and clear only after their scheduled runs succeed and are evaluated:
-  roughly two hours for the archive heartbeat and three for the re-merge heartbeat, longer if a
-  run fails.
+  first evaluated, which sends that change. The five heartbeat alarms (the archive sweep's, and,
+  with processing on, the to-do, projection, decision-archive and re-merge sweeps') treat silence
+  as breaching, so they start in ALARM and clear only after their scheduled runs succeed and are
+  evaluated. In a fresh production install on 2026-11-28 they cleared after about 5 minutes
+  (decision archive), 15 minutes (to-do and projection), an hour (re-merge) and two hours
+  (archive). Longer means a run is failing.
+- **Turning the evidence copy on** sets off `evidence-copy-stopped` straight away. It clears two to
+  three hours later (see [The two alarms](#the-two-alarms)).
 - **Pausing processing** for three hours sets off `processing-remerge-heartbeat`. That is expected
   during a pause, a rebuild or a restore.
 - **A processing stack left deployed** after `processing.enabled` was turned off is no longer part

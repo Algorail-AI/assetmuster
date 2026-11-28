@@ -494,13 +494,16 @@ describe('evidence copy, production: locked', () => {
     }
   });
 
-  it('names Identity Center readers by account and exact role ARN, as AWS requires', () => {
+  it('names Identity Center readers by account and exact role ARN, the form AWS documents', () => {
     const sso =
       'arn:aws:iam::222222222222:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_AdministratorAccess_0123456789abcdef';
     const plain = 'arn:aws:iam::333333333333:role/restore';
     const other = 'arn:aws:iam::222222222222:role/second';
     const app = buildApp(
-      parseConfig({ ...prod, evidenceCopy: { enabled: true, restoreReaders: [sso, plain, other] } }),
+      parseConfig({
+        ...prod,
+        evidenceCopy: { enabled: true, restoreReaders: [sso, plain, other] },
+      }),
     );
     const statements = Object.values(
       Template.fromStack(app.evidenceCopy!).findResources('AWS::S3::BucketPolicy'),
@@ -526,7 +529,9 @@ describe('evidence copy, production: locked', () => {
         ...prod,
         evidenceCopy: {
           enabled: true,
-          restoreReaders: ['arn:aws:iam::222222222222:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_*'],
+          restoreReaders: [
+            'arn:aws:iam::222222222222:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_*',
+          ],
         },
       }),
     ).toThrow(/restoreReaders\[0\] must be an IAM role ARN/);
