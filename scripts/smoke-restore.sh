@@ -84,7 +84,7 @@ LIVE_CTL=$(named control "$(gen control)"); NEW_CTL=$(named control "$(fresh con
 LIVE_INV="$PREFIX-$ENVIRONMENT-inventory-g$(gen inventory)"; NEW_INV="$PREFIX-$ENVIRONMENT-inventory-g$(fresh inventory)"
 RUN_ID="smoke-restore-$(date -u +%Y%m%d%H%M%S)"
 SCRATCH="$PREFIX-$ENVIRONMENT-control-pitr-$RUN_ID"
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || { echo "smoke-restore: cannot create a temporary directory" >&2; exit 1; }
 export MUSTER_RESTORE_STATE="$TMP/state"
 # Four shards: enough to prove the parallel runner, light on a small deployment.
 jq '.rebuild = ((.rebuild // {}) + {shards: (.rebuild.shards // 4)})' "$CONFIG" > "$TMP/base.json" ||

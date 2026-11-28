@@ -93,6 +93,24 @@ extract_hosts() {
       break
     done
   done < <(printf '%s\n' "$cmd" | tr ';&|' '\n\n\n')
+  # scp and rsync: any operand, at either end of the transfer, with a colon before its first slash
+  # is remote: host:path, user@host:path, or rsync's host::module. The host may be a single label
+  # (an ssh alias), so it is not held to the dotted-name shape the bare-argument scan needs.
+  while IFS= read -r seg; do
+    # shellcheck disable=SC2206
+    local ops=($seg) op found=false
+    for op in "${ops[@]}"; do
+      op="${op//\"/}"; op="${op//\'/}"
+      if [[ "$found" == false ]]; then
+        case "${op##*/}" in scp|rsync) found=true ;; esac
+        continue
+      fi
+      [[ "$op" == -* || "$op" == *://* ]] && continue
+      if [[ "$op" =~ ^([^@/:]+@)?([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*): ]]; then
+        printf '%s\n' "${BASH_REMATCH[2]}"
+      fi
+    done
+  done < <(printf '%s\n' "$cmd" | tr ';&|' '\n\n\n')
 }
 
 is_allowed() {

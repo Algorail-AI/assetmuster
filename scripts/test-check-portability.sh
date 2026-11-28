@@ -3,7 +3,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK="$HERE/check-portability.sh"
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d)" || { echo "test-check-portability: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMP"' EXIT
 fails=0
 ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }
@@ -54,5 +54,22 @@ bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "shared package 
 
 mk; printf 'const u = "https://dynamodb.us-east-1.amazonaws.com";\n' > "$TMP/repo/backend/src/a.ts"
 bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "endpoint literal passed" || ok "endpoint literal flagged"
+
+# A file name with a space is one file, and it is read.
+mk; printf 'const acct = "444455556666";\n' > "$TMP/repo/backend/src/two words.ts"
+out=$(bash "$TMP/repo/scripts/check-portability.sh"); rc=$?
+[[ $rc -eq 1 && "$out" == *"account id literal: backend/src/two words.ts:1:"* ]] && ok "a file name with a space is scanned" || bad "spaced file name ($rc): $out"
+
+# The placeholder is allowed, but another account number on the same line is not.
+mk; printf 'const accts = ["123456789012", "444455556666"];\n' > "$TMP/repo/backend/src/a.ts"
+bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "account id beside the placeholder passed" || ok "account id beside the placeholder flagged"
+mk; printf 'const accts = "123456789012,123456789012";\n' > "$TMP/repo/backend/src/a.ts"
+bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && ok "repeated placeholders pass" || bad "repeated placeholders flagged"
+
+# A file that cannot be read stops the check; it is never reported clean.
+mk; printf 'const acct = "444455556666";\n' > "$TMP/repo/backend/src/a.ts"; chmod 000 "$TMP/repo/backend/src/a.ts"
+out=$(bash "$TMP/repo/scripts/check-portability.sh" 2>&1); rc=$?; chmod 644 "$TMP/repo/backend/src/a.ts"
+if [[ $(id -u) -eq 0 ]]; then ok "unreadable file (skipped: root can read anything)"
+else [[ $rc -eq 2 && "$out" == *"cannot check"* ]] && ok "an unreadable file fails the check" || bad "unreadable file ($rc): $out"; fi
 
 [[ $fails -eq 0 ]] && { echo "PASS check-portability"; exit 0; } || { echo "FAILED check-portability: $fails"; exit 1; }

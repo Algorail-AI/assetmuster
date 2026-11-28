@@ -59,15 +59,15 @@ json-schema:
 # CI: the committed JSON Schemas must match what the code generates (compared as
 # canonical JSON, so formatting differences do not matter).
 check-json-schema:
-	@tmp=$$(mktemp -d); \
-	pnpm --filter @muster/shared exec tsx src/cli.ts json-schema | jq -cS . > $$tmp/a.json; \
-	pnpm --filter @muster/shared exec tsx src/cli.ts json-schema --observation | jq -cS . > $$tmp/b.json; \
-	jq -cS . docs/schema/inventory-schema.schema.json > $$tmp/a2.json; \
-	jq -cS . docs/schema/observation-envelope.schema.json > $$tmp/b2.json; \
-	if cmp -s $$tmp/a.json $$tmp/a2.json && cmp -s $$tmp/b.json $$tmp/b2.json; then \
-	  echo "json-schema: up to date"; rm -rf $$tmp; \
+	@tmp=$$(mktemp -d) || { echo "check-json-schema: cannot create a temporary directory" >&2; exit 1; }; \
+	pnpm --filter @muster/shared exec tsx src/cli.ts json-schema | jq -cS . > "$$tmp/a.json"; \
+	pnpm --filter @muster/shared exec tsx src/cli.ts json-schema --observation | jq -cS . > "$$tmp/b.json"; \
+	jq -cS . docs/schema/inventory-schema.schema.json > "$$tmp/a2.json"; \
+	jq -cS . docs/schema/observation-envelope.schema.json > "$$tmp/b2.json"; \
+	if cmp -s "$$tmp/a.json" "$$tmp/a2.json" && cmp -s "$$tmp/b.json" "$$tmp/b2.json"; then \
+	  echo "json-schema: up to date"; rm -rf "$$tmp"; \
 	else \
-	  echo "docs/schema is stale: run 'make json-schema' and commit" >&2; rm -rf $$tmp; exit 1; \
+	  echo "docs/schema is stale: run 'make json-schema' and commit" >&2; rm -rf "$$tmp"; exit 1; \
 	fi
 
 audit:

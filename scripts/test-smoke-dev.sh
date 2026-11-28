@@ -3,7 +3,9 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SMOKE="$HERE/smoke-dev.sh"
-TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+TMPD="$(mktemp -d)" || { echo "test-smoke-dev: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
+# Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
+for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
 fails=0
 ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }
@@ -16,6 +18,8 @@ cat > "$TMPD/bin/aws" <<'EOF'
 echo "AWS $*" >> "${AWS_LOG:-/dev/null}"
 for a in "$@"; do [[ "$a" == file://* ]] && { printf 'INPUT '; cat "${a#file://}"; echo; } >> "${AWS_LOG:-/dev/null}"; done
 [[ "$*" == *admin-delete-user* && -n "${DELETE_USER_FAILS:-}" ]] && { echo "An error occurred (InternalErrorException)" >&2; exit 254; }
+[[ "$*" == *admin-create-user* && -n "${CREATE_USER_FAILS:-}" ]] && { echo "An error occurred ($CREATE_USER_FAILS)" >&2; exit 254; }
+[[ "$*" == *describe-stacks* && -n "${DESCRIBE_FAILS:-}" ]] && { echo "An error occurred ($DESCRIBE_FAILS) when calling the DescribeStacks operation: ${DESCRIBE_WHY:-Rate exceeded}" >&2; exit 254; }
 case "$*" in
   *export-credentials*) echo '{"Version":1,"AccessKeyId":"AKIDEXAMPLE","SecretAccessKey":"fakefakefake","SessionToken":"faketokenfake"}' ;;
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
@@ -813,6 +817,38 @@ esm_stub() {
     ! grep -q 'new_person "smoke-\$RUN-\$role"[^;]*)' "$SMOKE" &&
     grep -q 'if ! new_person "smoke-\$RUN-\$role"' "$SMOKE"
 ) && ok "a created user stays recorded for cleanup (not lost in a subshell)" || bad "new_person records users"
+(
+  lib
+  # Someone else's user with the same name: never recorded, so cleanup never deletes it. An
+  # uncertain failure may have created this run's user, so that one is recorded.
+  TMP=$TMPD; REGION=example-region-1; PEOPLE_POOL=pool-1; TEST_CLIENT=client-1; PEOPLE_USERS=()
+  CREATE_USER_FAILS=UsernameExistsException new_person smoke-3-reader muster-reader 2>/dev/null >/dev/null
+  [[ ${#PEOPLE_USERS[@]} -eq 0 ]] || exit 1
+  CREATE_USER_FAILS=InternalErrorException new_person smoke-4-reader muster-reader 2>/dev/null >/dev/null
+  [[ "${PEOPLE_USERS[*]}" == smoke-4-reader ]]
+) && ok "cleanup never claims a user another run already holds" || bad "new_person records a user it did not create"
+# A configured stack is never skipped on a failed lookup: an error stops the run, and a stack the
+# configuration turns on must be there. Only an absent stack the configuration leaves off is skipped.
+stackcase() { # stackcase PROCESSING-ENABLED: runs configured_stack processing in a fresh lib shell
+  (
+    lib
+    TMP=$TMPD; REGION=example-region-1; PREFIX=muster; ENVIRONMENT=dev; CONFIG=$TMPD/stack-cfg.json
+    printf '{"processing":{"enabled":%s}}' "$1" > "$CONFIG"
+    configured_stack processing .processing.enabled WorkerFunctionName
+  )
+}
+out=$(DESCRIBE_FAILS=Throttling stackcase false 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"cannot inspect stack muster-dev-processing"* ]] &&
+  ok "a stack lookup that fails stops the run" || bad "failed lookup ($rc): $out"
+out=$(DESCRIBE_FAILS=ValidationError DESCRIBE_WHY="Stack with id muster-dev-processing does not exist" stackcase true 2>&1); rc=$?
+[[ $rc -eq 2 && "$out" == *"sets .processing.enabled, but stack muster-dev-processing is not deployed"* ]] &&
+  ok "a configured stack that is missing stops the run" || bad "missing configured stack ($rc): $out"
+out=$(DESCRIBE_FAILS=ValidationError DESCRIBE_WHY="Stack with id muster-dev-processing does not exist" stackcase false 2>&1); rc=$?
+[[ $rc -eq 0 && -z "$out" ]] && ok "an absent stack the configuration leaves off is skipped" || bad "absent stack ($rc): $out"
+out=$(stackcase true 2>&1); rc=$?
+[[ $rc -eq 0 && "$out" == stub-value ]] && ok "a deployed stack gives its output" || bad "deployed stack ($rc): $out"
+RUNLINE=$(grep -m1 '^RUN=' "$SMOKE")
+( eval "$RUNLINE"; [[ "$RUN" =~ ^[0-9]{14}-[0-9a-f]{6}$ ]] ) && ok "run IDs carry random bits, not just the second" || bad "run ID format"
 (
   lib
   SRC_A=smoke-test-a; ABSENT_COLLECTOR=smoke-1-absent-beef; ABSENT_ASSET=01ZZZZZZZZZZZZZZZZZZZZZZZZ

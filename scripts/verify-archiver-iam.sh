@@ -214,7 +214,7 @@ RUN="iam-check-$(date -u +%Y%m%d%H%M%S)-$(printf '%04x' $((RANDOM % 65536)))"
 # One temporary role per probed role, named for it; every name this run may use is checked first.
 TEMP_BASE="$PREFIX-$ENVIRONMENT-iam-check"
 TEMP_LABELS=(archiver ingest admin worker todosweep decisionarchive remerge projectionsweep read export restore rebuild)
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || { echo "verify-archiver-iam: cannot create a temporary directory" >&2; exit 1; }
 key() { printf '{"pk":{"S":"%s"},"sk":{"S":"%s"}}' "$1" "$2"; }
 OBS_KEY=$(key "SRC#$RUN" "OBS#probe")
 UPSERT_KEY=$(key "SRC#$RUN" "OBS#never-written")
@@ -387,8 +387,22 @@ use_policies() {
   LABEL=$2
   temp="$TEMP_BASE-$LABEL"
   UNSETTLED=""
-  [[ -z "$(aws iam list-attached-role-policies --role-name "$source" --query 'AttachedPolicies[].PolicyArn' --output text)" ]] ||
+  local attached names
+  # Each listing must succeed: an empty answer from a refused call would look like "no policies",
+  # and the copy would then be probed without a policy the real role has.
+  attached=$(aws iam list-attached-role-policies --role-name "$source" --query 'AttachedPolicies[].PolicyArn' --output text) ||
+    die "cannot list the managed policies of $source"
+  [[ -z "$attached" || "$attached" == None ]] ||
     die "$source has managed policies attached; this script copies inline policies only"
+  names=$(aws iam list-role-policies --role-name "$source" --query PolicyNames --output text) ||
+    die "cannot list the inline policies of $source"
+  [[ "$names" == None ]] && names=""
+  # Every document is read before anything is created, so a refused read changes nothing.
+  for p in $names; do
+    [[ "$p" =~ ^[A-Za-z0-9+=,.@_-]+$ ]] || die "unexpected policy name on $source: $p"
+    aws iam get-role-policy --role-name "$source" --policy-name "$p" --query PolicyDocument --output json > "$TMP/policy-$p.json" ||
+      die "cannot read policy $p of $source"
+  done
   # Listed before it is created, so a Ctrl-C during the call still cleans it up.
   CREATED_ROLES+=("$temp")
   if ! aws iam create-role --role-name "$temp" --assume-role-policy-document "file://$TMP/trust.json" \
@@ -396,9 +410,8 @@ use_policies() {
     unset 'CREATED_ROLES[-1]' # not ours: it may be another run's
     die "cannot create $temp"
   fi
-  for p in $(aws iam list-role-policies --role-name "$source" --query PolicyNames --output text); do
-    aws iam get-role-policy --role-name "$source" --policy-name "$p" --query PolicyDocument --output json > "$TMP/p.json"
-    aws iam put-role-policy --role-name "$temp" --policy-name "$p" --policy-document "file://$TMP/p.json" ||
+  for p in $names; do
+    aws iam put-role-policy --role-name "$temp" --policy-name "$p" --policy-document "file://$TMP/policy-$p.json" ||
       die "cannot copy policy $p"
   done
   echo "verify-archiver-iam: probing the policies of $source"

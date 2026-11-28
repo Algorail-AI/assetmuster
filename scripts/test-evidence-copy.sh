@@ -5,7 +5,9 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKFILL="$HERE/evidence-copy-backfill.sh"
 COPYBACK="$HERE/evidence-copy-back.sh"
-TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+TMPD="$(mktemp -d)" || { echo "test-evidence-copy: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
+# Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
+for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
 fails=0
 ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }

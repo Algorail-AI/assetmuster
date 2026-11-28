@@ -135,7 +135,7 @@ else
   CONTROL=$(output storage ControlTableName) || die "cannot read ControlTableName"
 fi
 [[ $(output processing Paused) == true ]] || die "the deployed pipeline is not paused (processing.paused)"
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || { echo "rebuild: cannot create a temporary directory" >&2; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
 
 echo "rebuild: $PREFIX-$ENVIRONMENT, $MODE run $RUN_ID, into $TARGET"

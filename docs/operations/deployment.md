@@ -1216,9 +1216,21 @@ file. `make smoke-quick` skips it.
 Under `removalPolicy: retain`, discarding a rebuild (by hand or by `make smoke`) removes the
 runner and its role, but leaves two things for you to delete: the target table and the runner's
 log group, `/muster/<env>/rebuild`. `make smoke` refuses to start while either exists, because
-its next cycle would create both again. Delete them once you no longer need the table. `gN` is
-the generation named in `make smoke`'s refusal, never the live `inventory.tableGeneration` or one
-in `retainedGenerations`:
+its next cycle would create both again. Before it names a leftover, `make smoke` checks that your
+configuration's generations are exactly the deployed storage stack's, and refuses if they differ, so
+an out-of-date configuration file can never make it point at the live table. Run
+`scripts/smoke-rebuild.sh --preflight` to see those checks on their own; it changes nothing.
+
+Delete the leftovers once you no longer need the table. `gN` is the generation named in
+`make smoke`'s refusal. Prove first that the deployed stack does not hold that table: this must
+print nothing.
+
+```bash
+aws cloudformation list-stack-resources --region REGION --stack-name <prefix>-<env>-storage \
+  --query "StackResourceSummaries[?PhysicalResourceId=='<prefix>-<env>-inventory-gN']" --output text
+```
+
+If it prints anything, stop: that table belongs to the deployment. Otherwise:
 
 ```bash
 aws dynamodb update-table --region REGION --table-name <prefix>-<env>-inventory-gN --no-deletion-protection-enabled

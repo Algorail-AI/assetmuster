@@ -3,7 +3,9 @@
 # rebuild.sh are stubs; restore.sh runs from a copy beside the stub rebuild.sh.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+TMPD="$(mktemp -d)" || { echo "test-restore: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
+# Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
+for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
 fails=0
 ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }

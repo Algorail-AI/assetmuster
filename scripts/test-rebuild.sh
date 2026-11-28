@@ -4,7 +4,9 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$HERE/rebuild.sh"
 SMOKE="$HERE/smoke-rebuild.sh"
-TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+TMPD="$(mktemp -d)" || { echo "test-rebuild: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
+# Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
+for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
 fails=0
 ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }
@@ -25,6 +27,10 @@ case "$*" in
   *ObservationsTableName*) echo "muster-dev-observations" ;;
   *EvidenceBucketName*) echo "muster-dev-evidence" ;;
   *ControlTableName*) echo "muster-dev-control" ;;
+  *InventoryTableName*) echo "${STUB_LIVE_TABLE:-muster-dev-inventory-g1}" ;;
+  *list-stack-resources*)
+    [[ -n "${STUB_STACK_FAIL:-}" ]] && { echo "An error occurred (Throttling) when calling the ListStackResources operation" >&2; exit 254; }
+    printf '%b\n' "${STUB_STACK_TABLES:-muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1}" ;;
   *"OutputKey=='Paused'"*) echo "${STUB_PAUSED:-true}" ;;
   *list-event-source-mappings*) printf '%s\t%s\n' "${STUB_STATE:-Disabled}" "${STUB_MODIFIED:-2020-01-01T00:00:00.000+00:00}" ;;
   *RemergeFunctionName*) echo "${STUB_REMERGE:-muster-dev-remerge}" ;;
@@ -231,11 +237,28 @@ scfg prod; SMOKE_CONFIRM=prod srun
 [[ $rc -eq 2 && "$out" == *"VERIFY_CONFIRM=prod"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild asks for VERIFY_CONFIRM up front in prod" || bad "smoke verify confirm ($rc): $out"
 scfg dev; STUB_TARGET_LEFT=1 srun
 [[ $rc -eq 2 && "$out" == *"muster-dev-inventory-g2 already exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses a target table left by an earlier cycle" || bad "smoke left table ($rc): $out"
-scfg dev '.inventory = {tableGeneration: 2, retainedGenerations: [1]}'; STUB_TARGET_LEFT=1 srun
+scfg dev '.inventory = {tableGeneration: 2, retainedGenerations: [1]}'
+STUB_STACK_TABLES='muster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 STUB_TARGET_LEFT=1 srun
 [[ $rc -eq 2 && "$out" == *"muster-dev-inventory-g3 already exists"* ]] && ok "smoke-rebuild checks the generation it would create" || bad "smoke left table g3 ($rc): $out"
 scfg dev; STUB_TARGET_ERR=1 srun
 [[ $rc -eq 2 && "$out" == *"cannot tell whether muster-dev-inventory-g2 exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses when it cannot read the target table" || bad "smoke table error ($rc): $out"
 scfg dev; STUB_RUNNER_LOGS=1 srun
 [[ $rc -eq 2 && "$out" == *"log group /muster/dev/rebuild already exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses the runner's log group left by an earlier cycle" || bad "smoke left logs ($rc): $out"
+
+# A configuration older than the deployment never names the live table as a leftover: the run
+# stops before choosing a target, and before any deploy.
+scfg dev; STUB_STACK_TABLES='muster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 STUB_TARGET_LEFT=1 srun
+[[ $rc -eq 2 && "$out" == *"has [1 2]; bring the configuration up to date"* && "$out" != *"already exists"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+  ok "smoke-rebuild refuses a configuration that lags the deployed generations" || bad "smoke stale config ($rc): $out"
+scfg dev '.inventory = {tableGeneration: 1, retainedGenerations: [2]}'
+STUB_STACK_TABLES='muster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 srun
+[[ $rc -eq 2 && "$out" == *"the deployed one is muster-dev-inventory-g2"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+  ok "smoke-rebuild refuses a configuration whose live generation is not the deployed one" || bad "smoke live mismatch ($rc): $out"
+scfg dev; : > "$AWS_LOG"; out=$(bash "$SMOKE" --preflight "$TMPD/s.json" 2>&1); rc=$?
+[[ $rc -eq 0 && "$out" == *"preflight passed"*"rebuild muster-dev-inventory-g1 into muster-dev-inventory-g2"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+  ! grep -qE 'update-|put-|delete-|create-|invoke' "$AWS_LOG" && ok "smoke-rebuild --preflight checks and changes nothing" || bad "smoke preflight ($rc): $out"
+scfg dev; STUB_STACK_FAIL=1 srun
+[[ $rc -eq 2 && "$out" == *"cannot list the tables of stack muster-dev-storage"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+  ok "smoke-rebuild stops when it cannot read the deployed tables" || bad "smoke stack read ($rc): $out"
 
 if [[ $fails -eq 0 ]]; then echo "PASS rebuild scripts"; else echo "FAIL rebuild scripts ($fails)"; exit 1; fi

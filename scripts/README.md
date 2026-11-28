@@ -12,7 +12,7 @@ says otherwise, and has a matching `test-*.sh` that `make test-hooks` executes.
 | `seed-dev.sh` | **Network.** Loads the permanent synthetic dev data set (`make seed-dev`): 16 `seed-*` sources, about 21,000 invented observations through the real ingest API. Repeatable (fixed observation ids). Dev/test only unless `SEED_CONFIRM`; always deletes its temporary collector. |
 | `rebuild.sh` | **Network.** Runs a repair rebuild (ADR-0017 section 13), or one stage of an evidence restore for `restore.sh`. |
 | `remerge-now.sh` | **Network.** Runs the re-merge pass now (ADR-0017 section 7) instead of waiting for its hourly schedule, and prints its report, including whether every asset is current under the active rules. One run at a time: exits 3 if one is already going; refuses while processing is paused. |
-| `smoke-rebuild.sh` | **Network, deploys.** The repair rebuild's whole cycle, part of `make smoke`. |
+| `smoke-rebuild.sh` | **Network, deploys.** The repair rebuild's whole cycle, part of `make smoke`. `--preflight` runs only its read-only checks. |
 | `restore.sh` | **Network, deploys.** Runs an evidence restore (ADR-0018): builds each stage's configuration, previews and asks before each deploy, resumable by run id. |
 | `smoke-restore.sh` | **Network, deploys.** The evidence restore's whole cycle up to the switch, then discarded (`make smoke-restore`); measures the rate per shard. Dev/test only, `removalPolicy` destroy only. |
 | `totp.mjs` | Prints the current authenticator (TOTP) code for a secret read from standard input. The smoke test uses it to enroll temporary users. No dependencies. |

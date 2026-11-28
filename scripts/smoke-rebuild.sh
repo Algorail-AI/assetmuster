@@ -14,6 +14,7 @@
 #
 #   make smoke                                     # quick smoke, then this
 #   scripts/smoke-rebuild.sh path/to/config.json   # another deployment configuration
+#   scripts/smoke-rebuild.sh --preflight [config]  # only the read-only checks; changes nothing
 #
 # Safety:
 #   - dev or test only, unless SMOKE_CONFIRM names the environment.
@@ -56,6 +57,8 @@ check() { # check NAME ok|failed [DETAIL]
   fi
 }
 
+PREFLIGHT=0
+[[ "${1:-}" == --preflight ]] && { PREFLIGHT=1; shift; }
 CONFIG=$(realpath "${1:-${MUSTER_CONFIG:-$ROOT/infrastructure/config/dev.json}}" 2>/dev/null) || die "no deployment configuration"
 for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
@@ -80,11 +83,27 @@ LIVE_GEN=$(jq -r '.inventory.tableGeneration // 1' "$CONFIG")
 TARGET_GEN=$(jq -r '[.inventory.tableGeneration // 1, (.inventory.retainedGenerations // [])[]] | max + 1' "$CONFIG")
 LIVE="$PREFIX-$ENVIRONMENT-inventory-g$LIVE_GEN"
 TARGET="$PREFIX-$ENVIRONMENT-inventory-g$TARGET_GEN"
+# The configuration's generations must be the deployed ones. A stale file (one from before a switch
+# to a new generation, say) would otherwise choose the live table as "the next one", and the
+# refusal below would then call the live table a leftover.
+STACK_TABLES=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-storage" \
+  --query "StackResourceSummaries[?ResourceType=='AWS::DynamoDB::Table'].PhysicalResourceId" --output text) ||
+  die "cannot list the tables of stack $PREFIX-$ENVIRONMENT-storage"
+DEPLOYED_GENS=$(tr '\t' '\n' <<<"$STACK_TABLES" | awk -v p="$PREFIX-$ENVIRONMENT-inventory-g" \
+  'index($0, p) == 1 { s = substr($0, length(p) + 1); if (s ~ /^[0-9]+$/) print s }' | sort -n | paste -sd' ')
+CONFIG_GENS=$(jq -r '[.inventory.tableGeneration // 1, (.inventory.retainedGenerations // [])[]] | sort | map(tostring) | join(" ")' "$CONFIG")
+[[ "$DEPLOYED_GENS" == "$CONFIG_GENS" ]] ||
+  die "$CONFIG names inventory generations [$CONFIG_GENS], but stack $PREFIX-$ENVIRONMENT-storage has [$DEPLOYED_GENS]; bring the configuration up to date before a rebuild"
+LIVE_DEPLOYED=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-storage" \
+  --query "Stacks[0].Outputs[?OutputKey=='InventoryTableName'].OutputValue" --output text) ||
+  die "cannot read the live inventory table of stack $PREFIX-$ENVIRONMENT-storage"
+[[ "$LIVE_DEPLOYED" == "$LIVE" ]] ||
+  die "$CONFIG says the live inventory table is $LIVE, but the deployed one is $LIVE_DEPLOYED; bring the configuration up to date before a rebuild"
 # Under removalPolicy retain, an earlier cycle leaves its target table and the runner's log group
 # behind, and this cycle would collide with both. Refuse before pausing anything.
 LEFT_BEHIND="docs/operations/deployment.md, \"Rebuilding the inventory\", says how to delete it"
 if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableStatus --output text 2>&1); then
-  die "$TARGET already exists, left by an earlier rebuild; delete it first ($LEFT_BEHIND)"
+  die "$TARGET already exists but is none of the deployed stack's inventory generations [$DEPLOYED_GENS], so an earlier rebuild left it; check it holds nothing you need, then delete it ($LEFT_BEHIND)"
 elif ! grep -q ResourceNotFoundException <<<"$left"; then
   die "cannot tell whether $TARGET exists: ${left:0:160}"
 fi
@@ -92,9 +111,13 @@ RUNNER_LOGS="/muster/$ENVIRONMENT/rebuild"
 left=$(aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$RUNNER_LOGS" \
   --query "length(logGroups[?logGroupName=='$RUNNER_LOGS'])" --output text) || die "cannot list the log groups"
 [[ "$left" == 0 ]] || die "log group $RUNNER_LOGS already exists, left by an earlier rebuild; delete it first ($LEFT_BEHIND)"
+if [[ $PREFLIGHT -eq 1 ]]; then
+  echo "smoke-rebuild: preflight passed: the configuration matches the deployed generations [$DEPLOYED_GENS]; a cycle would rebuild $LIVE into $TARGET"
+  exit 0
+fi
 STACKS=("$PREFIX-$ENVIRONMENT-storage" "$PREFIX-$ENVIRONMENT-processing")
 RUN_ID="smoke-$(date -u +%Y%m%d%H%M%S)"
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || { echo "smoke-rebuild: cannot create a temporary directory" >&2; exit 1; }
 # Four shards: enough to prove the parallel runner, light on a small deployment.
 jq --argjson g "$TARGET_GEN" '.processing.paused = true | .rebuild = ((.rebuild // {}) + {enabled: true, targetGeneration: $g, shards: (.rebuild.shards // 4)})' \
   "$CONFIG" > "$TMP/paused.json" || die "cannot write the paused configuration"

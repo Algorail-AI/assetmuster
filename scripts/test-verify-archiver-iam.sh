@@ -3,7 +3,9 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$HERE/verify-archiver-iam.sh"
-TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+TMPD="$(mktemp -d)" || { echo "test-verify-archiver-iam: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
+# Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
+for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
 fails=0
 ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }
@@ -38,6 +40,7 @@ case "$*" in
   *list-attached-role-policies*) echo "" ;;
   *"list-role-policies --role-name muster-dev-iam-check"*)
     [[ -n "${STUB_ROLE_GONE:-}" ]] && { echo "An error occurred (NoSuchEntity) when calling the ListRolePolicies operation" >&2; exit 254; } || true ;;
+  *"list-role-policies"*) echo "${STUB_INLINE:-}" ;; # the real role's inline policy names
   *"create-role"*) [[ -n "${STUB_CREATE_FAILS:-}" ]] && { echo "An error occurred (EntityAlreadyExists)" >&2; exit 254; } || true ;;
   *"sts assume-role"*) echo '{"AccessKeyId":"AK","SecretAccessKey":"SK","SessionToken":"ST"}' ;;
   # The ingest probe's items are never written (#101): a read finds nothing, unless
@@ -473,6 +476,14 @@ fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_ROLE_GONE=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
 [[ "$out" != *"cleanup incomplete"* ]] && ! grep -q "iam delete-role " "$AWS_LOG" &&
   ok "cleanup passes over a temporary role that was never created" || bad "role gone: $(grep -c 'delete-role ' "$AWS_LOG")"
+# The copy must hold every policy the real role has: a refused listing or read stops the run
+# before any probe, rather than probing a copy that lacks a policy.
+for call in list-attached-role-policies "list-role-policies --role-name muster-dev-archiverrole" "get-role-policy --role-name muster-dev-archiverrole"; do
+  fresh
+  out=$(STUB_INLINE=archive-access STUB_DENY="$call" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
+  [[ $rc -eq 2 && "$out" == *"cannot "*"muster-dev-archiverrole"* ]] && ! grep -q "create-role\|sts assume-role" "$AWS_LOG" &&
+    ok "a refused '${call%% *}' stops the run before any change" || bad "refused $call ($rc): ${out: -200}"
+done
 fresh
 out=$(STUB_CREATE_FAILS=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
 [[ $rc -eq 2 && "$out" == *"cannot create muster-dev-iam-check-archiver"* ]] && ! grep -q "iam delete-role\|list-role-policies --role-name muster-dev-iam" "$AWS_LOG" &&

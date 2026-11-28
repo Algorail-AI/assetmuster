@@ -67,7 +67,7 @@ API=$(output ingestion ApiUrl) || die "cannot read stack $PREFIX-$ENVIRONMENT-in
 API=${API%/}
 TOKEN_URL=$(output ingestion TokenUrl) || die "cannot read TokenUrl"
 SCOPE=$(output ingestion IngestScope) || die "cannot read IngestScope"
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || { echo "seed-dev: cannot create a temporary directory" >&2; exit 1; }
 # Unique per run: a second run started in the same second must never share (and delete) it.
 COLLECTOR="seed-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
 CLIENT_ID=""
@@ -76,25 +76,28 @@ REGISTERED=0 # 1 once the collector may exist: it is deleted on every exit after
 
 # HTTP helpers. Each writes the response body to $TMP/body and prints the status code.
 # Credentials go to curl through a config file on a pipe, never on its command line.
-secrets() { # secrets [BEARER-TOKEN]
-  if [[ -n "${1:-}" ]]; then
-    printf 'header = "Authorization: Bearer %s"\n' "$1"
-  else
-    printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
-    [[ -n "${AWS_SESSION_TOKEN:-}" ]] && printf 'header = "x-amz-security-token: %s"\n' "$AWS_SESSION_TOKEN"
-  fi
+# The two kinds are separate functions, so AWS keys can never stand in for a missing collector token.
+iam_secrets() { # the AWS keys curl signs administration calls with
+  printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
+  [[ -n "${AWS_SESSION_TOKEN:-}" ]] && printf 'header = "x-amz-security-token: %s"\n' "$AWS_SESSION_TOKEN"
+  return 0
+}
+bearer() { # bearer TOKEN: the collector token header; prints nothing for an empty token
+  [[ -n "${1:-}" ]] && printf 'header = "Authorization: Bearer %s"\n' "$1"
   return 0
 }
 admin() { # admin METHOD PATH [JSON]
   local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X "$1" "$API/iam$2"
     --aws-sigv4 "aws:amz:$REGION:execute-api" -H 'Content-Type: application/json')
   [[ $# -ge 3 ]] && args+=(--data "$3")
-  curl -K <(secrets) "${args[@]}"
+  curl -K <(iam_secrets) "${args[@]}"
 }
 TOKEN=""
 TOKEN_AT=0
-refresh_token() { # sets TOKEN, a collector token renewed after 10 of its 15 minutes
-  if [[ -z "$TOKEN" || $((SECONDS - TOKEN_AT)) -gt 600 ]]; then
+RENEW_AFTER=${SEED_TOKEN_RENEW_SECONDS:-600} # tests shorten it
+[[ "$RENEW_AFTER" =~ ^[0-9]+$ ]] || die "SEED_TOKEN_RENEW_SECONDS must be a whole number of seconds"
+refresh_token() { # sets TOKEN, a collector token renewed after 10 of its 15 minutes; empty on failure
+  if [[ -z "$TOKEN" || $((SECONDS - TOKEN_AT)) -ge $RENEW_AFTER ]]; then
     TOKEN=$(curl -sS --proto =https -K <(printf 'user = "%s:%s"\n' "$CLIENT_ID" "$CLIENT_SECRET") \
       -d "grant_type=client_credentials&scope=$SCOPE" "$TOKEN_URL" | jq -r '.access_token // empty')
     TOKEN_AT=$SECONDS
@@ -183,13 +186,20 @@ def obs(i):
     end;
 [range($from; $to) | obs(.)]'
 
-submit() { # submit BODY-FILE: one batch, retried on 429, 503 and 5xx; prints the counts
+submit() { # submit BODY-FILE COUNT: one batch, retried on 429, 503 and 5xx; prints the counts
   local code tries
+  [[ -n "$TOKEN" ]] || { echo "seed-dev: no collector token for the batch" >&2; return 1; }
   for tries in 1 2 3 4 5 6; do
     code=$(curl -sS --proto =https -o "$TMP/body" -w '%{http_code}' -X POST "$API/v1/observations/batch" \
-      -H 'Content-Type: application/json' --data-binary "@$1" -K <(secrets "$TOKEN"))
+      -H 'Content-Type: application/json' --data-binary "@$1" -K <(bearer "$TOKEN"))
     case "$code" in
-      200) jq -r '"\(.accepted // 0) \(.duplicate // 0) \(.rejected // 0)"' "$TMP/body"; return 0 ;;
+      # Three whole, non-negative counts that add up to the batch, or the response is not believed:
+      # anything else would reach the shell's arithmetic, or count a batch nobody accounted for.
+      200) jq -er --argjson n "$2" '[.accepted, .duplicate, .rejected] as $c
+             | if ($c | all(type == "number" and . >= 0 and . == floor and . <= 1000000)) and ($c | add) == $n
+               then "\($c[0]) \($c[1]) \($c[2])" else error("bad counts") end' "$TMP/body" 2>/dev/null ||
+             { echo "seed-dev: the batch response does not account for its $2 observations: $(head -c 300 "$TMP/body")" >&2; return 1; }
+           return 0 ;;
       429 | 5??) sleep $((tries * 5)) ;;
       *) echo "seed-dev: batch refused (HTTP $code): $(head -c 300 "$TMP/body")" >&2; return 1 ;;
     esac
@@ -245,8 +255,10 @@ for ((r = 1; r <= ROUNDS; r++)); do
       to=$((from + BATCH)); ((to > first + count)) && to=$((first + count))
       jq -cn --arg s "$id" --arg t "$type" --argjson r "$r" --arg day "$day" --argjson from "$from" --argjson to "$to" \
         "$GENERATE" > "$TMP/batch.json" || die "cannot build a batch"
-      refresh_token
-      read -r a d x < <(submit "$TMP/batch.json") || exit 1
+      for _ in 1 2 3; do refresh_token; [[ -n "$TOKEN" ]] && break; sleep 5; done
+      [[ -n "$TOKEN" ]] || die "cannot renew the collector token"
+      counts=$(submit "$TMP/batch.json" $((to - from))) || exit 1
+      read -r a d x <<<"$counts"
       total_accepted=$((total_accepted + a)); total_duplicate=$((total_duplicate + d)); total_rejected=$((total_rejected + x))
     done
   done
