@@ -7,25 +7,81 @@ configuration file that is never committed.
 
 - An AWS account and credentials with permission to create the resources (the deploying
   principal needs CloudFormation, IAM, DynamoDB, S3, SQS, Lambda, API Gateway, Cognito, and
-  CloudWatch Logs rights; a dedicated deployment role is recommended).
-- Node.js 22.13 or later, pnpm 11 (`corepack enable`), and `make`.
-- The account and region **bootstrapped** for CDK once: `pnpm --filter @muster/infrastructure exec cdk bootstrap aws://ACCOUNT/REGION`.
-  Bootstrapping creates the staging bucket and roles CDK deploys through.
+  CloudWatch Logs rights; a dedicated deployment role is recommended). An administrator role
+  from IAM Identity Center works.
+- Node.js 22.13 or later, pnpm 11 (`corepack enable`), `make`, the AWS CLI version 2, `curl` 7.75
+  or later (it signs the administration calls itself, with `--aws-sigv4`), and `jq`.
+- **Enough Lambda concurrency.** Muster reserves some of the account's concurrent executions for
+  its own functions, and AWS keeps at least 100 unreserved. With the defaults
+  (`ingestConcurrency` 20, processing on) Muster reserves 38. While a
+  [rebuild](#rebuilding-the-inventory) is deployed it reserves 65, with the default 32 runners.
+  `make smoke` runs a rebuild, so the account's limit in the deployment's region must be at least 165.
+  New accounts can start lower. Read the limit, and ask for more if it is short:
+
+  ```bash
+  aws service-quotas get-service-quota --region REGION --service-code lambda \
+    --quota-code L-B99A9384 --query Quota.Value
+  aws service-quotas request-service-quota-increase --region REGION --service-code lambda \
+    --quota-code L-B99A9384 --desired-value 1000
+  ```
+
+Run every command in this guide from the top of the repository, unless it says to change
+directory. Install the dependencies once, after cloning:
+
+```bash
+make install
+```
 
 ## Configure
 
+Copy the example and name the copy after the environment, such as `prod.json`:
+
 ```bash
-cp infrastructure/config/dev.example.json infrastructure/config/dev.json
+cp infrastructure/config/dev.example.json infrastructure/config/prod.json
 ```
 
 Edit `account`, `region`, `namePrefix`, and `environment`. For anything beyond development set
 `removalPolicy` to `retain` and consider `encryption.customerManagedKey: true`. Set
-`fipsEndpoints: true` where FIPS-validated service endpoints are required (GovCloud). Set
-`collectorAuthDomainPrefix` (and `peopleAuthDomainPrefix`) if a default hosted-domain prefix is
-already taken in your region. The `web` and `adminApi` settings are described under
-[People sign-in](#people-sign-in), `clearance` under [Field clearance](#field-clearance), and
-`evidenceCopy` under [Evidence copy](#evidence-copy). The file is gitignored; the reference for every setting is
-`infrastructure/lib/config.ts`.
+`fipsEndpoints: true` where FIPS-validated service endpoints are required (GovCloud). The `web`
+and `adminApi` settings are described under [People sign-in](#people-sign-in), `clearance` under
+[Field clearance](#field-clearance), and `evidenceCopy` under [Evidence copy](#evidence-copy).
+The file is gitignored; the reference for every setting is `infrastructure/lib/config.ts`.
+
+The example is written for a developer's machine. For any environment other than `dev` or
+`test`, change these too, or the configuration is refused:
+
+- `adminApi.testSignIn`: `false`. It creates the smoke test's sign-in client, which only `dev`
+  and `test` may have.
+- `web.allowedOrigins`, `web.callbackUrls` and `web.logoutUrls`: remove the `localhost`
+  addresses. With `web.hosting` on, leave the three lists empty for the first deploy (see
+  [web-interface.md](web-interface.md), "First deployment: two passes").
+
+And these, which the configuration accepts but you will want to change:
+
+- `collectorAuthDomainPrefix` and `peopleAuthDomainPrefix` are placeholders. Delete both to use
+  the defaults, `<namePrefix>-<environment>-auth` and `-signin`, or choose your own. A prefix
+  must be unused in the region across every AWS account, and there is no way to check that
+  beforehand: a taken one fails the deploy, and you then choose another.
+- `evidenceCopy` in the example copies the evidence to another region of the same account. For
+  production, put it in another account, as [Evidence copy](#evidence-copy) describes, or leave it
+  out for the first deploy and add it afterwards.
+- `alarms.topicArn`: create the topic first, as [Alarm notifications](#alarm-notifications)
+  describes, so the alarms reach someone from the start.
+- `adminApi.iamRoutes`, the IAM-signed administration routes, is on by default. `make smoke` and
+  the curl steps in [First-time setup](#first-time-setup-after-deploy) need it. Production
+  advice is to turn it off (see [People sign-in](#people-sign-in)). Either keep it on until the
+  first smoke run has passed, then turn it off and deploy again, or turn it off from the start
+  and do the first-time setup in the browser as an administrator.
+
+Then check the file, exactly as the deployment will read it, without deploying anything:
+
+```bash
+pnpm --dir infrastructure -s exec tsx bin/check-config.ts config/prod.json
+```
+
+It prints `valid` or the reason it is not, then a line for each warning: advice that does not
+stop a deploy, such as a production deployment with no evidence copy or no alarm topic. The path
+is relative to `infrastructure/`.
 
 ## What it costs
 
@@ -70,9 +126,18 @@ What moves the bill:
 make ci                                                        # everything must be green first
 make web                                                       # only with web.hosting on
 cd infrastructure
-MUSTER_CONFIG=config/dev.json pnpm -s cdk diff                 # read-only preview
-MUSTER_CONFIG=config/dev.json pnpm -s cdk deploy --all         # storage first, then ingestion
+MUSTER_CONFIG=config/prod.json pnpm -s cdk bootstrap aws://ACCOUNT/REGION   # once per account and region
+MUSTER_CONFIG=config/prod.json pnpm -s cdk diff                # read-only preview
+MUSTER_CONFIG=config/prod.json pnpm -s cdk deploy --all        # storage first, then ingestion
+cd ..
 ```
+
+Bootstrapping creates the staging bucket and roles CDK deploys through. It comes after
+`make web` because CDK reads the whole app first, even to bootstrap, and with `web.hosting` on
+the app needs the built interface. `cdk deploy` stops to ask before it creates IAM permissions;
+answer `y`, or add `--require-approval never` to an unattended deploy you have already previewed
+with `cdk diff`. A first deploy takes about fifteen minutes, most of it the CloudFront
+distribution.
 
 Stacks: `<prefix>-<env>-storage` (tables, evidence bucket), `<prefix>-<env>-ingestion`
 (collector and people user pools, API, functions), `<prefix>-<env>-archive`, with
@@ -90,27 +155,56 @@ Activate a new version, Sources → Add a source, and Collectors → Register a 
 below do the same through the IAM-signed administration routes under `/iam/v1/...`
 (`adminApi.iamRoutes`, on unless you turn it off).
 
+`curl` signs these calls with your AWS credentials. Set up two shell variables and a small
+function once per shell. The function hands curl the credentials through a pipe, so they never
+appear on a command line. It prints the response, and the HTTP status on the terminal:
+
+```bash
+REGION=us-east-1
+API_URL=$(aws cloudformation describe-stacks --region "$REGION" --stack-name muster-prod-ingestion \
+  --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+API_URL=${API_URL%/}                          # the output ends in a slash
+admin_creds() {
+  aws configure export-credentials --format process | jq -r \
+    '"user = \"\(.AccessKeyId):\(.SecretAccessKey)\"", (.SessionToken // empty | "header = \"x-amz-security-token: \(.)\"")'
+}
+admin() { # admin METHOD PATH [curl options]
+  curl -sS --proto =https -K <(admin_creds) --aws-sigv4 "aws:amz:$REGION:execute-api" \
+    -H 'Content-Type: application/json' -w '\n%{stderr}%{http_code}\n' -X "$1" "$API_URL/iam$2" "${@:3}"
+}
+```
+
+Use your stack's name in place of `muster-prod-ingestion` (`<prefix>-<env>-ingestion`).
+
 1. **Activate a schema.** Start from the example and edit it outside the repository.
    ```bash
-   pnpm muster-config validate my-schema.yaml
-   pnpm muster-config json-schema >/dev/null   # (optional) editor support
-   aws apigatewayv2 ... # see docs/api/README.md for the curl-free path below
+   cp config/example-schema.yaml ~/my-schema.yaml
+   pnpm muster-config validate ~/my-schema.yaml
+   admin PUT /v1/schema --data "$(pnpm -s muster-config json ~/my-schema.yaml)"
    ```
-   Until a signing helper ships with the collector SDK batch, the simplest way to call the admin
-   routes is `awscurl` (`pip install awscurl`):
+   `pnpm muster-config json-schema` prints a JSON Schema for editor support, if your editor
+   uses one. A 201 answer carries the new schema `version`.
+2. **Register a source.** The fields are `SourceInput` in `docs/api/openapi.yaml`; these two are
+   required.
    ```bash
-   awscurl --service execute-api --region REGION -X PUT "$API_URL/iam/v1/schema" \
-     -H 'Content-Type: application/json' --data "$(pnpm -s muster-config json my-schema.yaml)"
+   admin PUT /v1/sources/example-cmdb \
+     --data '{"displayName":"Example CMDB","defaultObservationMode":"snapshot","expectedUpdateFrequencyHours":24}'
    ```
-2. **Register a source.** `PUT /iam/v1/sources/<source-id>` with the source body from
-   `docs/api/openapi.yaml`.
-3. **Register a collector.** `POST /iam/v1/collectors`. Save the returned secret immediately; it is
-   not shown again.
-4. Hand the collector its client id, secret, `TokenUrl`, `ApiUrl`, and scope. See
-   `docs/collectors/guide.md`.
+3. **Register a collector.** The answer holds its credentials, which are never shown again, so
+   write it straight to a file only you can read:
+   ```bash
+   rm -f ~/example-collector.json    # a file that already exists would keep its old permissions
+   (umask 077; admin POST /v1/collectors \
+     --data '{"collectorId":"example-collector","displayName":"Example collector","sourceIds":["example-cmdb"]}' \
+     > ~/example-collector.json)
+   ```
+   The credentials are `credentials.clientId` and `credentials.clientSecret` in that file. Delete
+   the file once the collector holds them.
+4. Hand the collector its client id, secret, `TokenUrl`, `ApiUrl`, and scope (`IngestScope`). See
+   `docs/collectors/guide.md`, which shows how it gets a token and submits reports.
 
-To stop a collector, `PUT /iam/v1/collectors/<id>` with `{"enabled": false}` (takes effect
-within five minutes), then `DELETE /iam/v1/collectors/<id>` to remove its credentials.
+To stop a collector, `admin PUT /v1/collectors/<id> --data '{"enabled": false}'` (takes effect
+within five minutes), then `admin DELETE /v1/collectors/<id>` to remove its credentials.
 
 ## People sign-in
 
@@ -285,18 +379,28 @@ Leave `adminApi.iamRoutes` unset or `true` through the upgrade. Collector routes
 
 ## Verify
 
-Run the smoke test after every deploy:
+Run the smoke test after every deploy, from the repository root (not `infrastructure/`):
 
 ```bash
-make smoke                                   # uses infrastructure/config/dev.json
-MUSTER_CONFIG=config/other.json make smoke   # or name another deployment configuration
+make smoke                                                  # uses infrastructure/config/dev.json
+MUSTER_CONFIG=infrastructure/config/prod.json make smoke    # or name another deployment configuration
 ```
+
+`make smoke` is `make smoke-quick` followed, when processing is on, by the rebuild cycle described
+under [Rebuilding the inventory](#rebuilding-the-inventory). That cycle pauses processing for
+about 30 minutes and deploys twice. In a deployment people rely on, run `make smoke-quick` after
+each deploy and the full `make smoke` only when a pause is acceptable.
 
 It needs the same AWS credentials as the deploy, plus `curl` 7.75 or later, `jq`, and `pnpm`. Before it
 changes anything, it checks four things and stops if any fails:
 
 - The configuration's environment is `dev` or `test`. For any other environment, set
-  `SMOKE_CONFIRM=<environment>`, since the run writes permanent observations.
+  `SMOKE_CONFIRM=<environment>`, since the run writes permanent observations. The rebuild cycle
+  also runs the live permission checks, which ask separately: set `VERIFY_CONFIRM=<environment>`
+  as well. Outside dev and test, those checks skip the probes that would write to the live
+  inventory or the review queue, and `make smoke` skips the checks that need the test sign-in
+  client (temporary people in each role, per-role field clearance, the reader's identity in the
+  access log) and the forced alarm publication. Each skip prints a line.
 - Your credentials are for the configuration's account.
 - The active schema accepts and rejects the test's own observations as expected. The repository's
   validator checks this, so run it from a checkout after `make install`. The example schema
@@ -538,8 +642,11 @@ Replace `<partition>` (`aws`, or `aws-us-gov` in GovCloud), `<region>`, `<accoun
    "alarms": { "topicArn": "arn:<partition>:sns:<region>:<account>:<prefix>-<env>-alarms" }
    ```
 
-   The deploy only adds the topic to each alarm. It doesn't change any alarm's state, so it sends
-   nothing by itself.
+   On a deployment that already exists, the deploy only adds the topic to each alarm. It doesn't
+   change any alarm's state, so it sends nothing by itself. On a **first deploy**, or one that
+   adds alarms, each new alarm sends one message as it settles into its first state: expect about
+   20 emails within ten minutes, five of them ALARM, followed by an OK for each of those five over
+   the next two hours (see [What to expect](#what-to-expect)).
 
 6. Test it (below).
 
@@ -604,10 +711,15 @@ has arrived.** Until then, treat them as silent.
 ### What to expect
 
 - **A new deployment:** a new alarm starts in INSUFFICIENT_DATA and settles into OK or ALARM when
-  first evaluated, which sends that change. The two heartbeat alarms treat silence as breaching,
-  so they can start in ALARM and clear only after their scheduled runs succeed and are evaluated:
-  roughly two hours for the archive heartbeat and three for the re-merge heartbeat, longer if a
-  run fails.
+  first evaluated, which sends that change. The five heartbeat alarms (the archive sweep's, and,
+  with processing on, the to-do, projection, decision-archive and re-merge sweeps') treat silence
+  as breaching, so they start in ALARM and clear only after their scheduled runs succeed and are
+  evaluated. In a fresh production install on 2026-11-28 they cleared after about 5 minutes
+  (decision archive), 15 minutes (to-do and projection), an hour (re-merge) and two hours and
+  twenty minutes (archive, which needs runs in two of its last three clock hours). Over three
+  hours means a run is failing.
+- **Turning the evidence copy on** sets off `evidence-copy-stopped` straight away. It clears one to
+  three hours later (see [The two alarms](#the-two-alarms)).
 - **Pausing processing** for three hours sets off `processing-remerge-heartbeat`. That is expected
   during a pause, a rebuild or a restore.
 - **A processing stack left deployed** after `processing.enabled` was turned off is no longer part
@@ -1101,6 +1213,19 @@ and deploys your configuration again, checking that the runner, its role and the
 gone and the pipeline is running. It takes about 30 minutes and never edits your configuration
 file. `make smoke-quick` skips it.
 
+Under `removalPolicy: retain`, discarding a rebuild (by hand or by `make smoke`) removes the
+runner and its role, but leaves two things for you to delete: the target table and the runner's
+log group, `/muster/<env>/rebuild`. `make smoke` refuses to start while either exists, because
+its next cycle would create both again. Delete them once you no longer need the table. `gN` is
+the generation named in `make smoke`'s refusal, never the live `inventory.tableGeneration` or one
+in `retainedGenerations`:
+
+```bash
+aws dynamodb update-table --region REGION --table-name <prefix>-<env>-inventory-gN --no-deletion-protection-enabled
+aws dynamodb delete-table --region REGION --table-name <prefix>-<env>-inventory-gN
+aws logs delete-log-group --region REGION --log-group-name /muster/<env>/rebuild
+```
+
 Not rebuilt yet, because they do not exist yet: steward decisions, findings.
 
 **Change history is copied, not rebuilt**, because it records beliefs that later reports corrected
@@ -1146,7 +1271,7 @@ Turn it on in the configuration:
 | `bucketName` | `<namePrefix>-<environment>-evidence-copy-<account>-<region>` | Required when that default is longer than 63 characters. |
 | `lockDays` | no lock | Lock each copy with S3 Object Lock for this many days, counted from when the copy is made (1 to 36,500). Refused unless `removalPolicy` is `retain`: dev and test never lock files. |
 | `lockMode` | `governance` | With `governance`, someone holding `s3:BypassGovernanceRetention` can still delete a locked copy. Every administrator of the copy's account holds it, so in the deployment's own account governance stops mistakes but not an administrator. With `compliance`, nobody can delete it, not even the account's root user, until the days run out. Only closing the AWS account removes it sooner. Choose `compliance` only when you mean it: everything written to the evidence bucket, junk included, then stays in the copy, and is paid for, for `lockDays`. |
-| `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). |
+| `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). Give each role's full ARN, exactly, never a wildcard. For a role you sign in to through IAM Identity Center, that is the `AWSReservedSSO_…` role's ARN, path included (`role/aws-reserved/sso.amazonaws.com/…`), as `aws iam get-role` shows it; not the session ARN `aws sts get-caller-identity` prints. That ARN changes if the permission set is removed from the account and assigned again; update `restoreReaders` and redeploy the copy then. S3 does not check that a listed role exists, so prove each one: run `scripts/evidence-copy-backfill.sh <config> --verify-only` as that role. |
 
 For production, keep the copy in another account and region. `check-config` warns a deployment
 with `removalPolicy: retain` whose copy shares its account or its region, or has no lock.
@@ -1179,36 +1304,51 @@ assets after one year, growing every year.
 
 ### Setting it up
 
+Run the `cdk` commands below from `infrastructure/`, as in [Deploy](#deploy), and the backfill
+from the top of the repository.
+
 **A copy in this account** (any region). The copy is part of the main deployment:
 
-1. Bootstrap the copy's region for CDK once:
-   `pnpm --filter @muster/infrastructure exec cdk bootstrap aws://ACCOUNT/COPY-REGION`.
+1. If the copy's region differs from the deployment's, bootstrap it for CDK once:
+   `MUSTER_CONFIG=config/prod.json pnpm -s cdk bootstrap aws://ACCOUNT/COPY-REGION`.
 2. Deploy as usual: `cdk deploy --all` creates the copy stack, `<prefix>-<env>-evidence-copy`,
    before the storage stack.
 
 **A copy in another account.** It is deployed on its own, with that account's credentials, so
-the deployment's account never gets access there:
+the deployment's account never gets access there. Set `evidenceCopy.account` to the copy
+account first.
 
-1. In the copy account, bootstrap the copy's region for CDK once, without `--trust`. Trusting
-   the deployment's account would give it administrator access to the copy account, and defeat
-   the point of a second account.
+1. With the copy account's credentials, bootstrap the copy's region for CDK once, without
+   `--trust`:
+
+   ```bash
+   MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" bootstrap aws://COPY-ACCOUNT/COPY-REGION
+   ```
+
+   `-a "npx tsx bin/evidence-copy.ts"` runs the copy's own small app instead of the main one.
+   Trusting the deployment's account would give it administrator access to the copy account, and
+   defeat the point of a second account.
 2. With the copy account's credentials:
    `MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" deploy`.
-   The copy bucket's policy lets only the deployment's replication role
+   It takes under a minute. The copy bucket's policy lets only the deployment's replication role
    (`<prefix>-<env>-evidence-copy`) write copies, and nothing delete them.
 3. With the deployment's credentials, deploy as usual. The main app never touches the copy
    account.
 
 **Then, once, copy what already exists.** Replication copies only files written after it is
-switched on. Wait a few minutes after the deploy for S3 to apply the new configuration, then run:
+switched on. Wait a few minutes after the deploy for S3 to apply the new configuration, then run,
+from the top of the repository:
 
 ```bash
+cd ..                                # back from infrastructure/
 scripts/evidence-copy-backfill.sh infrastructure/config/prod.json --verify
 ```
 
 The backfill runs an S3 Batch Replication job over the files S3 has never copied, and over any
 whose copy failed. It writes no manifest or report files.
-- It shows the estimated cost and asks first.
+- It shows the estimated cost and asks first. S3 counts a bucket's files once a day, so on a new
+  deployment it says "S3 has not counted" the bucket yet and gives the price per million files.
+  At a few hundred files the job costs about $0.25.
 - It waits for the job, and fails unless every file was copied.
 - When nothing is left to copy, it says so and succeeds. (S3 itself marks that job failed, with
   "no keys matching the filter criteria".)
@@ -1242,8 +1382,9 @@ The checker reads only the replication configuration and archive headers.
 
 Expect this alarm, and its email, as soon as the copy is first deployed. The hours before the
 checker existed count as failures, and the older files it samples are not copied until the
-backfill has run. Run the backfill straight away. The alarm then clears on its own once two
-complete clock hours have passed with the copy healthy: two to three hours after the deploy.
+backfill has run. Run the backfill straight away. The alarm then clears on its own at the end of
+the second clock hour with a clean check: one to three hours after the deploy (an hour and forty
+minutes in the 2026 install test).
 
 Switching copying off fires the alarm one to three hours later, at the end of the second clock
 hour in which the checker found it off (tested in dev). Once it is back on, the alarm clears after
@@ -1309,9 +1450,32 @@ region. When only the tables are lost, the evidence restore below is all you nee
 S3 copies the restored files to the copy again, as identical second versions: a one-off cost. A
 later copy-back still takes the first version.
 
-To **practise** without touching the live evidence, copy back into an empty scratch bucket:
-`--into <bucket> --into-region <region>`. Compare it with the evidence bucket by key and size, then
-delete it.
+To **practise** without touching the live evidence, copy back into an empty scratch bucket in the
+deployment's account, compare it with the evidence bucket, then delete it. Use the same role as
+for a real copy-back:
+
+```bash
+REGION=us-east-1
+SCRATCH=muster-prod-drill-$(date +%Y%m%d%H%M%S)  # a new name, never a bucket you already have
+CREATED=
+# Only a name no bucket has. Outside us-east-1, add to create-bucket:
+#   --create-bucket-configuration LocationConstraint="$REGION"
+aws s3api head-bucket --bucket "$SCRATCH" 2>&1 | grep -q '(404)' &&
+  aws s3api create-bucket --region "$REGION" --bucket "$SCRATCH" >/dev/null && CREATED=$SCRATCH &&
+  scripts/evidence-copy-back.sh infrastructure/config/prod.json --into "$CREATED" --into-region "$REGION"
+
+EVIDENCE=$(aws cloudformation describe-stacks --region "$REGION" --stack-name muster-prod-storage \
+  --query "Stacks[0].Outputs[?OutputKey=='EvidenceBucketName'].OutputValue" --output text)
+list() { aws s3api list-objects-v2 --bucket "$1" --query 'Contents[].[Key,Size]' --output text | sort; }
+diff <(list "$EVIDENCE") <(list "$CREATED")     # no output: every file, at the same size
+
+[[ -n $CREATED ]] && aws s3 rb "s3://$CREATED" --force   # delete the scratch bucket and its files
+```
+
+Lines from `diff` starting with `<` are files only in the evidence bucket: usually evidence
+written after the copy-back started. The IAM probe's test files never show: the probe deletes
+them from the evidence bucket afterwards, and the copy-back leaves out the copies that remain. In the 2026 install test,
+111 files took five seconds and matched exactly, and a byte-for-byte check of every file agreed.
 
 ## Restoring from the evidence
 
@@ -1412,12 +1576,124 @@ code assumes a partition.
 
 ## Remove
 
+Removing a deployment deletes its inventory and its evidence. Export what you want to keep first.
+
+With `removalPolicy: destroy` (development), `cdk destroy` is all it takes. It deletes the tables
+and empties and removes the buckets, the evidence copy among them (nothing in a destroyable
+deployment is ever locked):
+
 ```bash
-MUSTER_CONFIG=config/dev.json pnpm -s cdk destroy --all
+cd infrastructure
+MUSTER_CONFIG=config/prod.json pnpm -s cdk destroy --all     # asks first; --force does not
+cd ..
 ```
 
-With `removalPolicy: destroy` (development), this deletes the tables and empties and removes
-the buckets, the evidence copy among them (nothing in a destroyable deployment is ever locked).
-With `retain`, the data stores survive stack deletion and must be removed by hand; a locked
-evidence copy cannot be emptied until its lock runs out. A copy in another account is removed
-from that account, with `cdk -a "npx tsx bin/evidence-copy.ts" destroy`.
+It took seven minutes in the 2026 install test.
+
+**With `retain`, the data stores survive**, by design, and you delete them by hand:
+- the tables: observations, control and every inventory generation, each with deletion
+  protection on;
+- both Cognito user pools, collectors and people, with deletion protection on, and everyone in
+  them;
+- the evidence bucket and its access-log bucket and, with web hosting, the site bucket and its
+  log bucket. They are versioned, so every version and delete marker must go;
+- the log groups under `/muster/<env>/`, and `/aws/vendedlogs/<prefix>/<env>/people-auth-events`;
+- with `encryption.customerManagedKey`, the data key.
+
+So that nothing else is deleted, record their exact names **before** `cdk destroy`, and delete
+only those. Run these from the top of the repository. The first lines read the names from your
+configuration file:
+
+```bash
+CONFIG=infrastructure/config/prod.json
+REGION=$(jq -er .region "$CONFIG") && ENV=$(jq -er .environment "$CONFIG") &&
+  P=$(jq -er '.namePrefix + "-" + .environment' "$CONFIG") && echo "removing $P in $REGION"
+RECORD=~/$P-retained.txt   # keep it until the removal is finished
+
+# 1. Record what the stacks keep. A stack you never deployed prints an error; ignore it.
+for s in storage ingestion archive processing web; do
+  aws cloudformation list-stack-resources --region "$REGION" --stack-name "$P-$s" --output text \
+    --query 'StackResourceSummaries[?contains([`AWS::DynamoDB::Table`, `AWS::Cognito::UserPool`, `AWS::S3::Bucket`, `AWS::Logs::LogGroup`, `AWS::KMS::Key`], ResourceType)].[ResourceType, PhysicalResourceId]'
+done > "$RECORD"
+cat "$RECORD"
+
+# 2. Delete the stacks.
+cd infrastructure
+MUSTER_CONFIG=config/prod.json pnpm -s cdk destroy --all
+cd ..
+
+# 3. Delete what the record names. Each line printed says what was deleted.
+delete_table() {
+  aws dynamodb update-table --region "$REGION" --table-name "$1" --no-deletion-protection-enabled >/dev/null &&
+    aws dynamodb delete-table --region "$REGION" --table-name "$1" >/dev/null && echo "deleted table $1"
+}
+delete_pool() {  # changing a pool's settings resets the ones not named, which no longer matters
+  aws cognito-idp update-user-pool --region "$REGION" --user-pool-id "$1" --deletion-protection INACTIVE &&
+    aws cognito-idp delete-user-pool --region "$REGION" --user-pool-id "$1" && echo "deleted user pool $1"
+}
+delete_bucket() {  # every version and delete marker, 1,000 per request, then the bucket
+  local page count errors
+  while :; do
+    page=$(aws s3api list-object-versions --bucket "$1" --no-paginate --max-keys 1000 --output json \
+      --query '{Objects: [Versions, DeleteMarkers][][].{Key: Key, VersionId: VersionId}}') || return 1
+    count=$(jq '.Objects | length' <<<"$page")
+    [[ $count -gt 0 ]] || break
+    errors=$(aws s3api delete-objects --bucket "$1" --delete "$page" \
+      --query 'length(Errors || `[]`)' --output text) || return 1
+    [[ $errors == 0 ]] || { echo "could not delete every file in $1" >&2; return 1; }
+  done
+  aws s3api delete-bucket --bucket "$1" && echo "deleted bucket $1"
+}
+delete_logs() {
+  aws logs delete-log-group --region "$REGION" --log-group-name "$1" && echo "deleted log group $1"
+}
+while read -r type id <&3; do
+  case $type in
+    AWS::DynamoDB::Table) delete_table "$id" ;;
+    AWS::Cognito::UserPool) delete_pool "$id" ;;
+    AWS::S3::Bucket) delete_bucket "$id" ;;
+    AWS::Logs::LogGroup) delete_logs "$id" ;;
+    AWS::KMS::Key) echo "kept data key $id (see below)" ;;
+  esac
+done 3< "$RECORD"
+
+# 4. List what no stack held at the end: inventory generations retired from the configuration,
+#    a discarded rebuild's table and log group, and log groups Lambda made itself (the web
+#    deployment helper's). These only list; delete each one that is this deployment's by its
+#    exact name, with the functions above.
+aws dynamodb list-tables --region "$REGION" --query "TableNames[?starts_with(@, '$P-')]" --output text
+for prefix in "/muster/$ENV/" "/aws/lambda/$P-"; do
+  aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$prefix" \
+    --query 'logGroups[].logGroupName' --output text
+done
+```
+
+Step 4 matches names by prefix, so it can also list another deployment's resources: one whose
+`<prefix>-<env>` starts the same way (`muster-prod` and `muster-prod-test`), or another
+deployment with the same `environment` name. That is why it only lists.
+
+**A copy in this account** is part of the stacks above, in the copy's region: before step 2, add
+its record with `--region COPY-REGION --stack-name "$P-evidence-copy"` (`>> "$RECORD"`).
+`delete_bucket` works in any region.
+
+**A copy in another account** is removed from that account, with that account's credentials.
+Under `retain` its stack leaves the copy bucket and its access-log bucket, so record them first,
+the same way, with `--region COPY-REGION --stack-name "$P-evidence-copy"`. Then, from
+`infrastructure/`, run `MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" destroy`,
+and delete the two recorded buckets with `delete_bucket`. A locked copy cannot be emptied until
+its lock runs out.
+
+**What stays:**
+- With `backups.pointInTimeRecovery` on, DynamoDB keeps a system backup of each deleted table for
+  35 days, at no charge, and then deletes it. `aws dynamodb list-backups --region "$REGION" --backup-type SYSTEM` lists them.
+- The data key, with `encryption.customerManagedKey`. Those backups, and anything else encrypted
+  with it, cannot be read without it. Once nothing needs it, delete its alias
+  (`alias/<prefix>-<env>-data`) if it is still there, and schedule its deletion:
+  `aws kms schedule-key-deletion --region "$REGION" --key-id KEY-ID --pending-window-in-days 7`.
+  It costs $1 a month until then.
+- What you made yourself:
+  - the alarm topic: delete it. If `aws sns list-subscriptions` still shows its email
+    subscription, remove that with `aws sns unsubscribe`;
+  - the topic's key: delete its alias, and schedule the key's deletion with the 7-day minimum wait;
+  - the CDK bootstrap stack. Other CDK apps in the account and region use it too. Delete it only
+    when none do, then its staging bucket, which the stack keeps (`delete_bucket` removes it).

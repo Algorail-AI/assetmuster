@@ -176,9 +176,16 @@ There are also one-off costs:
   the first version.
 - Moving the copy to a new bucket needs a backfill with `--all`, and `--verify`, before the old
   copy is retired.
-- Not yet exercised: a copy in another account, because dev has only one account. Template tests
-  cover it, and a follow-up runs the backfill and a drill on the first deployment that uses it.
-  The same follow-up covers the KMS copy when built.
+- A copy in another account was first exercised on 2026-11-28, in the release's fresh production
+  install (`docs/operations/install-test.md`). The copy was in a second account and region, and
+  the restore reader was an IAM Identity Center administrator role. The separate deploy, the
+  backfill (every file that existed before the copy, then `--verify`), `make smoke`'s check that
+  a fresh file reaches the copy (22 seconds), and a copy-back into a scratch bucket all passed.
+  The restored files matched the live ones byte for byte. Nothing in the code needed fixing. S3
+  accepted and honoured the Identity Center role named directly as a restore reader. The copy
+  stack now names it by account with the role's ARN in an `aws:PrincipalArn` condition instead,
+  which is the form the IAM reference documents for those roles; the rerun with that form passed
+  too. The KMS copy is still not built, and gets its own drill when it is.
 - The copy-back uses one process listing and copying in key order. In dev it ran at about 200
   files a second across two regions: about 4 hours per year of evidence at 2,000 assets daily,
   and 30 at 10,000. A large deployment may want S3 Batch Operations copy instead; that is a

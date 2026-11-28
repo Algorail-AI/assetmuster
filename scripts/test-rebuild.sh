@@ -62,6 +62,12 @@ case "$*" in
   *get-metric-statistics*) echo "${STUB_BUSY:-0.0}" ;;
   *"dynamodb get-item"*) [[ -n "${STUB_RUN_EXISTS:-}" ]] && echo "{\"Item\":{\"phase\":{\"S\":\"views\"},\"shards\":{\"N\":\"${STUB_RUN_SHARDS:-1}\"}}}" || echo '{}' ;;
   *"dynamodb scan"*) echo "${STUB_TARGET_COUNT:-0}" ;;
+  *describe-table*Table.TableStatus*)
+    # smoke-rebuild's check for a target table an earlier cycle left behind.
+    [[ -n "${STUB_TARGET_ERR:-}" ]] && { echo "An error occurred (AccessDeniedException) when calling the DescribeTable operation" >&2; exit 254; }
+    [[ -n "${STUB_TARGET_LEFT:-}" ]] && { echo ACTIVE; exit 0; }
+    echo "An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found" >&2; exit 254 ;;
+  *describe-log-groups*) echo "${STUB_RUNNER_LOGS:-0}" ;;
   *describe-table*) echo "${STUB_ITEMS:-1000}" ;;
   *"lambda invoke"*)
     out=""; skip=0
@@ -221,5 +227,15 @@ scfg dev '.processing.enabled = false'; srun; [[ $rc -eq 2 && "$out" == *"nothin
 scfg dev '.processing.paused = true'; srun; [[ $rc -eq 2 && "$out" == *"already pauses"* ]] && ok "smoke-rebuild refuses an already paused config" || bad "smoke paused ($rc)"
 scfg dev '.rebuild = {enabled: true}'; srun; [[ $rc -eq 2 && "$out" == *"already enables a rebuild"* ]] && ok "smoke-rebuild refuses a config with a rebuild" || bad "smoke rebuild ($rc)"
 scfg dev; STUB_ACCOUNT=999999999999 srun; [[ $rc -eq 2 && "$out" == *"999999999999"* ]] && ok "smoke-rebuild refuses another account" || bad "smoke account ($rc)"
+scfg prod; SMOKE_CONFIRM=prod srun
+[[ $rc -eq 2 && "$out" == *"VERIFY_CONFIRM=prod"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild asks for VERIFY_CONFIRM up front in prod" || bad "smoke verify confirm ($rc): $out"
+scfg dev; STUB_TARGET_LEFT=1 srun
+[[ $rc -eq 2 && "$out" == *"muster-dev-inventory-g2 already exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses a target table left by an earlier cycle" || bad "smoke left table ($rc): $out"
+scfg dev '.inventory = {tableGeneration: 2, retainedGenerations: [1]}'; STUB_TARGET_LEFT=1 srun
+[[ $rc -eq 2 && "$out" == *"muster-dev-inventory-g3 already exists"* ]] && ok "smoke-rebuild checks the generation it would create" || bad "smoke left table g3 ($rc): $out"
+scfg dev; STUB_TARGET_ERR=1 srun
+[[ $rc -eq 2 && "$out" == *"cannot tell whether muster-dev-inventory-g2 exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses when it cannot read the target table" || bad "smoke table error ($rc): $out"
+scfg dev; STUB_RUNNER_LOGS=1 srun
+[[ $rc -eq 2 && "$out" == *"log group /muster/dev/rebuild already exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses the runner's log group left by an earlier cycle" || bad "smoke left logs ($rc): $out"
 
 if [[ $fails -eq 0 ]]; then echo "PASS rebuild scripts"; else echo "FAIL rebuild scripts ($fails)"; exit 1; fi

@@ -73,7 +73,7 @@ make setup     # installs git hooks and dependencies
 make ci        # lint, typecheck, unit tests, CDK synth, hook tests, audit
 ```
 
-Deployment instructions will appear in `docs/deployment.md` once the base stack is deployable.
+To deploy Muster into your own AWS account, follow [docs/operations/deployment.md](docs/operations/deployment.md).
 
 ## License
 
