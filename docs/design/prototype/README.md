@@ -10,10 +10,9 @@ These files are **reference material, not shippable source**. Nothing here is bu
 compiled. `make ci` does not touch them, and `.prettierignore` keeps them byte-identical to the
 canvas they came from.
 
-The live, clickable version is a private Claude design canvas:
-<https://claude.ai/artifact/MXwdiNjkMHFP8rXQR3vYSN> (version 12, 2026-10-02). It is private to the
-maintainer's account; the files here are the openly readable copy, and they are what to work from
-if you cannot open the link.
+The live, clickable version is a private Claude design canvas (version 12, 2026-10-02), in the
+maintainer's account. The files here are the openly readable copy, and they are what to work
+from.
 
 ## Reading an artboard file
 

@@ -12,18 +12,19 @@ only, please; never send real inventory data.
 
 ## Supported versions
 
-Muster is pre-release. Until a 1.0 release, only the `main` branch receives security fixes.
+Muster has not reached 1.0. Until then, only the `main` branch receives security fixes.
 After 1.0, the supported-version policy will be published here.
 
 ## What we do on our side
 
-- Dependencies are pinned and reviewed automatically (Dependabot, dependency review).
-- Static analysis (CodeQL), secret scanning with push protection, and infrastructure rule checks
-  (cdk-nag) run in CI.
+- Dependencies are pinned. Dependabot proposes updates, and dependency review checks each pull
+  request's changes.
+- CI runs static analysis (CodeQL), a secret scan of the full history (gitleaks), a dependency
+  audit, and infrastructure rule checks (cdk-nag).
+- GitHub secret scanning and push protection are on for the repository.
 - Security-sensitive changes get a dedicated review before merge.
 - Releases will ship with a software bill of materials and artifact hashes.
-- The threat model and security architecture are documented under `docs/security/` as they are
-  written.
+- The threat model and security architecture will be documented under `docs/security/` (#136).
 
 ## Scope notes for deployers
 

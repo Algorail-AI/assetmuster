@@ -20,7 +20,7 @@ bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "arn:aws literal
 mk; printf 'const a = "arn:aws-us-gov:s3:::bucket";\n' > "$TMP/repo/backend/src/a.ts"
 bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "arn:aws-us-gov literal passed" || ok "arn:aws-us-gov literal flagged"
 
-mk; printf 'const acct = "375543173999";\n' > "$TMP/repo/backend/src/a.ts"
+mk; printf 'const acct = "444455556666";\n' > "$TMP/repo/backend/src/a.ts"
 bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "account id passed" || ok "account id flagged"
 
 mk; printf 'const acct = "123456789012";\n' > "$TMP/repo/backend/src/a.ts"
@@ -37,10 +37,10 @@ bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && ok "region literal i
 
 # Ignored deployment configuration in a git checkout is never scanned.
 mk; ( cd "$TMP/repo" && git init -q && printf 'infrastructure/config/*.json\n!infrastructure/config/*.example.json\n' > .gitignore ); mkdir -p "$TMP/repo/infrastructure/config"
-printf '{"account":"375543173999","region":"us-east-1"}\n' > "$TMP/repo/infrastructure/config/dev.json"
+printf '{"account":"444455556666","region":"us-east-1"}\n' > "$TMP/repo/infrastructure/config/dev.json"
 printf 'export const ok = 1;\n' > "$TMP/repo/backend/src/a.ts"
 bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && ok "ignored dev.json is not scanned" || bad "ignored dev.json was scanned"
-( cd "$TMP/repo" && git add -A >/dev/null 2>&1 ); printf 'const acct = "375543173999";\n' > "$TMP/repo/backend/src/b.ts"
+( cd "$TMP/repo" && git add -A >/dev/null 2>&1 ); printf 'const acct = "444455556666";\n' > "$TMP/repo/backend/src/b.ts"
 bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && bad "untracked source file skipped" || ok "untracked source file still scanned"
 
 mk; mkdir -p "$TMP/repo/config/example-observations/valid"; printf '{"id":"arn:aws:s3:::x","region":"us-east-1"}\n' > "$TMP/repo/config/example-observations/valid/o.json"

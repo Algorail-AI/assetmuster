@@ -2,24 +2,55 @@
 
 **Muster** is an open-source, configurable asset inventory platform that runs in your own AWS
 account. It takes reports ("observations") from collectors you run anywhere, works out which
-reports describe the same asset, reconciles conflicting values by rules you configure, flags
-anything stale, incomplete, duplicated, or conflicting, and gives authorized users a web interface
-and CSV export over the result.
+reports describe the same asset, reconciles conflicting values by rules you configure, sends what
+it cannot decide to a person, and gives authorized users a web interface and CSV export over the
+result.
 
-A muster is a roll call to confirm who is actually present. That is the product's job: every
-asset has to keep answering, and Muster tells you who stopped.
+A muster is a roll call to confirm who is actually present. That is what Muster is for: every
+asset has to keep answering. Flagging the ones that stopped, and records that are incomplete or
+conflicting, is the next part of the roadmap.
 
-> Status: **pre-alpha**. The repository scaffold, design documents, and base infrastructure are
-> being laid down. Nothing here is deployable for real use yet. See the
+> Status: **first usable release** (November 2026). Muster deploys into your own AWS account with
+> production settings by following [the deployment guide](docs/operations/deployment.md). Before
+> each release, a fresh install into an empty account is tested by following only the documents
+> ([install test](docs/operations/install-test.md)). Until 1.0, a release may still change things
+> in ways that need you to act; the release notes will say how. See the
 > [roadmap](docs/README.md#roadmap).
+
+## What it does today
+
+- **Collectors** register, get their own client credentials, and send single reports or batches
+  over HTTPS ([collector guide](docs/collectors/guide.md)).
+- **Every report is kept as evidence**, in DynamoDB and S3. The evidence can be copied to another
+  AWS account or region, and copied back.
+- **The processing pipeline** matches reports to assets by your schema's identifiers, and merges
+  each field by your precedence rules. It records which source and observation supplied each value
+  and keeps a change history for each asset. It never merges two existing assets on its own:
+  ambiguous matches wait in a review queue.
+- **People sign in** through Amazon Cognito with an authenticator app, in five fixed roles. Fields
+  above a role's clearance are masked.
+- **The web interface** has an inventory list with search, filters and sort; asset detail with
+  each value's source and the change history; the review queue (read-only for now); sources,
+  collectors and schema administration; and CSV export of one asset type.
+- **Recovery:** the whole inventory can be rebuilt from the evidence, or restored after a table
+  is lost.
+- **Alarms** on the pipeline, reads and the evidence copy go to an email or paging topic you
+  choose.
+
+**Not yet:**
+- flagging stale, incomplete or conflicting records, and source health (#135);
+- adding assets by hand or from a CSV file (#82), manual overrides (#83), and settling held
+  reports in the review queue (#81);
+- configurable roles (#84), and limiting which assets a person can see (#125);
+- search by range or by missing value (#128).
 
 ## What makes it different
 
 - **Every input is evidence.** Observations are immutable and attributed. The inventory you see is
-  a projection rebuilt from them by deterministic rules, and every field says which observation
-  and which rule produced it.
-- **Configuration, not customization.** Fields, asset types, validation, source precedence,
-  freshness thresholds, and export layouts are version-controlled YAML. The application code is
+  a projection rebuilt from them by deterministic rules, and every field says which source and
+  observation supplied it.
+- **Configuration, not customization.** Fields, asset types, identifiers, validation, source
+  precedence and the default export columns are version-controlled YAML. The application code is
   generic.
 - **Collectors live where the data is.** A shell script on a thirty-year-old Unix box, a cloud
   crawler, or a CSV import all speak the same documented HTTPS API. Muster never needs inbound
@@ -55,7 +86,7 @@ Read [docs/design/data-model.md](docs/design/data-model.md) for the full design.
 ```
 infrastructure/   AWS CDK application (TypeScript)
 backend/          API and processing services
-frontend/         Web application (planned)
+frontend/         Web application
 collector-sdk/    Generic collector client library (planned)
 examples/         Example collectors and synthetic data (planned)
 config/           Example inventory schemas and export profiles
