@@ -60,8 +60,7 @@ function decisionHousekeeping(observationsTableArn: string): iam.PolicyStatement
  * decision, and projects the asset. Its role holds exactly the worker grants of section 11, as
  * pairs of action and key prefix, with transactional writes only where the ADR says so.
  *
- * Deployed only when `processing.enabled` is set, which configuration allows in dev alone until
- * the change log and the rest of the release work land.
+ * Deployed only when `processing.enabled` is set (off by default; any environment may set it).
  */
 /** What the rebuild's observations scan may return (ADR-0017 section 13): keys, and decisions. */
 export const REBUILD_SCAN_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'decision'];

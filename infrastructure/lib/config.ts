@@ -126,9 +126,9 @@ export interface DeploymentConfig {
   processing: {
     /**
      * Deploy the processing pipeline (ADR-0017): the worker that turns observations into assets.
-     * Allowed only in environment `dev` for now: the release checks are still missing, so nothing
-     * real may run on it (maintainer decision, 2026-10-17; lifted by the release batch). The
-     * change log, the other original reason, was built on 2026-11-03 (#76).
+     * Off by default. It was allowed only in environment `dev` until the release checks (the
+     * sweeps, the change log, the evidence copy and field clearance, #74 to #78) were built; the
+     * release batch (#87) lifted that, so any environment may turn it on.
      */
     enabled: boolean;
     /**
@@ -532,6 +532,11 @@ export function configWarnings(config: DeploymentConfig): string[] {
         'the evidence copy has no lock, so anyone who can delete in its account can delete it: set evidenceCopy.lockDays',
       );
   }
+  // Processing on in a deployment that keeps its data, with nowhere for its alarms to go.
+  if (config.processing.enabled && config.removalPolicy === 'retain' && !config.alarms.topicArn)
+    warnings.push(
+      'processing is on, but its alarms notify no one: set alarms.topicArn (docs/operations/deployment.md, Alarm notifications)',
+    );
   return warnings;
 }
 
@@ -811,12 +816,6 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   if (config.adminApi.testSignIn && !(devOrTest && config.removalPolicy === 'destroy')) {
     fail(
       "adminApi.testSignIn may be true only when environment is 'dev' or 'test' and removalPolicy is 'destroy'",
-    );
-  }
-  // Until the release checks land, dev only.
-  if (config.processing.enabled && config.environment !== 'dev') {
-    fail(
-      "processing.enabled may be true only when environment is 'dev' until the release checks are built (ADR-0017)",
     );
   }
   const { tableGeneration, retainedGenerations } = config.inventory;

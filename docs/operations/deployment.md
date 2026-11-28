@@ -382,6 +382,38 @@ sweep copies what the stream cannot, so nothing is lost. Your credentials need
 `iam:PutRolePolicy` and `iam:DeleteRolePolicy` on those two roles, `lambda:InvokeFunction` and
 `logs:FilterLogEvents`.
 
+**The saturation test.** `make smoke-saturation` runs the same smoke test plus one more check, in
+dev and test only, and takes 90 to 120 minutes longer. It shows that a stream consumer working
+flat out cannot starve the to-do sweep (ADR-0017 section 12).
+- **The load.** It sends ordinary reports, through the batch route as a collector would, for 2,000
+  synthetic assets, round after round. It keeps the backlog about 20 minutes deep, so the worker
+  stays at its reserved concurrency while the sweep's 15-minute cutoff keeps finding work.
+- **The checks.** It watches the backlog, the worker's metrics and the sweep's log and
+  checkpoint. It passes only if the first two scheduled sweep runs that started inside the backlog,
+  each with work past its cutoff, both completed and advanced the checkpoint, and the sweep
+  committed decisions for the load while the backlog lasted. Once the backlog drains, sampled
+  reports and assets must be fully processed, and the corruption and validation counters must be
+  zero.
+- **What it costs.** It sends tens of thousands of reports, up to 150,000, and costs $5 to $12 a
+  run. `scripts/smoke-saturation.sh` lists the pass conditions and the settings.
+
+The reports stay in the deployment as evidence, and every later rebuild and restore test there
+would replay them, so run it in a temporary deployment, environment `test`. It refuses a `dev`
+deployment unless `SMOKE_SATURATION_CONFIRM=<prefix>-dev` names it, and skips every other
+environment.
+
+1. Copy your configuration to `infrastructure/config/sat.json` (ignored by git). Set
+   `environment` to `test`, `namePrefix` to a prefix nothing else in the account uses,
+   `removalPolicy` to `destroy`, `adminApi` to `{"iamRoutes": true, "testSignIn": true}`, and
+   `processing` to `{"enabled": true}`. Leave out `web`, `alarms` and `evidenceCopy`.
+2. Deploy it: `MUSTER_CONFIG=config/sat.json pnpm -s cdk deploy --all`. Then activate the example
+   schema, as in [First-time setup after deploy](#first-time-setup-after-deploy).
+3. Run `MUSTER_CONFIG=infrastructure/config/sat.json make smoke-saturation`.
+4. [Remove](#remove) it: `MUSTER_CONFIG=config/sat.json pnpm -s cdk destroy --all`. With
+   `removalPolicy` `destroy` it removes everything: the stacks, tables, buckets (emptied first,
+   which takes a few minutes after a run), user pools, functions, alarms and the function log
+   groups `/muster/test/...`.
+
 The script always deletes its collector. If cleanup can't finish, the run fails and says what to
 delete by hand. It leaves two disabled sources (`smoke-test-a`, `smoke-test-b`; there is no source
 delete route) and a few immutable observations, which age out of the table
@@ -410,6 +442,14 @@ IAM takes a while to settle after a policy is copied, so a probe refused where i
 allowed is retried for up to a minute before it counts as a failure; its line then says how long
 it waited. A probe allowed where it should be refused fails at once, and every refusal is asked
 twice, so one out-of-date answer cannot make a grant look refused.
+No probe writes a to-do the processing worker could read, because the worker would find it gone
+after cleanup and count corruption. The ingest role's observation-and-to-do transaction, and the
+restore runner's to-do put, are proven with a condition that cannot hold. IAM is checked before
+any condition, so a refusal by the condition alone means the grant is there, and nothing is
+written. Outside dev and test (with `VERIFY_CONFIRM`), the processing roles' probes that commit
+a synthetic item to the live inventory or review queue are skipped, each with a `skip` line: they
+would briefly show a fake asset or review item, and delete a change-log entry (#132 is to prove
+them without writing).
 
 ## Alarm notifications
 
@@ -625,9 +665,12 @@ for that reason. From ADR-0017 on, every change ships a real upgrade path.
 
 ## The processing pipeline
 
-The processing pipeline (ADR-0017) turns observations into assets. It is switched on by
-`processing.enabled` and, for now, **only in environment `dev`**: the configuration refuses it
-anywhere else until the release checks are built.
+The processing pipeline (ADR-0017) turns observations into assets. It is off by default. To
+switch it on, in any environment, set `"processing": {"enabled": true}` in the deployment
+configuration and deploy as usual (`pnpm -s cdk deploy --all`). It was allowed only in `dev`
+until its safety nets (the three sweeps, the change log, the evidence copy and field clearance)
+were built. For a deployment that will hold real data, set up
+[alarm notifications](#alarm-notifications) as well, so the alarms below reach a person.
 
 What it does, for each accepted observation:
 

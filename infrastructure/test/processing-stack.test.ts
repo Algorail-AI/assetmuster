@@ -3,7 +3,7 @@ import type { Stack } from 'aws-cdk-lib';
 import type { AwsSolutionsChecks } from 'cdk-nag';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/app.js';
-import { parseConfig } from '../lib/config.js';
+import { configWarnings, parseConfig } from '../lib/config.js';
 import { CURRENT_RECORD_ATTRIBUTES } from '../lib/ingestion-stack.js';
 
 function nagFindings(nag: AwsSolutionsChecks, stack: Stack): string[] {
@@ -648,14 +648,34 @@ describe('processing gate', () => {
     expect(buildApp(parseConfig(base)).processing).toBeUndefined();
   });
 
-  it('is refused outside dev until the release checks land', () => {
-    for (const environment of ['test', 'staging', 'prod'])
-      expect(() => parseConfig({ ...base, environment, processing: { enabled: true } })).toThrow(
-        /processing.enabled may be true only when environment is 'dev'/,
-      );
+  it('is allowed in every environment since the release checks landed (#87)', () => {
+    for (const environment of ['dev', 'test', 'staging', 'prod']) {
+      const config = parseConfig({ ...base, environment, processing: { enabled: true } });
+      expect(config.processing.enabled).toBe(true);
+      expect(buildApp(config).processing).toBeDefined();
+    }
     expect(() => parseConfig({ ...base, processing: { enabled: 'yes' } })).toThrow(
       /processing.enabled/,
     );
+  });
+
+  it('warns when a deployment that keeps its data processes with alarms that notify no one', () => {
+    const kept = { ...base, environment: 'prod', removalPolicy: 'retain' };
+    const warned = (c: Record<string, unknown>) =>
+      configWarnings(parseConfig(c)).filter((w) => w.startsWith('processing is on'));
+    expect(warned({ ...kept, processing: { enabled: true } })).toEqual([
+      'processing is on, but its alarms notify no one: set alarms.topicArn (docs/operations/deployment.md, Alarm notifications)',
+    ]);
+    expect(warned(kept)).toEqual([]);
+    expect(warned({ ...base, processing: { enabled: true } })).toEqual([]);
+    expect(
+      warned({
+        ...kept,
+        region: 'us-east-1',
+        processing: { enabled: true },
+        alarms: { topicArn: 'arn:aws:sns:us-east-1:123456789012:alarms' },
+      }),
+    ).toEqual([]);
   });
 });
 

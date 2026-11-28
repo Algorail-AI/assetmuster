@@ -6,6 +6,9 @@
  *   muster-config validate-observations --schema <schema.yaml> [--source <id>] [--mode snapshot|patch] <obs.json>...
  *     (--source pins the submitting source; without it each envelope's own sourceId is trusted)
  *   muster-config json-schema [--observation]
+ *   muster-config json <schema.yaml|json>
+ *     (the schema as the JSON body PUT /v1/schema takes, after validating it; nothing on stdout
+ *     when it is invalid)
  *
  * Exit codes: 0 valid, 1 invalid input, 2 usage or file error.
  */
@@ -29,6 +32,7 @@ function usage(): never {
       '  muster-config validate <schema.yaml|json>',
       '  muster-config validate-observations --schema <schema.yaml> [--source <id>] [--mode snapshot|patch] <observation.json>...',
       '  muster-config json-schema [--observation]',
+      '  muster-config json <schema.yaml|json>',
       '',
     ].join('\n'),
   );
@@ -142,6 +146,28 @@ function cmdValidateObservations(args: string[]): number {
   return failures ? 1 : 0;
 }
 
+/** The schema file as the JSON body PUT /v1/schema takes. Invalid: the problems on stderr, exit 1. */
+function cmdJson(args: string[]): number {
+  const [path] = args;
+  if (!path || args.length !== 1) usage();
+  let raw: unknown;
+  try {
+    raw = parseConfigText(readText(path), path);
+  } catch (err) {
+    process.stderr.write(`${path}: cannot parse: ${(err as Error).message}\n`);
+    return 1;
+  }
+  const parsed = parseSchemaDocument(raw);
+  const problems = parsed.document ? checkSchemaRules(parsed.document) : parsed.problems;
+  if (problems.length) {
+    process.stderr.write(`${path}: INVALID\n`);
+    for (const p of problems) process.stderr.write(`  ${p.path}: ${p.message}\n`);
+    return 1;
+  }
+  process.stdout.write(JSON.stringify(raw) + '\n');
+  return 0;
+}
+
 function cmdJsonSchema(args: string[]): number {
   const which =
     args[0] === '--observation' ? observationEnvelopeJsonSchema() : inventorySchemaJsonSchema();
@@ -160,6 +186,9 @@ switch (command) {
     break;
   case 'json-schema':
     code = cmdJsonSchema(rest);
+    break;
+  case 'json':
+    code = cmdJson(rest);
     break;
   default:
     usage();

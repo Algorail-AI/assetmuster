@@ -106,6 +106,14 @@
 # stream consumer and both sweeps, and logs:FilterLogEvents. SMOKE_IAM_SETTLE_SECONDS (default
 # 90) is the wait for IAM to apply the deny.
 #
+# A saturated stream consumer (ADR-0017 section 12): with SMOKE_SATURATION=1 (make
+# smoke-saturation), in dev and test only, the run also holds a stream backlog deep enough that
+# the processing worker stays at its reserved concurrency for over half an hour, and shows the
+# to-do sweep's scheduled runs still completing, advancing their checkpoint and deciding reports.
+# It sends tens of thousands of ordinary reports, so run it in a temporary deployment; about 90
+# to 120 extra minutes. The details, settings and pass conditions are in
+# scripts/smoke-saturation.sh.
+#
 # Not exercised here (unit-tested in backend/test/ingest.test.ts instead):
 #   - 404 "source not registered": unreachable live, because a collector can only be scoped
 #     to registered sources and sources cannot be deleted.
@@ -181,42 +189,85 @@ redact() {
 
 # HTTP helpers. Each writes the response body to $TMP/body and prints the status code.
 # Credentials go to curl through a config file on a pipe, never on its command line.
-curl_secrets() { # curl_secrets [BEARER-TOKEN]: curl config lines for the current credentials
-  if [[ -n "${1:-}" ]]; then
-    printf 'header = "Authorization: Bearer %s"\n' "$1"
-  else
-    printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
-    [[ -n "${AWS_SESSION_TOKEN:-}" ]] && printf 'header = "x-amz-security-token: %s"\n' "$AWS_SESSION_TOKEN"
+# iam_creds: the AWS credentials curl signs with, as export-credentials JSON. Keys already in the
+# environment are used as they are. Otherwise they live in $TMP/iam-creds (mode 600), renewed
+# from the AWS CLI's credential chain once they are within 10 minutes of expiring, so a run longer
+# than a session keeps working; a file is used because every caller runs in a subshell. Fails,
+# printing nothing, when there are none.
+iam_creds() {
+  local f="${TMP:-}/iam-creds" exp
+  if [[ -n "${AWS_ACCESS_KEY_ID:-}" ]]; then
+    # Read from jq's environment, so no key is ever on a command line (visible to ps).
+    AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-} \
+      AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN:-} jq -cn '{AccessKeyId: env.AWS_ACCESS_KEY_ID,
+        SecretAccessKey: env.AWS_SECRET_ACCESS_KEY}
+        + (if (env.AWS_SESSION_TOKEN // "") == "" then {} else {SessionToken: env.AWS_SESSION_TOKEN} end)'
+    return 0
   fi
-  return 0
+  [[ -n "${TMP:-}" ]] || return 1
+  if [[ -s "$f" ]]; then
+    exp=$(jq -r '.Expiration // empty' "$f" 2>/dev/null)
+    if [[ -z "$exp" ]] || (($(date -u -d "$exp" +%s 2>/dev/null || echo 0) - $(date +%s) > 600)); then
+      cat "$f"
+      return 0
+    fi
+  fi
+  if (umask 077 && aws configure export-credentials --format process > "$f.new" 2>/dev/null) &&
+    jq -e '.AccessKeyId and .SecretAccessKey' "$f.new" >/dev/null 2>&1; then
+    mv "$f.new" "$f"
+  else
+    rm -f "$f.new"
+    [[ -s "$f" ]] || return 1 # nothing newer: the old copy may still have minutes left
+  fi
+  cat "$f"
+}
+
+# curl_secrets iam | bearer TOKEN: curl config lines for one kind of credential. "iam" is for a
+# request curl signs (--aws-sigv4); "bearer" with an empty token prints nothing and fails, so a
+# missing token sends no credentials at all, never the AWS keys (which an unsigned request would
+# carry as plain Basic authentication).
+curl_secrets() {
+  local creds
+  case "${1:-}" in
+    iam)
+      creds=$(iam_creds) || return 1
+      jq -r '"user = \"\(.AccessKeyId):\(.SecretAccessKey)\"",
+        (.SessionToken // empty | "header = \"x-amz-security-token: \(.)\"")' <<<"$creds"
+      ;;
+    bearer)
+      [[ -n "${2:-}" ]] || return 1
+      printf 'header = "Authorization: Bearer %s"\n' "$2"
+      ;;
+    *) return 1 ;;
+  esac
 }
 admin() { # admin METHOD PATH [JSON]: IAM-signed, on the /iam prefix (ADR-0016)
   local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X "$1" "$API/iam$2"
     --aws-sigv4 "aws:amz:$REGION:execute-api" -H 'Content-Type: application/json')
   [[ $# -ge 3 ]] && args+=(--data "$3")
-  curl -K <(curl_secrets) "${args[@]}"
+  curl -K <(curl_secrets iam) "${args[@]}"
 }
 person() { # person METHOD PATH TOKEN [JSON]: a call with a people-pool token
   local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X "$1" "$API$2"
     -H 'Content-Type: application/json')
   [[ $# -ge 4 ]] && args+=(--data "$4")
-  curl -K <(curl_secrets "$3") "${args[@]}"
+  curl -K <(curl_secrets bearer "$3") "${args[@]}"
 }
 ingest() { # ingest PATH BODY-FILE [TOKEN]
   local args=(-sS --proto =https -o "$TMP/body" -w '%{http_code}' -X POST "$API$1"
     -H 'Content-Type: application/json' --data-binary "@$2")
   if [[ -n "${3:-}" ]]; then
-    curl -K <(curl_secrets "$3") "${args[@]}"
+    curl -K <(curl_secrets bearer "$3") "${args[@]}"
   else
     curl "${args[@]}"
   fi
 }
 export_csv() { # export_csv QUERY: the CSV export, IAM-signed, compressed; file and headers in $TMP
-  curl -K <(curl_secrets) -sS --proto =https --compressed -D "$TMP/export.h" -o "$TMP/export.csv" \
+  curl -K <(curl_secrets iam) -sS --proto =https --compressed -D "$TMP/export.h" -o "$TMP/export.csv" \
     -w '%{http_code}' "$API/iam/v1/assets.csv?$1" --aws-sigv4 "aws:amz:$REGION:execute-api"
 }
 person_csv() { # person_csv QUERY TOKEN: the CSV export with a people token, as export_csv
-  curl -K <(curl_secrets "$2") -sS --proto =https --compressed -D "$TMP/export.h" -o "$TMP/export.csv" \
+  curl -K <(curl_secrets bearer "$2") -sS --proto =https --compressed -D "$TMP/export.h" -o "$TMP/export.csv" \
     -w '%{http_code}' "$API/v1/assets.csv?$1"
 }
 body() { [[ -f "$TMP/body" ]] && redact < "$TMP/body"; }
@@ -1345,6 +1396,10 @@ alarm_notifications() {
 }
 
 # Everything above defines functions only; scripts/test-smoke-dev.sh sources it to test them.
+# The saturated-consumer test's functions (make smoke-saturation).
+# shellcheck source=scripts/smoke-saturation.sh
+source "$ROOT/scripts/smoke-saturation.sh"
+
 [[ "${SMOKE_LIB_ONLY:-}" == 1 ]] && return 0 2>/dev/null
 
 case "${1:-}" in -h | --help)
@@ -1367,12 +1422,10 @@ case "$ENVIRONMENT" in
     die "refusing to smoke-test environment '$ENVIRONMENT'; it writes permanent observations. Set SMOKE_CONFIRM=$ENVIRONMENT to proceed." ;;
 esac
 
-creds=$(aws configure export-credentials --format process 2>/dev/null) || die "no AWS credentials"
-AWS_ACCESS_KEY_ID=$(jq -er .AccessKeyId <<<"$creds") || die "credentials have no access key"
-AWS_SECRET_ACCESS_KEY=$(jq -er .SecretAccessKey <<<"$creds") || die "credentials have no secret key"
-AWS_SESSION_TOKEN=$(jq -r '.SessionToken // empty' <<<"$creds")
-export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-unset creds
+# The AWS CLI keeps its own credential chain, which renews itself (an SSO or assumed-role session
+# can expire during a long run); curl signs with iam_creds, renewed the same way.
+aws configure export-credentials --format process 2>/dev/null | jq -e '.AccessKeyId and .SecretAccessKey' >/dev/null ||
+  die "no AWS credentials"
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "cannot identify your AWS account"
 [[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG is for $ACCOUNT"
 
@@ -1666,6 +1719,7 @@ if [[ -z "$PROCESSING" || "$PROCESSING" == None ]]; then
   echo "skip processing: stack $PREFIX-$ENVIRONMENT-processing is not deployed"
   todo_sweep_unavailable
   unfinished_unavailable
+  sat_unavailable
 else
   echo "--- processing: observations become assets (ADR-0017)"
   D=$(decision_of "$SRC_A" "$OID" "$INSTANCE") || D=""
@@ -1884,6 +1938,15 @@ else
     expect $? "a fresh collector token after the unfinished-work test"
   else
     echo "     (the decision-archive and projection sweeps' live test runs with make smoke-unfinished)"
+  fi
+  if [[ "${SMOKE_SATURATION:-}" == 1 ]]; then
+    saturation_check
+    # The test runs for over an hour; the checks after it need a live collector token.
+    TOKEN=$(token_for "$CLIENT_ID" "$CLIENT_SECRET")
+    [[ -n "$TOKEN" ]]
+    expect $? "a fresh collector token after the saturation test"
+  else
+    echo "     (the saturated-consumer live test runs with make smoke-saturation, in a temporary deployment)"
   fi
 fi
 
