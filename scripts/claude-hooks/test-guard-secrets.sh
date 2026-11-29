@@ -83,6 +83,19 @@ run 2 "git \$'add' .env"
 run 2 'git log $(git add .env)'
 run 2 "echo 'git add .env' | sh"
 run 2 "trap -- 'git add .env' EXIT"
+# A command substitution inside double quotes is a command too.
+run 2 'echo "$(git add .env)"'
+# Abbreviated long options, and a name changed only by characters the parser trims.
+run 2 "git add --pathspec-fr=- <<< '.env'"
+run 2 'git add --pathspec-from=list.txt'
+run 2 "git add '.env.example)'"
+# A commit message, author or trailer is text, not a path; a path after them is still checked.
+run 0 'git commit -m "Store the collector key in AWS Secrets Manager"'
+run 0 'git commit -am "Explain the .env handling"'
+run 0 'git commit --author="Secret Agent <agent@example.com>" -m wip'
+run 0 'git commit -mSecrets'
+run 2 'git commit -m wip .env'
+run 2 'git commit -am wip -- config/.env.production'
 # Honest commands that mention git add as text.
 run 0 'rg -n -e git -e add docs/'
 run 0 "bash -c 'printf \"%s\\n\" \"\$1\"' _ 'git add .env'"
@@ -99,6 +112,7 @@ ENV_ADD="$(jq -n '{tool_input:{command:"git add .env"}}')"
 try_hook 2 "input that is not JSON" 'not json' PATH="$PATH"
 try_hook 2 "a command that is not text" '{"tool_input":{"command":17}}' PATH="$PATH"
 try_hook 2 "no input at all" '' PATH="$PATH"
+try_hook 2 "input that is only blanks" $'  \n ' PATH="$PATH"
 printf '{' | bash "$HOOK" >/dev/null 2>&-; rc=$?
 [[ $rc -eq 2 ]] && echo "ok (2): bad input with standard error closed" || { echo "FAIL: closed standard error gave $rc"; fails=$((fails+1)); }
 TOP="$(mktemp -d)" || { echo "test-guard-secrets: cannot create a temporary directory" >&2; exit 1; }

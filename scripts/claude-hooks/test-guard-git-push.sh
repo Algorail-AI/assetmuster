@@ -95,6 +95,32 @@ run 0 $'git commit -F - <<\'X\'\nExplain why timeout 5 git push is refused.\nX'
 run 2 $'cat > notes.md <<\'X\'\ngit push origin main\nX'
 run 2 $'cat <<EOF\n$(git push origin main)\nEOF'
 run 2 $'echo $((a << b))\ntimeout 5 git push origin feature-branch'
+# A command substitution inside double quotes is a command too.
+run 2 'x="$(git push origin main)"'
+run 2 'echo "$(git push origin main)"'
+run 2 ': "`git push origin main`"'
+run 2 'echo "${x:-$(git push origin main)}"'
+# Arithmetic, ${ } and quotes are read with their nesting, so they cannot fake a here-document.
+run 2 $'echo $[1<<X ]\necho "\nX\n" ; git push origin main'
+run 2 $'echo ${x:-<<X }\necho "\nX\n" ; git push origin main'
+run 2 $'echo \'((\' <<X\n\'\nX\ngit push origin main'
+run 2 $'echo $[1<<X ]\ntimeout 5 git push origin feature-branch'
+# A substitution whose output runs as the command: its here-document is commands.
+run 2 $'$(cat <<\'X\'\ntimeout 5 git push origin feature-branch\nX\n)'
+# Text the guard cannot read exactly is refused.
+run 2 'echo "unclosed'
+run 2 'echo $(case x in a) echo hi;; esac)'
+run 2 $'cat <<EOF\nno end line'
+run 2 'cat <<$X'
+# Prose in here-documents, quoted or inside "$(cat <<'X' ...)", is text.
+run 0 $'gh pr create --body-file - <<\'X\'\nUse `git push origin <branch>` to publish.\nX'
+run 0 $'git commit -m "$(cat <<\'X\'\nWhy "timeout 10 git push origin x" is refused, and `git add`.\nX\n)"'
+# The scan of a launcher's words has no length limit to hide behind.
+run 2 "git rebase $(printf 'a%.0s ' $(seq 1 80))-x 'git push origin main' HEAD~1"
+# The arguments after bash -c's string are data, even when they look like a shell.
+run 0 "bash -c 'printf \"%s\" \"\$@\"' _ sh -c 'git push origin main'"
+# find, xargs and the like with a shell after them.
+run 2 "find . -name sh -exec bash -c 'git push origin main' \\;"
 
 # Fixtures: one repository on main, one on a feature branch, under a path with a space in it.
 TOP="$(mktemp -d)" || { echo "test-guard-git-push: cannot create a temporary directory" >&2; exit 1; }
@@ -136,7 +162,11 @@ run 2 "popd && git push"
 run 2 'git -C "$OTHER" push'
 run 2 "git -C \"$FIX/missing\" push"
 # Quoted digits are an argument, not a file descriptor: '9' is the remote and main the refspec.
+# So are digits before &>.
 run 2 "git push '9'>/dev/null main"
+run 2 'git push 9&>/dev/null main'
+# git submodule foreach runs its command in each submodule, another checkout.
+run 2 "git submodule foreach 'git push'"
 run 2 'git push 2>&1 origin main'
 # A shell started in another directory or repository cannot be checked from here.
 run 2 "env -C $M sh -c 'git push'"
@@ -233,6 +263,8 @@ try_hook 2 "input that is not JSON" 'not json' PATH="$PATH"
 try_hook 2 "input whose tool_input is not an object" '{"tool_input":"git push origin main"}' PATH="$PATH"
 try_hook 2 "a command that is not text" '{"tool_input":{"command":17}}' PATH="$PATH"
 try_hook 2 "no input at all" '' PATH="$PATH"
+try_hook 2 "input that is only blanks" $'  \n ' PATH="$PATH"
+try_hook 2 "two JSON objects" '{"tool_input":{"command":"ls"}} {"tool_input":{"command":"ls"}}' PATH="$PATH"
 cd "$FIX/onfeature" || exit 1
 try_hook 2 "a session directory that does not exist" '{"tool_input":{"command":"git push"},"cwd":"/nonexistent/dir"}' PATH="$PATH"
 cd "$HERE" || exit 1

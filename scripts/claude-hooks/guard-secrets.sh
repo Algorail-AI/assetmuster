@@ -16,11 +16,13 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/lib/git-command-parse.sh"
 
 command -v jq >/dev/null || block "jq is not installed, so the guard cannot read the command."
-# The hook input, read once; an x after it keeps trailing newlines through $(...).
-INPUT="$(cat; printf x)"; INPUT="${INPUT%x}"
-[[ -n "$INPUT" ]] || block "the hook got no input."
+# The hook input, read once: exactly one JSON object. An x after each read keeps trailing
+# newlines through $(...), and is only written when the read succeeded.
+INPUT="$(cat && printf x)" && [[ "$INPUT" == *x ]] || block "cannot read the hook input."
+INPUT="${INPUT%x}"
 CMD="$(printf '%s' "$INPUT" |
-  jq -r 'if (.tool_input.command | type) == "string" then .tool_input.command + "x" else error("no command") end')" ||
+  jq -rs 'if length == 1 and (.[0] | type) == "object" then .[0] else error("not one JSON object") end
+    | if (.tool_input.command | type) == "string" then .tool_input.command + "x" else error("no command") end')" ||
   block "cannot read the command from the hook input."
 CMD="${CMD%x}"
 [[ -n "$CMD" ]] || exit 0
@@ -48,13 +50,20 @@ PATTERNS=(
   'id_rsa'
 )
 
-# check_command TEXT DEPTH: check each segment of TEXT. A string a segment hands to another shell
-# (bash -c '...', eval ...) is checked first, as a command of its own.
+# check_command TEXT DEPTH [FEED]: check TEXT. Its command substitutions ($( ), backticks, <( ))
+# are checked first, each as a command of its own; then each segment, after any string it hands
+# to another shell (bash -c '...', eval ...). FEED 1 says TEXT's output runs as commands, so its
+# here-document bodies are commands too.
 check_command() {
-  local text="$1" depth="$2" idx seg w a p argstr paths mode k cmd dq stdin_shell=false
-  local -a segs inert words raws inners
+  local text="$1" depth="$2" feed="${3:-0}" idx seg w a p argstr paths k cmd dq name stdin_shell=false
+  local -a segs inert words raws inners substs sexec pathargs rawpaths
   (( depth <= MAX_DEPTH )) || block "commands are nested in shell strings too deeply to check; run them directly."
-  sw_split "$text"; segs=("${SW_SEGMENTS[@]}"); inert=("${SW_INERT[@]}")
+  sw_split "$text" "$feed"
+  [[ -z "$SW_LEX_UNSURE" ]] ||
+    block "the guard cannot read this command exactly ($SW_LEX_UNSURE); write it more simply, or put it in a script file."
+  segs=("${SW_SEGMENTS[@]}"); inert=("${SW_INERT[@]}")
+  substs=(${SW_SUBST[@]+"${SW_SUBST[@]}"}); sexec=(${SW_SUBST_EXEC[@]+"${SW_SUBST_EXEC[@]}"})
+  for k in "${!substs[@]}"; do check_command "${substs[k]}" $((depth + 1)) "${sexec[k]}"; done
   for idx in "${!segs[@]}"; do
     seg="${segs[idx]}"
     [[ -n "${seg//[[:space:]]/}" ]] || continue
@@ -69,8 +78,8 @@ check_command() {
 
     if ! gcp_parse_segment "$seg"; then
       # Not read as a git command, but it may still run one: git behind another command
-      # (timeout, xargs, find -exec), in a process substitution, or named by an expansion.
-      # A here-document line that cannot run is prose, and is not judged so.
+      # (timeout, xargs, find -exec) or named by an expansion. A search or print command's words
+      # are text, and a here-document line that cannot run is prose.
       if [[ -z "${inert[idx]}" ]]; then
         k=0
         while (( k < ${#words[@]} )); do
@@ -78,10 +87,11 @@ check_command() {
           break
         done
         cmd="${words[$k]:-}"
-        mode=full; [[ "$READ_ONLY" == *"|${cmd##*/}|"* ]] && mode=subst
-        GCPH_RAW=("${raws[@]}"); GCPH_BARE=("${words[@]}")
-        gcp_hidden "$mode" add commit &&
-          block "this runs $GCPH_WHY through another command or an expansion, which the guard cannot check; run it directly."
+        if [[ "$READ_ONLY" != *"|${cmd##*/}|"* ]]; then
+          GCPH_RAW=("${raws[@]}"); GCPH_BARE=("${words[@]}")
+          gcp_hidden add commit &&
+            block "this runs $GCPH_WHY through another command or an expansion, which the guard cannot check; run it directly."
+        fi
       fi
       continue
     fi
@@ -90,30 +100,42 @@ check_command() {
     fi
     [[ "$GCP_SUB_RAW" == *'$'* || "$GCP_SUB_RAW" == *'`'* ]] &&
       block "the git subcommand is written as an expansion ($GCP_SUB_RAW), so the guard cannot tell what it stages; write it out."
-    # A command substitution in a git command's arguments runs a command of its own.
-    if [[ -z "${inert[idx]}" ]]; then
-      GCPH_RAW=(${GCP_RAW_ARGS[@]+"${GCP_RAW_ARGS[@]}"}); GCPH_BARE=()
-      for w in ${GCP_RAW_ARGS[@]+"${GCP_RAW_ARGS[@]}"}; do sw_bare "$w"; GCPH_BARE+=("$SW_BARE"); done
-      gcp_hidden subst add commit &&
-        block "this runs $GCPH_WHY inside another git command, which the guard cannot check; run it directly."
-    fi
     [[ "$GCP_SUBCOMMAND" == "add" || "$GCP_SUBCOMMAND" == "commit" ]] || continue
 
-    # Paths read from a file (or from standard input) cannot be checked.
-    for a in ${GCP_ARGS[@]+"${GCP_ARGS[@]}"}; do
-      [[ "$a" == --pathspec-from-file* ]] &&
-        block "git $GCP_SUBCOMMAND --pathspec-from-file reads its paths from a file the guard cannot check; stage the files by name."
+    # The pathspecs: the arguments that are not options or option values. git commit's message,
+    # author, trailer and similar values are text, not paths. After --, every word is a path.
+    pathargs=(); rawpaths=(); paths=false
+    for ((k = 0; k < ${#GCP_ARGS[@]}; k++)); do
+      a="${GCP_ARGS[k]}"
+      if [[ "$paths" == false && "$a" == -* ]]; then
+        [[ "$a" == -- ]] && { paths=true; continue; }
+        # Paths read from a file (or standard input) cannot be checked. git accepts any
+        # unambiguous abbreviation of a long option.
+        name="${a%%=*}"
+        if [[ "$name" == --?* && "--pathspec-from-file" == "$name"* ]]; then
+          block "git $GCP_SUBCOMMAND --pathspec-from-file reads its paths from a file the guard cannot check; stage the files by name."
+        fi
+        if [[ "$GCP_SUBCOMMAND" == commit ]]; then
+          case "$a" in
+            --message | --file | --reuse-message | --reedit-message | --author | --date | --template | \
+            --trailer | --fixup | --squash | --cleanup) k=$((k + 1)) ;;
+            --*) ;;
+            -*)
+              # A short-option cluster: the first of m F C c t takes the rest of the word, or the
+              # next word when it ends the cluster.
+              w="${a#-}"; w="${w%%[mFCct]*}"
+              if [[ "${a#-}" != "$w" && ${#a} -eq $((${#w} + 2)) ]]; then k=$((k + 1)); fi ;;
+          esac
+        fi
+        continue
+      fi
+      pathargs+=("$a"); rawpaths+=("${GCP_RAW_ARGS[k]}")
     done
 
     # The guard never expands a wildcard (that could walk the whole filesystem), so it cannot see
     # what `git add sec*` would stage: a wildcard pathspec in an add is refused instead.
     if [[ "$GCP_SUBCOMMAND" == "add" ]]; then
-      paths=false   # after --, every word is a path, even one starting with -
-      for a in ${GCP_ARGS[@]+"${GCP_ARGS[@]}"}; do
-        if [[ "$paths" == false ]]; then
-          [[ "$a" == -- ]] && { paths=true; continue; }
-          [[ "$a" == -* ]] && continue
-        fi
+      for a in ${pathargs[@]+"${pathargs[@]}"}; do
         [[ "$a" == *[\*\?\[]* ]] && block "git add with a wildcard ($a); the guard cannot check what it matches. Stage the files by name."
       done
     fi
@@ -125,11 +147,11 @@ check_command() {
     fi
 
     # The intentionally committed variants (.env.example, .sample, .template, .dist) are left out
-    # when the whole file name is one of them; .env.example.backup is still matched.
+    # when the whole file name, as written, is one of them; .env.example.backup is still matched.
     argstr=""
-    for a in ${GCP_ARGS[@]+"${GCP_ARGS[@]}"}; do
-      case "${a##*/}" in .env.example | .env.sample | .env.template | .env.dist) continue ;; esac
-      argstr+=" $a"
+    for k in "${!pathargs[@]}"; do
+      case "${rawpaths[k]##*/}" in .env.example | .env.sample | .env.template | .env.dist) continue ;; esac
+      argstr+=" ${pathargs[k]}"
     done
     argstr="${argstr# }"; argstr="${argstr,,}"
 

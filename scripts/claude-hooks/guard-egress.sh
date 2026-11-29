@@ -35,11 +35,15 @@ trap 'rc=$?; ((rc == 0)) || ask "The egress guard failed (exit $rc), so it canno
 
 ((BASH_VERSINFO[0] >= 4)) || ask "The egress guard needs bash 4 or later, so it cannot read this request. Approve only if you expected it."
 command -v jq >/dev/null || ask "jq is not installed, so the egress guard cannot read this request. Approve only if you expected it."
-# The hook input, read once; an x after it keeps trailing newlines through $(...).
-INPUT="$(cat; printf x)" || ask "The egress guard cannot read its input. Approve only if you expected this request."
+# The hook input, read once: exactly one JSON object. An x after the read keeps trailing newlines
+# through $(...), and is only written when the read succeeded.
+INPUT="$(cat && printf x)"
+[[ "$INPUT" == *x ]] || ask "The egress guard cannot read its input. Approve only if you expected this request."
 INPUT="${INPUT%x}"
-[[ -n "$INPUT" ]] || ask "The egress guard got no input. Approve only if you expected this request."
-jqr() { printf '%s' "$INPUT" | jq -r "$1"; }
+jqr() {
+  printf '%s' "$INPUT" |
+    jq -rs "if length == 1 and (.[0] | type) == \"object\" then .[0] else error(\"not one JSON object\") end | $1"
+}
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || ask "The egress guard cannot find its own files. Approve only if you expected this request."
 ROOT="$(cd "$HERE/../.." && pwd)" || ask "The egress guard cannot find its own files. Approve only if you expected this request."
@@ -56,9 +60,12 @@ GIT_RE="(^|$W)git$W([^|;&]*$W)?(push|fetch|clone|remote)($W|\$)"
 
 url_host() {
   local u="$1"
-  # The host ends at the first / \ ? or #, as a browser or Node's URL parser reads it; a user
-  # name before it ends at the last @.
-  u="${u#*://}"; u="${u%%[/\\\\?#]*}"; u="${u##*@}"; u="${u%%:*}"
+  # As a browser or Node's URL parser reads it: after the scheme, any number of / or \, then the
+  # host, which ends at the first / \ ? or #; a user name before it ends at the last @. An empty
+  # result is printed as such, and is never allowlisted.
+  [[ "$u" =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]] && u="${u#*:}"
+  while [[ "$u" == [/\\]* ]]; do u="${u:1}"; done
+  u="${u%%[/\\\\?#]*}"; u="${u##*@}"; u="${u%%:*}"
   printf '%s\n' "$u"
 }
 
@@ -79,22 +86,28 @@ looks_like_host() {
 # eval ...) is read as a command too; past MAX_DEPTH, a name that is never allowlisted is printed,
 # so the guard asks.
 extract_hosts() {
-  local cmd="$1" depth="$2" rest m inner stdin=false dq
-  local -a inners=()
+  local cmd="$1" depth="$2" feed="${3:-0}" rest m inner stdin=false dq k
+  local -a inners=() substs sexec
   if (( depth > MAX_DEPTH )); then printf '%s\n' "(commands nested too deeply to read)"; return 0; fi
   rest="$cmd"
   while [[ "$rest" =~ [A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9._:@/-]+ ]]; do
     m="${BASH_REMATCH[0]}"; url_host "$m"; rest="${rest#*"$m"}"
   done
-  # bash's /dev/tcp/HOST/PORT and /dev/udp/HOST/PORT, usually a redirection target.
-  rest="$cmd"
+  # bash's /dev/tcp/HOST/PORT and /dev/udp/HOST/PORT, usually a redirection target, read with
+  # quotes and backslashes taken out (the shell joins /dev/t''cp).
+  rest=${cmd//\\$'\n'/}; rest=${rest//\'/}; rest=${rest//\"/}; rest=${rest//\\/}
   while [[ "$rest" =~ /dev/(tcp|udp)/([^/[:space:]]+) ]]; do
-    m="${BASH_REMATCH[2]}"; m="${m//\'/}"; m="${m//\"/}"; printf '%s\n' "$m"
+    printf '%s\n' "${BASH_REMATCH[2]}"
     rest="${rest#*"${BASH_REMATCH[0]}"}"
   done
-  # Segments split at ; & | and newlines outside quotes (lib/shell-words.sh).
-  sw_split "$cmd"
+  # Segments split at ; & | and newlines outside quotes and substitutions (lib/shell-words.sh).
+  # A command it cannot read exactly is never allowlisted. Each command substitution is read as a
+  # command of its own.
+  sw_split "$cmd" "$feed"
+  [[ -z "$SW_LEX_UNSURE" ]] || printf '%s\n' "(a command the guard cannot read exactly: $SW_LEX_UNSURE)"
   local segs=("${SW_SEGMENTS[@]}") seg tok first
+  substs=(${SW_SUBST[@]+"${SW_SUBST[@]}"}); sexec=(${SW_SUBST_EXEC[@]+"${SW_SUBST_EXEC[@]}"})
+  for k in "${!substs[@]}"; do extract_hosts "${substs[k]}" $((depth + 1)) "${sexec[k]}"; done
   # user@host: addresses (git, ssh and the rest), except in an scp or rsync command, whose
   # operands are read below with their option values skipped.
   for seg in "${segs[@]}"; do
@@ -274,7 +287,7 @@ remote_hosts() {
 
 is_allowed() {
   local host="$1" line
-  [[ -n "$host" ]] || return 0
+  [[ -n "$host" ]] || return 1   # an empty host is one the guard could not read
   while IFS= read -r line; do
     line="${line%%#*}"; line="${line//[[:space:]]/}"
     [[ -n "$line" ]] || continue
@@ -305,7 +318,7 @@ case "$TOOL" in
       ask "This command is longer than $MAX_COMMAND characters, more than the egress guard reads, so it cannot tell where it connects. Approve only if you expected it."
     # A quick test before the full read: does the command name a network tool at all? Quotes and
     # backslashes are taken out first, because the shell joins the pieces of a word (cu""rl).
-    pre=${CMD//\'/}; pre=${pre//\"/}; pre=${pre//\\/}
+    pre=${CMD//\\$'\n'/}; pre=${pre//\'/}; pre=${pre//\"/}; pre=${pre//\\/}
     [[ "$pre" =~ $NET_RE || "$pre" =~ $GIT_RE ]] || exit 0
     # set -e inside: a helper that fails stops the read, and the guard asks. The status is taken
     # on its own line, because bash ignores set -e inside a command written before || or &&.

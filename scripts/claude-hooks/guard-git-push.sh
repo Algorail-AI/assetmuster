@@ -17,16 +17,18 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/lib/git-command-parse.sh"
 
 command -v jq >/dev/null || block "jq is not installed, so the guard cannot read the command."
-# The hook input, read once; an x after it keeps trailing newlines through $(...). The command
-# runs in the session's directory, given as .cwd.
-INPUT="$(cat; printf x)"; INPUT="${INPUT%x}"
-[[ -n "$INPUT" ]] || block "the hook got no input."
+# The hook input, read once: exactly one JSON object. An x after each read keeps trailing
+# newlines through $(...), and is only written when the read succeeded. The command runs in the
+# session's directory, given as .cwd.
+INPUT="$(cat && printf x)" && [[ "$INPUT" == *x ]] || block "cannot read the hook input."
+INPUT="${INPUT%x}"
+ONE='if length == 1 and (.[0] | type) == "object" then .[0] else error("not one JSON object") end'
 CMD="$(printf '%s' "$INPUT" |
-  jq -r 'if (.tool_input.command | type) == "string" then .tool_input.command + "x" else error("no command") end')" ||
+  jq -rs "$ONE"' | if (.tool_input.command | type) == "string" then .tool_input.command + "x" else error("no command") end')" ||
   block "cannot read the command from the hook input."
 CMD="${CMD%x}"
 [[ -n "$CMD" ]] || exit 0
-BASE="$(printf '%s' "$INPUT" | jq -r '.cwd | if type == "string" then . else "" end')" ||
+BASE="$(printf '%s' "$INPUT" | jq -rs "$ONE"' | .cwd | if type == "string" then . else "" end')" ||
   block "cannot read the hook input."
 UNSURE_DIR=""
 if [[ -z "$BASE" ]]; then
@@ -72,14 +74,26 @@ resolve() { # resolve DIR FROM: an absolute path for DIR, given relative to FROM
 }
 literal() { [[ -n "$1" && "$1" != *'$'* && "$1" != *'`'* && "$1" != "-" ]]; }
 
-# check_command TEXT DEPTH: check each segment of TEXT. A string a segment hands to another shell
-# (bash -c '...', eval ...) is checked first, as a command of its own.
+# check_command TEXT DEPTH [FEED]: check TEXT. Its command substitutions ($( ), backticks, <( ))
+# are checked first, each as a command of its own run by a child shell; then each segment, after
+# any string it hands to another shell (bash -c '...', eval ...). FEED 1 says TEXT's output runs
+# as commands, so its here-document bodies are commands too.
 check_command() {
-  local text="$1" depth="$2" idx seg w k j d cmd a gitlike saw_refspec remote_seen from_checkout
-  local cur variant ctx mode dq stdin_shell=false sc su
-  local -a segs inert words raws inners kinds variants globals where sd se
+  local text="$1" depth="$2" feed="${3:-0}" idx seg w k j d cmd a saw_refspec remote_seen from_checkout
+  local cur variant ctx dq stdin_shell=false sc su
+  local -a segs inert words raws inners kinds variants globals where sd se substs sexec
   (( depth <= MAX_DEPTH )) || block "commands are nested in shell strings too deeply to check; run them directly."
-  sw_split "$text"; segs=("${SW_SEGMENTS[@]}"); inert=("${SW_INERT[@]}")
+  sw_split "$text" "$feed"
+  [[ -z "$SW_LEX_UNSURE" ]] ||
+    block "the guard cannot read this command exactly ($SW_LEX_UNSURE); write it more simply, or put it in a script file."
+  segs=("${SW_SEGMENTS[@]}"); inert=("${SW_INERT[@]}")
+  substs=(${SW_SUBST[@]+"${SW_SUBST[@]}"}); sexec=(${SW_SUBST_EXEC[@]+"${SW_SUBST_EXEC[@]}"})
+  for k in "${!substs[@]}"; do
+    # A substitution runs in a child shell: its directory changes end with it.
+    sd=("${DIRS[@]}"); se=(${EXPORTED[@]+"${EXPORTED[@]}"}); sc="$chain"; su="$UNSURE_DIR"
+    check_command "${substs[k]}" $((depth + 1)) "${sexec[k]}"
+    DIRS=("${sd[@]}"); EXPORTED=(${se[@]+"${se[@]}"}); chain="$sc"; UNSURE_DIR="$su"
+  done
   for idx in "${!segs[@]}"; do
     seg="${segs[idx]}"
     [[ -n "${seg//[[:space:]]/}" ]] || continue
@@ -99,10 +113,11 @@ check_command() {
       case "$w" in -C | -C?* | --chdir | --chdir=* | -D | --git-dir | --git-dir=* | --work-tree | --work-tree=* | GIT_DIR=* | GIT_WORK_TREE=*) ctx=true; break ;; esac
     done
     for k in "${!inners[@]}"; do
-      if [[ "${kinds[k]}" == child ]]; then
-        # A child's directory changes end with it.
+      if [[ "${kinds[k]}" == child || "${kinds[k]}" == elsewhere ]]; then
+        # A child's directory changes end with it. git submodule foreach runs its child in each
+        # submodule, another checkout.
         sd=("${DIRS[@]}"); se=(${EXPORTED[@]+"${EXPORTED[@]}"}); sc="$chain"; su="$UNSURE_DIR"
-        [[ "$ctx" == true ]] && UNSURE_DIR="a shell started in another directory or repository"
+        [[ "$ctx" == true || "${kinds[k]}" == elsewhere ]] && UNSURE_DIR="a shell started in another directory or repository"
         check_command "${inners[k]}" $((depth + 1))
         DIRS=("${sd[@]}"); EXPORTED=(${se[@]+"${se[@]}"}); chain="$sc"; UNSURE_DIR="$su"
       else
@@ -148,12 +163,11 @@ check_command() {
 
     if ! gcp_parse_segment "$seg"; then
       # Not read as a git command, but it may still run one: git behind another command
-      # (timeout, xargs, find -exec), in a process substitution, or named by an expansion
-      # ($'\x67it', "$GIT"). A here-document line that cannot run is prose, and is not judged so.
-      if [[ -z "${inert[idx]}" ]]; then
-        mode=full; [[ "$READ_ONLY" == *"|${cmd##*/}|"* ]] && mode=subst
+      # (timeout, xargs, find -exec) or named by an expansion ($'\x67it', "$GIT"). A search or
+      # print command's words are text, and a here-document line that cannot run is prose.
+      if [[ -z "${inert[idx]}" && "$READ_ONLY" != *"|${cmd##*/}|"* ]]; then
         GCPH_RAW=("${raws[@]}"); GCPH_BARE=("${words[@]}")
-        gcp_hidden "$mode" push &&
+        gcp_hidden push &&
           block "this runs $GCPH_WHY through another command or an expansion, which the guard cannot check; run git push directly."
       fi
       continue
@@ -163,13 +177,6 @@ check_command() {
     fi
     [[ "$GCP_SUB_RAW" == *'$'* || "$GCP_SUB_RAW" == *'`'* ]] &&
       block "the git subcommand is written as an expansion ($GCP_SUB_RAW), so the guard cannot tell whether it pushes; write it out."
-    # A command substitution in a git command's arguments runs a command of its own.
-    if [[ -z "${inert[idx]}" ]]; then
-      GCPH_RAW=(${GCP_RAW_ARGS[@]+"${GCP_RAW_ARGS[@]}"}); GCPH_BARE=()
-      for w in ${GCP_RAW_ARGS[@]+"${GCP_RAW_ARGS[@]}"}; do sw_bare "$w"; GCPH_BARE+=("$SW_BARE"); done
-      gcp_hidden subst push &&
-        block "this runs $GCPH_WHY inside another git command, which the guard cannot check; run git push directly."
-    fi
     [[ "$GCP_SUBCOMMAND" == "push" ]] || continue
 
     # Fail closed on shell expansion anywhere in the push args, as written.
