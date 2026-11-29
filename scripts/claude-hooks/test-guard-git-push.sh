@@ -109,6 +109,10 @@ run 2 "export GIT_DIR=$M/.git; (export GIT_DIR=$F/.git); git push"
 # An apostrophe in a comment is not a quote: the next line is still checked.
 run 2 $'# don\'t worry\ngit push'
 run 2 $'ls # it\'s fine\ngit push origin main'
+run 2 $'(cd ..)# don\'t worry\ngit push origin main'
+# An escaped blank and a `{` do not start a word, so a # after them is not a comment.
+run 2 'echo a\ #b; git push origin main'
+run 2 'echo {#}; git push origin main'
 
 # Options the parser does not know may take a value that hides the subcommand: blocked.
 run 2 "git --config-env user.name=HOME push origin main"

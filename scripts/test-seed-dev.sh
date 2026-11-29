@@ -45,7 +45,10 @@ case "$method $url" in
   "GET "*/iam/v1/schema) reply 200 '{"assetTypes":[{"name":"virtual-system"},{"name":"physical-system"},{"name":"cloud-resource"},{"name":"network-device"},{"name":"container"},{"name":"specialized-equipment"}]}' ;;
   "PUT "*/iam/v1/sources/*) reply 200 '{}' ;;
   "POST "*/iam/v1/collectors) [[ -n "${STUB_CONFLICT:-}" ]] && { reply 409 '{}'; exit 0; }
-    [[ -n "${STUB_NO_SECRET:-}" ]] && reply 201 '{}' || reply 201 "${STUB_CREDENTIALS:-{\"credentials\":{\"clientId\":\"c1\",\"clientSecret\":\"s1\"}}}" ;;
+    # A supplied answer is passed through exactly as given.
+    creds='{"credentials":{"clientId":"c1","clientSecret":"s1"}}'
+    [[ -n "${STUB_CREDENTIALS:-}" ]] && creds=$STUB_CREDENTIALS
+    [[ -n "${STUB_NO_SECRET:-}" ]] && reply 201 '{}' || reply 201 "$creds" ;;
   "DELETE "*/iam/v1/collectors/*) reply 204 '' ;;
   *oauth2/token) n=$(($(cat "$TOKEN_CALLS" 2>/dev/null || echo 0) + 1)); echo "$n" > "$TOKEN_CALLS"
     [[ -n "${STUB_TOKEN_ONCE:-}" && $n -gt 1 ]] && { reply 400 '{"error":"invalid_client"}'; exit 0; }

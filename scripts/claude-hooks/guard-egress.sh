@@ -174,10 +174,11 @@ extract_hosts() {
 # hosts. A ProxyCommand runs any command, so it is reported as the name "ProxyCommand", which is
 # never allowlisted: it always asks.
 ssh_option() {
+  # OpenSSH separates an option's name from its value with `=`, spaces or tabs.
   local v="$1" k
-  k="${v%%[= ]*}"; k="${k,,}"
-  [[ "$v" == *[=\ ]* ]] && v="${v#*[= ]}" || v=""
-  v="${v#"${v%%[! =]*}"}"
+  k="${v%%[=[:space:]]*}"; k="${k,,}"
+  [[ "$v" == *[=[:space:]]* ]] && v="${v#*[=[:space:]]}" || v=""
+  v="${v#"${v%%[!=[:space:]]*}"}"
   case "$k" in
     proxyjump) [[ -z "$v" || "${v,,}" == none ]] || remote_hosts "$v" ;;
     proxycommand) [[ -z "$v" || "${v,,}" == none ]] || printf '%s\n' ProxyCommand ;;

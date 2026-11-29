@@ -43,5 +43,11 @@ run 2 "git add -- -key*"
 run 0 "git add -- -notes.txt"
 # An apostrophe in a comment is not a quote: the next line is still checked.
 run 2 $'# don\'t worry\ngit add .env'
+run 2 $'(true)# don\'t worry\ngit add .env'
+# An escaped blank and a `{` do not start a word, so a # after them is not a comment.
+run 2 'echo a\ #b; git add .env'
+run 2 'echo {#}; git add .env'
+# A real comment still hides nothing that follows it on the next line, and is not a path.
+run 0 $'# git add .env\ngit add src/index.ts'
 
 [[ $fails -eq 0 ]] && { echo "PASS guard-secrets"; exit 0; } || { echo "FAILED guard-secrets: $fails"; exit 1; }

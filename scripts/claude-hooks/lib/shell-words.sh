@@ -63,7 +63,10 @@ sw_bare() {
 # (a quoted "a;b" stays one word of one segment). Quotes are kept, for sw_tokenize. Sets SW_SEGMENTS.
 sw_split() {
   local LC_ALL=C
-  local s="$1" n=${#1} i c seg="" q=""
+  # start: the next character would begin a new word. That is true at the start, after unquoted
+  # blanks, and after the operators ( ) < >; it is false after a quote or an escaped character
+  # (`a\ #b` is one word) and after `{`, which is a word only when it stands alone (`{#}` is a word).
+  local s="$1" n=${#1} i c seg="" q="" start=true
   SW_SEGMENTS=()
   for ((i = 0; i < n; i++)); do
     c="${s:i:1}"
@@ -77,18 +80,19 @@ sw_split() {
       continue
     fi
     case "$c" in
-      "'" | '"') q="$c"; seg+="$c" ;;
-      '\') seg+="$c"; if ((i + 1 < n)); then i=$((i + 1)); seg+="${s:i:1}"; fi ;;
-      ';' | '&' | '|' | $'\n') SW_SEGMENTS+=("$seg"); seg="" ;;
+      "'" | '"') q="$c"; seg+="$c"; start=false ;;
+      '\') seg+="$c"; if ((i + 1 < n)); then i=$((i + 1)); seg+="${s:i:1}"; fi; start=false ;;
+      ';' | '&' | '|' | $'\n') SW_SEGMENTS+=("$seg"); seg=""; start=true ;;
+      ' ' | $'\t' | '(' | ')' | '<' | '>') seg+="$c"; start=true ;;
       '#')
         # A # that starts a word starts a comment, to the end of the line: an apostrophe in it is
         # not a quote, and the newline still ends the segment.
-        if [[ -z "$seg" || "${seg: -1}" == [[:space:]] || "${seg: -1}" == [\(\{] ]]; then
+        if [[ "$start" == true ]]; then
           while ((i + 1 < n)) && [[ "${s:i+1:1}" != $'\n' ]]; do i=$((i + 1)); done
         else
           seg+="$c"
         fi ;;
-      *) seg+="$c" ;;
+      *) seg+="$c"; start=false ;;
     esac
   done
   SW_SEGMENTS+=("$seg")

@@ -1256,7 +1256,7 @@ first line must equal the second's output, and its second line must start with `
 
 ```bash
 aws cloudformation list-stack-resources --region REGION --stack-name <prefix>-<env>-processing \
-  --query "length(StackResourceSummaries[?ResourceType=='AWS::Logs::LogGroup' && PhysicalResourceId=='/muster/<env>/rebuild'])" --output text
+  --query "length(StackResourceSummaries[?ResourceType=='AWS::Logs::LogGroup' && PhysicalResourceId=='/muster/<env>/rebuild'])" --output json
 aws cloudformation describe-stacks --region REGION --stack-name <prefix>-<env>-processing \
   --query 'Stacks[0].StackId' --output text
 aws logs list-tags-log-group --region REGION --log-group-name /muster/<env>/rebuild \

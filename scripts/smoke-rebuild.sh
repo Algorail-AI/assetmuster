@@ -142,8 +142,10 @@ elif ! grep -q ResourceNotFoundException <<<"$left"; then
   die "cannot tell whether $TARGET exists: ${left:0:160}"
 fi
 RUNNER_LOGS="/muster/$ENVIRONMENT/rebuild"
+# Counts use JSON output: with text output the CLI applies the query to each page, so a count
+# would print once per page.
 left=$(aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$RUNNER_LOGS" \
-  --query "length(logGroups[?logGroupName=='$RUNNER_LOGS'])" --output text) || die "cannot list the log groups"
+  --query "length(logGroups[?logGroupName=='$RUNNER_LOGS'])" --output json) || die "cannot list the log groups"
 if [[ "$left" != 0 ]]; then
   if PROCESSING_ID=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
       --query 'Stacks[0].StackId' --output text) &&
@@ -154,7 +156,7 @@ if [[ "$left" != 0 ]]; then
     # runner deployed, and then its log group is not a leftover at all.
     if ! in_stack=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
       --query "length(StackResourceSummaries[?ResourceType=='AWS::Logs::LogGroup' && PhysicalResourceId=='$RUNNER_LOGS'])" \
-      --output text); then
+      --output json); then
       LEFTOVERS+=("log group $RUNNER_LOGS exists, and stack $PREFIX-$ENVIRONMENT-processing cannot be listed; $NOT_OURS")
     elif [[ "$in_stack" != 0 ]]; then
       LEFTOVERS+=("log group $RUNNER_LOGS still belongs to stack $PREFIX-$ENVIRONMENT-processing (a rebuild runner is deployed); finish or roll back that deploy first")
