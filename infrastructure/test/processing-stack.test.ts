@@ -766,6 +766,29 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
     expect(tables).toEqual(
       expect.arrayContaining(['muster-dev-inventory-g1', 'muster-dev-inventory-g2']),
     );
+    // Only the target carries the leftover proof: its generation and this stack's id.
+    const byName = Object.values(
+      Template.fromStack(built.storage).findResources('AWS::DynamoDB::Table'),
+    );
+    const tagsOf = (name: string) =>
+      Object.fromEntries(
+        (byName.find((t) => t.Properties.TableName === name)!.Properties.Tags ?? []).map(
+          (tag: { Key: string; Value: unknown }) => [tag.Key, tag.Value],
+        ),
+      );
+    expect(tagsOf('muster-dev-inventory-g2')).toMatchObject({
+      'muster:rebuild-target': 'g2',
+      'muster:stack-id': { Ref: 'AWS::StackId' },
+    });
+    expect(tagsOf('muster-dev-inventory-g1')).not.toHaveProperty('muster:rebuild-target');
+    expect(tagsOf('muster-dev-inventory-g1')).not.toHaveProperty('muster:stack-id');
+    // scripts/smoke-rebuild.sh knows the runner's log group by this logical id (its CloudFormation
+    // tag) when it decides whether a retained log group is an earlier rebuild's.
+    const runnerLogs = Object.entries(template.findResources('AWS::Logs::LogGroup')).filter(
+      ([, r]) => r.Properties.LogGroupName === '/muster/dev/rebuild',
+    );
+    expect(runnerLogs).toHaveLength(1);
+    expect(runnerLogs[0]![0]).toMatch(/^RebuildLogs/);
   });
 
   it('its role trusts only the Lambda service acting for this one function', () => {

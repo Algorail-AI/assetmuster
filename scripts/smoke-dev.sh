@@ -935,9 +935,24 @@ delete_person() { # prints deleted, absent, or failed
 new_person() {
   local user=$1 group=${2:-} pw r session secret code
   pw="$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')Aa1!"
+  # The user carries this run's marker, so after an uncertain answer the run can prove whether
+  # the user is its own before it ever deletes it.
+  local marker="muster-smoke ${RUN:-}" found
+  if ! idp admin-create-user "$(jq -cn --arg p "$PEOPLE_POOL" --arg u "$user" --arg m "$marker" \
+    '{UserPoolId: $p, Username: $u, MessageAction: "SUPPRESS", UserAttributes: [{Name: "nickname", Value: $m}]}')" \
+    >/dev/null 2>"$TMP/create-$user.err"; then
+    # Recorded for cleanup only on proof: the user exists and carries this run's marker. A name
+    # that already exists, a call that never reached Cognito, or a user that cannot be read is
+    # never recorded, so cleanup can never delete someone else's user.
+    if ! grep -q UsernameExistsException "$TMP/create-$user.err" &&
+      found=$(idp admin-get-user "$(jq -cn --arg p "$PEOPLE_POOL" --arg u "$user" '{UserPoolId: $p, Username: $u}')" 2>/dev/null) &&
+      [[ "$(jq -r '.UserAttributes[]? | select(.Name == "nickname") | .Value' <<<"$found" 2>/dev/null)" == "$marker" ]]; then
+      PEOPLE_USERS+=("$user")
+    fi
+    echo "create failed: $(cat "$TMP/create-$user.err")" >&2
+    return 1
+  fi
   PEOPLE_USERS+=("$user") # from here on, cleanup deletes it
-  idp admin-create-user "$(jq -cn --arg p "$PEOPLE_POOL" --arg u "$user" \
-    '{UserPoolId: $p, Username: $u, MessageAction: "SUPPRESS"}')" >/dev/null || { echo "create failed" >&2; return 1; }
   idp admin-set-user-password "$(PW=$pw jq -cn --arg p "$PEOPLE_POOL" --arg u "$user" \
     '{UserPoolId: $p, Username: $u, Password: env.PW, Permanent: true}')" >/dev/null || { echo "set password failed" >&2; return 1; }
   if [[ -n "$group" ]]; then
@@ -1164,6 +1179,20 @@ PROCESSING_ALARMS=(processing-archive-mismatches processing-corruption
   processing-remerge-heartbeat processing-remerge-incomplete
   processing-todo-age processing-todo-heartbeat processing-validation-failures)
 
+output() { # output STACK-SUFFIX OUTPUT-KEY
+  aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-$1" \
+    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
+}
+# remerge_function: the deployed processing stack's re-merge function. A failed lookup stops the
+# run (exit 2), so its checks are never skipped on a throttled call; a missing name prints nothing,
+# and the caller's check fails.
+remerge_function() {
+  local name
+  name=$(output processing RemergeFunctionName) ||
+    die "cannot read RemergeFunctionName from stack $PREFIX-$ENVIRONMENT-processing"
+  [[ "$name" == None ]] && name=""
+  printf '%s' "$name"
+}
 # stack_state STACK-SUFFIX: deployed, absent, or failed. Only CloudFormation's own "does not
 # exist" answer means absent; any other error is a failure, never read as "not deployed".
 stack_state() {
@@ -1175,6 +1204,23 @@ stack_state() {
   else
     echo failed
   fi
+}
+# configured_stack SUFFIX JQ-FLAG OUTPUT-KEY: the output when the stack is deployed, nothing when it
+# is absent and the configuration agrees. A stack that cannot be inspected, or one the configuration
+# turns on but that is not there, stops the run: its checks are never skipped on a failed lookup.
+configured_stack() {
+  local state want value
+  state=$(stack_state "$1")
+  want=$(jq -r "$2 // false" "$CONFIG")
+  case "$state" in
+    deployed)
+      value=$(output "$1" "$3") || die "cannot read $3 from stack $PREFIX-$ENVIRONMENT-$1"
+      [[ -n "$value" && "$value" != None ]] || die "stack $PREFIX-$ENVIRONMENT-$1 has no $3 output"
+      printf '%s' "$value" ;;
+    absent)
+      [[ "$want" != true ]] || die "$CONFIG sets $2, but stack $PREFIX-$ENVIRONMENT-$1 is not deployed" ;;
+    *) die "cannot inspect stack $PREFIX-$ENVIRONMENT-$1: $(head -c 200 "$TMP/stack-why")" ;;
+  esac
 }
 
 # alarms_wired PREFIX-ENV TOPIC PROCESSING-STATE ALARMS-JSON: every Muster alarm that exists sends
@@ -1429,10 +1475,6 @@ aws configure export-credentials --format process 2>/dev/null | jq -e '.AccessKe
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "cannot identify your AWS account"
 [[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG is for $ACCOUNT"
 
-output() { # output STACK-SUFFIX OUTPUT-KEY
-  aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-$1" \
-    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
-}
 API=$(output ingestion ApiUrl) || die "cannot read stack $PREFIX-$ENVIRONMENT-ingestion"
 API=${API%/}
 TOKEN_URL=$(output ingestion TokenUrl) || die "cannot read TokenUrl"
@@ -1455,12 +1497,15 @@ case "$ENVIRONMENT" in
     die "set adminApi.testSignIn to true in $CONFIG and deploy; the smoke test signs in as each role" ;;
 esac
 
-RUN=$(date -u +%Y%m%d%H%M%S)
+# The time plus 24 random bits: two runs started in the same second never share names, so one
+# run's cleanup can never delete another run's users, collector or assets.
+RUN="$(date -u +%Y%m%d%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+[[ "$RUN" =~ ^[0-9]{14}-[0-9a-f]{6}$ ]] || die "cannot make a run ID"
 # The smoke asset's confidential value: new each run, so this run's merge records it in history.
 SMOKE_EMAIL="smoke-owner-$RUN@example.com"
 ACCESS_FROM_MS=$((($(date +%s) - 300) * 1000))
 COLLECTOR="smoke-$RUN-$(printf '%04x' $((RANDOM % 65536)))"
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || { echo "smoke-dev: cannot create a temporary directory" >&2; exit 1; }
 CLIENT_ID=""
 CLIENT_SECRET=""
 TOKEN=""
@@ -1714,8 +1759,8 @@ check "same observation again is a duplicate (202)" 202 "$(ingest /v1/observatio
 jq -e '.duplicate == 1 and .accepted == 0' "$TMP/body" >/dev/null
 expect $? "response reports duplicate"
 
-PROCESSING=$(output processing WorkerFunctionName 2>/dev/null || true)
-if [[ -z "$PROCESSING" || "$PROCESSING" == None ]]; then
+PROCESSING=$(configured_stack processing .processing.enabled WorkerFunctionName) || exit 2
+if [[ -z "$PROCESSING" ]]; then
   echo "skip processing: stack $PREFIX-$ENVIRONMENT-processing is not deployed"
   todo_sweep_unavailable
   unfinished_unavailable
@@ -1855,7 +1900,11 @@ else
   # The re-merge pass (ADR-0017 section 7). The deploy that adds its index leaves DynamoDB
   # building it; wait for that once. Then re-saving a source changes the rules without a new
   # report, and one run on demand must merge the smoke asset under the new registry version.
-  REMERGE=$(output processing RemergeFunctionName 2>/dev/null || true)
+  # The processing stack is deployed (checked above), and it always names its re-merge function:
+  # a failed lookup stops the run, and a missing name fails a check, rather than skipping these.
+  REMERGE=$(remerge_function) || exit 2
+  [[ -n "$REMERGE" ]] && found=yes || found=no
+  check "the processing stack names its re-merge function" yes "$found"
   if [[ -n "$REMERGE" && "$REMERGE" != None && -n "$ASSET_A" ]]; then
     status=$(index_status)
     deadline=$((SECONDS + ${SMOKE_INDEX_SECONDS:-1800}))
@@ -2033,8 +2082,8 @@ fi
 check "an IAM-signed request names this script's principal id" named "$(names "${IAM_REQUEST:-}" iamCaller "${IAM_CALLER:-}")"
 
 echo "--- web interface (only when web.hosting is on)"
-WEB=$(output web WebUrl 2>/dev/null || true)
-if [[ -z "$WEB" || "$WEB" == None ]]; then
+WEB=$(configured_stack web .web.hosting WebUrl) || exit 2
+if [[ -z "$WEB" ]]; then
   echo "skip web interface: stack $PREFIX-$ENVIRONMENT-web is not deployed"
 else
   SIGNIN=$(output ingestion PeopleSignInUrl) || die "cannot read PeopleSignInUrl"

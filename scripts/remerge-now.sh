@@ -49,7 +49,7 @@ FUNCTION=$(output RemergeFunctionName 2>/dev/null) || FUNCTION=""
   die "no re-merge pass in $PREFIX-$ENVIRONMENT-processing; is processing enabled and deployed?"
 [[ $(output Paused) == true ]] && die "processing is paused; the re-merge pass does not run until it is resumed"
 
-OUT=$(mktemp -d)
+OUT=$(mktemp -d) || { echo "remerge-now: cannot create a temporary directory" >&2; exit 1; }
 trap 'rm -rf "$OUT"' EXIT
 echo "remerge-now: running $FUNCTION (up to 15 minutes)"
 if ! meta=$(aws lambda invoke --region "$REGION" --function-name "$FUNCTION" --cli-read-timeout 960 \

@@ -1216,13 +1216,56 @@ file. `make smoke-quick` skips it.
 Under `removalPolicy: retain`, discarding a rebuild (by hand or by `make smoke`) removes the
 runner and its role, but leaves two things for you to delete: the target table and the runner's
 log group, `/muster/<env>/rebuild`. `make smoke` refuses to start while either exists, because
-its next cycle would create both again. Delete them once you no longer need the table. `gN` is
-the generation named in `make smoke`'s refusal, never the live `inventory.tableGeneration` or one
-in `retainedGenerations`:
+its next cycle would create both again. Before anything else, `make smoke` checks that your
+configuration's table generations (observations, control and inventory) and live tables are exactly
+the deployed storage stack's, and refuses if they differ. So an out-of-date configuration file can
+never make it redeploy without a live table, or point at the live table as a leftover. Run
+`scripts/smoke-rebuild.sh --preflight` to see those checks on their own; it changes nothing.
+
+`make smoke` calls something a leftover only on proof that an earlier rebuild of this deployment
+made it. A rebuild's target table carries two tags, `muster:rebuild-target` (its generation, `gN`)
+and `muster:stack-id` (the storage stack that made it); the runner's log group carries
+CloudFormation's own `aws:cloudformation:stack-id` and `aws:cloudformation:logical-id`
+(`RebuildLogs…`). A same-named table or log group without matching tags is not one, and the
+refusal says so: find out what it is, and do not delete it.
+
+Delete the leftovers once you no longer need the table. `gN` is the generation named in
+`make smoke`'s refusal. Check the proof yourself first. Both commands must succeed, and the two
+lines they print must be identical:
+
+```bash
+aws cloudformation describe-stacks --region REGION --stack-name <prefix>-<env>-storage \
+  --query 'Stacks[0].StackId' --output text
+ARN=$(aws dynamodb describe-table --region REGION --table-name <prefix>-<env>-inventory-gN --query Table.TableArn --output text) &&
+  aws dynamodb list-tags-of-resource --region REGION --resource-arn "$ARN" \
+    --query "Tags[?Key=='muster:rebuild-target' && Value=='gN'] && Tags[?Key=='muster:stack-id'].Value | [0]" --output text
+```
+
+If the second prints `None`, nothing, or another stack's id, stop: that table is not a leftover of
+this deployment's rebuild. Otherwise delete the table:
 
 ```bash
 aws dynamodb update-table --region REGION --table-name <prefix>-<env>-inventory-gN --no-deletion-protection-enabled
 aws dynamodb delete-table --region REGION --table-name <prefix>-<env>-inventory-gN
+```
+
+The log group needs its own proof; the table's does not cover it. All three commands must succeed.
+The first must print `0`: the processing stack no longer holds the log group (a deploy that
+stopped halfway can leave the runner deployed, and then its logs are not a leftover). The third's
+first line must equal the second's output, and its second line must start with `RebuildLogs`:
+
+```bash
+aws cloudformation list-stack-resources --region REGION --stack-name <prefix>-<env>-processing \
+  --query "length(StackResourceSummaries[?ResourceType=='AWS::Logs::LogGroup' && PhysicalResourceId=='/muster/<env>/rebuild'])" --output json
+aws cloudformation describe-stacks --region REGION --stack-name <prefix>-<env>-processing \
+  --query 'Stacks[0].StackId' --output text
+aws logs list-tags-log-group --region REGION --log-group-name /muster/<env>/rebuild \
+  --query '[tags."aws:cloudformation:stack-id", tags."aws:cloudformation:logical-id"]' --output text | tr '\t' '\n'
+```
+
+Then, and only then:
+
+```bash
 aws logs delete-log-group --region REGION --log-group-name /muster/<env>/rebuild
 ```
 

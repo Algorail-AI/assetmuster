@@ -14,6 +14,7 @@
 #
 #   make smoke                                     # quick smoke, then this
 #   scripts/smoke-rebuild.sh path/to/config.json   # another deployment configuration
+#   scripts/smoke-rebuild.sh --preflight [config]  # only the read-only checks; changes nothing
 #
 # Safety:
 #   - dev or test only, unless SMOKE_CONFIRM names the environment.
@@ -56,6 +57,8 @@ check() { # check NAME ok|failed [DETAIL]
   fi
 }
 
+PREFLIGHT=0
+[[ "${1:-}" == --preflight ]] && { PREFLIGHT=1; shift; }
 CONFIG=$(realpath "${1:-${MUSTER_CONFIG:-$ROOT/infrastructure/config/dev.json}}" 2>/dev/null) || die "no deployment configuration"
 for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
@@ -80,21 +83,103 @@ LIVE_GEN=$(jq -r '.inventory.tableGeneration // 1' "$CONFIG")
 TARGET_GEN=$(jq -r '[.inventory.tableGeneration // 1, (.inventory.retainedGenerations // [])[]] | max + 1' "$CONFIG")
 LIVE="$PREFIX-$ENVIRONMENT-inventory-g$LIVE_GEN"
 TARGET="$PREFIX-$ENVIRONMENT-inventory-g$TARGET_GEN"
+# The configuration's generations must be the deployed ones, for all three table families, because
+# the paused deploy below redeploys the whole storage stack from this file. A stale file (one from
+# before a switch to a new generation, say) would otherwise drop a live table under removalPolicy
+# destroy, or choose the live inventory table as "the next one" and call it a leftover.
+STORAGE="$PREFIX-$ENVIRONMENT-storage"
+STACK_TABLES=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$STORAGE" \
+  --query "StackResourceSummaries[?ResourceType=='AWS::DynamoDB::Table'].PhysicalResourceId" --output text) ||
+  die "cannot list the tables of stack $STORAGE"
+STORAGE_OUTPUTS=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STORAGE" \
+  --query "Stacks[0].[StackId, Outputs[?OutputKey=='ObservationsTableName'].OutputValue | [0], Outputs[?OutputKey=='ControlTableName'].OutputValue | [0], Outputs[?OutputKey=='InventoryTableName'].OutputValue | [0]]" \
+  --output text) || die "cannot read stack $STORAGE"
+read -r STORAGE_ID LIVE_OBSERVATIONS LIVE_CONTROL LIVE_INVENTORY <<<"$STORAGE_OUTPUTS"
+[[ "$STORAGE_ID" == arn:* ]] || die "cannot read the id of stack $STORAGE"
+# gens FAMILY: the generations of FAMILY's tables in the stack. Generation 1 of observations and
+# control keeps the bare name; every inventory table, and later generations, end in -gN.
+gens() {
+  tr '\t' '\n' <<<"$STACK_TABLES" | awk -v b="$PREFIX-$ENVIRONMENT-$1" -v family="$1" '
+    $0 == b && family != "inventory" { print 1; next }
+    index($0, b "-g") == 1 { s = substr($0, length(b) + 3); if (s ~ /^[0-9]+$/) print s }' | sort -n | paste -sd' '
+}
+# name FAMILY GENERATION: that table's name, as infrastructure/lib/config.ts makes it.
+name() { [[ "$1" != inventory && "$2" == 1 ]] && echo "$PREFIX-$ENVIRONMENT-$1" || echo "$PREFIX-$ENVIRONMENT-$1-g$2"; }
+for family in observations control inventory; do
+  deployed=$(gens "$family")
+  configured=$(jq -r --arg f "$family" '[.[$f].tableGeneration // 1, (.[$f].retainedGenerations // [])[]] | sort | map(tostring) | join(" ")' "$CONFIG")
+  [[ "$deployed" == "$configured" ]] ||
+    die "$CONFIG names $family generations [$configured], but stack $STORAGE has [$deployed]; bring the configuration up to date before a rebuild"
+  live=$(name "$family" "$(jq -r --arg f "$family" '.[$f].tableGeneration // 1' "$CONFIG")")
+  case "$family" in observations) actual=$LIVE_OBSERVATIONS ;; control) actual=$LIVE_CONTROL ;; *) actual=$LIVE_INVENTORY ;; esac
+  [[ "$actual" == "$live" ]] ||
+    die "$CONFIG says the live $family table is $live, but the deployed one is $actual; bring the configuration up to date before a rebuild"
+done
+DEPLOYED_GENS=$(gens inventory)
 # Under removalPolicy retain, an earlier cycle leaves its target table and the runner's log group
-# behind, and this cycle would collide with both. Refuse before pausing anything.
-LEFT_BEHIND="docs/operations/deployment.md, \"Rebuilding the inventory\", says how to delete it"
-if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableStatus --output text 2>&1); then
-  die "$TARGET already exists, left by an earlier rebuild; delete it first ($LEFT_BEHIND)"
+# behind, and this cycle would collide with both. Refuse before pausing anything. Something is
+# called a leftover only on positive proof that an earlier rebuild of this deployment made it:
+# the table's muster:rebuild-target and muster:stack-id tags (lib/storage-stack.ts), the log
+# group's CloudFormation tags. Anything else with the same name is not ours to delete.
+LEFT_BEHIND="docs/operations/deployment.md, \"Rebuilding the inventory\", says how to confirm and delete it"
+NOT_OURS="find out what it is: this script will not call it a leftover"
+# Each resource is judged on its own proof, and both are reported before the run stops, so a
+# proven table never stands in for an unproven log group, or the other way round.
+LEFTOVERS=()
+if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableArn --output text 2>&1); then
+  if tags=$(aws dynamodb list-tags-of-resource --region "$REGION" --resource-arn "$left" \
+    --query "[Tags[?Key=='muster:rebuild-target'].Value | [0], Tags[?Key=='muster:stack-id'].Value | [0]]" --output text); then
+    read -r tag_target tag_stack <<<"$tags"
+    if [[ "$tag_target" == "g$TARGET_GEN" && "$tag_stack" == "$STORAGE_ID" ]]; then
+      LEFTOVERS+=("table $TARGET: its tags show it was the target of an earlier, discarded rebuild of this deployment; delete it ($LEFT_BEHIND)")
+    else
+      LEFTOVERS+=("table $TARGET exists outside stack $STORAGE without the tags an earlier rebuild of this deployment leaves; $NOT_OURS")
+    fi
+  else
+    LEFTOVERS+=("table $TARGET exists, and its tags cannot be read; $NOT_OURS")
+  fi
 elif ! grep -q ResourceNotFoundException <<<"$left"; then
   die "cannot tell whether $TARGET exists: ${left:0:160}"
 fi
 RUNNER_LOGS="/muster/$ENVIRONMENT/rebuild"
+# Counts use JSON output: with text output the CLI applies the query to each page, so a count
+# would print once per page.
 left=$(aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$RUNNER_LOGS" \
-  --query "length(logGroups[?logGroupName=='$RUNNER_LOGS'])" --output text) || die "cannot list the log groups"
-[[ "$left" == 0 ]] || die "log group $RUNNER_LOGS already exists, left by an earlier rebuild; delete it first ($LEFT_BEHIND)"
+  --query "length(logGroups[?logGroupName=='$RUNNER_LOGS'])" --output json) || die "cannot list the log groups"
+if [[ "$left" != 0 ]]; then
+  if PROCESSING_ID=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+      --query 'Stacks[0].StackId' --output text) &&
+    tags=$(aws logs list-tags-log-group --region "$REGION" --log-group-name "$RUNNER_LOGS" \
+      --query "[tags.\"aws:cloudformation:stack-id\", tags.\"aws:cloudformation:logical-id\"]" --output text); then
+    read -r tag_stack tag_logical <<<"$tags"
+    # Made by this stack's runner, and no longer in the stack: a half-finished deploy can leave the
+    # runner deployed, and then its log group is not a leftover at all.
+    if ! in_stack=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+      --query "length(StackResourceSummaries[?ResourceType=='AWS::Logs::LogGroup' && PhysicalResourceId=='$RUNNER_LOGS'])" \
+      --output json); then
+      LEFTOVERS+=("log group $RUNNER_LOGS exists, and stack $PREFIX-$ENVIRONMENT-processing cannot be listed; $NOT_OURS")
+    elif [[ "$in_stack" != 0 ]]; then
+      LEFTOVERS+=("log group $RUNNER_LOGS still belongs to stack $PREFIX-$ENVIRONMENT-processing (a rebuild runner is deployed); finish or roll back that deploy first")
+    elif [[ "$tag_stack" == "$PROCESSING_ID" && "$tag_logical" == RebuildLogs* ]]; then
+      LEFTOVERS+=("log group $RUNNER_LOGS: its tags show an earlier rebuild of this deployment left it; delete it ($LEFT_BEHIND)")
+    else
+      LEFTOVERS+=("log group $RUNNER_LOGS exists without the tags an earlier rebuild of this deployment leaves; $NOT_OURS")
+    fi
+  else
+    LEFTOVERS+=("log group $RUNNER_LOGS exists, and its owner cannot be read; $NOT_OURS")
+  fi
+fi
+if [[ ${#LEFTOVERS[@]} -gt 0 ]]; then
+  printf 'smoke-rebuild: %s\n' "${LEFTOVERS[@]}" >&2
+  die "an earlier cycle's resources are in the way (above); nothing was changed"
+fi
+if [[ $PREFLIGHT -eq 1 ]]; then
+  echo "smoke-rebuild: preflight passed: the configuration matches every deployed table generation; a cycle would rebuild $LIVE into $TARGET"
+  exit 0
+fi
 STACKS=("$PREFIX-$ENVIRONMENT-storage" "$PREFIX-$ENVIRONMENT-processing")
 RUN_ID="smoke-$(date -u +%Y%m%d%H%M%S)"
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || { echo "smoke-rebuild: cannot create a temporary directory" >&2; exit 1; }
 # Four shards: enough to prove the parallel runner, light on a small deployment.
 jq --argjson g "$TARGET_GEN" '.processing.paused = true | .rebuild = ((.rebuild // {}) + {enabled: true, targetGeneration: $g, shards: (.rebuild.shards // 4)})' \
   "$CONFIG" > "$TMP/paused.json" || die "cannot write the paused configuration"

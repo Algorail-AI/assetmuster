@@ -29,6 +29,8 @@ jqr() { printf '%s' "$INPUT" | jq -r "try ($1) catch empty" 2>/dev/null || true;
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=lib/shell-words.sh
+source "$HERE/lib/shell-words.sh" || exit 0   # misconfig → fail-open, as for the allowlist
 ALLOWLIST="${EGRESS_ALLOWLIST:-$ROOT/.claude/egress-allowlist.txt}"
 [[ -r "$ALLOWLIST" ]] || exit 0   # misconfig → fail-open
 
@@ -53,22 +55,49 @@ looks_like_host() {
 extract_hosts() {
   local cmd="$1"
   grep -oE '[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9._:@/-]+' <<<"$cmd" | while read -r u; do url_host "$u"; done
-  grep -oE '[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:' <<<"$cmd" | sed -E 's/^[^@]*@//; s/:$//'
+  # Segments split at ; & | and newlines outside quotes (lib/shell-words.sh).
+  sw_split "$cmd"
+  local segs=("${SW_SEGMENTS[@]}") seg tok first
+  # user@host: addresses (git, ssh and the rest), except in an scp or rsync command, whose
+  # operands are read below with their option values skipped.
+  for seg in "${segs[@]}"; do
+    sw_tokenize "$seg"; first=""
+    for tok in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
+      sw_bare "$tok"
+      case "|$SW_LEADING_WORDS|" in *"|$SW_BARE|"*) continue ;; esac
+      first="${SW_BARE##*/}"; break
+    done
+    case "$first" in scp|rsync) continue ;; esac
+    grep -oE '[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:' <<<"$seg" | sed -E 's/^[^@]*@//; s/:$//'
+  done
   # Bare host arguments: for each network tool, take its first non-flag,
   # non-URL argument and keep it only if it has the shape of a hostname or IP.
-  local seg tok tool
-  while IFS= read -r seg; do
-    # shellcheck disable=SC2206
-    local toks=($seg)
+  # Words are split without expansion (lib/shell-words.sh): quotes and backslashes are resolved
+  # as the shell would, and a wildcard is never matched against the filesystem.
+  local tool
+  for seg in "${segs[@]}"; do
+    sw_tokenize "$seg"
     tool=""; skip=false
-    for tok in "${toks[@]}"; do
-      tok="${tok//\"/}"; tok="${tok//\'/}"
+    for tok in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
+      sw_bare "$tok"; tok="$SW_BARE"
       if [[ -z "$tool" ]]; then
-        case "$tok" in curl|wget|nc|ncat|telnet|ssh) tool="$tok" ;; esac
+        case "${tok##*/}" in curl|wget|nc|ncat|telnet|ssh) tool="${tok##*/}" ;; esac
         continue
       fi
       [[ "$tok" == *://* ]] && break              # URL target: handled by the URL scan above
+      if [[ "$skip" == jump ]]; then skip=false; remote_hosts "$tok"; continue; fi
+      if [[ "$skip" == sshopt ]]; then skip=false; ssh_option "$tok"; continue; fi
       if [[ "$skip" == true ]]; then skip=false; continue; fi
+      # ssh reaches more hosts than its target: jump hosts (-J, -o ProxyJump) and whatever a
+      # ProxyCommand runs.
+      if [[ "$tool" == ssh ]]; then
+        case "$tok" in
+          -J) skip=jump; continue ;;
+          -J?*) remote_hosts "${tok#-J}"; continue ;;
+          -o) skip=sshopt; continue ;;
+          -o?*) ssh_option "${tok#-o}"; continue ;;
+        esac
+      fi
       # Flags that take a value, per tool. Everything else starting with '-' is
       # a bare switch (curl -L, nc -u, ssh -v) and must NOT swallow the host.
       case "$tool" in
@@ -92,7 +121,102 @@ extract_hosts() {
       looks_like_host "$tok" && printf '%s\n' "$tok"
       break
     done
-  done < <(printf '%s\n' "$cmd" | tr ';&|' '\n\n\n')
+  done
+  # scp and rsync: any operand, at either end of the transfer, with a colon before its first slash
+  # is remote: host:path, user@host:path, [v6-address]:path, or rsync's host::module. The host is
+  # not held to a name shape (an ssh alias, an underscore, a trailing dot all reach a real host);
+  # the result is only ever "ask". Options that take a value consume it, so `--exclude 'a:*'` is
+  # not a host; scp's -J names jump hosts, which are hosts too.
+  local op valflags
+  for seg in "${segs[@]}"; do
+    sw_tokenize "$seg"
+    tool=""; skip=false
+    for op in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
+      sw_bare "$op"; op="$SW_BARE"
+      if [[ -z "$tool" ]]; then
+        case "${op##*/}" in scp|rsync) tool="${op##*/}" ;; esac
+        continue
+      fi
+      if [[ "$skip" == jump ]]; then skip=false; remote_hosts "$op"; continue; fi
+      if [[ "$skip" == sshopt ]]; then skip=false; ssh_option "$op"; continue; fi
+      if [[ "$skip" == rsh ]]; then skip=false; rsh_hosts "$op"; continue; fi
+      if [[ "$skip" == true ]]; then skip=false; continue; fi
+      case "$tool" in
+        scp) valflags='-c|-F|-i|-l|-o|-P|-S|-D|-X' ;;
+        *) valflags='-e|--rsh|--rsync-path|-f|--filter|--exclude|--include|--exclude-from|--include-from|--files-from|-T|--temp-dir|--partial-dir|--compare-dest|--copy-dest|--link-dest|--backup-dir|--suffix|--chmod|--chown|--usermap|--groupmap|--timeout|--contimeout|--bwlimit|--port|--password-file|--out-format|--log-file|--log-file-format|--max-size|--min-size|-B|--block-size|--modify-window|--iconv|-M|--remote-option|--checksum-choice|--cc|--compress-choice|--zc|--compress-level|--zl|--max-delete|--sockopts|--info|--debug|--outbuf|--stop-after|--stop-at|--address|--protocol|--skip-compress|--early-input|--max-alloc|--write-batch|--only-write-batch|--read-batch|--copy-as' ;;
+      esac
+      if [[ "$op" == -* ]]; then
+        # The ssh underneath reaches more hosts: scp's -J and -o, rsync's -e/--rsh command line.
+        if [[ "$tool" == scp ]]; then
+          case "$op" in
+            -J) skip=jump; continue ;;
+            -J?*) remote_hosts "${op#-J}"; continue ;;
+            -o) skip=sshopt; continue ;;
+            -o?*) ssh_option "${op#-o}"; continue ;;
+          esac
+        else
+          case "$op" in
+            -e | --rsh) skip=rsh; continue ;;
+            --rsh=*) rsh_hosts "${op#--rsh=}"; continue ;;
+            -e?*) rsh_hosts "${op#-e}"; continue ;;
+          esac
+        fi
+        if [[ "$op" != *=* ]]; then case "|$valflags|" in *"|$op|"*) skip=true ;; esac; fi
+        continue
+      fi
+      [[ "$op" == *://* ]] && continue   # a URL: the URL scan above has it
+      if [[ "$op" =~ ^([^@/:]+@)?(\[[^]/]*\]|[^/:]+): ]]; then remote_hosts "${BASH_REMATCH[2]}"; fi
+    done
+  done
+}
+
+# ssh_option OPTION: the hosts an ssh -o option reaches besides the target. ProxyJump names jump
+# hosts. A ProxyCommand runs any command, so it is reported as the name "ProxyCommand", which is
+# never allowlisted: it always asks.
+ssh_option() {
+  # OpenSSH separates an option's name from its value with `=`, spaces or tabs.
+  local v="$1" k
+  k="${v%%[=[:space:]]*}"; k="${k,,}"
+  [[ "$v" == *[=[:space:]]* ]] && v="${v#*[=[:space:]]}" || v=""
+  v="${v#"${v%%[!=[:space:]]*}"}"
+  case "$k" in
+    proxyjump) [[ -z "$v" || "${v,,}" == none ]] || remote_hosts "$v" ;;
+    proxycommand) [[ -z "$v" || "${v,,}" == none ]] || printf '%s\n' ProxyCommand ;;
+  esac
+  return 0
+}
+
+# rsh_hosts COMMAND-LINE: the jump and proxy hosts in an ssh command line given to rsync -e.
+rsh_hosts() {
+  local w next="" words
+  sw_tokenize "$1"; words=(${SW_WORDS[@]+"${SW_WORDS[@]}"})
+  for w in ${words[@]+"${words[@]}"}; do
+    case "$next" in
+      J) next=""; remote_hosts "$w"; continue ;;
+      o) next=""; ssh_option "$w"; continue ;;
+    esac
+    case "$w" in
+      -J) next=J ;;
+      -J?*) remote_hosts "${w#-J}" ;;
+      -o) next=o ;;
+      -o?*) ssh_option "${w#-o}" ;;
+    esac
+  done
+  return 0
+}
+
+# remote_hosts LIST: print each host in a comma-separated list of [user@]host[:port] or
+# [user@][v6]:port, without user, port, brackets, or one trailing dot (a fully qualified name
+# reaches the same host).
+remote_hosts() {
+  local h parts=()
+  IFS=, read -r -a parts <<<"$1"   # split on commas only; nothing is globbed
+  for h in ${parts[@]+"${parts[@]}"}; do
+    h="${h#*@}"
+    if [[ "$h" == \[* ]]; then h="${h#[}"; h="${h%%]*}"; else h="${h%%:*}"; fi
+    h="${h%.}"
+    [[ -n "$h" ]] && printf '%s\n' "$h"
+  done
 }
 
 is_allowed() {
