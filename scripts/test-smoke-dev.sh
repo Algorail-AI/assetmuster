@@ -4,6 +4,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SMOKE="$HERE/smoke-dev.sh"
 TMPD="$(mktemp -d)" || { echo "test-smoke-dev: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
+[[ -n "$TMPD" && -d "$TMPD" && "$TMPD" != / ]] || exit 1 # never carry on with an empty or root path
 # Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
 for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
 # Nor do the AWS config and credentials files or the instance role: a call a stub misses fails.

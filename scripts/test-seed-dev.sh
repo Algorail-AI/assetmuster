@@ -4,6 +4,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$HERE/seed-dev.sh"
 TMPD="$(mktemp -d)" || { echo "test-seed-dev: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
+[[ -n "$TMPD" && -d "$TMPD" && "$TMPD" != / ]] || exit 1 # never carry on with an empty or root path
 # Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
 for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
 # Nor do the AWS config and credentials files or the instance role: a call a stub misses fails.
@@ -44,7 +45,7 @@ case "$method $url" in
   "GET "*/iam/v1/schema) reply 200 '{"assetTypes":[{"name":"virtual-system"},{"name":"physical-system"},{"name":"cloud-resource"},{"name":"network-device"},{"name":"container"},{"name":"specialized-equipment"}]}' ;;
   "PUT "*/iam/v1/sources/*) reply 200 '{}' ;;
   "POST "*/iam/v1/collectors) [[ -n "${STUB_CONFLICT:-}" ]] && { reply 409 '{}'; exit 0; }
-    [[ -n "${STUB_NO_SECRET:-}" ]] && reply 201 '{}' || reply 201 '{"credentials":{"clientId":"c1","clientSecret":"s1"}}' ;;
+    [[ -n "${STUB_NO_SECRET:-}" ]] && reply 201 '{}' || reply 201 "${STUB_CREDENTIALS:-{\"credentials\":{\"clientId\":\"c1\",\"clientSecret\":\"s1\"}}}" ;;
   "DELETE "*/iam/v1/collectors/*) reply 204 '' ;;
   *oauth2/token) n=$(($(cat "$TOKEN_CALLS" 2>/dev/null || echo 0) + 1)); echo "$n" > "$TOKEN_CALLS"
     [[ -n "${STUB_TOKEN_ONCE:-}" && $n -gt 1 ]] && { reply 400 '{"error":"invalid_client"}'; exit 0; }
@@ -108,11 +109,15 @@ done
 # A token is only what a 200 answer gives as a string of token characters: anything else means
 # no token, and no batch is sent.
 for body in '{"access_token":42}' '{"access_token":"t1\"\noutput = /tmp/x"}' '{"access_token":""}' '{}' \
-            '{"access_token":"t1\n"}' '{"access_token":"t1\n\n"}' '{"access_token":"t=1"}'; do
+            '{"access_token":"t1\n"}' '{"access_token":"t1\n\n"}' '{"access_token":"t=1"}' \
+            '{"access_token":"t1"} {"access_token":"t2"}'; do
   STUB_TOKEN_BODY=$body run
   [[ $rc -eq 2 && "$out" == *"no token for the new collector"* && $(ls "$TMPD/batches" | wc -l) -eq 0 ]] &&
     ok "a token answer of $body is not a token" || bad "token $body ($rc): $(tail -1 <<<"$out")"
 done
+STUB_CREDENTIALS='{"credentials":{"clientId":"c1","clientSecret":"s1"}} {"credentials":{"clientId":"c2","clientSecret":"s2"}}' run
+[[ $rc -eq 2 && "$out" == *"without credentials"* ]] && grep -q 'DELETE .*/collectors/' "$CURL_LOG" &&
+  ok "a registration answer holding two objects gives no credentials" || bad "two credential objects ($rc)"
 STUB_TOKEN_BODY='{"access_token":"t1"}' STUB_TOKEN_CODE=500 run
 [[ $rc -eq 2 && $(ls "$TMPD/batches" | wc -l) -eq 0 ]] && ok "a token from a failed request is not used" || bad "token on HTTP 500 ($rc)"
 # Counts spelled 100.0 or 1e2 are the same whole numbers, and reach the totals as plain integers.

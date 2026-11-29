@@ -150,7 +150,15 @@ if [[ "$left" != 0 ]]; then
     tags=$(aws logs list-tags-log-group --region "$REGION" --log-group-name "$RUNNER_LOGS" \
       --query "[tags.\"aws:cloudformation:stack-id\", tags.\"aws:cloudformation:logical-id\"]" --output text); then
     read -r tag_stack tag_logical <<<"$tags"
-    if [[ "$tag_stack" == "$PROCESSING_ID" && "$tag_logical" == RebuildLogs* ]]; then
+    # Made by this stack's runner, and no longer in the stack: a half-finished deploy can leave the
+    # runner deployed, and then its log group is not a leftover at all.
+    if ! in_stack=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+      --query "length(StackResourceSummaries[?ResourceType=='AWS::Logs::LogGroup' && PhysicalResourceId=='$RUNNER_LOGS'])" \
+      --output text); then
+      LEFTOVERS+=("log group $RUNNER_LOGS exists, and stack $PREFIX-$ENVIRONMENT-processing cannot be listed; $NOT_OURS")
+    elif [[ "$in_stack" != 0 ]]; then
+      LEFTOVERS+=("log group $RUNNER_LOGS still belongs to stack $PREFIX-$ENVIRONMENT-processing (a rebuild runner is deployed); finish or roll back that deploy first")
+    elif [[ "$tag_stack" == "$PROCESSING_ID" && "$tag_logical" == RebuildLogs* ]]; then
       LEFTOVERS+=("log group $RUNNER_LOGS: its tags show an earlier rebuild of this deployment left it; delete it ($LEFT_BEHIND)")
     else
       LEFTOVERS+=("log group $RUNNER_LOGS exists without the tags an earlier rebuild of this deployment leaves; $NOT_OURS")

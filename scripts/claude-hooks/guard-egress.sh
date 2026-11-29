@@ -85,7 +85,19 @@ extract_hosts() {
         continue
       fi
       [[ "$tok" == *://* ]] && break              # URL target: handled by the URL scan above
+      if [[ "$skip" == jump ]]; then skip=false; remote_hosts "$tok"; continue; fi
+      if [[ "$skip" == sshopt ]]; then skip=false; ssh_option "$tok"; continue; fi
       if [[ "$skip" == true ]]; then skip=false; continue; fi
+      # ssh reaches more hosts than its target: jump hosts (-J, -o ProxyJump) and whatever a
+      # ProxyCommand runs.
+      if [[ "$tool" == ssh ]]; then
+        case "$tok" in
+          -J) skip=jump; continue ;;
+          -J?*) remote_hosts "${tok#-J}"; continue ;;
+          -o) skip=sshopt; continue ;;
+          -o?*) ssh_option "${tok#-o}"; continue ;;
+        esac
+      fi
       # Flags that take a value, per tool. Everything else starting with '-' is
       # a bare switch (curl -L, nc -u, ssh -v) and must NOT swallow the host.
       case "$tool" in
@@ -126,14 +138,29 @@ extract_hosts() {
         continue
       fi
       if [[ "$skip" == jump ]]; then skip=false; remote_hosts "$op"; continue; fi
+      if [[ "$skip" == sshopt ]]; then skip=false; ssh_option "$op"; continue; fi
+      if [[ "$skip" == rsh ]]; then skip=false; rsh_hosts "$op"; continue; fi
       if [[ "$skip" == true ]]; then skip=false; continue; fi
       case "$tool" in
         scp) valflags='-c|-F|-i|-l|-o|-P|-S|-D|-X' ;;
         *) valflags='-e|--rsh|--rsync-path|-f|--filter|--exclude|--include|--exclude-from|--include-from|--files-from|-T|--temp-dir|--partial-dir|--compare-dest|--copy-dest|--link-dest|--backup-dir|--suffix|--chmod|--chown|--usermap|--groupmap|--timeout|--contimeout|--bwlimit|--port|--password-file|--out-format|--log-file|--log-file-format|--max-size|--min-size|-B|--block-size|--modify-window|--iconv|-M|--remote-option|--checksum-choice|--cc|--compress-choice|--zc|--compress-level|--zl|--max-delete|--sockopts|--info|--debug|--outbuf|--stop-after|--stop-at|--address|--protocol|--skip-compress|--early-input|--max-alloc|--write-batch|--only-write-batch|--read-batch|--copy-as' ;;
       esac
       if [[ "$op" == -* ]]; then
-        if [[ "$tool" == scp && "$op" == -J ]]; then skip=jump; continue; fi
-        if [[ "$tool" == scp && "$op" == -J?* ]]; then remote_hosts "${op#-J}"; continue; fi
+        # The ssh underneath reaches more hosts: scp's -J and -o, rsync's -e/--rsh command line.
+        if [[ "$tool" == scp ]]; then
+          case "$op" in
+            -J) skip=jump; continue ;;
+            -J?*) remote_hosts "${op#-J}"; continue ;;
+            -o) skip=sshopt; continue ;;
+            -o?*) ssh_option "${op#-o}"; continue ;;
+          esac
+        else
+          case "$op" in
+            -e | --rsh) skip=rsh; continue ;;
+            --rsh=*) rsh_hosts "${op#--rsh=}"; continue ;;
+            -e?*) rsh_hosts "${op#-e}"; continue ;;
+          esac
+        fi
         if [[ "$op" != *=* ]]; then case "|$valflags|" in *"|$op|"*) skip=true ;; esac; fi
         continue
       fi
@@ -141,6 +168,40 @@ extract_hosts() {
       if [[ "$op" =~ ^([^@/:]+@)?(\[[^]/]*\]|[^/:]+): ]]; then remote_hosts "${BASH_REMATCH[2]}"; fi
     done
   done
+}
+
+# ssh_option OPTION: the hosts an ssh -o option reaches besides the target. ProxyJump names jump
+# hosts. A ProxyCommand runs any command, so it is reported as the name "ProxyCommand", which is
+# never allowlisted: it always asks.
+ssh_option() {
+  local v="$1" k
+  k="${v%%[= ]*}"; k="${k,,}"
+  [[ "$v" == *[=\ ]* ]] && v="${v#*[= ]}" || v=""
+  v="${v#"${v%%[! =]*}"}"
+  case "$k" in
+    proxyjump) [[ -z "$v" || "${v,,}" == none ]] || remote_hosts "$v" ;;
+    proxycommand) [[ -z "$v" || "${v,,}" == none ]] || printf '%s\n' ProxyCommand ;;
+  esac
+  return 0
+}
+
+# rsh_hosts COMMAND-LINE: the jump and proxy hosts in an ssh command line given to rsync -e.
+rsh_hosts() {
+  local w next="" words
+  sw_tokenize "$1"; words=(${SW_WORDS[@]+"${SW_WORDS[@]}"})
+  for w in ${words[@]+"${words[@]}"}; do
+    case "$next" in
+      J) next=""; remote_hosts "$w"; continue ;;
+      o) next=""; ssh_option "$w"; continue ;;
+    esac
+    case "$w" in
+      -J) next=J ;;
+      -J?*) remote_hosts "${w#-J}" ;;
+      -o) next=o ;;
+      -o?*) ssh_option "${w#-o}" ;;
+    esac
+  done
+  return 0
 }
 
 # remote_hosts LIST: print each host in a comma-separated list of [user@]host[:port] or

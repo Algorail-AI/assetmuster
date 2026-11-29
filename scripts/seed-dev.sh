@@ -107,8 +107,10 @@ refresh_token() { # sets TOKEN, a collector token renewed after 10 of its 15 min
       -d "grant_type=client_credentials&scope=$SCOPE" "$TOKEN_URL") || code=000
     if [[ "$code" == 200 ]]; then
       # Checked in jq, on the string as sent: the shell's $(...) would drop trailing newlines first.
-      TOKEN=$(jq -r 'if (.access_token | type) == "string" and (.access_token | test("\\A[A-Za-z0-9._~+/-]+=*\\z"))
-        then .access_token else empty end' "$TMP/token" 2>/dev/null) || TOKEN=""
+      # Exactly one JSON value: jq reads a stream, and two objects would make two lines.
+      TOKEN=$(jq -rs 'if length == 1 and (.[0].access_token | type) == "string"
+          and (.[0].access_token | test("\\A[A-Za-z0-9._~+/-]+=*\\z"))
+        then .[0].access_token else empty end' "$TMP/token" 2>/dev/null) || TOKEN=""
     fi
     rm -f "$TMP/token"
     TOKEN_AT=$SECONDS
@@ -248,8 +250,10 @@ code=$(admin POST /v1/collectors "$(jq -cn --arg c "$COLLECTOR" '{collectorId: $
 [[ "$code" == 400 || "$code" == 409 ]] && REGISTERED=0
 [[ "$code" == 201 ]] || die "cannot register the collector (HTTP $code): $(head -c 300 "$TMP/body")"
 # Checked in jq, on the strings as sent (see refresh_token).
-CLIENT_ID=$(jq -r '.credentials.clientId | if type == "string" and test("\\A[A-Za-z0-9._~+/-]+=*\\z") then . else empty end' "$TMP/body" 2>/dev/null)
-CLIENT_SECRET=$(jq -r '.credentials.clientSecret | if type == "string" and test("\\A[A-Za-z0-9._~+/-]+=*\\z") then . else empty end' "$TMP/body" 2>/dev/null)
+CLIENT_ID=$(jq -rs 'if length == 1 then .[0].credentials.clientId else null end
+  | if type == "string" and test("\\A[A-Za-z0-9._~+/-]+=*\\z") then . else empty end' "$TMP/body" 2>/dev/null)
+CLIENT_SECRET=$(jq -rs 'if length == 1 then .[0].credentials.clientSecret else null end
+  | if type == "string" and test("\\A[A-Za-z0-9._~+/-]+=*\\z") then . else empty end' "$TMP/body" 2>/dev/null)
 rm -f "$TMP/body"
 # They go into curl's config, so they must be plain token characters (no quote or newline).
 [[ -n "$CLIENT_ID" && -n "$CLIENT_SECRET" ]] ||

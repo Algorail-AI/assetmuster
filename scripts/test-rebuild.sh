@@ -5,6 +5,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$HERE/rebuild.sh"
 SMOKE="$HERE/smoke-rebuild.sh"
 TMPD="$(mktemp -d)" || { echo "test-rebuild: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
+[[ -n "$TMPD" && -d "$TMPD" && "$TMPD" != / ]] || exit 1 # never carry on with an empty or root path
 # Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
 for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
 # Nor do the AWS config and credentials files or the instance role: a call a stub misses fails.
@@ -36,6 +37,7 @@ case "$*" in
   *EvidenceBucketName*) echo "muster-dev-evidence" ;;
   *ControlTableName*) echo "muster-dev-control" ;;
   *InventoryTableName*) echo "${STUB_LIVE_TABLE:-muster-dev-inventory-g1}" ;;
+  *list-stack-resources*muster-dev-processing*) echo "${STUB_LOGS_IN_STACK:-0}" ;;
   *list-stack-resources*)
     [[ -n "${STUB_STACK_FAIL:-}" ]] && { echo "An error occurred (Throttling) when calling the ListStackResources operation" >&2; exit 254; }
     printf '%b\n' "${STUB_STACK_TABLES:-muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1}" ;;
@@ -269,6 +271,11 @@ done
 scfg dev; STUB_RUNNER_LOGS=1 STUB_LOG_STACK="$P/muster-dev-processing/p1" STUB_LOG_LOGICAL=RebuildLogs1A2B3C4D srun
 [[ $rc -eq 2 && "$out" == *"an earlier rebuild of this deployment left it; delete it"* ]] &&
   ok "the runner's log group from this deployment's earlier rebuild is named a leftover" || bad "tagged logs ($rc): $out"
+# A half-finished deploy can leave the runner deployed: its log group, with the right tags, is then
+# still the stack's, and is not called a leftover.
+scfg dev; STUB_RUNNER_LOGS=1 STUB_LOGS_IN_STACK=1 STUB_LOG_STACK="$P/muster-dev-processing/p1" STUB_LOG_LOGICAL=RebuildLogs1A2B3C4D srun
+[[ $rc -eq 2 && "$out" == *"still belongs to stack muster-dev-processing"* && "$out" != *"delete it ("* ]] &&
+  ok "a log group the processing stack still holds is not called a leftover" || bad "deployed logs ($rc): $out"
 scfg dev; STUB_RUNNER_LOGS=1 STUB_LOG_STACK="$P/muster-dev-processing/OTHER" STUB_LOG_LOGICAL=RebuildLogs1A2B3C4D srun
 [[ $rc -eq 2 && "$out" == *"will not call it a leftover"* ]] && ok "a same-named log group from another stack is not called a leftover" || bad "foreign logs ($rc): $out"
 # Both resources are judged, each on its own proof: a proven table does not vouch for a log group.

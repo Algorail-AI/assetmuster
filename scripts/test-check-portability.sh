@@ -4,12 +4,13 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK="$HERE/check-portability.sh"
 TMP="$(mktemp -d)" || { echo "test-check-portability: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMP"' EXIT
+[[ -n "$TMP" && -d "$TMP" && "$TMP" != / ]] || exit 1 # never carry on with an empty or root path
 fails=0
 ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }
 
 # The script cds to its own repo root, so run it against a copy with fixtures.
-mk() { rm -rf "$TMP/repo"; mkdir -p "$TMP/repo/scripts" "$TMP/repo/backend/src"; cp "$CHECK" "$TMP/repo/scripts/"; }
+mk() { [[ -n "$TMP" && -d "$TMP" && "$TMP" != / ]] || { echo "test-check-portability: no temporary directory" >&2; exit 1; }; rm -rf "$TMP/repo"; mkdir -p "$TMP/repo/scripts" "$TMP/repo/backend/src"; cp "$CHECK" "$TMP/repo/scripts/"; }
 
 mk; printf 'const a = `arn:${Aws.PARTITION}:s3:::${b}`;\n' > "$TMP/repo/backend/src/a.ts"
 bash "$TMP/repo/scripts/check-portability.sh" >/dev/null && ok "partition token passes" || bad "partition token flagged"
@@ -91,5 +92,16 @@ else [[ $rc -eq 2 ]] && ok "a directory named like an error message is not mista
 mk; ( cd "$TMP/repo" && git init -q ); printf 'export const ok = 1;\n' > "$TMP/repo/backend/src/gone.ts"
 ( cd "$TMP/repo" && git add -A >/dev/null 2>&1 ); rm -f "$TMP/repo/backend/src/gone.ts"; printf 'export const ok = 1;\n' > "$TMP/repo/backend/src/a.ts"
 bash "$TMP/repo/scripts/check-portability.sh" >/dev/null 2>&1 && ok "a tracked file deleted in the working tree is skipped" || bad "deleted tracked file"
+
+# A tracked file whose whole directory was deleted in the working tree is skipped too.
+mk; ( cd "$TMP/repo" && git init -q ); mkdir -p "$TMP/repo/backend/src/gone/deeper"; printf 'export const ok = 1;\n' > "$TMP/repo/backend/src/gone/deeper/a.ts"
+( cd "$TMP/repo" && git add -A >/dev/null 2>&1 ); rm -r -- "$TMP/repo/backend/src/gone"; printf 'export const ok = 1;\n' > "$TMP/repo/backend/src/b.ts"
+bash "$TMP/repo/scripts/check-portability.sh" >/dev/null 2>&1 && ok "a tracked file whose directory was deleted is skipped" || bad "deleted directory"
+# A tracked symbolic link it cannot follow to a readable file stops the check.
+mk; ( cd "$TMP/repo" && git init -q ); mkdir -p "$TMP/repo/outside"; printf 'const acct = "444455556666";\n' > "$TMP/repo/outside/t.ts"
+ln -s ../../outside/t.ts "$TMP/repo/backend/src/link.ts"; ( cd "$TMP/repo" && git add -A >/dev/null 2>&1 ); chmod 000 "$TMP/repo/outside"
+out=$(bash "$TMP/repo/scripts/check-portability.sh" 2>&1); rc=$?; chmod 755 "$TMP/repo/outside"
+if [[ $(id -u) -eq 0 ]]; then ok "unfollowable link (skipped: root)"
+else [[ $rc -eq 2 && "$out" == *"symbolic link"* ]] && ok "a link to an unreadable file fails the check" || bad "unfollowable link ($rc): $out"; fi
 
 [[ $fails -eq 0 ]] && { echo "PASS check-portability"; exit 0; } || { echo "FAILED check-portability: $fails"; exit 1; }

@@ -41,6 +41,7 @@ run 2 'git push origin "$BRANCH"'
 
 # Fixtures: one repository on main, one on a feature branch, under a path with a space in it.
 TOP="$(mktemp -d)" || { echo "test-guard-git-push: cannot create a temporary directory" >&2; exit 1; }
+[[ -n "$TOP" && -d "$TOP" && "$TOP" != / ]] || exit 1 # never carry on with an empty or root path
 trap 'rm -rf "$TOP"' EXIT
 FIX="$TOP/with space"
 for r in onmain:main onfeature:feature 'semi;colon:main'; do
@@ -103,6 +104,11 @@ run 2 "(export GIT_DIR=$F/.git); git push"
 run 2 "false && export GIT_DIR=$F/.git; git push"
 # A backslash-newline joins lines; it is not an argument.
 run 2 $'git push \\\n  origin'
+# With several GIT_DIR settings, which is in force cannot be told: refused.
+run 2 "export GIT_DIR=$M/.git; (export GIT_DIR=$F/.git); git push"
+# An apostrophe in a comment is not a quote: the next line is still checked.
+run 2 $'# don\'t worry\ngit push'
+run 2 $'ls # it\'s fine\ngit push origin main'
 
 # Options the parser does not know may take a value that hides the subcommand: blocked.
 run 2 "git --config-env user.name=HOME push origin main"

@@ -38,5 +38,10 @@ run 2 "git add src/file?.ts"
 run 0 "git commit -m 'fix *bold* text'"
 # A separator inside quotes does not hide the add.
 run 2 "git add 'a;b' .env"
+# After --, a word starting with - is a path, so its wildcard is checked too.
+run 2 "git add -- -key*"
+run 0 "git add -- -notes.txt"
+# An apostrophe in a comment is not a quote: the next line is still checked.
+run 2 $'# don\'t worry\ngit add .env'
 
 [[ $fails -eq 0 ]] && { echo "PASS guard-secrets"; exit 0; } || { echo "FAILED guard-secrets: $fails"; exit 1; }

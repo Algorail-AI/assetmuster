@@ -34,13 +34,20 @@ while IFS= read -r -d '' f; do
   # Tests and sample data may use literal regions and ids as fixtures; they do not ship.
   [[ "$f" =~ (\.test\.[tj]sx?$|/test/|/tests/|/__tests__/|^config/example-observations/|^examples/[^/]+/samples/) ]] && continue
   if [[ ! -f "$f" ]]; then
-    # Not a regular file (a directory, a link to nothing): nothing to read. Deleted in the working
-    # tree, though git still lists it: its directory can be entered and it is not there. Anything
-    # else, such as a directory on its path that cannot be entered, stops the check: a file is
-    # never silently left out. (Decided by the filesystem, never by the text of an error.)
-    [[ -e "$f" || -L "$f" ]] && continue
-    d=$(dirname -- "$f")
-    [[ -d "$d" && -x "$d" ]] && continue
+    # Decided by the filesystem, never by the text of an error:
+    # - a directory: nothing to read;
+    # - a symbolic link that does not lead to a readable regular file: it cannot be checked, so the
+    #   check stops (the scanned folders hold none);
+    # - deleted in the working tree, though git still lists it: the nearest part of its path that
+    #   is still there is a directory that can be entered;
+    # - anything else, such as a directory on its path that cannot be entered: the check stops.
+    # A file is never silently left out.
+    [[ -d "$f" && ! -L "$f" ]] && continue
+    [[ -L "$f" ]] && cannot "$f: a symbolic link to something that is not a readable file"
+    d="$f"
+    while [[ ! -e "$d" && ! -L "$d" && "$d" == */* ]]; do d="${d%/*}"; done
+    [[ ! -e "$d" && ! -L "$d" ]] && d=.
+    [[ "$d" != "$f" && -d "$d" && -x "$d" ]] && continue
     cannot "$f: a directory on its path cannot be entered"
   fi
   files+=("$f")

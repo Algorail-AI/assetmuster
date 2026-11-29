@@ -33,8 +33,12 @@ sw_tokenize() {
         if ((i + 1 < n)) && [[ "${s:i+1:1}" == $'\n' ]]; then i=$((i + 1)); continue; fi
         if ((i + 1 < n)); then i=$((i + 1)); word+="${s:i:1}"; fi
         have=true ;;
-      ' ' | $'\t')
+      ' ' | $'\t' | $'\n')
         if [[ "$have" == true ]]; then SW_WORDS+=("$word"); word=""; have=false; fi ;;
+      '#')
+        # A # that starts a word starts a comment: the rest of the text is not words.
+        if [[ "$have" == false ]]; then break; fi
+        word+="$c" ;;
       *) word+="$c"; have=true ;;
     esac
   done
@@ -76,6 +80,14 @@ sw_split() {
       "'" | '"') q="$c"; seg+="$c" ;;
       '\') seg+="$c"; if ((i + 1 < n)); then i=$((i + 1)); seg+="${s:i:1}"; fi ;;
       ';' | '&' | '|' | $'\n') SW_SEGMENTS+=("$seg"); seg="" ;;
+      '#')
+        # A # that starts a word starts a comment, to the end of the line: an apostrophe in it is
+        # not a quote, and the newline still ends the segment.
+        if [[ -z "$seg" || "${seg: -1}" == [[:space:]] || "${seg: -1}" == [\(\{] ]]; then
+          while ((i + 1 < n)) && [[ "${s:i+1:1}" != $'\n' ]]; do i=$((i + 1)); done
+        else
+          seg+="$c"
+        fi ;;
       *) seg+="$c" ;;
     esac
   done

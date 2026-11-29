@@ -12,7 +12,9 @@ ok()  { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails+1)); }
 
 # 1a. Every `$(mktemp -d)` assignment is followed on its line by a stop on failure.
-unchecked=$(grep -n -E '=\$?\(?"?\$\(mktemp -d\)' "$ROOT"/scripts/*.sh "$ROOT"/scripts/claude-hooks/*.sh "$ROOT"/Makefile | grep -v '||' || true)
+# The stop must really stop: "|| exit" or "|| die" on the same line, not merely a message.
+unchecked=$(grep -n -E '=\$?\(?"?\$\(mktemp -d\)' "$ROOT"/scripts/*.sh "$ROOT"/scripts/claude-hooks/*.sh "$ROOT"/Makefile |
+  grep -v -E '\|\|.*\b(exit|die)\b' || true)
 if [[ -z "$unchecked" ]]; then ok "every mktemp -d is checked"
 else
   # Stop here: running a test whose allocation is unchecked with a failing TMPDIR is exactly the

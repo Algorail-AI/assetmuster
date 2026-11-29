@@ -37,8 +37,12 @@ for seg in "${SW_SEGMENTS[@]}"; do
   # The guard never expands a wildcard (that could walk the whole filesystem), so it cannot see
   # what `git add sec*` would stage: a wildcard pathspec in an add is refused instead.
   if [[ "$GCP_SUBCOMMAND" == "add" ]]; then
+    paths=false   # after --, every word is a path, even one starting with -
     for a in ${GCP_ARGS[@]+"${GCP_ARGS[@]}"}; do
-      [[ "$a" == -* ]] && continue
+      if [[ "$paths" == false ]]; then
+        [[ "$a" == -- ]] && { paths=true; continue; }
+        [[ "$a" == -* ]] && continue
+      fi
       [[ "$a" == *[\*\?\[]* ]] && block "git add with a wildcard ($a); the guard cannot check what it matches. Stage the files by name."
     done
   fi

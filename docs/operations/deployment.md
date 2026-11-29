@@ -1249,10 +1249,14 @@ aws dynamodb update-table --region REGION --table-name <prefix>-<env>-inventory-
 aws dynamodb delete-table --region REGION --table-name <prefix>-<env>-inventory-gN
 ```
 
-The log group needs its own proof; the table's does not cover it. Both commands must succeed, the
-first line of the second must equal the first's, and its second line must start with `RebuildLogs`:
+The log group needs its own proof; the table's does not cover it. All three commands must succeed.
+The first must print `0`: the processing stack no longer holds the log group (a deploy that
+stopped halfway can leave the runner deployed, and then its logs are not a leftover). The third's
+first line must equal the second's output, and its second line must start with `RebuildLogs`:
 
 ```bash
+aws cloudformation list-stack-resources --region REGION --stack-name <prefix>-<env>-processing \
+  --query "length(StackResourceSummaries[?ResourceType=='AWS::Logs::LogGroup' && PhysicalResourceId=='/muster/<env>/rebuild'])" --output text
 aws cloudformation describe-stacks --region REGION --stack-name <prefix>-<env>-processing \
   --query 'Stacks[0].StackId' --output text
 aws logs list-tags-log-group --region REGION --log-group-name /muster/<env>/rebuild \

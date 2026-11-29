@@ -136,7 +136,10 @@ for seg in "${SW_SEGMENTS[@]}"; do
         block "the push's repository is chosen by an unresolved shell expansion; cannot verify it isn't main."
     done
     # An exported GIT_DIR may not reach this push (it may sit in a finished subshell or an untaken
-    # branch), so each directory is checked both with and without it.
+    # branch), so each directory is checked both with and without it. With more than one, which of
+    # them is in force cannot be told: refused.
+    [[ ${#EXPORTED[@]} -le 1 ]] ||
+      block "a push that takes its branch from the checkout follows several GIT_DIR or GIT_WORK_TREE settings; name an explicit destination (git push origin <branch>)."
     variants=(without)
     [[ ${#EXPORTED[@]} -gt 0 ]] && variants+=(with)
     for variant in "${variants[@]}"; do
