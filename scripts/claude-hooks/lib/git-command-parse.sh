@@ -40,10 +40,41 @@ gcp_has_word() {
   return 1
 }
 
-# Parse a single shell segment. Sets GCP_SUBCOMMAND, GCP_ARGS, GCP_GLOBAL, GCP_WORDS, GCP_UNSURE.
+# gcp_hidden MODE SUBCOMMAND...: true when the words in GCPH_RAW (as written) and GCPH_BARE (bare,
+# from sw_bare) run git in a way the parser cannot read, with one of the SUBCOMMANDs: a word
+# naming git or holding an expansion, followed later in the segment by the subcommand, or git
+# followed directly by an expansion (git $'push'). In MODE "subst" only a command substitution
+# ($(...), a backtick, <(...)) counts as the start: in a git command's own arguments, or a search
+# tool's, a plain word git is text. Sets GCPH_WHY to what was found.
+gcp_hidden() {
+  local mode="$1"; shift
+  local n=${#GCPH_RAW[@]} j r b s armed=false start
+  for ((j = 0; j < n; j++)); do
+    r="${GCPH_RAW[j]}"; b="${GCPH_BARE[j]}"
+    if [[ "$armed" == true ]]; then
+      for s in "$@"; do [[ "$b" == "$s" ]] && { GCPH_WHY="git $s"; return 0; }; done
+    fi
+    start=false
+    if [[ "$mode" == subst ]]; then
+      [[ "$r" == *'$('* || "$r" == *'`'* || "$r" == '('* ]] && start=true
+    else
+      [[ "$b" == git || "$b" == */git || "$r" == *'$'* || "$r" == *'`'* ]] && start=true
+    fi
+    [[ "$start" == true ]] || continue
+    armed=true
+    if [[ "$b" == git || "$b" == */git ]] && ((j + 1 < n)) && [[ "${GCPH_RAW[j+1]}" == *'$'* || "${GCPH_RAW[j+1]}" == *'`'* ]]; then
+      GCPH_WHY="git with a subcommand written as an expansion"; return 0
+    fi
+  done
+  return 1
+}
+
+# Parse a single shell segment. Sets GCP_SUBCOMMAND (and GCP_SUB_RAW, as written), GCP_ARGS,
+# GCP_GLOBAL, GCP_WORDS, GCP_UNSURE.
 gcp_parse_segment() {
   local seg="$1"
   GCP_SUBCOMMAND=""
+  GCP_SUB_RAW=""
   GCP_ARGS=()
   GCP_RAW_ARGS=()
   GCP_GLOBAL=()
@@ -127,6 +158,7 @@ gcp_parse_segment() {
   (( i < n )) || return 1
 
   GCP_SUBCOMMAND="${tokens[$i],,}"
+  GCP_SUB_RAW="${raw[$i]}"
   i=$((i+1))
   while (( i < n )); do
     t="${SW_WORDS[$i]}"

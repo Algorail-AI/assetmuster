@@ -66,6 +66,27 @@ run 0 'git add config/.env.example docs/.env.sample'
 run 2 'git add config/.env.example .env'
 # A command longer than the guard reads is refused.
 run 2 "$(printf 'echo %0500d; ' $(seq 1 40))"
+# Redirections with & in them do not end the command.
+run 2 'git add 2>&1 .env'
+run 2 'git add &>/dev/null .env'
+# Pathspec magic and case: git stages .env for each of these.
+run 2 "git add -f ':(literal).env'"
+run 2 "git add -f ':(icase).ENV'"
+run 2 'git --icase-pathspecs add -f .ENV'
+# Only the whole safe name is exempt.
+run 2 'git add config/.env.example.backup'
+# Paths read from a file or standard input cannot be checked.
+run 2 "git add --pathspec-from-file=- <<< '.env'"
+run 2 'git commit --pathspec-from-file=paths.txt -m wip'
+# The subcommand written as an expansion, and other shells.
+run 2 "git \$'add' .env"
+run 2 'git log $(git add .env)'
+run 2 "echo 'git add .env' | sh"
+run 2 "trap -- 'git add .env' EXIT"
+# Honest commands that mention git add as text.
+run 0 'rg -n -e git -e add docs/'
+run 0 "bash -c 'printf \"%s\\n\" \"\$1\"' _ 'git add .env'"
+run 0 $'git commit -F - <<\'X\'\nExplain git add and git commit.\nX'
 
 # The guard's own failures block: bad input, a missing jq, no usable temporary directory.
 try_hook() { # try_hook EXPECT LABEL INPUT [env assignments...]
@@ -76,6 +97,10 @@ try_hook() { # try_hook EXPECT LABEL INPUT [env assignments...]
 }
 ENV_ADD="$(jq -n '{tool_input:{command:"git add .env"}}')"
 try_hook 2 "input that is not JSON" 'not json' PATH="$PATH"
+try_hook 2 "a command that is not text" '{"tool_input":{"command":17}}' PATH="$PATH"
+try_hook 2 "no input at all" '' PATH="$PATH"
+printf '{' | bash "$HOOK" >/dev/null 2>&-; rc=$?
+[[ $rc -eq 2 ]] && echo "ok (2): bad input with standard error closed" || { echo "FAIL: closed standard error gave $rc"; fails=$((fails+1)); }
 TOP="$(mktemp -d)" || { echo "test-guard-secrets: cannot create a temporary directory" >&2; exit 1; }
 [[ -n "$TOP" && -d "$TOP" && "$TOP" != / ]] || exit 1 # never carry on with an empty or root path
 trap 'rm -rf "$TOP"' EXIT

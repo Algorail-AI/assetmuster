@@ -11,17 +11,20 @@ bad() { echo "FAIL: $1"; fails=$((fails+1)); }
 
 jq -e . "$SETTINGS" >/dev/null 2>&1 && ok "settings.json parses" || { bad "settings.json does not parse"; exit 1; }
 
-# Every PreToolUse hook: a positive timeout of at most 30 seconds, and onFailure "block".
+# Every PreToolUse hook: exactly `bash <guard>`, a 30-second timeout, onFailure "block", and not
+# async (Claude Code ignores onFailure on an async hook).
 loose="$(jq -r '.hooks.PreToolUse[]? | .matcher as $m | .hooks[]?
-  | select((.timeout | type) != "number" or .timeout <= 0 or .timeout > 30 or .onFailure != "block")
-  | "\($m): \(.args // [.command] | join(" "))"' "$SETTINGS")"
-[[ -z "$loose" ]] && ok "every PreToolUse hook has a timeout of at most 30 s and blocks on failure" ||
-  bad "PreToolUse hooks without a 30 s timeout or onFailure block: $loose"
+  | select(.type != "command" or .command != "bash" or ((.args // []) | length) != 1
+           or (.args[0] | test("^\\$\\{CLAUDE_PROJECT_DIR\\}/scripts/claude-hooks/guard-[a-z-]+\\.sh$") | not)
+           or .timeout != 30 or .onFailure != "block" or .async == true or .asyncRewake == true)
+  | "\($m): \(.command) \(.args // [] | join(" "))"' "$SETTINGS")"
+[[ -z "$loose" ]] && ok "every PreToolUse hook is bash <guard>, with a 30 s timeout, blocks on failure, and is not async" ||
+  bad "PreToolUse hooks not wired that way: $loose"
 
 # Each guard is wired where it belongs.
 wired() { # wired MATCHER GUARD
-  jq -e --arg m "$1" --arg g "$2" \
-    'any(.hooks.PreToolUse[]? | select(.matcher == $m) | .hooks[]?; (.args // []) | any(endswith("/scripts/claude-hooks/" + $g)))' \
+  jq -e --arg m "$1" --arg a "\${CLAUDE_PROJECT_DIR}/scripts/claude-hooks/$2" \
+    'any(.hooks.PreToolUse[]? | select(.matcher == $m) | .hooks[]?; .args == [$a])' \
     "$SETTINGS" >/dev/null
 }
 for pair in Bash:guard-git-push.sh Bash:guard-secrets.sh Bash:guard-egress.sh WebFetch:guard-egress.sh; do

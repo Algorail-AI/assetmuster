@@ -58,6 +58,43 @@ run 2 'cat <(git push origin main)'
 run 2 $'$\'\\x67it\' push origin main'
 run 2 '"$GIT" push origin feature-branch'
 run 0 'echo the push is done'
+# A redirection with & or | in it (2>&1, &>, >|) does not end the command: the words after it
+# are still arguments.
+run 2 'git push origin 2>&1 main'
+run 2 'git push origin &>/dev/null main'
+run 2 'git push origin >|/dev/null main'
+run 0 'git push origin feature-branch 2>&1 | tee push.log'
+# A redirection target holding a command substitution runs it.
+run 2 'git status >$(git push origin main)'
+# A command substitution inside another git command runs a push of its own.
+run 2 'git log $(git push origin main)'
+run 2 'git diff --no-index README.md <(git push origin main)'
+# The subcommand written as an expansion.
+run 2 "git \$'push' origin main"
+run 2 'git "$(echo push)" origin main'
+run 2 "timeout 5 git \$'push' origin main"
+run 2 '$(command -v git) push origin main'
+# More ways of handing a command to another shell.
+run 2 "trap -- 'git push origin main' EXIT"
+run 2 "env -S 'git push origin main'"
+run 2 "flock /tmp/guard.lock -c 'git push origin main'"
+run 2 "git rebase -x 'git push origin main' HEAD~1"
+run 2 "git submodule foreach 'git push origin main'"
+run 2 "csh -c 'git push origin main'"
+run 2 "bash <<< 'git push origin main'"
+run 2 "echo 'git push origin main' | sh"
+run 2 $'cat <<\'EOF\' | sh\ntimeout 5 git push origin feature-branch\nEOF'
+run 2 $'bash <<\'EOF\'\ngit push origin main\nEOF'
+# Honest commands that mention git and push as text.
+run 0 'rg -n -e git -e push docs/'
+run 0 "bash -c 'printf \"%s\\n\" \"\$1\"' _ 'git push origin main'"
+run 0 $'cat > notes.md <<\'X\'\nTo publish, run git push origin feature-branch.\nX'
+run 0 $'git commit -F - <<\'X\'\nExplain why timeout 5 git push is refused.\nX'
+# A here-document line that starts with a push is still read, as before; an unquoted one runs
+# its command substitutions; << in arithmetic is a shift, not a here-document.
+run 2 $'cat > notes.md <<\'X\'\ngit push origin main\nX'
+run 2 $'cat <<EOF\n$(git push origin main)\nEOF'
+run 2 $'echo $((a << b))\ntimeout 5 git push origin feature-branch'
 
 # Fixtures: one repository on main, one on a feature branch, under a path with a space in it.
 TOP="$(mktemp -d)" || { echo "test-guard-git-push: cannot create a temporary directory" >&2; exit 1; }
@@ -98,6 +135,15 @@ run 2 "cd - && git push"
 run 2 "popd && git push"
 run 2 'git -C "$OTHER" push'
 run 2 "git -C \"$FIX/missing\" push"
+# Quoted digits are an argument, not a file descriptor: '9' is the remote and main the refspec.
+run 2 "git push '9'>/dev/null main"
+run 2 'git push 2>&1 origin main'
+# A shell started in another directory or repository cannot be checked from here.
+run 2 "env -C $M sh -c 'git push'"
+run 2 "GIT_DIR=$M/.git bash -c 'git push'"
+# A child shell's cd ends with it; eval's cd does not.
+run 0 "sh -c 'cd $M && pwd'; git push"
+run 2 "eval 'cd $M'; git push"
 run 2 "git -C $M push origin HEAD"
 run 0 "git -C $M push origin feature"
 run 0 "git -C $F push"
@@ -145,11 +191,30 @@ run 2 $'\t\ngit push origin main'
 start=$SECONDS
 run 2 "ls /*/*/*/*/*/*; git push origin main"
 (( SECONDS - start < 10 )) && echo "ok: a wildcard word costs no time" || { echo "FAIL: the guard expanded a wildcard ($((SECONDS - start))s)"; fails=$((fails+1)); }
-# Too many directory changes to check for a push that takes its branch from the checkout.
+# run_msg EXPECT TEXT COMMAND: as run, and the reason given must contain TEXT.
+run_msg() {
+  local expect="$1" want="$2" cmd="$3" json out rc
+  json="$(jq -n --arg c "$cmd" --arg d "$PWD" '{tool_input:{command:$c}, cwd:$d}')"
+  out="$(printf '%s' "$json" | timeout 20 bash "$HOOK" 2>&1 >/dev/null)"; rc=$?
+  if [[ "$rc" != "$expect" || "$out" != *"$want"* ]]; then
+    echo "FAIL: expected $expect with '$want', got $rc ($out) for: ${cmd:0:80}"; fails=$((fails+1))
+  else
+    echo "ok ($rc, $want): ${cmd:0:80}"
+  fi
+}
+# Too many directory changes to check for a push that takes its branch from the checkout: from
+# a feature branch, so only the limit can refuse it.
+cd "$FIX/onfeature" || exit 1
 many=""; for i in $(seq 1 20); do many+="cd $F; cd .; "; done
-run 2 "${many}git push"
-# A command longer than the guard reads is refused, git or not.
-run 2 "$(printf 'echo %0500d; ' $(seq 1 40))"
+run_msg 2 "more directory changes than the guard checks" "${many}git push"
+run_msg 0 "" "cd $F; cd .; git push"
+# A command longer than the guard reads is refused, git or not; trailing newlines count.
+run_msg 2 "longer than 16384" "$(printf 'echo %0500d; ' $(seq 1 40))"
+printf -v nl_tail '%16400s' ''; run_msg 2 "longer than 16384" "true${nl_tail// /$'\n'}"
+# Work stays bounded at the limit: many shell-looking words do not rescan the whole command.
+start=$SECONDS
+run 0 "printf '%s\\n' $(printf 'sh %.0s' $(seq 1 5000))"
+(( SECONDS - start < 15 )) && echo "ok: shell-looking words cost linear time" || { echo "FAIL: shell-looking words took $((SECONDS - start))s"; fails=$((fails+1)); }
 
 # Outside any repository, a push that takes its branch from the checkout cannot be checked.
 mkdir -p "$TOP/plain" && cd "$TOP/plain" || exit 1
@@ -166,6 +231,13 @@ try_hook() { # try_hook EXPECT LABEL INPUT [env assignments...] -- hook path is 
 GOOD="$(jq -n '{tool_input:{command:"echo hi"}}')"
 try_hook 2 "input that is not JSON" 'not json' PATH="$PATH"
 try_hook 2 "input whose tool_input is not an object" '{"tool_input":"git push origin main"}' PATH="$PATH"
+try_hook 2 "a command that is not text" '{"tool_input":{"command":17}}' PATH="$PATH"
+try_hook 2 "no input at all" '' PATH="$PATH"
+cd "$FIX/onfeature" || exit 1
+try_hook 2 "a session directory that does not exist" '{"tool_input":{"command":"git push"},"cwd":"/nonexistent/dir"}' PATH="$PATH"
+cd "$HERE" || exit 1
+printf '{' | bash "$HOOK" >/dev/null 2>&-; rc=$?
+[[ $rc -eq 2 ]] && echo "ok (2): bad input with standard error closed" || { echo "FAIL: closed standard error gave $rc"; fails=$((fails+1)); }
 NOJQ="$TOP/nojq"; mkdir -p "$NOJQ" || exit 1
 for t in cat dirname git; do ln -s "$(command -v "$t")" "$NOJQ/$t"; done
 try_hook 2 "jq missing" "$GOOD" PATH="$NOJQ"

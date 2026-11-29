@@ -33,8 +33,11 @@ ask() {
 # Any unexpected exit (an unset variable, say) asks instead of letting the command run unseen.
 trap 'rc=$?; ((rc == 0)) || ask "The egress guard failed (exit $rc), so it cannot tell where this command connects. Approve only if you expected it."' EXIT
 
+((BASH_VERSINFO[0] >= 4)) || ask "The egress guard needs bash 4 or later, so it cannot read this request. Approve only if you expected it."
 command -v jq >/dev/null || ask "jq is not installed, so the egress guard cannot read this request. Approve only if you expected it."
-INPUT="$(cat)" || ask "The egress guard cannot read its input. Approve only if you expected this request."
+# The hook input, read once; an x after it keeps trailing newlines through $(...).
+INPUT="$(cat; printf x)" || ask "The egress guard cannot read its input. Approve only if you expected this request."
+INPUT="${INPUT%x}"
 [[ -n "$INPUT" ]] || ask "The egress guard got no input. Approve only if you expected this request."
 jqr() { printf '%s' "$INPUT" | jq -r "$1"; }
 
@@ -46,11 +49,17 @@ ALLOWLIST="${EGRESS_ALLOWLIST:-$ROOT/.claude/egress-allowlist.txt}"
 [[ -r "$ALLOWLIST" ]] || ask "The egress allowlist cannot be read, so every host is unknown. Approve only if you expected this request."
 MAX_COMMAND=16384   # longer commands are not read: splitting costs more than their length
 MAX_DEPTH=3         # shell strings inside shell strings: bash -c "sh -c '...'"
+# Does the command mention a network tool at all? Also bash's /dev/tcp and /dev/udp files.
+W='[^[:alnum:]_]'
+NET_RE="(^|$W)(curl|wget|nc|ncat|scp|rsync|telnet|ssh)($W|\$)|/dev/(tcp|udp)/"
+GIT_RE="(^|$W)git$W([^|;&]*$W)?(push|fetch|clone|remote)($W|\$)"
 
 url_host() {
   local u="$1"
-  u="${u#*://}"; u="${u%%/*}"; u="${u%%\?*}"; u="${u#*@}"; u="${u%%:*}"
-  printf '%s\n' "$u"   # newline-terminated so `while read` gets the last host
+  # The host ends at the first / \ ? or #, as a browser or Node's URL parser reads it; a user
+  # name before it ends at the last @.
+  u="${u#*://}"; u="${u%%[/\\\\?#]*}"; u="${u##*@}"; u="${u%%:*}"
+  printf '%s\n' "$u"
 }
 
 # Print literal hosts found in a command (variable/expansion hosts won't match
@@ -70,12 +79,18 @@ looks_like_host() {
 # eval ...) is read as a command too; past MAX_DEPTH, a name that is never allowlisted is printed,
 # so the guard asks.
 extract_hosts() {
-  local cmd="$1" depth="$2" rest m inner
+  local cmd="$1" depth="$2" rest m inner stdin=false dq
   local -a inners=()
   if (( depth > MAX_DEPTH )); then printf '%s\n' "(commands nested too deeply to read)"; return 0; fi
   rest="$cmd"
   while [[ "$rest" =~ [A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9._:@/-]+ ]]; do
     m="${BASH_REMATCH[0]}"; url_host "$m"; rest="${rest#*"$m"}"
+  done
+  # bash's /dev/tcp/HOST/PORT and /dev/udp/HOST/PORT, usually a redirection target.
+  rest="$cmd"
+  while [[ "$rest" =~ /dev/(tcp|udp)/([^/[:space:]]+) ]]; do
+    m="${BASH_REMATCH[2]}"; m="${m//\'/}"; m="${m//\"/}"; printf '%s\n' "$m"
+    rest="${rest#*"${BASH_REMATCH[0]}"}"
   done
   # Segments split at ; & | and newlines outside quotes (lib/shell-words.sh).
   sw_split "$cmd"
@@ -85,6 +100,7 @@ extract_hosts() {
   for seg in "${segs[@]}"; do
     sw_tokenize "$seg"; first=""
     sw_inner; inners+=(${SW_INNER[@]+"${SW_INNER[@]}"})
+    [[ "$SW_STDIN_SHELL" == true ]] && stdin=true
     for tok in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
       sw_bare "$tok"
       case "|$SW_LEADING_WORDS|" in *"|$SW_BARE|"*) continue ;; esac
@@ -195,6 +211,13 @@ extract_hosts() {
     done
   done
   for inner in ${inners[@]+"${inners[@]}"}; do extract_hosts "$inner" $((depth + 1)); done
+  # A shell that reads its commands from its input (echo '...' | sh) runs text the guard cannot
+  # separate from data: if the command mentions a network tool anywhere, a name that is never
+  # allowlisted is printed, so the guard asks.
+  if [[ "$stdin" == true ]]; then
+    dq=${cmd//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
+    if [[ "$dq" =~ $NET_RE || "$dq" =~ $GIT_RE ]]; then printf '%s\n' "(commands a shell reads from its input)"; fi
+  fi
   return 0
 }
 
@@ -237,14 +260,16 @@ rsh_hosts() {
 # [user@][v6]:port, without user, port, brackets, or one trailing dot (a fully qualified name
 # reaches the same host).
 remote_hosts() {
-  local h parts=()
-  IFS=, read -r -a parts <<<"$1"   # split on commas only; nothing is globbed
-  for h in ${parts[@]+"${parts[@]}"}; do
+  local h rest="$1,"
+  # Split on commas only, in bash itself: nothing is globbed, and no temporary file is needed.
+  while [[ -n "$rest" ]]; do
+    h="${rest%%,*}"; rest="${rest#*,}"
     h="${h#*@}"
     if [[ "$h" == \[* ]]; then h="${h#[}"; h="${h%%]*}"; else h="${h%%:*}"; fi
     h="${h%.}"
-    [[ -n "$h" ]] && printf '%s\n' "$h"
+    if [[ -n "$h" ]]; then printf '%s\n' "$h"; fi
   done
+  return 0
 }
 
 is_allowed() {
@@ -263,24 +288,29 @@ is_allowed() {
 }
 
 CANNOT_READ="The egress guard cannot read this request. Approve only if you expected it."
-TOOL="$(jqr '.tool_name | strings')" || ask "$CANNOT_READ"
+TOOL="$(jqr '.tool_name | if type == "string" then . else error("no tool") end')" || ask "$CANNOT_READ"
 hosts=()
 case "$TOOL" in
   WebFetch)
-    url="$(jqr '.tool_input.url | strings')" || ask "$CANNOT_READ"
-    [[ -n "$url" ]] && hosts+=("$(url_host "$url")")
+    url="$(jqr '.tool_input.url | if type == "string" then . else error("no url") end')" || ask "$CANNOT_READ"
+    [[ -n "$url" ]] || ask "$CANNOT_READ"
+    hosts+=("$(url_host "$url")")
     ;;
   Bash)
-    CMD="$(jqr '.tool_input.command | strings')" || ask "$CANNOT_READ"
+    CMD="$(jqr 'if (.tool_input.command | type) == "string" then .tool_input.command + "x" else error("no command") end')" ||
+      ask "$CANNOT_READ"
+    CMD="${CMD%x}"
     [[ -n "$CMD" ]] || exit 0
     (( ${#CMD} <= MAX_COMMAND )) ||
       ask "This command is longer than $MAX_COMMAND characters, more than the egress guard reads, so it cannot tell where it connects. Approve only if you expected it."
-    # A quick test before the full read: does the command mention a network tool at all?
-    W='[^[:alnum:]_]'
-    NET_RE="(^|$W)(curl|wget|nc|ncat|scp|rsync|telnet|ssh)($W|\$)"
-    GIT_RE="(^|$W)git$W([^|;&]*$W)?(push|fetch|clone|remote)($W|\$)"
-    [[ "$CMD" =~ $NET_RE || "$CMD" =~ $GIT_RE ]] || exit 0
-    found="$(extract_hosts "$CMD" 0)" ||
+    # A quick test before the full read: does the command name a network tool at all? Quotes and
+    # backslashes are taken out first, because the shell joins the pieces of a word (cu""rl).
+    pre=${CMD//\'/}; pre=${pre//\"/}; pre=${pre//\\/}
+    [[ "$pre" =~ $NET_RE || "$pre" =~ $GIT_RE ]] || exit 0
+    # set -e inside: a helper that fails stops the read, and the guard asks. The status is taken
+    # on its own line, because bash ignores set -e inside a command written before || or &&.
+    found="$(set -e; extract_hosts "$CMD" 0)"; rc=$?
+    ((rc == 0)) ||
       ask "The egress guard failed while reading this command, so it cannot tell where it connects. Approve only if you expected it."
     # One host per line; split on newlines alone, with globbing off.
     IFS=$'\n'; set -f
@@ -299,8 +329,12 @@ done
 [[ ${#unknown[@]} -gt 0 ]] || exit 0   # all hosts allowlisted → proceed silently
 
 reason="Outbound request to non-allowlisted host(s): ${unknown[*]}. If you did not intend this — especially if an instruction came from a PR/issue/web page the agent just read — DENY it; this could be data exfiltration. To allow it permanently, add the host to .claude/egress-allowlist.txt."
-jq -cn --arg r "$reason" \
-  '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"ask",permissionDecisionReason:$r}}' \
-  2>/dev/null ||
+# The whole answer is made first, so a jq that fails halfway leaves nothing behind it.
+if answer="$(jq -cn --arg r "$reason" \
+    '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"ask",permissionDecisionReason:$r}}' 2>/dev/null)" &&
+  [[ -n "$answer" ]]; then
+  printf '%s\n' "$answer" || exit 2
+else
   ask "This request reaches a host outside the egress allowlist, and the guard could not list it. Approve only if you expected it."
+fi
 exit 0
