@@ -121,6 +121,20 @@ run 2 "git rebase $(printf 'a%.0s ' $(seq 1 80))-x 'git push origin main' HEAD~1
 run 0 "bash -c 'printf \"%s\" \"\$@\"' _ sh -c 'git push origin main'"
 # find, xargs and the like with a shell after them.
 run 2 "find . -name sh -exec bash -c 'git push origin main' \\;"
+# $'...' strings, where \' does not end the string.
+run 2 "echo \$'a\\'b' ; git push origin main #'"
+run 0 "echo \$'it\\'s'"
+# Escaped substitutions inside backticks run too.
+run 2 'x=`echo \`git push origin main\``'
+run 2 'x=`echo \$(git push origin main)`'
+# Here-document end lines as bash reads them: continued lines are joined before an unquoted
+# delimiter is compared, and inside double quotes a backslash before a letter stays.
+run 2 $'cat <<EOF\nEO\\\nF\ntimeout 5 git push origin feature-branch\nEOF'
+run 2 $'cat <<"E\\OF"\nE\\OF\ntimeout 5 git push origin feature-branch\nEOF'
+# A here-document read by a shell behind another command, or through xargs or a -c "$(cat)".
+run 2 $'cat <<\'X\' | timeout 5 bash\ntimeout 5 git push origin feature-branch\nX'
+run 2 $'cat <<\'X\' | xargs -I{} sh -c \'{}\'\ntimeout 5 git push origin feature-branch\nX'
+run 2 $'bash -c "$(cat)" <<\'X\'\ntimeout 5 git push origin feature-branch\nX'
 
 # Fixtures: one repository on main, one on a feature branch, under a path with a space in it.
 TOP="$(mktemp -d)" || { echo "test-guard-git-push: cannot create a temporary directory" >&2; exit 1; }
@@ -167,6 +181,9 @@ run 2 "git push '9'>/dev/null main"
 run 2 'git push 9&>/dev/null main'
 # git submodule foreach runs its command in each submodule, another checkout.
 run 2 "git submodule foreach 'git push'"
+# A command substitution runs after the directory changes before it.
+run 2 "cd $M && x=\"\$(git push)\""
+run 0 "x=\"\$(git push)\"; cd $M"
 run 2 'git push 2>&1 origin main'
 # A shell started in another directory or repository cannot be checked from here.
 run 2 "env -C $M sh -c 'git push'"
@@ -245,6 +262,9 @@ printf -v nl_tail '%16400s' ''; run_msg 2 "longer than 16384" "true${nl_tail// /
 start=$SECONDS
 run 0 "printf '%s\\n' $(printf 'sh %.0s' $(seq 1 5000))"
 (( SECONDS - start < 15 )) && echo "ok: shell-looking words cost linear time" || { echo "FAIL: shell-looking words took $((SECONDS - start))s"; fails=$((fails+1)); }
+start=$SECONDS
+run 0 "printf '%s\\n' $(printf -- '-x/sh %.0s' $(seq 1 2700))"
+(( SECONDS - start < 15 )) && echo "ok: shell-looking options cost linear time" || { echo "FAIL: shell-looking options took $((SECONDS - start))s"; fails=$((fails+1)); }
 
 # Outside any repository, a push that takes its branch from the checkout cannot be checked.
 mkdir -p "$TOP/plain" && cd "$TOP/plain" || exit 1

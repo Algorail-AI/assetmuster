@@ -28,9 +28,42 @@ _sw_deep() {
   if (( ${#FUNCNAME[@]} > SW_MAX_NEST )); then _sw_unsure "constructs nested too deeply"; _SW_END=$_SW_N; return 0; fi
   return 1
 }
-# _sw_record START END EXEC: _SW_S[START, END) is a command substitution's body; EXEC is 1 when
-# it is unquoted, so its output may itself run as a command.
-_sw_record() { SW_SUBST+=("${_SW_S:$1:$2-$1}"); SW_SUBST_EXEC+=("$3"); return 0; }
+# _sw_record START END EXEC [TICK]: _SW_S[START, END) is a command substitution's body. EXEC is 1
+# when it is unquoted, so its output may itself run as a command. TICK 1 marks a backtick body, in
+# which bash turns \` \$ and \\ back into ` $ and \ before running it. SW_SUBST_SEG holds the
+# number of top-level segments before it, so a guard can check it in its place in the command.
+_sw_record() {
+  local body="${_SW_S:$1:$2-$1}" out="" i c
+  if [[ "${4:-0}" == 1 && "$body" == *'\'* ]]; then
+    for ((i = 0; i < ${#body}; i++)); do
+      c="${body:i:1}"
+      if [[ "$c" == '\' && "${body:i+1:1}" == [\`\$\\] ]]; then i=$((i + 1)); c="${body:i:1}"; fi
+      out+="$c"
+    done
+    body="$out"
+  fi
+  SW_SUBST+=("$body"); SW_SUBST_EXEC+=("$3"); SW_SUBST_SEG+=("${#SW_SEGMENTS[@]}")
+  return 0
+}
+
+# _sw_continues LINE: true when LINE ends in an unescaped backslash, which joins it to the next.
+_sw_continues() {
+  local t="$1" n=0
+  while [[ "$t" == *'\' ]]; do t="${t%?}"; n=$((n + 1)); done
+  ((n % 2 == 1))
+}
+
+# _sw_ansi I: I is at the $ of $'...', in which a backslash escapes the next character (\' too).
+_sw_ansi() {
+  local i
+  for ((i = $1 + 2; i < _SW_N; i++)); do
+    case "${_SW_S:i:1}" in
+      '\') i=$((i + 1)) ;;
+      "'") _SW_END=$i; return 0 ;;
+    esac
+  done
+  _sw_unsure "an unclosed quote"; _SW_END=$_SW_N; return 0
+}
 
 # The scanners below read _SW_S (length _SW_N) from an index and set _SW_END to the index of the
 # construct's last character, or _SW_N when it never closes (and then mark it unsure). REC is 1
@@ -53,18 +86,19 @@ _sw_dquote() {
     case "$c" in
       '"') _SW_END=$i; return 0 ;;
       '\') i=$((i + 1)) ;;
-      '`') _sw_cmd $((i + 1)) tick; ((${2:-0})) && _sw_record $((i + 1)) "$_SW_END" 0; i=$_SW_END ;;
+      '`') _sw_cmd $((i + 1)) tick; ((${2:-0})) && _sw_record $((i + 1)) "$_SW_END" 0 1; i=$_SW_END ;;
       '$') _sw_dollar "$i" "${2:-0}" 0 1 && i=$_SW_END ;;
     esac
   done
   _sw_unsure "an unclosed quote"; _SW_END=$_SW_N; return 0
 }
 
-# _sw_dollar I REC EXEC QUOTED: I is at a $. Reads $( ), $(( )), ${ } or $[ ] and returns 0, or
-# returns 1 for a plain $.
+# _sw_dollar I REC EXEC QUOTED: I is at a $. Reads $( ), $(( )), ${ }, $[ ] or, outside double
+# quotes, $'...' and returns 0, or returns 1 for a plain $.
 _sw_dollar() {
   local i=$1
   case "${_SW_S:i+1:1}" in
+    "'") if [[ "${4:-0}" == 0 ]]; then _sw_ansi "$i"; return 0; fi ;;
     '(')
       if [[ "${_SW_S:i+2:1}" == '(' ]]; then
         _sw_arith $((i + 3)) "$2" '))'
@@ -90,7 +124,7 @@ _sw_param() {
       '\') i=$((i + 1)) ;;
       "'") if [[ "${4:-0}" == 0 ]]; then _sw_squote "$i"; i=$_SW_END; fi ;;
       '"') _sw_dquote "$i" "$2"; i=$_SW_END ;;
-      '`') _sw_cmd $((i + 1)) tick; ((${2:-0})) && _sw_record $((i + 1)) "$_SW_END" "$3"; i=$_SW_END ;;
+      '`') _sw_cmd $((i + 1)) tick; ((${2:-0})) && _sw_record $((i + 1)) "$_SW_END" "$3" 1; i=$_SW_END ;;
       '$') _sw_dollar "$i" "$2" "$3" "$4" && i=$_SW_END ;;
     esac
   done
@@ -115,7 +149,7 @@ _sw_arith() {
       '\') i=$((i + 1)) ;;
       "'") _sw_squote "$i"; i=$_SW_END ;;
       '"') _sw_dquote "$i" "$2"; i=$_SW_END ;;
-      '`') _sw_cmd $((i + 1)) tick; ((${2:-0})) && _sw_record $((i + 1)) "$_SW_END" 0; i=$_SW_END ;;
+      '`') _sw_cmd $((i + 1)) tick; ((${2:-0})) && _sw_record $((i + 1)) "$_SW_END" 0 1; i=$_SW_END ;;
       '$') _sw_dollar "$i" "$2" 0 0 && i=$_SW_END ;;
     esac
   done
@@ -131,8 +165,9 @@ _sw_delimiter() {
   for ((i = $1; i < _SW_N; i++)); do
     c="${_SW_S:i:1}"
     if [[ -n "$q" ]]; then
+      # Inside double quotes a backslash escapes only $ ` " and \; before anything else it stays.
       if [[ "$c" == "$q" ]]; then q=""
-      elif [[ "$q" == '"' && "$c" == '\' ]] && ((i + 1 < _SW_N)); then i=$((i + 1)); SW_DELIM+="${_SW_S:i:1}"
+      elif [[ "$q" == '"' && "$c" == '\' && "${_SW_S:i+1:1}" == [\$\`\"\\] ]]; then i=$((i + 1)); SW_DELIM+="${_SW_S:i:1}"
       else SW_DELIM+="$c"; fi
       continue
     fi
@@ -157,7 +192,7 @@ _sw_hdscan() {
     c="${_SW_S:i:1}"
     case "$c" in
       '\') i=$((i + 1)) ;;
-      '`') _sw_cmd $((i + 1)) tick; ((${3:-0})) && _sw_record $((i + 1)) "$_SW_END" 0; i=$_SW_END ;;
+      '`') _sw_cmd $((i + 1)) tick; ((${3:-0})) && _sw_record $((i + 1)) "$_SW_END" 0 1; i=$_SW_END ;;
       '$') _sw_dollar "$i" "${3:-0}" 0 1 && i=$_SW_END ;;
       *) continue ;;
     esac
@@ -170,7 +205,7 @@ _sw_hdscan() {
 # segments (in the caller's SW_SEGMENTS, _SW_BODY and segstart) and its substitutions; "paren"
 # ends at the ) that closes a $( or <( ); "tick" ends at the closing backtick.
 _sw_cmd() {
-  local i mode=$2 rec=0 c n2 start=true depth=0 k strip line w found bs tab=$'\t' nl=$'\n'
+  local i mode=$2 rec=0 c n2 start=true depth=0 k strip line w found bs lstart logical cont tab=$'\t' nl=$'\n'
   local -a hd_delim=() hd_strip=() hd_quoted=()
   [[ "$mode" == top ]] && rec=1
   _sw_deep && return 0
@@ -182,7 +217,7 @@ _sw_cmd() {
       '\') ((i + 1 < _SW_N)) && i=$((i + 1)); start=false ;;
       '`')
         if [[ "$mode" == tick ]]; then _SW_END=$i; return 0; fi
-        _sw_cmd $((i + 1)) tick; ((rec)) && _sw_record $((i + 1)) "$_SW_END" 1
+        _sw_cmd $((i + 1)) tick; ((rec)) && _sw_record $((i + 1)) "$_SW_END" 1 1
         i=$_SW_END; start=false ;;
       '$') _sw_dollar "$i" "$rec" 1 0 && i=$_SW_END; start=false ;;
       '(')
@@ -241,20 +276,31 @@ _sw_cmd() {
         fi
         start=true
         # The bodies of the here-documents this line opened, in order, each up to its delimiter
-        # line (leading tabs removed first for <<-). In the top text each body line is also a
-        # segment, marked as body.
+        # line (leading tabs removed first for <<-). A quoted delimiter is compared with each
+        # line as written. Bash joins a line ending in an unescaped backslash to the next before
+        # it compares an unquoted delimiter, and a shell reading the body joins them too, so body
+        # segments are joined lines. In the top text each body line is a segment, marked as body.
         for k in "${!hd_delim[@]}"; do
-          bs=$((i + 1)); found=false
+          bs=$((i + 1)); found=false; logical=""; cont=false
           while ((i + 1 < _SW_N)); do
+            [[ "$cont" == true ]] || lstart=$((i + 1))
             line="${_SW_S:i+1}"; line="${line%%"$nl"*}"
-            w="$line"
-            [[ "${hd_strip[k]}" == true ]] && w="${w#"${w%%[!$tab]*}"}"
-            if [[ "$w" == "${hd_delim[k]}" ]]; then
-              [[ "${hd_quoted[k]}" == true ]] || _sw_hdscan "$bs" $((i + 1)) "$rec"
-              i=$((i + 1 + ${#line})); found=true; break
-            fi
             i=$((i + 1 + ${#line}))
-            if [[ "$mode" == top ]]; then SW_SEGMENTS+=("$line"); _SW_BODY+=(1); fi
+            if [[ "${hd_quoted[k]}" == true ]]; then
+              w="$line"; [[ "${hd_strip[k]}" == true ]] && w="${w#"${w%%[!$tab]*}"}"
+              if [[ "$w" == "${hd_delim[k]}" ]]; then
+                if [[ -n "$logical" && "$mode" == top ]]; then SW_SEGMENTS+=("$logical"); _SW_BODY+=(1); fi
+                found=true; break
+              fi
+            fi
+            if _sw_continues "$line" && ((i < _SW_N)); then logical+="${line%\\}"; cont=true; continue; fi
+            logical+="$line"; cont=false
+            if [[ "${hd_quoted[k]}" == false ]]; then
+              w="$logical"; [[ "${hd_strip[k]}" == true ]] && w="${w#"${w%%[!$tab]*}"}"
+              if [[ "$w" == "${hd_delim[k]}" ]]; then _sw_hdscan "$bs" "$lstart" "$rec"; found=true; break; fi
+            fi
+            if [[ "$mode" == top ]]; then SW_SEGMENTS+=("$logical"); _SW_BODY+=(1); fi
+            logical=""
           done
           [[ "$found" == true ]] || _sw_unsure "a here-document without its end line"
         done
@@ -285,27 +331,25 @@ _sw_cmd() {
 
 # sw_split TEXT [FEED]: split TEXT into command segments at ; & | and newlines outside quotes and
 # substitutions. An & or | that belongs to a redirection (2>&1, >&2, <&3, &>file, >|file) does not
-# split. Sets SW_SEGMENTS, SW_INERT, SW_SUBST, SW_SUBST_EXEC and SW_LEX_UNSURE.
+# split. Sets SW_SEGMENTS, SW_INERT, SW_SUBST, SW_SUBST_EXEC, SW_SUBST_SEG and SW_LEX_UNSURE.
 #
-# Here-document bodies stay segments, one per line, so a guard still reads a line that starts with
-# a command. SW_INERT marks the body lines that cannot run, for checks that would misread prose:
-# every body line, unless FEED is 1 (the caller knows the text's output runs as commands) or a
-# segment outside the bodies is a shell, or source, that reads its commands from its input.
+# Here-document bodies stay segments, one per (joined) line, so a guard still reads a line that
+# starts with a command. SW_INERT marks the body lines that cannot run, for checks that would
+# misread prose: every body line, unless FEED is 1 (the caller knows the text's output runs as
+# commands) or a segment outside the bodies may run its input (sw_inner's SW_FEEDS).
 sw_split() {
   local LC_ALL=C k w feeds=false segstart=0
   local -a body
   _SW_S="$1"; _SW_N=${#1}
-  SW_SEGMENTS=(); _SW_BODY=(); SW_INERT=(); SW_SUBST=(); SW_SUBST_EXEC=(); SW_LEX_UNSURE=""
+  SW_SEGMENTS=(); _SW_BODY=(); SW_INERT=(); SW_SUBST=(); SW_SUBST_EXEC=(); SW_SUBST_SEG=(); SW_LEX_UNSURE=""
   _sw_cmd 0 top
   body=("${_SW_BODY[@]}")
   [[ "${2:-0}" == 1 ]] && feeds=true
   if [[ "$feeds" == false && " ${body[*]} " == *" 1 "* ]]; then
-    # A here-document runs when a shell (or source) reads its commands from its input:
-    # bash <<'EOF', cat <<'EOF' | sh. A shell that runs a script or a -c string does not.
     for k in "${!SW_SEGMENTS[@]}"; do
       [[ -z "${body[k]}" ]] || continue
       sw_tokenize "${SW_SEGMENTS[k]}"; sw_inner
-      if [[ "$SW_STDIN_SHELL" == true ]]; then feeds=true; break; fi
+      if [[ "$SW_FEEDS" == true ]]; then feeds=true; break; fi
     done
   fi
   for k in "${!SW_SEGMENTS[@]}"; do
@@ -418,13 +462,16 @@ _sw_unescape_dq() {
 # current shell (eval, trap, and here-string text given to source). For -c only the string itself
 # is taken: the words after it are its arguments, as the words after eval, a script, or a trap
 # handler are theirs, so the scan stops there and costs linear time. SW_STDIN_SHELL is true when
-# the segment's command is a shell that reads its commands from its input (no -c string and no
-# script, or -s). Sets SW_INNER, SW_INNER_KIND and SW_STDIN_SHELL.
+# the segment has a shell that reads its commands from its input (no -c string and no script, or
+# -s), as the command or behind another (timeout 5 bash), or source as the command. SW_FEEDS is
+# true when the segment may run what it reads: such a shell, xargs, or a shell whose -c string
+# holds an expansion or xargs's {} (bash -c "$(cat)"). Sets SW_INNER, SW_INNER_KIND,
+# SW_STDIN_SHELL and SW_FEEDS.
 sw_inner() {
   local IFS=' '
   local -a w=(${SW_WORDS[@]+"${SW_WORDS[@]}"})
   local n=${#w[@]} i j b x seen operand stdin skipped cmdpos=-1 sub
-  SW_INNER=(); SW_INNER_KIND=(); SW_STDIN_SHELL=false
+  SW_INNER=(); SW_INNER_KIND=(); SW_STDIN_SHELL=false; SW_FEEDS=false
   # The command word: past leading words, assignments, and sudo, doas or env with their options.
   for ((i = 0; i < n; i++)); do
     sw_bare "${w[i]}"; x="$SW_BARE"
@@ -438,16 +485,18 @@ sw_inner() {
   done
   for ((i = 0; i < n; i++)); do
     sw_bare "${w[i]}"; b="${SW_BARE##*/}"
-    if [[ "${SW_SHELLS}su|runuser|script|" == *"|$b|"* ]]; then
+    [[ "$b" == xargs ]] && SW_FEEDS=true
+    # An option (-x/sh) is not a launcher.
+    if [[ "${w[i]}" != -* && "${SW_SHELLS}su|runuser|script|" == *"|$b|"* ]]; then
       # A shell as the command, or anywhere later (behind timeout, xargs or find -exec). Only as
       # the command do the words after it certainly belong to it; elsewhere the scan goes on.
       seen=false; operand=false; stdin=false; skipped=0
       for ((j = i + 1; j < n; j++)); do
         x="${w[j]}"
         case "$x" in
-          --command=* | -Command=*) _sw_add "${x#*=}" child; seen=done; break ;;
+          --command=* | -Command=*) x="${x#*=}"; _sw_add "$x" child; seen=done; break ;;
           --command | -Command | -command) seen=true ;;
-          -c*[!A-Za-z]*) _sw_add "${x#-c}" child; seen=done; break ;;   # -c'git push': attached
+          -c*[!A-Za-z]*) x="${x#-c}"; _sw_add "$x" child; seen=done; break ;;   # -c'git push': attached
           -*)
             [[ "$x" =~ ^-[A-Za-z]*c[A-Za-z]*$ ]] && seen=true
             [[ "$x" =~ ^-[A-Za-z]*s[A-Za-z]*$ ]] && stdin=true ;;
@@ -460,9 +509,11 @@ sw_inner() {
             operand=true; break ;;
         esac
       done
+      # A -c string built from its input (bash -c "$(cat)", xargs sh -c '{}') runs what it reads.
+      if [[ "$seen" == done && ( "$x" == *'$'* || "$x" == *'`'* || "$x" == *'{}'* ) ]]; then SW_FEEDS=true; fi
       if [[ "$seen" != done ]] && [[ "$operand" == false || "$stdin" == true ]]; then
         for x in ${SW_HERESTR[@]+"${SW_HERESTR[@]}"}; do _sw_add "$x" child; done
-        ((i == cmdpos)) && SW_STDIN_SHELL=true
+        SW_STDIN_SHELL=true; SW_FEEDS=true
       fi
       # As the command, what follows is its -c string's arguments, or a script and its
       # arguments: data, not commands. Elsewhere the word may itself be data (find -name sh), so
@@ -476,7 +527,7 @@ sw_inner() {
         eval) ((i + 1 < n)) && _sw_add "${w[*]:i+1}" same; return 0 ;;
         source | .)
           for x in ${SW_HERESTR[@]+"${SW_HERESTR[@]}"}; do _sw_add "$x" same; done
-          SW_STDIN_SHELL=true
+          SW_STDIN_SHELL=true; SW_FEEDS=true
           return 0 ;;
         trap)
           # trap [-lp] [--] HANDLER SIGNAL...

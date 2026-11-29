@@ -96,6 +96,18 @@ run 0 'git commit --author="Secret Agent <agent@example.com>" -m wip'
 run 0 'git commit -mSecrets'
 run 2 'git commit -m wip .env'
 run 2 'git commit -am wip -- config/.env.production'
+# A file whose contents become the commit message is read, and a push would publish it.
+run 2 'git commit -F .env'
+run 2 'git commit --file=.env'
+run 2 'git commit --template .env'
+run 2 'git commit -t .env'
+run 2 'git commit -aF ~/.ssh/id_rsa'
+run 0 'git commit -F docs/commit-message.txt'
+# An attached signing key does not hide the path after it.
+run 2 'git commit -Sabc .env'
+# $'...' strings, and escaped substitutions inside backticks.
+run 2 "echo \$'a\\'b' ; git add .env #'"
+run 2 'x=`echo \`git add .env\``'
 # Honest commands that mention git add as text.
 run 0 'rg -n -e git -e add docs/'
 run 0 "bash -c 'printf \"%s\\n\" \"\$1\"' _ 'git add .env'"

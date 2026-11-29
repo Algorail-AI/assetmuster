@@ -55,7 +55,7 @@ PATTERNS=(
 # to another shell (bash -c '...', eval ...). FEED 1 says TEXT's output runs as commands, so its
 # here-document bodies are commands too.
 check_command() {
-  local text="$1" depth="$2" feed="${3:-0}" idx seg w a p argstr paths k cmd dq name stdin_shell=false
+  local text="$1" depth="$2" feed="${3:-0}" idx seg w a p argstr paths k j c cmd dq name stdin_shell=false
   local -a segs inert words raws inners substs sexec pathargs rawpaths
   (( depth <= MAX_DEPTH )) || block "commands are nested in shell strings too deeply to check; run them directly."
   sw_split "$text" "$feed"
@@ -102,8 +102,10 @@ check_command() {
       block "the git subcommand is written as an expansion ($GCP_SUB_RAW), so the guard cannot tell what it stages; write it out."
     [[ "$GCP_SUBCOMMAND" == "add" || "$GCP_SUBCOMMAND" == "commit" ]] || continue
 
-    # The pathspecs: the arguments that are not options or option values. git commit's message,
-    # author, trailer and similar values are text, not paths. After --, every word is a path.
+    # The files git reads: the pathspecs (arguments that are not options or option values; after
+    # --, every word), and for git commit the files whose contents become the message (-F,
+    # --file, -t, --template), which a push would publish. The message, author, trailer and
+    # similar values are text, and are not matched.
     pathargs=(); rawpaths=(); paths=false
     for ((k = 0; k < ${#GCP_ARGS[@]}; k++)); do
       a="${GCP_ARGS[k]}"
@@ -117,14 +119,28 @@ check_command() {
         fi
         if [[ "$GCP_SUBCOMMAND" == commit ]]; then
           case "$a" in
-            --message | --file | --reuse-message | --reedit-message | --author | --date | --template | \
-            --trailer | --fixup | --squash | --cleanup) k=$((k + 1)) ;;
+            --file | --template)
+              ((k + 1 < ${#GCP_ARGS[@]})) && { pathargs+=("${GCP_ARGS[k+1]}"); rawpaths+=("${GCP_RAW_ARGS[k+1]}"); }
+              k=$((k + 1)) ;;
+            --file=* | --template=*) pathargs+=("${a#*=}"); rawpaths+=("${GCP_RAW_ARGS[k]#*=}") ;;
+            --message | --reuse-message | --reedit-message | --author | --date | --trailer | --fixup | \
+            --squash | --cleanup) k=$((k + 1)) ;;
             --*) ;;
             -*)
-              # A short-option cluster: the first of m F C c t takes the rest of the word, or the
-              # next word when it ends the cluster.
-              w="${a#-}"; w="${w%%[mFCct]*}"
-              if [[ "${a#-}" != "$w" && ${#a} -eq $((${#w} + 2)) ]]; then k=$((k + 1)); fi ;;
+              # A short-option cluster, read from the left: m F C c t take the rest of the word,
+              # or the next word when they end it; S and u take only an attached value.
+              for ((j = 1; j < ${#a}; j++)); do
+                c="${a:j:1}"
+                case "$c" in
+                  m | F | C | c | t)
+                    if ((j + 1 < ${#a})); then w="${a:j+1}"
+                    elif ((k + 1 < ${#GCP_ARGS[@]})); then k=$((k + 1)); w="${GCP_ARGS[k]}"
+                    else w=""; fi
+                    if [[ ( "$c" == F || "$c" == t ) && -n "$w" ]]; then pathargs+=("$w"); rawpaths+=("$w"); fi
+                    break ;;
+                  S | u) break ;;
+                esac
+              done ;;
           esac
         fi
         continue
@@ -164,7 +180,7 @@ check_command() {
   # A shell that reads its commands from its input (echo '...' | sh) runs text the guard cannot
   # separate from data: with git and add or commit anywhere in the command, refused.
   if [[ "$stdin_shell" == true ]]; then
-    dq=${text//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
+    dq=${text//\\$'\n'/}; dq=${dq//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
     [[ "$dq" =~ $STAGE_RE ]] &&
       block "a shell reads its commands from its input here, and the command mentions git add or commit; the guard cannot check it. Run it directly."
   fi

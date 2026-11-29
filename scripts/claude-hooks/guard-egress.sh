@@ -37,8 +37,8 @@ trap 'rc=$?; ((rc == 0)) || ask "The egress guard failed (exit $rc), so it canno
 command -v jq >/dev/null || ask "jq is not installed, so the egress guard cannot read this request. Approve only if you expected it."
 # The hook input, read once: exactly one JSON object. An x after the read keeps trailing newlines
 # through $(...), and is only written when the read succeeded.
-INPUT="$(cat && printf x)"
-[[ "$INPUT" == *x ]] || ask "The egress guard cannot read its input. Approve only if you expected this request."
+INPUT="$(cat && printf x)"; rc=$?
+((rc == 0)) && [[ "$INPUT" == *x ]] || ask "The egress guard cannot read its input. Approve only if you expected this request."
 INPUT="${INPUT%x}"
 jqr() {
   printf '%s' "$INPUT" |
@@ -105,12 +105,14 @@ extract_hosts() {
   # command of its own.
   sw_split "$cmd" "$feed"
   [[ -z "$SW_LEX_UNSURE" ]] || printf '%s\n' "(a command the guard cannot read exactly: $SW_LEX_UNSURE)"
-  local segs=("${SW_SEGMENTS[@]}") seg tok first
+  local segs=("${SW_SEGMENTS[@]}") inert=("${SW_INERT[@]}") seg tok first idx
   substs=(${SW_SUBST[@]+"${SW_SUBST[@]}"}); sexec=(${SW_SUBST_EXEC[@]+"${SW_SUBST_EXEC[@]}"})
   for k in "${!substs[@]}"; do extract_hosts "${substs[k]}" $((depth + 1)) "${sexec[k]}"; done
   # user@host: addresses (git, ssh and the rest), except in an scp or rsync command, whose
   # operands are read below with their option values skipped.
-  for seg in "${segs[@]}"; do
+  for idx in "${!segs[@]}"; do
+    # A here-document line that cannot run is prose.
+    [[ -z "${inert[idx]}" ]] || continue; seg="${segs[idx]}"
     sw_tokenize "$seg"; first=""
     sw_inner; inners+=(${SW_INNER[@]+"${SW_INNER[@]}"})
     [[ "$SW_STDIN_SHELL" == true ]] && stdin=true
@@ -130,7 +132,9 @@ extract_hosts() {
   # Words are split without expansion (lib/shell-words.sh): quotes and backslashes are resolved
   # as the shell would, and a wildcard is never matched against the filesystem.
   local tool
-  for seg in "${segs[@]}"; do
+  for idx in "${!segs[@]}"; do
+    # A here-document line that cannot run is prose.
+    [[ -z "${inert[idx]}" ]] || continue; seg="${segs[idx]}"
     sw_tokenize "$seg"
     tool=""; skip=false
     for tok in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
@@ -183,7 +187,9 @@ extract_hosts() {
   # the result is only ever "ask". Options that take a value consume it, so `--exclude 'a:*'` is
   # not a host; scp's -J names jump hosts, which are hosts too.
   local op valflags
-  for seg in "${segs[@]}"; do
+  for idx in "${!segs[@]}"; do
+    # A here-document line that cannot run is prose.
+    [[ -z "${inert[idx]}" ]] || continue; seg="${segs[idx]}"
     sw_tokenize "$seg"
     tool=""; skip=false
     for op in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
@@ -228,7 +234,7 @@ extract_hosts() {
   # separate from data: if the command mentions a network tool anywhere, a name that is never
   # allowlisted is printed, so the guard asks.
   if [[ "$stdin" == true ]]; then
-    dq=${cmd//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
+    dq=${cmd//\\$'\n'/}; dq=${dq//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
     if [[ "$dq" =~ $NET_RE || "$dq" =~ $GIT_RE ]]; then printf '%s\n' "(commands a shell reads from its input)"; fi
   fi
   return 0

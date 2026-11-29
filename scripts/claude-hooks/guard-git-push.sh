@@ -81,20 +81,25 @@ literal() { [[ -n "$1" && "$1" != *'$'* && "$1" != *'`'* && "$1" != "-" ]]; }
 check_command() {
   local text="$1" depth="$2" feed="${3:-0}" idx seg w k j d cmd a saw_refspec remote_seen from_checkout
   local cur variant ctx dq stdin_shell=false sc su
-  local -a segs inert words raws inners kinds variants globals where sd se substs sexec
+  local -a segs inert words raws inners kinds variants globals where sd se substs sexec sseg
   (( depth <= MAX_DEPTH )) || block "commands are nested in shell strings too deeply to check; run them directly."
   sw_split "$text" "$feed"
   [[ -z "$SW_LEX_UNSURE" ]] ||
     block "the guard cannot read this command exactly ($SW_LEX_UNSURE); write it more simply, or put it in a script file."
   segs=("${SW_SEGMENTS[@]}"); inert=("${SW_INERT[@]}")
   substs=(${SW_SUBST[@]+"${SW_SUBST[@]}"}); sexec=(${SW_SUBST_EXEC[@]+"${SW_SUBST_EXEC[@]}"})
-  for k in "${!substs[@]}"; do
-    # A substitution runs in a child shell: its directory changes end with it.
-    sd=("${DIRS[@]}"); se=(${EXPORTED[@]+"${EXPORTED[@]}"}); sc="$chain"; su="$UNSURE_DIR"
-    check_command "${substs[k]}" $((depth + 1)) "${sexec[k]}"
-    DIRS=("${sd[@]}"); EXPORTED=(${se[@]+"${se[@]}"}); chain="$sc"; UNSURE_DIR="$su"
-  done
-  for idx in "${!segs[@]}"; do
+  sseg=(${SW_SUBST_SEG[@]+"${SW_SUBST_SEG[@]}"})
+  for ((idx = 0; idx <= ${#segs[@]}; idx++)); do
+    # The command substitutions of this segment run first, before its command: after the
+    # directory changes of the segments before it. Each runs in a child shell, so its own
+    # directory changes end with it.
+    for k in "${!substs[@]}"; do
+      (( sseg[k] == idx || (idx == ${#segs[@]} && sseg[k] >= idx) )) || continue
+      sd=("${DIRS[@]}"); se=(${EXPORTED[@]+"${EXPORTED[@]}"}); sc="$chain"; su="$UNSURE_DIR"
+      check_command "${substs[k]}" $((depth + 1)) "${sexec[k]}"
+      DIRS=("${sd[@]}"); EXPORTED=(${se[@]+"${se[@]}"}); chain="$sc"; UNSURE_DIR="$su"
+    done
+    (( idx < ${#segs[@]} )) || break
     seg="${segs[idx]}"
     [[ -n "${seg//[[:space:]]/}" ]] || continue
     sw_tokenize "$seg"
@@ -258,7 +263,7 @@ check_command() {
   # A shell that reads its commands from its input (echo '...' | sh, cat <<EOF | bash) runs text
   # the guard cannot separate from data: with git and push anywhere in the command, refused.
   if [[ "$stdin_shell" == true ]]; then
-    dq=${text//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
+    dq=${text//\\$'\n'/}; dq=${dq//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
     [[ "$dq" =~ $PUSH_RE ]] &&
       block "a shell reads its commands from its input here, and the command mentions git push; the guard cannot check it. Run git push directly."
   fi
