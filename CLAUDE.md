@@ -8,6 +8,10 @@ Claude-specific mechanics only. Shared policy lives in `AGENTS.md`.
   `main`), `guard-secrets.sh` (no staging secret files), `guard-egress.sh` (asks before network
   access to a host not in `.claude/egress-allowlist.txt`). They are cooperative bar-raisers, not
   sandboxes; the enforced controls are branch protection and required CI checks.
+- The guards fail closed. Each has a 30-second limit and `"onFailure": "block"`, so a guard that
+  runs out of time or cannot start blocks the command instead of letting it run; this needs
+  Claude Code 2.1.295 or later. A guard's own error blocks too (the egress guard asks instead).
+  They refuse a command longer than 16,384 characters rather than check it slowly.
 - The SessionStart hook wires `core.hooksPath=.githooks` when unset so commits are stamped.
 - Do not append `Co-Authored-By:` to commit messages in this repository (ADR-0008). The hook
   adds the attribution trailers and the DCO sign-off.

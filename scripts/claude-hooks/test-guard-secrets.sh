@@ -49,5 +49,39 @@ run 2 'echo a\ #b; git add .env'
 run 2 'echo {#}; git add .env'
 # A real comment still hides nothing that follows it on the next line, and is not a path.
 run 0 $'# git add .env\ngit add src/index.ts'
+# A redirection is not part of the word it is written against.
+run 2 'git add .env>/dev/null'
+run 2 'git add .env 2>&1'
+run 0 'git add src/index.ts >/dev/null 2>&1'
+# A string handed to another shell is checked as a command of its own.
+run 2 "bash -c 'git add .env'"
+run 2 'eval git add .env'
+run 0 "bash -c 'git add src/index.ts'"
+# git behind another command, or named by an expansion, cannot be read as a git command.
+run 2 'timeout 5 git add src/index.ts'
+run 2 'xargs git commit -m wip'
+run 2 '"$GIT" add src/index.ts'
+# The safe variants, matched without grep or sed.
+run 0 'git add config/.env.example docs/.env.sample'
+run 2 'git add config/.env.example .env'
+# A command longer than the guard reads is refused.
+run 2 "$(printf 'echo %0500d; ' $(seq 1 40))"
+
+# The guard's own failures block: bad input, a missing jq, no usable temporary directory.
+try_hook() { # try_hook EXPECT LABEL INPUT [env assignments...]
+  local expect="$1" label="$2" input="$3"; shift 3
+  printf '%s' "$input" | env "$@" "$BASH" "$HOOK" >/dev/null 2>&1
+  local rc=$?
+  if [[ "$rc" != "$expect" ]]; then echo "FAIL: expected $expect got $rc for: $label"; fails=$((fails+1)); else echo "ok ($rc): $label"; fi
+}
+ENV_ADD="$(jq -n '{tool_input:{command:"git add .env"}}')"
+try_hook 2 "input that is not JSON" 'not json' PATH="$PATH"
+TOP="$(mktemp -d)" || { echo "test-guard-secrets: cannot create a temporary directory" >&2; exit 1; }
+[[ -n "$TOP" && -d "$TOP" && "$TOP" != / ]] || exit 1 # never carry on with an empty or root path
+trap 'rm -rf "$TOP"' EXIT
+mkdir -p "$TOP/nojq" || exit 1
+for t in cat dirname; do ln -s "$(command -v "$t")" "$TOP/nojq/$t"; done
+try_hook 2 "jq missing" "$(jq -n '{tool_input:{command:"echo hi"}}')" PATH="$TOP/nojq"
+try_hook 2 "no temporary directory, git add .env" "$ENV_ADD" PATH="$PATH" TMPDIR=/nonexistent
 
 [[ $fails -eq 0 ]] && { echo "PASS guard-secrets"; exit 0; } || { echo "FAILED guard-secrets: $fails"; exit 1; }

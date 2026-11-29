@@ -45,17 +45,23 @@
           {
             "type": "command",
             "command": "bash",
-            "args": ["${CLAUDE_PROJECT_DIR}/scripts/claude-hooks/guard-git-push.sh"]
+            "args": ["${CLAUDE_PROJECT_DIR}/scripts/claude-hooks/guard-git-push.sh"],
+            "timeout": 30,
+            "onFailure": "block"
           },
           {
             "type": "command",
             "command": "bash",
-            "args": ["${CLAUDE_PROJECT_DIR}/scripts/claude-hooks/guard-secrets.sh"]
+            "args": ["${CLAUDE_PROJECT_DIR}/scripts/claude-hooks/guard-secrets.sh"],
+            "timeout": 30,
+            "onFailure": "block"
           },
           {
             "type": "command",
             "command": "bash",
-            "args": ["${CLAUDE_PROJECT_DIR}/scripts/claude-hooks/guard-egress.sh"]
+            "args": ["${CLAUDE_PROJECT_DIR}/scripts/claude-hooks/guard-egress.sh"],
+            "timeout": 30,
+            "onFailure": "block"
           }
         ]
       },
@@ -65,7 +71,9 @@
           {
             "type": "command",
             "command": "bash",
-            "args": ["${CLAUDE_PROJECT_DIR}/scripts/claude-hooks/guard-egress.sh"]
+            "args": ["${CLAUDE_PROJECT_DIR}/scripts/claude-hooks/guard-egress.sh"],
+            "timeout": 30,
+            "onFailure": "block"
           }
         ]
       }

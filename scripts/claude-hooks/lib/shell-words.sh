@@ -8,10 +8,14 @@
 
 # sw_tokenize TEXT: split TEXT into words. Quotes group and are removed; a backslash keeps the next
 # character (inside double quotes too); `$` and backticks stay literal, so a guard can see them and
-# refuse. An unterminated quote runs to the end of TEXT. Sets SW_WORDS.
+# refuse. An unterminated quote runs to the end of TEXT. A redirection is not a word: an unquoted
+# `<` or `>` ends the word before it (`main>/dev/null` is `main`), digits written against it are
+# its file descriptor (`2>`), and the word after it is its target (a file, a here-document
+# delimiter, here-string text), which is dropped. `<(` and `>(` start a command, which stays.
+# Sets SW_WORDS.
 sw_tokenize() {
   local LC_ALL=C
-  local s="$1" n=${#1} i c word="" have=false q=""
+  local s="$1" n=${#1} i c word="" have=false q="" drop=false
   SW_WORDS=()
   for ((i = 0; i < n; i++)); do
     c="${s:i:1}"
@@ -34,7 +38,21 @@ sw_tokenize() {
         if ((i + 1 < n)); then i=$((i + 1)); word+="${s:i:1}"; fi
         have=true ;;
       ' ' | $'\t' | $'\n')
-        if [[ "$have" == true ]]; then SW_WORDS+=("$word"); word=""; have=false; fi ;;
+        if [[ "$have" == true ]]; then
+          if [[ "$drop" == true ]]; then drop=false; else SW_WORDS+=("$word"); fi
+          word=""; have=false
+        fi ;;
+      '<' | '>')
+        if [[ "$have" == true ]]; then
+          if [[ "$drop" == true ]]; then
+            drop=false
+          elif ! [[ "$word" =~ ^[0-9]+$ ]]; then
+            SW_WORDS+=("$word")
+          fi
+          word=""; have=false
+        fi
+        while ((i + 1 < n)) && [[ "${s:i+1:1}" == [\<\>] ]]; do i=$((i + 1)); done
+        if ! { ((i + 1 < n)) && [[ "${s:i+1:1}" == '(' ]]; }; then drop=true; fi ;;
       '#')
         # A # that starts a word starts a comment: the rest of the text is not words.
         if [[ "$have" == false ]]; then break; fi
@@ -42,7 +60,38 @@ sw_tokenize() {
       *) word+="$c"; have=true ;;
     esac
   done
-  if [[ "$have" == true ]]; then SW_WORDS+=("$word"); fi
+  if [[ "$have" == true && "$drop" == false ]]; then SW_WORDS+=("$word"); fi
+  return 0
+}
+
+# sw_inner: the command strings that the words of the last sw_tokenize hand to another shell, so a
+# guard can check them as commands of their own: what follows a shell's -c option (bash -c, sh -lc,
+# su -c, script -c, wherever the shell appears in the segment, so also behind timeout, xargs or
+# find -exec), everything after eval or watch, and trap's first argument. Checking a word that is
+# not really a command string costs nothing but time. Sets SW_INNER.
+sw_inner() {
+  local IFS=' '
+  local -a w=(${SW_WORDS[@]+"${SW_WORDS[@]}"})
+  local n=${#w[@]} i j b seen
+  SW_INNER=()
+  for ((i = 0; i < n; i++)); do
+    sw_bare "${w[i]}"; b="${SW_BARE##*/}"
+    case "$b" in
+      bash | sh | dash | zsh | ksh | mksh | ash | yash | posh | fish | su | runuser | script)
+        seen=false
+        for ((j = i + 1; j < n; j++)); do
+          case "${w[j]}" in
+            --command=*) SW_INNER+=("${w[j]#--command=}") ;;
+            --command) seen=true ;;
+            -c*[!A-Za-z]*) SW_INNER+=("${w[j]#-c}") ;;   # -c'git push': the string is attached
+            -*) if [[ "${w[j]}" =~ ^-[A-Za-z]*c[A-Za-z]*$ ]]; then seen=true; fi ;;
+            *) if [[ "$seen" == true ]]; then SW_INNER+=("${w[j]}"); fi ;;
+          esac
+        done ;;
+      eval | watch) if ((i + 1 < n)); then SW_INNER+=("${w[*]:i+1}"); fi ;;
+      trap) if ((i + 1 < n)); then SW_INNER+=("${w[i+1]}"); fi ;;
+    esac
+  done
   return 0
 }
 
@@ -53,8 +102,9 @@ sw_bare() {
   local w="$1"
   # The closing side first, so a word that ends in a backtick keeps what comes before it.
   while [[ "$w" == *')' || "$w" == *'}' || "$w" == *'`' ]]; do w="${w%?}"; done
-  w="${w##*\$(}"
-  w="${w##*\`}"
+  # Only when present: a longest-prefix removal costs time on a long word.
+  if [[ "$w" == *'$('* ]]; then w="${w##*\$(}"; fi
+  if [[ "$w" == *'`'* ]]; then w="${w##*\`}"; fi
   while [[ "$w" == '('* || "$w" == '{'* ]]; do w="${w:1}"; done
   SW_BARE="$w"
 }

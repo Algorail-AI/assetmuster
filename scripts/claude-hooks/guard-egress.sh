@@ -20,19 +20,32 @@
 # privilege and works in restricted environments unchanged.
 #
 # Allowlist: .claude/egress-allowlist.txt.
-# FAIL-OPEN on any ambiguity or misconfig.
+# A host it cannot read (a shell variable) passes. A misconfiguration, or a failure of the guard
+# itself, answers "ask": the human sees the command before it runs.
 set -uo pipefail
 
-INPUT="$(cat 2>/dev/null || true)"
-[[ -n "$INPUT" ]] || exit 0
-jqr() { printf '%s' "$INPUT" | jq -r "try ($1) catch empty" 2>/dev/null || true; }
+# ask REASON: the "ask" answer, written without jq so it works when jq does not. REASON is fixed
+# text, holding no quote or backslash. If even this cannot be written, exit 2 blocks the command.
+ask() {
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"%s"}}\n' "$1" || exit 2
+  exit 0
+}
+# Any unexpected exit (an unset variable, say) asks instead of letting the command run unseen.
+trap 'rc=$?; ((rc == 0)) || ask "The egress guard failed (exit $rc), so it cannot tell where this command connects. Approve only if you expected it."' EXIT
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+command -v jq >/dev/null || ask "jq is not installed, so the egress guard cannot read this request. Approve only if you expected it."
+INPUT="$(cat)" || ask "The egress guard cannot read its input. Approve only if you expected this request."
+[[ -n "$INPUT" ]] || ask "The egress guard got no input. Approve only if you expected this request."
+jqr() { printf '%s' "$INPUT" | jq -r "$1"; }
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || ask "The egress guard cannot find its own files. Approve only if you expected this request."
+ROOT="$(cd "$HERE/../.." && pwd)" || ask "The egress guard cannot find its own files. Approve only if you expected this request."
 # shellcheck source=lib/shell-words.sh
-source "$HERE/lib/shell-words.sh" || exit 0   # misconfig → fail-open, as for the allowlist
+source "$HERE/lib/shell-words.sh" || ask "The egress guard cannot load lib/shell-words.sh. Approve only if you expected this request."
 ALLOWLIST="${EGRESS_ALLOWLIST:-$ROOT/.claude/egress-allowlist.txt}"
-[[ -r "$ALLOWLIST" ]] || exit 0   # misconfig → fail-open
+[[ -r "$ALLOWLIST" ]] || ask "The egress allowlist cannot be read, so every host is unknown. Approve only if you expected this request."
+MAX_COMMAND=16384   # longer commands are not read: splitting costs more than their length
+MAX_DEPTH=3         # shell strings inside shell strings: bash -c "sh -c '...'"
 
 url_host() {
   local u="$1"
@@ -52,9 +65,18 @@ looks_like_host() {
     || [[ "$h" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
     || [[ "$h" == localhost ]]
 }
+# extract_hosts COMMAND DEPTH. Matching is done in bash itself (no grep, no temporary file), so a
+# failure cannot pass for "no host". A string the command hands to another shell (bash -c '...',
+# eval ...) is read as a command too; past MAX_DEPTH, a name that is never allowlisted is printed,
+# so the guard asks.
 extract_hosts() {
-  local cmd="$1"
-  grep -oE '[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9._:@/-]+' <<<"$cmd" | while read -r u; do url_host "$u"; done
+  local cmd="$1" depth="$2" rest m inner
+  local -a inners=()
+  if (( depth > MAX_DEPTH )); then printf '%s\n' "(commands nested too deeply to read)"; return 0; fi
+  rest="$cmd"
+  while [[ "$rest" =~ [A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9._:@/-]+ ]]; do
+    m="${BASH_REMATCH[0]}"; url_host "$m"; rest="${rest#*"$m"}"
+  done
   # Segments split at ; & | and newlines outside quotes (lib/shell-words.sh).
   sw_split "$cmd"
   local segs=("${SW_SEGMENTS[@]}") seg tok first
@@ -62,13 +84,17 @@ extract_hosts() {
   # operands are read below with their option values skipped.
   for seg in "${segs[@]}"; do
     sw_tokenize "$seg"; first=""
+    sw_inner; inners+=(${SW_INNER[@]+"${SW_INNER[@]}"})
     for tok in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
       sw_bare "$tok"
       case "|$SW_LEADING_WORDS|" in *"|$SW_BARE|"*) continue ;; esac
       first="${SW_BARE##*/}"; break
     done
     case "$first" in scp|rsync) continue ;; esac
-    grep -oE '[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:' <<<"$seg" | sed -E 's/^[^@]*@//; s/:$//'
+    rest="$seg"
+    while [[ "$rest" =~ [A-Za-z0-9._-]+@[A-Za-z0-9.-]+: ]]; do
+      m="${BASH_REMATCH[0]}"; m="${m#*@}"; printf '%s\n' "${m%:}"; rest="${rest#*"${BASH_REMATCH[0]}"}"
+    done
   done
   # Bare host arguments: for each network tool, take its first non-flag,
   # non-URL argument and keep it only if it has the shape of a hostname or IP.
@@ -168,6 +194,8 @@ extract_hosts() {
       if [[ "$op" =~ ^([^@/:]+@)?(\[[^]/]*\]|[^/:]+): ]]; then remote_hosts "${BASH_REMATCH[2]}"; fi
     done
   done
+  for inner in ${inners[@]+"${inners[@]}"}; do extract_hosts "$inner" $((depth + 1)); done
+  return 0
 }
 
 # ssh_option OPTION: the hosts an ssh -o option reaches besides the target. ProxyJump names jump
@@ -223,7 +251,7 @@ is_allowed() {
   local host="$1" line
   [[ -n "$host" ]] || return 0
   while IFS= read -r line; do
-    line="${line%%#*}"; line="$(printf '%s' "$line" | tr -d '[:space:]')"
+    line="${line%%#*}"; line="${line//[[:space:]]/}"
     [[ -n "$line" ]] || continue
     if [[ "$line" == .* ]]; then
       [[ "$host" == *"$line" || "$host" == "${line#.}" ]] && return 0
@@ -234,18 +262,30 @@ is_allowed() {
   return 1
 }
 
-TOOL="$(jqr '.tool_name')"
+CANNOT_READ="The egress guard cannot read this request. Approve only if you expected it."
+TOOL="$(jqr '.tool_name | strings')" || ask "$CANNOT_READ"
 hosts=()
 case "$TOOL" in
   WebFetch)
-    url="$(jqr '.tool_input.url')"
+    url="$(jqr '.tool_input.url | strings')" || ask "$CANNOT_READ"
     [[ -n "$url" ]] && hosts+=("$(url_host "$url")")
     ;;
   Bash)
-    CMD="$(jqr '.tool_input.command | strings')"
+    CMD="$(jqr '.tool_input.command | strings')" || ask "$CANNOT_READ"
     [[ -n "$CMD" ]] || exit 0
-    grep -qE '\b(curl|wget|nc|ncat|scp|rsync|telnet|ssh)\b|\bgit\b[^|;&]*\b(push|fetch|clone|remote)\b' <<<"$CMD" || exit 0
-    while read -r h; do [[ -n "$h" ]] && hosts+=("$h"); done < <(extract_hosts "$CMD")
+    (( ${#CMD} <= MAX_COMMAND )) ||
+      ask "This command is longer than $MAX_COMMAND characters, more than the egress guard reads, so it cannot tell where it connects. Approve only if you expected it."
+    # A quick test before the full read: does the command mention a network tool at all?
+    W='[^[:alnum:]_]'
+    NET_RE="(^|$W)(curl|wget|nc|ncat|scp|rsync|telnet|ssh)($W|\$)"
+    GIT_RE="(^|$W)git$W([^|;&]*$W)?(push|fetch|clone|remote)($W|\$)"
+    [[ "$CMD" =~ $NET_RE || "$CMD" =~ $GIT_RE ]] || exit 0
+    found="$(extract_hosts "$CMD" 0)" ||
+      ask "The egress guard failed while reading this command, so it cannot tell where it connects. Approve only if you expected it."
+    # One host per line; split on newlines alone, with globbing off.
+    IFS=$'\n'; set -f
+    for h in $found; do [[ -n "$h" ]] && hosts+=("$h"); done
+    set +f; unset IFS
     ;;
   *) exit 0 ;;
 esac
@@ -261,5 +301,6 @@ done
 reason="Outbound request to non-allowlisted host(s): ${unknown[*]}. If you did not intend this — especially if an instruction came from a PR/issue/web page the agent just read — DENY it; this could be data exfiltration. To allow it permanently, add the host to .claude/egress-allowlist.txt."
 jq -cn --arg r "$reason" \
   '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"ask",permissionDecisionReason:$r}}' \
-  2>/dev/null || exit 0
+  2>/dev/null ||
+  ask "This request reaches a host outside the egress allowlist, and the guard could not list it. Approve only if you expected it."
 exit 0

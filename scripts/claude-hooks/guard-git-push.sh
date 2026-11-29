@@ -1,22 +1,33 @@
 #!/usr/bin/env bash
 # PreToolUse(Bash) guard: block pushes to main/master and dangerous push forms.
-# Exit 0 = allow, exit 2 = block (reason on stderr). Fails CLOSED on anything
-# it can't statically prove safe.
+# Exit 0 = allow, exit 2 = block (reason on stderr). Fails CLOSED on anything it can't statically
+# prove safe, and on its own failures.
 set -euo pipefail
+
+block() { echo "BLOCKED (repo-integrity): $1" >&2; exit 2; }
+# Claude Code runs the command anyway when a hook exits with any status but 0 or 2, so an
+# unexpected failure here (a missing file, an unset variable) is turned into a block. A hook that
+# runs out of time, or cannot start, is blocked by "onFailure": "block" in .claude/settings.json.
+trap 'rc=$?; ((rc == 0 || rc == 2)) || { echo "BLOCKED (repo-integrity): the guard itself failed (exit $rc), so the command was not checked." >&2; exit 2; }' EXIT
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/git-command-parse.sh
 source "$HERE/lib/git-command-parse.sh"
 
-# Read the hook input once; survive malformed input (fail open on parse: there's nothing to guard
-# if there's no command). The command runs in the session's directory, given as .cwd.
-INPUT="$(cat 2>/dev/null || true)"
-CMD="$(jq -r 'try (.tool_input.command | strings) catch empty' <<<"$INPUT" 2>/dev/null || true)"
+command -v jq >/dev/null || block "jq is not installed, so the guard cannot read the command."
+# The hook input, read once. The command runs in the session's directory, given as .cwd.
+INPUT="$(cat)"
+CMD="$(printf '%s' "$INPUT" | jq -r '.tool_input.command | strings')" || block "cannot read the hook input."
 [[ -n "$CMD" ]] || exit 0
-BASE="$(jq -r 'try (.cwd | strings) catch empty' <<<"$INPUT" 2>/dev/null || true)"
+BASE="$(printf '%s' "$INPUT" | jq -r '.cwd | strings')" || block "cannot read the hook input."
 [[ -n "$BASE" && -d "$BASE" ]] || BASE="$PWD"
 
-block() { echo "BLOCKED (repo-integrity): $1" >&2; exit 2; }
+# A long command is refused rather than checked slowly: splitting costs more than its length.
+MAX_COMMAND=16384
+(( ${#CMD} <= MAX_COMMAND )) ||
+  block "the command is longer than $MAX_COMMAND characters, more than the guard checks; split it into shorter commands, or put long text in a file."
+MAX_DEPTH=3   # shell strings inside shell strings: bash -c "sh -c '...'"
+MAX_DIRS=32   # directories a push that takes its branch from the checkout is checked in
 
 is_protected_ref() {
   local r="$1"
@@ -44,130 +55,153 @@ resolve() { # resolve DIR FROM: an absolute path for DIR, given relative to FROM
 }
 literal() { [[ -n "$1" && "$1" != *'$'* && "$1" != *'`'* && "$1" != "-" ]]; }
 
-sw_split "$CMD"
-for seg in "${SW_SEGMENTS[@]}"; do
-  [[ -n "${seg//[[:space:]]/}" ]] || continue
-  sw_tokenize "$seg"
-  [[ ${#SW_WORDS[@]} -gt 0 ]] || continue
-  words=()
-  for w in "${SW_WORDS[@]}"; do sw_bare "$w"; words+=("$SW_BARE"); done
-  # The command word: past grouping, control and wrapper words.
-  k=0
-  while (( k < ${#words[@]} )); do
-    case "|$SW_LEADING_WORDS|" in *"|${words[$k]}|"*) k=$((k+1)); continue ;; esac
-    [[ -z "${words[$k]}" ]] && { k=$((k+1)); continue; }
-    break
-  done
-  (( k < ${#words[@]} )) || continue
-  cmd="${words[$k]}"
-  case "$cmd" in
-    cd|pushd)
-      # cd's own flags (-P, -L, -e, -@) come before the directory.
-      j=$((k+1)); while (( j < ${#words[@]} )) && [[ "${words[$j]}" == -[PLe@] ]]; do j=$((j+1)); done
-      d="${words[$j]:-}"
-      if literal "$d"; then
-        DIRS+=("$(resolve "$d" "$BASE")")
-        chain="$(resolve "$d" "$chain")"
-        DIRS+=("$chain")
-      else
-        UNSURE_DIR="a '$cmd' the guard cannot follow"
-      fi
-      continue ;;
-    popd) UNSURE_DIR="a popd"; continue ;;
-    export|declare|typeset|readonly|local)
-      for w in "${words[@]:k+1}"; do
-        case "$w" in
-          GIT_DIR=*|GIT_WORK_TREE=*)
-            v="${w#*=}"
-            literal "$v" || { UNSURE_DIR="an exported ${w%%=*} the guard cannot follow"; continue; }
-            [[ "$w" == GIT_DIR=* ]] && EXPORTED+=("--git-dir=$v") || EXPORTED+=("--work-tree=$v") ;;
-        esac
-      done
-      continue ;;
-  esac
+# check_command TEXT DEPTH: check each segment of TEXT. A string a segment hands to another shell
+# (bash -c '...', eval ...) is checked first, as a command of its own.
+check_command() {
+  local text="$1" depth="$2" seg w k j d cmd a inner gitlike saw_refspec remote_seen from_checkout
+  local cur variant
+  local -a segs words inners variants globals where
+  (( depth <= MAX_DEPTH )) || block "commands are nested in shell strings too deeply to check; run them directly."
+  sw_split "$text"; segs=("${SW_SEGMENTS[@]}")
+  for seg in "${segs[@]}"; do
+    [[ -n "${seg//[[:space:]]/}" ]] || continue
+    sw_tokenize "$seg"
+    [[ ${#SW_WORDS[@]} -gt 0 ]] || continue
+    sw_inner; inners=(${SW_INNER[@]+"${SW_INNER[@]}"})
+    words=()
+    for w in "${SW_WORDS[@]}"; do sw_bare "$w"; words+=("$SW_BARE"); done
+    for inner in ${inners[@]+"${inners[@]}"}; do check_command "$inner" $((depth + 1)); done
 
-  gcp_parse_segment "$seg" || continue
-  if [[ "$GCP_UNSURE" == true ]] && gcp_has_word push; then
-    block "a git option the guard does not know comes before the subcommand; cannot verify this push. Run it without that option."
-  fi
-  [[ "$GCP_SUBCOMMAND" == "push" ]] || continue
-
-  # Fail closed on shell expansion anywhere in the push args, as written.
-  for a in ${GCP_RAW_ARGS[@]+"${GCP_RAW_ARGS[@]}"}; do
-    if [[ "$a" == *'$'* || "$a" == *'`'* ]]; then
-      block "push target contains an unresolved shell expansion; cannot verify it isn't main."
-    fi
-  done
-
-  # Walk positionals: the FIRST non-flag positional is the remote (a name OR a
-  # URL, which may itself contain ':'), consumed BEFORE any refspec inspection.
-  # Every later positional is an explicit destination.
-  saw_refspec=false
-  remote_seen=false
-  from_checkout=false   # the destination is the checked-out branch's name
-  for a in ${GCP_ARGS[@]+"${GCP_ARGS[@]}"}; do
-    case "$a" in
-      --force|-f)     block "bare --force is not allowed; use --force-with-lease on a feature branch." ;;
-      --mirror|--all|--branches) block "--mirror/--all/--branches can push protected branches; not allowed." ;;
-      -*)             continue ;;
+    # The command word: past grouping, control and wrapper words.
+    k=0
+    while (( k < ${#words[@]} )); do
+      case "|$SW_LEADING_WORDS|" in *"|${words[$k]}|"*) k=$((k+1)); continue ;; esac
+      [[ -z "${words[$k]}" ]] && { k=$((k+1)); continue; }
+      break
+    done
+    (( k < ${#words[@]} )) || continue
+    cmd="${words[$k]}"
+    case "$cmd" in
+      cd|pushd)
+        # cd's own flags (-P, -L, -e, -@) come before the directory.
+        j=$((k+1)); while (( j < ${#words[@]} )) && [[ "${words[$j]}" == -[PLe@] ]]; do j=$((j+1)); done
+        d="${words[$j]:-}"
+        if literal "$d"; then
+          DIRS+=("$(resolve "$d" "$BASE")")
+          chain="$(resolve "$d" "$chain")"
+          DIRS+=("$chain")
+        else
+          UNSURE_DIR="a '$cmd' the guard cannot follow"
+        fi
+        continue ;;
+      popd) UNSURE_DIR="a popd"; continue ;;
+      export|declare|typeset|readonly|local)
+        for w in "${words[@]:k+1}"; do
+          case "$w" in
+            GIT_DIR=*|GIT_WORK_TREE=*)
+              a="${w#*=}"
+              literal "$a" || { UNSURE_DIR="an exported ${w%%=*} the guard cannot follow"; continue; }
+              if [[ "$w" == GIT_DIR=* ]]; then EXPORTED+=("--git-dir=$a"); else EXPORTED+=("--work-tree=$a"); fi ;;
+          esac
+        done
+        continue ;;
     esac
-    if [[ "$remote_seen" == false ]]; then
-      remote_seen=true            # first positional = the remote (origin, a URL, ...)
+
+    if ! gcp_parse_segment "$seg"; then
+      # Not read as a git command, but it may still run one: git behind another command
+      # (timeout, xargs, find -exec), in a process substitution, or named by an expansion
+      # ($'\x67it', "$GIT"). git or an expansion followed by the word push is refused.
+      gitlike=false
+      for w in "${words[@]}"; do
+        [[ "$gitlike" == true && "$w" == push ]] &&
+          block "this runs git push through another command or an expansion, which the guard cannot check; run git push directly."
+        case "$w" in git | */git | *'$'* | *'`'*) gitlike=true ;; esac
+      done
       continue
     fi
-    saw_refspec=true
-    if [[ "$a" == *:* ]]; then
-      # <src>:<dst> refspec: the destination is what matters.
-      is_protected_ref "${a##*:}" && block "push to main/master is not allowed."
-    else
-      is_protected_ref "$a" && block "push to main/master is not allowed."
-      # HEAD or @ alone pushes the checked-out branch to the branch of the same name.
-      case "${a#+}" in HEAD|@) from_checkout=true ;; esac
+    if [[ "$GCP_UNSURE" == true ]] && gcp_has_word push; then
+      block "a git option the guard does not know comes before the subcommand; cannot verify this push. Run it without that option."
+    fi
+    [[ "$GCP_SUBCOMMAND" == "push" ]] || continue
+
+    # Fail closed on shell expansion anywhere in the push args, as written.
+    for a in ${GCP_RAW_ARGS[@]+"${GCP_RAW_ARGS[@]}"}; do
+      if [[ "$a" == *'$'* || "$a" == *'`'* ]]; then
+        block "push target contains an unresolved shell expansion; cannot verify it isn't main."
+      fi
+    done
+
+    # Walk positionals: the FIRST non-flag positional is the remote (a name OR a
+    # URL, which may itself contain ':'), consumed BEFORE any refspec inspection.
+    # Every later positional is an explicit destination.
+    saw_refspec=false
+    remote_seen=false
+    from_checkout=false   # the destination is the checked-out branch's name
+    for a in ${GCP_ARGS[@]+"${GCP_ARGS[@]}"}; do
+      case "$a" in
+        --force|-f)     block "bare --force is not allowed; use --force-with-lease on a feature branch." ;;
+        --mirror|--all|--branches) block "--mirror/--all/--branches can push protected branches; not allowed." ;;
+        -*)             continue ;;
+      esac
+      if [[ "$remote_seen" == false ]]; then
+        remote_seen=true            # first positional = the remote (origin, a URL, ...)
+        continue
+      fi
+      saw_refspec=true
+      if [[ "$a" == *:* ]]; then
+        # <src>:<dst> refspec: the destination is what matters.
+        is_protected_ref "${a##*:}" && block "push to main/master is not allowed."
+      else
+        is_protected_ref "$a" && block "push to main/master is not allowed."
+        # HEAD or @ alone pushes the checked-out branch to the branch of the same name.
+        case "${a#+}" in HEAD|@) from_checkout=true ;; esac
+      fi
+    done
+
+    # A bare `git push`, or a HEAD/@ refspec, pushes whatever branch is checked out where git runs:
+    # read it in every directory the command might use, and block if any is main or cannot be read.
+    if [[ "$saw_refspec" == false || "$from_checkout" == true ]]; then
+      [[ -n "$UNSURE_DIR" ]] &&
+        block "a push that takes its branch from the checkout follows $UNSURE_DIR; name an explicit destination (git push origin <branch>)."
+      [[ ${#DIRS[@]} -le $MAX_DIRS ]] ||
+        block "a push that takes its branch from the checkout follows more directory changes than the guard checks; name an explicit destination (git push origin <branch>)."
+      for a in ${GCP_GLOBAL[@]+"${GCP_GLOBAL[@]}"}; do
+        [[ "$a" == *'$'* || "$a" == *'`'* ]] &&
+          block "the push's repository is chosen by an unresolved shell expansion; cannot verify it isn't main."
+      done
+      # An exported GIT_DIR may not reach this push (it may sit in a finished subshell or an untaken
+      # branch), so each directory is checked both with and without it. With more than one, which of
+      # them is in force cannot be told: refused.
+      [[ ${#EXPORTED[@]} -le 1 ]] ||
+        block "a push that takes its branch from the checkout follows several GIT_DIR or GIT_WORK_TREE settings; name an explicit destination (git push origin <branch>)."
+      variants=(without)
+      [[ ${#EXPORTED[@]} -gt 0 ]] && variants+=(with)
+      for variant in "${variants[@]}"; do
+        globals=()
+        [[ "$variant" == with ]] && globals=("${EXPORTED[@]}")
+        globals+=(${GCP_GLOBAL[@]+"${GCP_GLOBAL[@]}"})
+        for d in "${DIRS[@]}"; do
+          # Passed on in order after the start directory, so git resolves relative values exactly
+          # as the command would; only a -C directory gets the shell's ~ expansion.
+          where=(-C "$d")
+          for a in ${globals[@]+"${globals[@]}"}; do
+            case "$a" in
+              -C) ;;
+              --git-dir=*|--work-tree=*) where+=("$a") ;;
+              *) where+=(-C "$(resolve "$a" .)") ;;
+            esac
+          done
+          # Not knowing the branch is a block, in the session's directory too.
+          cur="$(git "${where[@]}" rev-parse --abbrev-ref HEAD 2>/dev/null)" ||
+            block "cannot tell which branch this push would use in $d; name an explicit destination (git push origin <branch>)."
+          [[ "$cur" == "main" || "$cur" == "master" ]] &&
+            block "this push would push $cur (checked out in $d); switch to a feature branch or name an explicit destination."
+        done
+      done
     fi
   done
+  return 0
+}
 
-  # A bare `git push`, or a HEAD/@ refspec, pushes whatever branch is checked out where git runs:
-  # read it in every directory the command might use, and block if any is main or cannot be read.
-  if [[ "$saw_refspec" == false || "$from_checkout" == true ]]; then
-    [[ -n "$UNSURE_DIR" ]] &&
-      block "a push that takes its branch from the checkout follows $UNSURE_DIR; name an explicit destination (git push origin <branch>)."
-    for a in ${GCP_GLOBAL[@]+"${GCP_GLOBAL[@]}"}; do
-      [[ "$a" == *'$'* || "$a" == *'`'* ]] &&
-        block "the push's repository is chosen by an unresolved shell expansion; cannot verify it isn't main."
-    done
-    # An exported GIT_DIR may not reach this push (it may sit in a finished subshell or an untaken
-    # branch), so each directory is checked both with and without it. With more than one, which of
-    # them is in force cannot be told: refused.
-    [[ ${#EXPORTED[@]} -le 1 ]] ||
-      block "a push that takes its branch from the checkout follows several GIT_DIR or GIT_WORK_TREE settings; name an explicit destination (git push origin <branch>)."
-    variants=(without)
-    [[ ${#EXPORTED[@]} -gt 0 ]] && variants+=(with)
-    for variant in "${variants[@]}"; do
-    globals=()
-    [[ "$variant" == with ]] && globals=("${EXPORTED[@]}")
-    globals+=(${GCP_GLOBAL[@]+"${GCP_GLOBAL[@]}"})
-    for d in "${DIRS[@]}"; do
-      # Passed on in order after the start directory, so git resolves relative values exactly as
-      # the command would; only a -C directory gets the shell's ~ expansion.
-      where=(-C "$d")
-      for a in ${globals[@]+"${globals[@]}"}; do
-        case "$a" in
-          -C) ;;
-          --git-dir=*|--work-tree=*) where+=("$a") ;;
-          *) where+=(-C "$(resolve "$a" .)") ;;
-        esac
-      done
-      if ! cur="$(git "${where[@]}" rev-parse --abbrev-ref HEAD 2>/dev/null)"; then
-        # Outside any repository the push fails on its own; anywhere the command chose explicitly,
-        # not knowing the branch is a block.
-        [[ "$d" == "$BASE" && ${#globals[@]} -eq 0 ]] && continue
-        block "cannot tell which branch this push would use in $d; name an explicit destination (git push origin <branch>)."
-      fi
-      [[ "$cur" == "main" || "$cur" == "master" ]] &&
-        block "this push would push $cur (checked out in $d); switch to a feature branch or name an explicit destination."
-    done
-    done
-  fi
-done
-
+check_command "$CMD" 0
 exit 0

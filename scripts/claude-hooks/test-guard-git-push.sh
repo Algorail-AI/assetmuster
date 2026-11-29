@@ -38,6 +38,26 @@ run 0 "echo not a push command"
 run 2 'git push origin $(echo feature)'
 run 2 'git push origin `echo feature`'
 run 2 'git push origin "$BRANCH"'
+# A redirection is not part of the word it is written against, and its target is not a refspec.
+run 2 'git push origin main>/dev/null'
+run 2 'git push origin main 2>&1'
+run 2 'git push origin >push.log main'
+run 0 'git push origin feature-branch >/dev/null 2>&1'
+# A string handed to another shell is checked as a command of its own.
+run 2 "bash -c 'git push origin main'"
+run 2 "sh -lc 'git push origin main'"
+run 2 'eval "git push origin main"'
+run 2 "timeout 10 bash -c 'git push origin main'"
+run 2 "find . -maxdepth 0 -exec sh -c 'git push origin main' \\;"
+run 0 "bash -c 'git push origin feature-branch'"
+run 2 'eval eval eval eval eval true'
+# git behind another command, in a process substitution, or named by an expansion, cannot be read
+# as a git command, so its push is refused whatever the destination.
+run 2 'timeout 10 git push origin feature-branch'
+run 2 'cat <(git push origin main)'
+run 2 $'$\'\\x67it\' push origin main'
+run 2 '"$GIT" push origin feature-branch'
+run 0 'echo the push is done'
 
 # Fixtures: one repository on main, one on a feature branch, under a path with a space in it.
 TOP="$(mktemp -d)" || { echo "test-guard-git-push: cannot create a temporary directory" >&2; exit 1; }
@@ -98,6 +118,8 @@ run 2 "git push -u origin HEAD"
 run 2 "git push origin @"
 run 2 "(cd $F; git status); git push"
 run 0 "git push origin HEAD:feature"
+run 2 'git push>/dev/null'
+run 2 "bash -c 'git push'"
 # An export inside a finished subshell, or an untaken branch, does not reach the push: the
 # repository here (main) is checked too.
 run 2 "(export GIT_DIR=$F/.git); git push"
@@ -123,6 +145,33 @@ run 2 $'\t\ngit push origin main'
 start=$SECONDS
 run 2 "ls /*/*/*/*/*/*; git push origin main"
 (( SECONDS - start < 10 )) && echo "ok: a wildcard word costs no time" || { echo "FAIL: the guard expanded a wildcard ($((SECONDS - start))s)"; fails=$((fails+1)); }
+# Too many directory changes to check for a push that takes its branch from the checkout.
+many=""; for i in $(seq 1 20); do many+="cd $F; cd .; "; done
+run 2 "${many}git push"
+# A command longer than the guard reads is refused, git or not.
+run 2 "$(printf 'echo %0500d; ' $(seq 1 40))"
+
+# Outside any repository, a push that takes its branch from the checkout cannot be checked.
+mkdir -p "$TOP/plain" && cd "$TOP/plain" || exit 1
+GIT_CEILING_DIRECTORIES="$TOP" run 2 "git push"
 cd "$HERE" || exit 1
+
+# The guard's own failures block: bad input, a missing jq, a broken library.
+try_hook() { # try_hook EXPECT LABEL INPUT [env assignments...] -- hook path is $HOOK unless HOOK_UNDER_TEST is set
+  local expect="$1" label="$2" input="$3"; shift 3
+  printf '%s' "$input" | env "$@" "$BASH" "${HOOK_UNDER_TEST:-$HOOK}" >/dev/null 2>&1
+  local rc=$?
+  if [[ "$rc" != "$expect" ]]; then echo "FAIL: expected $expect got $rc for: $label"; fails=$((fails+1)); else echo "ok ($rc): $label"; fi
+}
+GOOD="$(jq -n '{tool_input:{command:"echo hi"}}')"
+try_hook 2 "input that is not JSON" 'not json' PATH="$PATH"
+try_hook 2 "input whose tool_input is not an object" '{"tool_input":"git push origin main"}' PATH="$PATH"
+NOJQ="$TOP/nojq"; mkdir -p "$NOJQ" || exit 1
+for t in cat dirname git; do ln -s "$(command -v "$t")" "$NOJQ/$t"; done
+try_hook 2 "jq missing" "$GOOD" PATH="$NOJQ"
+mkdir -p "$TOP/broken/lib" || exit 1
+cp "$HOOK" "$TOP/broken/" && cp "$HERE"/lib/*.sh "$TOP/broken/lib/" && printf 'false\n' >> "$TOP/broken/lib/shell-words.sh" || exit 1
+HOOK_UNDER_TEST="$TOP/broken/guard-git-push.sh" try_hook 2 "a library that fails to load" "$GOOD" PATH="$PATH"
+try_hook 0 "a harmless command, for comparison" "$GOOD" PATH="$PATH"
 
 [[ $fails -eq 0 ]] && { echo "PASS guard-git-push ($?)"; exit 0; } || { echo "FAILED guard-git-push: $fails"; exit 1; }
