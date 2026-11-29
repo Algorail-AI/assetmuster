@@ -112,6 +112,15 @@ run 2 'x=`echo \`git add .env\``'
 run 0 'rg -n -e git -e add docs/'
 run 0 "bash -c 'printf \"%s\\n\" \"\$1\"' _ 'git add .env'"
 run 0 $'git commit -F - <<\'X\'\nExplain git add and git commit.\nX'
+# A here-document given to anything but a known reader is commands, its lines cut at ; & and |.
+run 2 $'sudo -s <<\'X\'\ncd /tmp; git add .env\nX'
+run 2 $'at now <<\'X\'\ncd /tmp; git add .env\nX'
+run 2 $'crontab - <<\'X\'\n* * * * * cd /tmp && git add .env\nX'
+run 2 $'timeout 5 sh /dev/stdin <<\'X\'\ntimeout 5 git add src/index.ts\nX'
+# git takes any unambiguous abbreviation of --file and --template.
+run 2 'git commit --dry-run --templat=fixture.pem'
+run 2 'git commit --fil=.env'
+run 0 'git commit --mess="Store the key in AWS Secrets Manager" --reuse-mes=HEAD'
 
 # The guard's own failures block: bad input, a missing jq, no usable temporary directory.
 try_hook() { # try_hook EXPECT LABEL INPUT [env assignments...]

@@ -135,6 +135,21 @@ run 2 $'cat <<"E\\OF"\nE\\OF\ntimeout 5 git push origin feature-branch\nEOF'
 run 2 $'cat <<\'X\' | timeout 5 bash\ntimeout 5 git push origin feature-branch\nX'
 run 2 $'cat <<\'X\' | xargs -I{} sh -c \'{}\'\ntimeout 5 git push origin feature-branch\nX'
 run 2 $'bash -c "$(cat)" <<\'X\'\ntimeout 5 git push origin feature-branch\nX'
+# A here-document given to anything but a known reader is commands, its lines cut at ; & and |:
+# sudo -s, at and crontab run it, and so does a shell whose script is /dev/stdin.
+run 2 $'sudo -s <<\'X\'\ncd /tmp; git push origin main\nX'
+run 2 $'sudo -i <<\'X\'\ntrue && git push origin main\nX'
+run 2 $'at now <<\'X\'\ncd /tmp; git push origin main\nX'
+run 2 $'crontab - <<\'X\'\n* * * * * cd /tmp && git push origin main\nX'
+run 2 $'timeout 5 sh /dev/stdin <<\'X\'\ntimeout 5 git push origin feature-branch\nX'
+run 2 $'bash <(cat <<\'X\'\ncd /tmp; git push origin main\nX\n)'
+run 2 $'cat <<\'X\' | sudo -s\ncd /tmp; git push origin main\nX'
+run 2 $'cat <<\'X\' | tee >(sh)\ntimeout 5 git push origin feature-branch\nX'
+run 2 "printf 'git push origin main\\n' | sudo -s"
+run 2 "at now <<< 'git push origin main'"
+# Prose that a known reader takes as text, or only writes out, is still text.
+run 0 $'git commit -F - <<\'X\'\nNever run timeout 5 git push origin main; use a branch.\nX'
+run 0 $'cat > notes.md <<\'X\'\nThen run timeout 5 git push origin x; see the docs.\nX'
 
 # Fixtures: one repository on main, one on a feature branch, under a path with a space in it.
 TOP="$(mktemp -d)" || { echo "test-guard-git-push: cannot create a temporary directory" >&2; exit 1; }

@@ -55,7 +55,7 @@ PATTERNS=(
 # to another shell (bash -c '...', eval ...). FEED 1 says TEXT's output runs as commands, so its
 # here-document bodies are commands too.
 check_command() {
-  local text="$1" depth="$2" feed="${3:-0}" idx seg w a p argstr paths k j c cmd dq name stdin_shell=false
+  local text="$1" depth="$2" feed="${3:-0}" idx seg w a p argstr paths k j c cmd dq name o istext stdin_shell=false
   local -a segs inert words raws inners substs sexec pathargs rawpaths
   (( depth <= MAX_DEPTH )) || block "commands are nested in shell strings too deeply to check; run them directly."
   sw_split "$text" "$feed"
@@ -122,7 +122,16 @@ check_command() {
             --file | --template)
               ((k + 1 < ${#GCP_ARGS[@]})) && { pathargs+=("${GCP_ARGS[k+1]}"); rawpaths+=("${GCP_RAW_ARGS[k+1]}"); }
               k=$((k + 1)) ;;
-            --file=* | --template=*) pathargs+=("${a#*=}"); rawpaths+=("${GCP_RAW_ARGS[k]#*=}") ;;
+            --*=*)
+              # git takes any unambiguous abbreviation (--templ=FILE). A value is matched unless
+              # the option can only be one whose value is text; one that may be --file or
+              # --template is always matched.
+              istext=false
+              for o in --message --reuse-message --reedit-message --author --date --trailer --fixup --squash --cleanup; do
+                [[ "$o" == "$name"* ]] && istext=true
+              done
+              [[ "--file" == "$name"* || "--template" == "$name"* ]] && istext=false
+              [[ "$istext" == true ]] || { pathargs+=("${a#*=}"); rawpaths+=("${GCP_RAW_ARGS[k]#*=}"); } ;;
             --message | --reuse-message | --reedit-message | --author | --date | --trailer | --fixup | \
             --squash | --cleanup) k=$((k + 1)) ;;
             --*) ;;

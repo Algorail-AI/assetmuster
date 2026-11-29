@@ -111,8 +111,9 @@ extract_hosts() {
   # user@host: addresses (git, ssh and the rest), except in an scp or rsync command, whose
   # operands are read below with their option values skipped.
   for idx in "${!segs[@]}"; do
-    # A here-document line that cannot run is prose.
-    [[ -z "${inert[idx]}" ]] || continue; seg="${segs[idx]}"
+    # A here-document line taken as data (a commit message, a PR body) is prose. One that cat or
+    # tee writes out is read, as a later command could run it.
+    [[ "${inert[idx]}" != text ]] || continue; seg="${segs[idx]}"
     sw_tokenize "$seg"; first=""
     sw_inner; inners+=(${SW_INNER[@]+"${SW_INNER[@]}"})
     [[ "$SW_STDIN_SHELL" == true ]] && stdin=true
@@ -133,8 +134,8 @@ extract_hosts() {
   # as the shell would, and a wildcard is never matched against the filesystem.
   local tool
   for idx in "${!segs[@]}"; do
-    # A here-document line that cannot run is prose.
-    [[ -z "${inert[idx]}" ]] || continue; seg="${segs[idx]}"
+    # A here-document line taken as data is prose.
+    [[ "${inert[idx]}" != text ]] || continue; seg="${segs[idx]}"
     sw_tokenize "$seg"
     tool=""; skip=false
     for tok in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
@@ -188,8 +189,8 @@ extract_hosts() {
   # not a host; scp's -J names jump hosts, which are hosts too.
   local op valflags
   for idx in "${!segs[@]}"; do
-    # A here-document line that cannot run is prose.
-    [[ -z "${inert[idx]}" ]] || continue; seg="${segs[idx]}"
+    # A here-document line taken as data is prose.
+    [[ "${inert[idx]}" != text ]] || continue; seg="${segs[idx]}"
     sw_tokenize "$seg"
     tool=""; skip=false
     for op in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do

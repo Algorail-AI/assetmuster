@@ -29,7 +29,8 @@ _sw_deep() {
   return 1
 }
 # _sw_record START END EXEC [TICK]: _SW_S[START, END) is a command substitution's body. EXEC is 1
-# when it is unquoted, so its output may itself run as a command. TICK 1 marks a backtick body, in
+# when it is unquoted, so its output may itself run as a command, "data" inside double quotes,
+# where its output is one word of text, and 0 otherwise. TICK 1 marks a backtick body, in
 # which bash turns \` \$ and \\ back into ` $ and \ before running it. SW_SUBST_SEG holds the
 # number of top-level segments before it, so a guard can check it in its place in the command.
 _sw_record() {
@@ -77,7 +78,8 @@ _sw_squote() {
   _SW_END=$(($1 + 1 + ${#body}))
 }
 
-# _sw_dquote I REC: I is at a double quote. Substitutions inside are text, not run as commands.
+# _sw_dquote I REC: I is at a double quote. Substitutions inside are text, not run as commands:
+# their output becomes one word (EXEC "data").
 _sw_dquote() {
   local i c
   _sw_deep && return 0
@@ -86,8 +88,8 @@ _sw_dquote() {
     case "$c" in
       '"') _SW_END=$i; return 0 ;;
       '\') i=$((i + 1)) ;;
-      '`') _sw_cmd $((i + 1)) tick; ((${2:-0})) && _sw_record $((i + 1)) "$_SW_END" 0 1; i=$_SW_END ;;
-      '$') _sw_dollar "$i" "${2:-0}" 0 1 && i=$_SW_END ;;
+      '`') _sw_cmd $((i + 1)) tick; ((${2:-0})) && _sw_record $((i + 1)) "$_SW_END" data 1; i=$_SW_END ;;
+      '$') _sw_dollar "$i" "${2:-0}" data 1 && i=$_SW_END ;;
     esac
   done
   _sw_unsure "an unclosed quote"; _SW_END=$_SW_N; return 0
@@ -205,8 +207,8 @@ _sw_hdscan() {
 # segments (in the caller's SW_SEGMENTS, _SW_BODY and segstart) and its substitutions; "paren"
 # ends at the ) that closes a $( or <( ); "tick" ends at the closing backtick.
 _sw_cmd() {
-  local i mode=$2 rec=0 c n2 start=true depth=0 k strip line w found bs lstart logical cont tab=$'\t' nl=$'\n'
-  local -a hd_delim=() hd_strip=() hd_quoted=()
+  local i mode=$2 rec=0 c n2 start=true depth=0 k strip line w found bs lstart logical cont sep tab=$'\t' nl=$'\n'
+  local -a hd_delim=() hd_strip=() hd_quoted=() hd_seg=()
   [[ "$mode" == top ]] && rec=1
   _sw_deep && return 0
   for ((i = $1; i < _SW_N; i++)); do
@@ -250,6 +252,7 @@ _sw_cmd() {
             _sw_unsure "a here-document delimiter the guard cannot read"
           else
             hd_delim+=("$SW_DELIM"); hd_strip+=("$strip"); hd_quoted+=("$SW_DELIM_QUOTED")
+            hd_seg+=("${#SW_SEGMENTS[@]}")   # in the top text, the segment that opens it
           fi
           start=true
         else
@@ -262,17 +265,22 @@ _sw_cmd() {
       '&')
         # &> and &>> are redirections; any other & ends a command.
         if [[ "${_SW_S:i+1:1}" != '>' && "$mode" == top ]]; then
-          SW_SEGMENTS+=("${_SW_S:segstart:i-segstart}"); _SW_BODY+=(""); segstart=$((i + 1))
+          SW_SEGMENTS+=("${_SW_S:segstart:i-segstart}"); _SW_BODY+=(""); _SW_SEP+=(list); segstart=$((i + 1))
         fi
         start=true ;;
       '|' | ';')
         if [[ "$mode" == top ]]; then
-          SW_SEGMENTS+=("${_SW_S:segstart:i-segstart}"); _SW_BODY+=(""); segstart=$((i + 1))
+          # A single | is a pipe; || and ; end a command in a list.
+          sep=list
+          if [[ "$c" == '|' && "${_SW_S:i+1:1}" != '|' ]] && { ((i == 0)) || [[ "${_SW_S:i-1:1}" != '|' ]]; }; then
+            sep=pipe
+          fi
+          SW_SEGMENTS+=("${_SW_S:segstart:i-segstart}"); _SW_BODY+=(""); _SW_SEP+=("$sep"); segstart=$((i + 1))
         fi
         start=true ;;
       $'\n')
         if [[ "$mode" == top ]]; then
-          SW_SEGMENTS+=("${_SW_S:segstart:i-segstart}"); _SW_BODY+=("")
+          SW_SEGMENTS+=("${_SW_S:segstart:i-segstart}"); _SW_BODY+=(""); _SW_SEP+=(nl)
         fi
         start=true
         # The bodies of the here-documents this line opened, in order, each up to its delimiter
@@ -289,7 +297,7 @@ _sw_cmd() {
             if [[ "${hd_quoted[k]}" == true ]]; then
               w="$line"; [[ "${hd_strip[k]}" == true ]] && w="${w#"${w%%[!$tab]*}"}"
               if [[ "$w" == "${hd_delim[k]}" ]]; then
-                if [[ -n "$logical" && "$mode" == top ]]; then SW_SEGMENTS+=("$logical"); _SW_BODY+=(1); fi
+                if [[ -n "$logical" && "$mode" == top ]]; then _sw_body_line "$logical" $((hd_seg[k] + 1)); fi
                 found=true; break
               fi
             fi
@@ -299,12 +307,12 @@ _sw_cmd() {
               w="$logical"; [[ "${hd_strip[k]}" == true ]] && w="${w#"${w%%[!$tab]*}"}"
               if [[ "$w" == "${hd_delim[k]}" ]]; then _sw_hdscan "$bs" "$lstart" "$rec"; found=true; break; fi
             fi
-            if [[ "$mode" == top ]]; then SW_SEGMENTS+=("$logical"); _SW_BODY+=(1); fi
+            if [[ "$mode" == top ]]; then _sw_body_line "$logical" $((hd_seg[k] + 1)); fi
             logical=""
           done
           [[ "$found" == true ]] || _sw_unsure "a here-document without its end line"
         done
-        hd_delim=(); hd_strip=(); hd_quoted=()
+        hd_delim=(); hd_strip=(); hd_quoted=(); hd_seg=()
         [[ "$mode" == top ]] && segstart=$((i + 1)) ;;
       '#')
         # A # that starts a word starts a comment, to the end of the line: an apostrophe in it is
@@ -324,8 +332,22 @@ _sw_cmd() {
   done
   [[ "$mode" == top ]] || _sw_unsure 'an unclosed $( or backtick'
   ((${#hd_delim[@]} == 0)) || _sw_unsure "a here-document without its end line"
-  if [[ "$mode" == top ]]; then SW_SEGMENTS+=("${_SW_S:segstart}"); _SW_BODY+=(""); fi
+  if [[ "$mode" == top ]]; then SW_SEGMENTS+=("${_SW_S:segstart}"); _SW_BODY+=(""); _SW_SEP+=(end); fi
   _SW_END=$_SW_N
+  return 0
+}
+
+# _sw_body_line LINE OPENER: a here-document body line as segments, cut at every ; & and |,
+# quoted or not: more cuts than any shell reading it makes, so no command in it is missed. Each
+# is marked with OPENER, one more than the index of the segment that opened the here-document.
+_sw_body_line() {
+  local rest="$1" piece
+  while [[ "$rest" == *[\;\&\|]* ]]; do
+    piece="${rest%%[;&|]*}"
+    SW_SEGMENTS+=("$piece"); _SW_BODY+=("$2"); _SW_SEP+=(body)
+    rest="${rest:${#piece}+1}"
+  done
+  SW_SEGMENTS+=("$rest"); _SW_BODY+=("$2"); _SW_SEP+=(body)
   return 0
 }
 
@@ -333,19 +355,23 @@ _sw_cmd() {
 # substitutions. An & or | that belongs to a redirection (2>&1, >&2, <&3, &>file, >|file) does not
 # split. Sets SW_SEGMENTS, SW_INERT, SW_SUBST, SW_SUBST_EXEC, SW_SUBST_SEG and SW_LEX_UNSURE.
 #
-# Here-document bodies stay segments, one per (joined) line, so a guard still reads a line that
-# starts with a command. SW_INERT marks the body lines that cannot run, for checks that would
-# misread prose: every body line, unless FEED is 1 (the caller knows the text's output runs as
-# commands) or a segment outside the bodies may run its input (sw_inner's SW_FEEDS).
+# Here-document bodies stay segments, one per (joined) line and cut at every ; & and |, so a guard
+# reads every command a body line holds. SW_INERT marks the body lines that do not run now, for
+# checks that would misread prose: "text" when the reader takes the body as data (git commit -F -,
+# gh pr create --body-file -), "file" when cat or tee only writes it out (see _sw_reader). It is
+# empty for every other line: when the body goes to anything else (a shell, sudo -s, at, crontab,
+# python3, timeout ...), when FEED is 1 (the caller knows the text's output runs as commands), or
+# when a segment outside the bodies may run its input (sw_inner's SW_FEEDS). FEED "data" says the
+# text's output becomes one word of text (a double-quoted substitution).
 sw_split() {
-  local LC_ALL=C k w feeds=false segstart=0
+  local LC_ALL=C k all feeds=false segstart=0
   local -a body
   _SW_S="$1"; _SW_N=${#1}
-  SW_SEGMENTS=(); _SW_BODY=(); SW_INERT=(); SW_SUBST=(); SW_SUBST_EXEC=(); SW_SUBST_SEG=(); SW_LEX_UNSURE=""
+  SW_SEGMENTS=(); _SW_BODY=(); _SW_SEP=(); _SW_LVL=(); SW_INERT=(); SW_SUBST=(); SW_SUBST_EXEC=(); SW_SUBST_SEG=(); SW_LEX_UNSURE=""
   _sw_cmd 0 top
-  body=("${_SW_BODY[@]}")
+  body=("${_SW_BODY[@]}"); all="${body[*]}"
   [[ "${2:-0}" == 1 ]] && feeds=true
-  if [[ "$feeds" == false && " ${body[*]} " == *" 1 "* ]]; then
+  if [[ "$feeds" == false && -n "${all// /}" ]]; then
     for k in "${!SW_SEGMENTS[@]}"; do
       [[ -z "${body[k]}" ]] || continue
       sw_tokenize "${SW_SEGMENTS[k]}"; sw_inner
@@ -353,7 +379,9 @@ sw_split() {
     done
   fi
   for k in "${!SW_SEGMENTS[@]}"; do
-    if [[ -n "${body[k]}" && "$feeds" == false ]]; then SW_INERT+=(1); else SW_INERT+=(""); fi
+    if [[ -z "${body[k]}" || "$feeds" == true ]]; then SW_INERT+=(""); continue; fi
+    _sw_reader $((body[k] - 1)) "${2:-0}"
+    SW_INERT+=("$_SW_LEVEL")
   done
   return 0
 }
@@ -462,27 +490,24 @@ _sw_unescape_dq() {
 # current shell (eval, trap, and here-string text given to source). For -c only the string itself
 # is taken: the words after it are its arguments, as the words after eval, a script, or a trap
 # handler are theirs, so the scan stops there and costs linear time. SW_STDIN_SHELL is true when
-# the segment has a shell that reads its commands from its input (no -c string and no script, or
-# -s), as the command or behind another (timeout 5 bash), or source as the command. SW_FEEDS is
+# the segment has a shell that reads its commands from its input (no -c string and no script, -s,
+# or the script /dev/stdin), as the command or behind another (timeout 5 bash), or source, at,
+# batch, or sudo -s or -i with no command, as the command. SW_FEEDS is
 # true when the segment may run what it reads: such a shell, xargs, or a shell whose -c string
 # holds an expansion or xargs's {} (bash -c "$(cat)"). Sets SW_INNER, SW_INNER_KIND,
 # SW_STDIN_SHELL and SW_FEEDS.
 sw_inner() {
   local IFS=' '
   local -a w=(${SW_WORDS[@]+"${SW_WORDS[@]}"})
-  local n=${#w[@]} i j b x seen operand stdin skipped cmdpos=-1 sub
+  local n=${#w[@]} i j b x seen operand stdin skipped cmdpos sub
   SW_INNER=(); SW_INNER_KIND=(); SW_STDIN_SHELL=false; SW_FEEDS=false
-  # The command word: past leading words, assignments, and sudo, doas or env with their options.
-  for ((i = 0; i < n; i++)); do
-    sw_bare "${w[i]}"; x="$SW_BARE"
-    case "|$SW_LEADING_WORDS|" in *"|$x|"*) continue ;; esac
-    case "$x" in
-      '' | [A-Za-z_]*=* | sudo | doas | env) continue ;;
-      -u | -g | -h | -p | -C | -D | -r | -t | -U | -T | -S | --chdir | --unset | --split-string) i=$((i + 1)); continue ;;
-      -*) continue ;;
-    esac
-    cmdpos=$i; break
-  done
+  _sw_cmdpos; cmdpos=$_SW_CMDPOS
+  # sudo -s or sudo -i with no command starts a shell that reads its input.
+  if [[ "$_SW_SUDO_SHELL" == true ]] && ((cmdpos < 0)); then
+    for x in ${SW_HERESTR[@]+"${SW_HERESTR[@]}"}; do _sw_add "$x" child; done
+    SW_STDIN_SHELL=true; SW_FEEDS=true
+    return 0
+  fi
   for ((i = 0; i < n; i++)); do
     sw_bare "${w[i]}"; b="${SW_BARE##*/}"
     [[ "$b" == xargs ]] && SW_FEEDS=true
@@ -506,6 +531,8 @@ sw_inner() {
             if [[ "$b" == su || "$b" == runuser || "$b" == script ]] && ((skipped < 1)); then
               skipped=$((skipped + 1)); continue
             fi
+            # A script that is the shell's own input (sh /dev/stdin) is read from its input.
+            case "$x" in /dev/stdin | /dev/fd/0 | /proc/self/fd/0) stdin=true ;; esac
             operand=true; break ;;
         esac
       done
@@ -527,6 +554,12 @@ sw_inner() {
         eval) ((i + 1 < n)) && _sw_add "${w[*]:i+1}" same; return 0 ;;
         source | .)
           for x in ${SW_HERESTR[@]+"${SW_HERESTR[@]}"}; do _sw_add "$x" same; done
+          SW_STDIN_SHELL=true; SW_FEEDS=true
+          return 0 ;;
+        at | batch)
+          # at and batch read the commands they run later from their input, unless -f names a file.
+          for x in "${w[@]:i+1}"; do [[ "$x" == -f* ]] && return 0; done
+          for x in ${SW_HERESTR[@]+"${SW_HERESTR[@]}"}; do _sw_add "$x" child; done
           SW_STDIN_SHELL=true; SW_FEEDS=true
           return 0 ;;
         trap)
@@ -604,6 +637,90 @@ sw_inner() {
   return 0
 }
 _sw_add() { SW_INNER+=("$1"); SW_INNER_KIND+=("$2"); return 0; }
+
+# _sw_cmdpos: in the words of the last sw_tokenize, the index of the command word, past leading
+# words, assignments, and sudo, doas or env with their options; -1 when there is none. Sets
+# _SW_CMDPOS, and _SW_SUDO_SHELL when sudo or doas is given -s, -i, --shell or --login (with no
+# command, that starts a shell that reads its input).
+_sw_cmdpos() {
+  local i x n=${#SW_WORDS[@]} wrap=false
+  _SW_CMDPOS=-1; _SW_SUDO_SHELL=false
+  for ((i = 0; i < n; i++)); do
+    sw_bare "${SW_WORDS[i]}"; x="$SW_BARE"
+    case "|$SW_LEADING_WORDS|" in *"|$x|"*) continue ;; esac
+    case "$x" in
+      sudo | doas) wrap=true; continue ;;
+      '' | [A-Za-z_]*=* | env) continue ;;
+      -u | -g | -h | -p | -C | -D | -r | -t | -U | -T | -S | --chdir | --unset | --split-string) i=$((i + 1)); continue ;;
+      --shell | --login) [[ "$wrap" == true ]] && _SW_SUDO_SHELL=true; continue ;;
+      -*) [[ "$wrap" == true && "$x" =~ ^-[A-Za-z]*[si] ]] && _SW_SUDO_SHELL=true; continue ;;
+    esac
+    _SW_CMDPOS=$i; return 0
+  done
+  return 0
+}
+
+# _sw_reader K FEED: who reads the here-document opened in segment K. Sets _SW_LEVEL:
+#   "text" when git commit, tag or notes, or gh pr, issue, release or api, takes it as data, or
+#          when cat passes it into a double-quoted substitution (FEED "data"), whose output is
+#          one word of text;
+#   "file" when cat or tee only writes it out, to a file or the terminal, where it does not run
+#          now but a later command could run it;
+#   ""     for anything else, which may run it (sh, sudo -s, at, crontab, python3, timeout ...).
+# Through a pipe, the command after it reads what cat or tee passes on. Each segment's answer is
+# kept in _SW_LVL (reset by sw_split), so a long pipeline is walked once.
+_sw_reader() {
+  local j=$1 n=${#SW_SEGMENTS[@]} lvl="" v
+  local -a seen=()
+  while :; do
+    if [[ -n "${_SW_LVL[j]+set}" ]]; then lvl="${_SW_LVL[j]}"; break; fi
+    seen+=("$j")
+    _sw_level1 "$j" "${2:-0}"
+    [[ "$_SW_L1" == next ]] || { lvl="$_SW_L1"; break; }
+    for ((j = j + 1; j < n; j++)); do
+      [[ -z "${_SW_BODY[j]}" && -n "${SW_SEGMENTS[j]//[[:space:]]/}" ]] && break
+    done
+    ((j < n)) || { lvl=""; break; }
+  done
+  for v in ${seen[@]+"${seen[@]}"}; do _SW_LVL[v]="$lvl"; done
+  _SW_LEVEL="$lvl"
+  return 0
+}
+
+# _sw_level1 K FEED: segment K on its own as the reader of a here-document. Sets _SW_L1 to "text",
+# "file" or "" as for _sw_reader, or "next" when cat or tee passes it on through a pipe.
+_sw_level1() {
+  local b sub x m
+  _SW_L1=""
+  sw_tokenize "${SW_SEGMENTS[$1]}"; _sw_cmdpos
+  ((_SW_CMDPOS >= 0)) || return 0
+  sw_bare "${SW_WORDS[_SW_CMDPOS]}"; b="${SW_BARE##*/}"
+  case "$b" in
+    git | gh)
+      # The subcommand: the first word after the program's own options. A configured alias
+      # (git -c alias.x='!sh') may run its input.
+      sub=""
+      for ((m = _SW_CMDPOS + 1; m < ${#SW_WORDS[@]}; m++)); do
+        x="${SW_WORDS[m]}"
+        case "$x" in
+          -c* | --config-env*) return 0 ;;
+          -C | --git-dir | --work-tree | --namespace | --exec-path | -R | --repo) m=$((m + 1)) ;;
+          -*) ;;
+          *) sub="$x"; break ;;
+        esac
+      done
+      case "$b:$sub" in
+        git:commit | git:tag | git:notes | gh:pr | gh:issue | gh:release | gh:api) _SW_L1=text ;;
+      esac ;;
+    cat | tee)
+      # tee >(sh) runs what it writes.
+      [[ "${SW_SEGMENTS[$1]}" != *'>('* ]] || return 0
+      if [[ "${_SW_SEP[$1]}" == pipe ]]; then _SW_L1=next
+      elif [[ "$b" == cat && "${2:-0}" == data ]]; then _SW_L1=text
+      else _SW_L1=file; fi ;;
+  esac
+  return 0
+}
 
 # sw_bare WORD: WORD without the shell grouping around a command: a leading `(`, `{`, `$(`, or
 # backtick (repeated), anything before a `$(` or backtick inside it (`x=$(scp` -> `scp`), and a
