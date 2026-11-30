@@ -90,8 +90,10 @@ run 2 "git add --pathspec-fr=- <<< '.env'"
 run 2 'git add --pathspec-from=list.txt'
 run 2 "git add '.env.example)'"
 # A commit message, author or trailer is text, not a path; a path after them is still checked.
+# The earlier guard, kept as a backstop (baseline/), still refuses message text that names a
+# secret file in lowercase.
 run 0 'git commit -m "Store the collector key in AWS Secrets Manager"'
-run 0 'git commit -am "Explain the .env handling"'
+run 2 'git commit -am "Explain the .env handling"'
 run 0 'git commit --author="Secret Agent <agent@example.com>" -m wip'
 run 0 'git commit -mSecrets'
 run 2 'git commit -m wip .env'
@@ -131,7 +133,8 @@ run 2 'git commit -m "`cat .env`"'
 run 2 'git commit -am "$(< key.pem)"'
 run 2 'git add --dry-run -- secrets/.env.example'
 run 0 'git commit -m "$(cat notes.md)"'
-run 0 'git commit -F - <<< "Rotate the secret weekly"'
+run 2 'git commit -F - <<< "Rotate the secret weekly"'   # the earlier guard refuses it
+run 2 'git commit -m "$(cat ".env")"'   # the earlier guard catches the quoted name
 # A here-document's text is also read as a command of its own: a quoted ; or | does not split
 # it, a substitution in it is checked, and a crontab line is checked on its own.
 run 2 $'crontab - <<\'X\'\n* * * * * cd /tmp && git add -f "a|b" .env\nX'
@@ -160,5 +163,10 @@ mkdir -p "$TOP/nojq" || exit 1
 for t in cat dirname; do ln -s "$(command -v "$t")" "$TOP/nojq/$t"; done
 try_hook 2 "jq missing" "$(jq -n '{tool_input:{command:"echo hi"}}')" PATH="$TOP/nojq"
 try_hook 2 "no temporary directory, git add .env" "$ENV_ADD" PATH="$PATH" TMPDIR=/nonexistent
+# The earlier version (baseline/) runs on every command; without it, the command is refused.
+mkdir -p "$TOP/nobase/lib" || exit 1
+cp "$HOOK" "$TOP/nobase/" && cp "$HERE"/lib/*.sh "$TOP/nobase/lib/" || exit 1
+printf '%s' "$(jq -n '{tool_input:{command:"echo hi"}}')" | "$BASH" "$TOP/nobase/guard-secrets.sh" >/dev/null 2>&1; rc=$?
+[[ $rc -eq 2 ]] && echo "ok (2): the earlier version missing" || { echo "FAIL: the earlier version missing gave $rc"; fails=$((fails+1)); }
 
 [[ $fails -eq 0 ]] && { echo "PASS guard-secrets"; exit 0; } || { echo "FAILED guard-secrets: $fails"; exit 1; }

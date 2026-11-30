@@ -239,6 +239,17 @@ check_command() {
 
 check_command "$CMD" 0
 
+# The guard as it was before this rewrite (baseline/, a frozen copy) checks the command too, and
+# a command either one refuses is refused: this guard never lets through what the old one stopped.
+# It is given the same input. If it fails, the command is refused.
+rc=0
+out="$(printf '%s' "$INPUT" | bash "$HERE/baseline/guard-secrets.sh" 2>&1 >/dev/null)" || rc=$?
+case "$rc" in
+  0) ;;
+  2) block "the earlier version of this guard refuses it: ${out#BLOCKED (secrets): }" ;;
+  *) block "the earlier version of this guard failed (exit $rc), so the command was not checked." ;;
+esac
+
 # NOTE: residual gaps (working-tree inspection needed, not command-string):
 # bulk `git add .` / `-A`, variable indirection (f=.env; git add $f), and git aliases.
 # .gitignore is the backstop for those.

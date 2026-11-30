@@ -23,4 +23,5 @@ says otherwise, and has a matching `test-*.sh` that `make test-hooks` executes.
 | `claude-hooks/bootstrap-git-hooks.sh` | Session start: wires `core.hooksPath` when unset. |
 | `claude-hooks/test-hook-settings.sh` | Checks `.claude/settings.json`: each guard is wired, and every guard hook has a 30-second limit and blocks when it runs out of time or cannot start. |
 | `claude-hooks/lib/` | Shared by the guards: shell-word splitting that expands nothing (`shell-words.sh`: redirections, here-documents, and commands handed to another shell such as `bash -c`, `eval` or `trap`) and git command parsing (`git-command-parse.sh`). |
+| `claude-hooks/baseline/` | The guards as they were before they were rewritten to fail closed, frozen. Each guard also runs its copy here and refuses (or asks about) what either one does, so the rewrite never lets through what the earlier guards stopped. Do not edit. |
 | `test-hermetic.sh` | Tests the tests: every temporary directory is checked, and inherited AWS settings never reach the offline tests. |

@@ -167,6 +167,12 @@ run 2 $'crontab - <<\'X\'\n* * * * * echo it\'s\n* * * * * echo \'x\';git push o
 run 2 $'python3 - <<\'X\'\nx = \'it\\\'s\'; os.system("git push origin main")\nX'
 # A shell in a here-document that is only written out counts for that text alone.
 run 0 $'cat > cases.txt <<\'X\'\ncat <<\'Y\' | sh\nY\nX\nbash run-cases.sh guard-git-push.sh'
+# Shell-like text inside a Python here-document is read as far as it goes.
+run 0 $'python3 - <<\'PY\'\nprint("$(cat <<A")\nPY'
+# What the earlier version (baseline/) refuses stays refused, even where this one reads the
+# command differently: a comment line ending in a backslash, and its own misreadings.
+run 2 $'cat > run.sh <<\'X\'\n# note \\\ngit push origin main\nX'
+run 2 "echo \$'a\\'b; git push origin main'"
 
 # Fixtures: one repository on main, one on a feature branch, under a path with a space in it.
 TOP="$(mktemp -d)" || { echo "test-guard-git-push: cannot create a temporary directory" >&2; exit 1; }
@@ -328,6 +334,10 @@ try_hook 2 "jq missing" "$GOOD" PATH="$NOJQ"
 mkdir -p "$TOP/broken/lib" || exit 1
 cp "$HOOK" "$TOP/broken/" && cp "$HERE"/lib/*.sh "$TOP/broken/lib/" && printf 'false\n' >> "$TOP/broken/lib/shell-words.sh" || exit 1
 HOOK_UNDER_TEST="$TOP/broken/guard-git-push.sh" try_hook 2 "a library that fails to load" "$GOOD" PATH="$PATH"
+# The earlier version runs on every command; without it, the command is refused.
+mkdir -p "$TOP/nobase/lib" || exit 1
+cp "$HOOK" "$TOP/nobase/" && cp "$HERE"/lib/*.sh "$TOP/nobase/lib/" || exit 1
+HOOK_UNDER_TEST="$TOP/nobase/guard-git-push.sh" try_hook 2 "the earlier version missing" "$GOOD" PATH="$PATH"
 try_hook 0 "a harmless command, for comparison" "$GOOD" PATH="$PATH"
 
 [[ $fails -eq 0 ]] && { echo "PASS guard-git-push ($?)"; exit 0; } || { echo "FAILED guard-git-push: $fails"; exit 1; }

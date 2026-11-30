@@ -383,9 +383,10 @@ _sw_hd_unescape() {
 # FEED 1 says the caller knows TEXT's output runs as commands, so every body may run, as when a
 # segment outside the bodies may run its input (sw_inner's SW_FEEDS). FEED "data" says TEXT's
 # output becomes one word of text (a double-quoted substitution). FEED "body" is TEXT run by a
-# program, read like any command. FEED "file" or "text" is TEXT read as a here-document body at that
-# level: every segment, every here-document in it and every substitution in it is read at that
-# level too, since none of them runs now.
+# program, read like any command; it may not be shell at all (a Python script), so each
+# substitution in it is read as "body" too. FEED "file" or "text" is TEXT read as a here-document
+# body at that level: every segment, every here-document in it and every substitution in it is
+# read at that level too, since none of them runs now.
 sw_split() {
   local LC_ALL=C k all feeds=false segstart=0 lvl
   local -a body
@@ -401,6 +402,7 @@ sw_split() {
         SW_SUBST+=("${_SW_HDTEXT[k]}"); SW_SUBST_EXEC+=("$2"); SW_SUBST_SEG+=("${_SW_HDOPEN[k]}")
       done
       return 0 ;;
+    body) for k in "${!SW_SUBST_EXEC[@]}"; do SW_SUBST_EXEC[k]=body; done ;;
     1) feeds=true ;;
   esac
   body=("${_SW_BODY[@]}"); all="${body[*]}"

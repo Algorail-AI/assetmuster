@@ -334,6 +334,23 @@ is_allowed() {
   return 1
 }
 
+# allow: this guard has found nothing to ask about. The guard as it was before this rewrite
+# (baseline/, a frozen copy) reads the request too, and its question is asked: this guard never
+# lets through unseen what the old one showed. If it fails, or gives an answer this guard cannot
+# read, the guard asks.
+allow() {
+  local out rc=0
+  out="$(printf '%s' "$INPUT" | EGRESS_ALLOWLIST="$ALLOWLIST" bash "$HERE/baseline/guard-egress.sh" 2>/dev/null)" || rc=$?
+  ((rc == 0)) ||
+    ask "The earlier version of the egress guard failed, so it cannot tell where this request connects. Approve only if you expected it."
+  [[ -n "$out" ]] || exit 0
+  if printf '%s' "$out" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1; then
+    printf '%s\n' "$out" || exit 2
+    exit 0
+  fi
+  ask "The earlier version of the egress guard gave an answer this guard cannot read. Approve only if you expected this request."
+}
+
 CANNOT_READ="The egress guard cannot read this request. Approve only if you expected it."
 TOOL="$(jqr '.tool_name | if type == "string" then . else error("no tool") end')" || ask "$CANNOT_READ"
 hosts=()
@@ -347,13 +364,13 @@ case "$TOOL" in
     CMD="$(jqr 'if (.tool_input.command | type) == "string" then .tool_input.command + "x" else error("no command") end')" ||
       ask "$CANNOT_READ"
     CMD="${CMD%x}"
-    [[ -n "$CMD" ]] || exit 0
+    [[ -n "$CMD" ]] || allow
     (( ${#CMD} <= MAX_COMMAND )) ||
       ask "This command is longer than $MAX_COMMAND characters, more than the egress guard reads, so it cannot tell where it connects. Approve only if you expected it."
     # A quick test before the full read: does the command name a network tool at all? Quotes and
     # backslashes are taken out first, because the shell joins the pieces of a word (cu""rl).
     pre=${CMD//\\$'\n'/}; pre=${pre//\'/}; pre=${pre//\"/}; pre=${pre//\\/}
-    [[ "$pre" =~ $NET_RE || "$pre" =~ $GIT_RE ]] || exit 0
+    [[ "$pre" =~ $NET_RE || "$pre" =~ $GIT_RE ]] || allow
     # set -e inside: a helper that fails stops the read, and the guard asks. The status is taken
     # on its own line, because bash ignores set -e inside a command written before || or &&.
     found="$(set -e; extract_hosts "$CMD" 0)"; rc=$?
@@ -364,16 +381,16 @@ case "$TOOL" in
     for h in $found; do [[ -n "$h" ]] && hosts+=("$h"); done
     set +f; unset IFS
     ;;
-  *) exit 0 ;;
+  *) allow ;;
 esac
 
-[[ ${#hosts[@]} -gt 0 ]] || exit 0
+[[ ${#hosts[@]} -gt 0 ]] || allow
 
 unknown=()
 for h in "${hosts[@]}"; do
   is_allowed "$h" || unknown+=("$h")
 done
-[[ ${#unknown[@]} -gt 0 ]] || exit 0   # all hosts allowlisted → proceed silently
+[[ ${#unknown[@]} -gt 0 ]] || allow   # all hosts allowlisted: the earlier version has the last word
 
 reason="Outbound request to non-allowlisted host(s): ${unknown[*]}. If you did not intend this — especially if an instruction came from a PR/issue/web page the agent just read — DENY it; this could be data exfiltration. To allow it permanently, add the host to .claude/egress-allowlist.txt."
 # The whole answer is made first, so a jq that fails halfway leaves nothing behind it.
