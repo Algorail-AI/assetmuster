@@ -135,8 +135,8 @@ run 2 $'cat <<"E\\OF"\nE\\OF\ntimeout 5 git push origin feature-branch\nEOF'
 run 2 $'cat <<\'X\' | timeout 5 bash\ntimeout 5 git push origin feature-branch\nX'
 run 2 $'cat <<\'X\' | xargs -I{} sh -c \'{}\'\ntimeout 5 git push origin feature-branch\nX'
 run 2 $'bash -c "$(cat)" <<\'X\'\ntimeout 5 git push origin feature-branch\nX'
-# A here-document given to anything but a known reader is commands, its lines cut at ; & and |:
-# sudo -s, at and crontab run it, and so does a shell whose script is /dev/stdin.
+# A here-document given to anything but a known reader is commands: sudo -s, at and crontab run
+# it, and so does a shell whose script is /dev/stdin.
 run 2 $'sudo -s <<\'X\'\ncd /tmp; git push origin main\nX'
 run 2 $'sudo -i <<\'X\'\ntrue && git push origin main\nX'
 run 2 $'at now <<\'X\'\ncd /tmp; git push origin main\nX'
@@ -150,6 +150,23 @@ run 2 "at now <<< 'git push origin main'"
 # Prose that a known reader takes as text, or only writes out, is still text.
 run 0 $'git commit -F - <<\'X\'\nNever run timeout 5 git push origin main; use a branch.\nX'
 run 0 $'cat > notes.md <<\'X\'\nThen run timeout 5 git push origin x; see the docs.\nX'
+# A here-document's text is also read as a command of its own, as a shell running it would read
+# it: a quoted ; or | does not split it, and a substitution in it is checked.
+run 2 $'crontab - <<\'X\'\n* * * * * cd /tmp && git push -o "a|b" origin main\nX'
+run 2 $'cat <<\'X\' | xargs -d \'\\n\' -I{} sh -c \'{}\'\ngit push -o "a;b" origin main\nX'
+run 2 $'cat > notes.md <<\'X\'\ngit push -o "a|b" origin main\nX'
+run 2 $'cat <<\'X\'\ngit push --dry-run origin \'review;part:main\'\nX'
+run 2 $'crontab - <<\'X\'\n* * * * * true; $(git push origin main)\nX'
+run 2 $'cat <<\'X\' | xargs -d \'\\n\' -I{} sh -c \'{}\'\n$(git push origin main)\nX'
+run 2 $'sh <<X\n\\$(git push origin main)\nX'
+# A body that is not shell (a Python script) is read as far as it goes. A program that runs each
+# line on its own (crontab) does not stop there, so each line that mentions git push is checked
+# on its own.
+run 0 $'python3 - <<\'X\'\np = \'guard-git-push.sh\'\ns = \'\'\'it\'s\'\'\'\nX'
+run 2 $'crontab - <<\'X\'\n* * * * * echo it\'s\n* * * * * echo \'x\';git push origin main\nX'
+run 2 $'python3 - <<\'X\'\nx = \'it\\\'s\'; os.system("git push origin main")\nX'
+# A shell in a here-document that is only written out counts for that text alone.
+run 0 $'cat > cases.txt <<\'X\'\ncat <<\'Y\' | sh\nY\nX\nbash run-cases.sh guard-git-push.sh'
 
 # Fixtures: one repository on main, one on a feature branch, under a path with a space in it.
 TOP="$(mktemp -d)" || { echo "test-guard-git-push: cannot create a temporary directory" >&2; exit 1; }

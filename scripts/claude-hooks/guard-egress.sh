@@ -81,13 +81,14 @@ looks_like_host() {
     || [[ "$h" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
     || [[ "$h" == localhost ]]
 }
-# extract_hosts COMMAND DEPTH. Matching is done in bash itself (no grep, no temporary file), so a
-# failure cannot pass for "no host". A string the command hands to another shell (bash -c '...',
-# eval ...) is read as a command too; past MAX_DEPTH, a name that is never allowlisted is printed,
-# so the guard asks.
+# extract_hosts COMMAND DEPTH [FEED]. Matching is done in bash itself (no grep, no temporary file),
+# so a failure cannot pass for "no host". A string the command hands to another shell (bash -c
+# '...', eval ...), a command substitution and a here-document body are read as commands too;
+# past MAX_DEPTH, a name that is never allowlisted is printed, so the guard asks. FEED is as for
+# sw_split ("body" or "file" for a here-document body).
 extract_hosts() {
-  local cmd="$1" depth="$2" feed="${3:-0}" rest m inner stdin=false dq k
-  local -a inners=() substs sexec
+  local cmd="$1" depth="$2" feed="${3:-0}" rest m inner stdin=false dq k line
+  local -a inners=() substs sexec lines
   if (( depth > MAX_DEPTH )); then printf '%s\n' "(commands nested too deeply to read)"; return 0; fi
   rest="$cmd"
   while [[ "$rest" =~ [A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9._:@/-]+ ]]; do
@@ -101,13 +102,37 @@ extract_hosts() {
     rest="${rest#*"${BASH_REMATCH[0]}"}"
   done
   # Segments split at ; & | and newlines outside quotes and substitutions (lib/shell-words.sh).
-  # A command it cannot read exactly is never allowlisted. Each command substitution is read as a
-  # command of its own.
+  # A command it cannot read exactly is never allowlisted, unless it is a here-document body, which
+  # is often not shell at all (an apostrophe in a note, a Python script). One written out is read
+  # as far as it goes. One a program may run is read as far as it goes too: a shell running it
+  # would stop where the reading stops (at an unclosed quote, say). A program that runs each line on
+  # its own (crontab) would not, so each line that mentions a network tool is also read on its own.
   sw_split "$cmd" "$feed"
-  [[ -z "$SW_LEX_UNSURE" ]] || printf '%s\n' "(a command the guard cannot read exactly: $SW_LEX_UNSURE)"
+  if [[ -n "$SW_LEX_UNSURE" ]]; then
+    case "$feed" in
+      file | text) ;;
+      body)
+        dq=${cmd//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
+        if [[ "$dq" =~ $NET_RE || "$dq" =~ $GIT_RE ]]; then
+          sw_lines "$cmd"; lines=(${SW_LINES[@]+"${SW_LINES[@]}"})
+          for line in ${lines[@]+"${lines[@]}"}; do
+            dq=${line//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
+            [[ "$dq" =~ $NET_RE || "$dq" =~ $GIT_RE ]] || continue
+            extract_hosts "$line" $((depth + 1))
+          done
+          sw_split "$cmd" "$feed"
+        fi ;;
+      *) printf '%s\n' "(a command the guard cannot read exactly: $SW_LEX_UNSURE)" ;;
+    esac
+  fi
   local segs=("${SW_SEGMENTS[@]}") inert=("${SW_INERT[@]}") seg tok first idx
   substs=(${SW_SUBST[@]+"${SW_SUBST[@]}"}); sexec=(${SW_SUBST_EXEC[@]+"${SW_SUBST_EXEC[@]}"})
-  for k in "${!substs[@]}"; do extract_hosts "${substs[k]}" $((depth + 1)) "${sexec[k]}"; done
+  # Each command substitution and here-document body is read as a command of its own, except a
+  # body taken as data (a commit message, a PR body), which is prose.
+  for k in "${!substs[@]}"; do
+    [[ "${sexec[k]}" != text ]] || continue
+    extract_hosts "${substs[k]}" $((depth + 1)) "${sexec[k]}"
+  done
   # user@host: addresses (git, ssh and the rest), except in an scp or rsync command, whose
   # operands are read below with their option values skipped.
   for idx in "${!segs[@]}"; do
@@ -116,7 +141,9 @@ extract_hosts() {
     [[ "${inert[idx]}" != text ]] || continue; seg="${segs[idx]}"
     sw_tokenize "$seg"; first=""
     sw_inner; inners+=(${SW_INNER[@]+"${SW_INNER[@]}"})
-    [[ "$SW_STDIN_SHELL" == true ]] && stdin=true
+    # A shell in a here-document line that is only written out does not run now; the body is read
+    # as a command of its own, where it counts (FEED "file").
+    if [[ "$SW_STDIN_SHELL" == true ]] && [[ -z "${inert[idx]}" || "$feed" == file ]]; then stdin=true; fi
     for tok in ${SW_WORDS[@]+"${SW_WORDS[@]}"}; do
       sw_bare "$tok"
       case "|$SW_LEADING_WORDS|" in *"|$SW_BARE|"*) continue ;; esac

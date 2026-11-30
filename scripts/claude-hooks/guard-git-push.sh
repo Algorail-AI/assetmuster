@@ -75,26 +75,55 @@ resolve() { # resolve DIR FROM: an absolute path for DIR, given relative to FROM
 literal() { [[ -n "$1" && "$1" != *'$'* && "$1" != *'`'* && "$1" != "-" ]]; }
 
 # check_command TEXT DEPTH [FEED]: check TEXT. Its command substitutions ($( ), backticks, <( ))
-# are checked first, each as a command of its own run by a child shell; then each segment, after
-# any string it hands to another shell (bash -c '...', eval ...). FEED 1 says TEXT's output runs
-# as commands, so its here-document bodies are commands too.
+# and here-document bodies are checked first, each as a command of its own run by a child shell;
+# then each segment, after any string it hands to another shell (bash -c '...', eval ...). FEED
+# is as for sw_split: 1 says TEXT's output runs as commands, so its here-document bodies are
+# commands too; "body", "file" or "text" says TEXT is a here-document body and who reads it.
 check_command() {
   local text="$1" depth="$2" feed="${3:-0}" idx seg w k j d cmd a saw_refspec remote_seen from_checkout
-  local cur variant ctx dq stdin_shell=false sc su
-  local -a segs inert words raws inners kinds variants globals where sd se substs sexec sseg
+  local cur variant ctx dq stdin_shell=false sc su line
+  local -a segs inert words raws inners kinds variants globals where sd se substs sexec sseg byseg lines
   (( depth <= MAX_DEPTH )) || block "commands are nested in shell strings too deeply to check; run them directly."
   sw_split "$text" "$feed"
-  [[ -z "$SW_LEX_UNSURE" ]] ||
-    block "the guard cannot read this command exactly ($SW_LEX_UNSURE); write it more simply, or put it in a script file."
+  # Text the guard cannot read exactly is refused, unless it is a here-document body, which is
+  # often not shell at all (a commit message with an apostrophe, a Python script). Prose is read as
+  # far as it goes. A body that a program may run is read as far as it goes too: a shell running it
+  # would stop where the reading stops (at an unclosed quote, say). A program that runs each line
+  # on its own (crontab) would not, so each line that mentions git push is also checked on its own.
+  if [[ -n "$SW_LEX_UNSURE" ]]; then
+    case "$feed" in
+      file | text) ;;
+      body)
+        dq=${text//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
+        if [[ "$dq" =~ $PUSH_RE ]]; then
+          sw_lines "$text"; lines=(${SW_LINES[@]+"${SW_LINES[@]}"})
+          for line in ${lines[@]+"${lines[@]}"}; do
+            dq=${line//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
+            [[ "$dq" =~ $PUSH_RE ]] || continue
+            sd=("${DIRS[@]}"); se=(${EXPORTED[@]+"${EXPORTED[@]}"}); sc="$chain"; su="$UNSURE_DIR"
+            check_command "$line" $((depth + 1))
+            DIRS=("${sd[@]}"); EXPORTED=(${se[@]+"${se[@]}"}); chain="$sc"; UNSURE_DIR="$su"
+          done
+          sw_split "$text" "$feed"
+        fi ;;
+      *) block "the guard cannot read this command exactly ($SW_LEX_UNSURE); write it more simply, or put it in a script file." ;;
+    esac
+  fi
   segs=("${SW_SEGMENTS[@]}"); inert=("${SW_INERT[@]}")
   substs=(${SW_SUBST[@]+"${SW_SUBST[@]}"}); sexec=(${SW_SUBST_EXEC[@]+"${SW_SUBST_EXEC[@]}"})
   sseg=(${SW_SUBST_SEG[@]+"${SW_SUBST_SEG[@]}"})
+  # Each substitution and here-document body, listed under the segment it runs before (one past
+  # the last segment: after them all), so the walk below costs no more than the text's length.
+  byseg=()
+  for k in "${!substs[@]}"; do
+    j=${sseg[k]}; (( j <= ${#segs[@]} )) || j=${#segs[@]}
+    byseg[j]+=" $k"
+  done
   for ((idx = 0; idx <= ${#segs[@]}; idx++)); do
     # The command substitutions of this segment run first, before its command: after the
     # directory changes of the segments before it. Each runs in a child shell, so its own
     # directory changes end with it.
-    for k in "${!substs[@]}"; do
-      (( sseg[k] == idx || (idx == ${#segs[@]} && sseg[k] >= idx) )) || continue
+    for k in ${byseg[idx]:-}; do
       sd=("${DIRS[@]}"); se=(${EXPORTED[@]+"${EXPORTED[@]}"}); sc="$chain"; su="$UNSURE_DIR"
       check_command "${substs[k]}" $((depth + 1)) "${sexec[k]}"
       DIRS=("${sd[@]}"); EXPORTED=(${se[@]+"${se[@]}"}); chain="$sc"; UNSURE_DIR="$su"
@@ -107,7 +136,9 @@ check_command() {
     raws=("${SW_WORDS[@]}")
     sw_inner
     inners=(${SW_INNER[@]+"${SW_INNER[@]}"}); kinds=(${SW_INNER_KIND[@]+"${SW_INNER_KIND[@]}"})
-    [[ "$SW_STDIN_SHELL" == true ]] && stdin_shell=true
+    # A shell in a here-document line that is only written out or taken as text does not run now;
+    # the body is checked as a command of its own, where a written-out one (FEED "file") counts.
+    if [[ "$SW_STDIN_SHELL" == true ]] && [[ -z "${inert[idx]}" || "$feed" == file ]]; then stdin_shell=true; fi
     words=()
     for w in "${raws[@]}"; do sw_bare "$w"; words+=("$SW_BARE"); done
 

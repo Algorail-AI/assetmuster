@@ -16,7 +16,8 @@
 #   #    and backticks and refuse them),
 #   #    GCP_GLOBAL (array, values as written: what chooses the repository, in order: -C DIR,
 #   #    --git-dir=X and --work-tree=X, including GIT_DIR= and GIT_WORK_TREE=
-#   #    prefixes and env -C/--chdir), GCP_WORDS (every word of the segment), and
+#   #    prefixes and env -C/--chdir), GCP_WORDS (every word of the segment), GCP_REDIR (the
+#    files the segment's redirections name, as sw_tokenize's SW_REDIR), and
 #   #    GCP_UNSURE (true when a git option was not recognised, so the subcommand
 #   #    may have been misread; a guard should then fail closed if the words it
 #   #    cares about appear anywhere in GCP_WORDS).
@@ -63,7 +64,7 @@ gcp_hidden() {
 }
 
 # Parse a single shell segment. Sets GCP_SUBCOMMAND (and GCP_SUB_RAW, as written), GCP_ARGS,
-# GCP_GLOBAL, GCP_WORDS, GCP_UNSURE.
+# GCP_GLOBAL, GCP_WORDS, GCP_REDIR, GCP_UNSURE.
 gcp_parse_segment() {
   local seg="$1"
   GCP_SUBCOMMAND=""
@@ -72,12 +73,14 @@ gcp_parse_segment() {
   GCP_RAW_ARGS=()
   GCP_GLOBAL=()
   GCP_WORDS=()
+  GCP_REDIR=()
   GCP_UNSURE=false
 
   # Cheap test first: a segment without g, i and t in that order cannot name git.
   [[ "$seg" == *g*i*t* ]] || return 1
   sw_tokenize "$seg"
   GCP_WORDS=(${SW_WORDS[@]+"${SW_WORDS[@]}"})
+  GCP_REDIR=(${SW_REDIR[@]+"${SW_REDIR[@]}"})
   # tokens: the bare words, for recognising wrappers, git, options and the subcommand. raw: the
   # words as written, for every value a guard judges, so an expansion stays visible.
   local -a tokens=() raw=()

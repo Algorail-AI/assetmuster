@@ -112,7 +112,7 @@ run 2 'x=`echo \`git add .env\``'
 run 0 'rg -n -e git -e add docs/'
 run 0 "bash -c 'printf \"%s\\n\" \"\$1\"' _ 'git add .env'"
 run 0 $'git commit -F - <<\'X\'\nExplain git add and git commit.\nX'
-# A here-document given to anything but a known reader is commands, its lines cut at ; & and |.
+# A here-document given to anything but a known reader is commands.
 run 2 $'sudo -s <<\'X\'\ncd /tmp; git add .env\nX'
 run 2 $'at now <<\'X\'\ncd /tmp; git add .env\nX'
 run 2 $'crontab - <<\'X\'\n* * * * * cd /tmp && git add .env\nX'
@@ -121,6 +121,23 @@ run 2 $'timeout 5 sh /dev/stdin <<\'X\'\ntimeout 5 git add src/index.ts\nX'
 run 2 'git commit --dry-run --templat=fixture.pem'
 run 2 'git commit --fil=.env'
 run 0 'git commit --mess="Store the key in AWS Secrets Manager" --reuse-mes=HEAD'
+# A file fed in, a file a substitution reads into the message, and the directory a committed
+# variant is in.
+run 2 'git commit --dry-run -F - < fixture.pem'
+run 2 'git commit -F /dev/stdin < .env'
+run 2 'git commit --dry-run -m "$(cat fixture.pem)"'
+run 2 'git commit --mess="$(cat .env)"'
+run 2 'git commit -m "`cat .env`"'
+run 2 'git commit -am "$(< key.pem)"'
+run 2 'git add --dry-run -- secrets/.env.example'
+run 0 'git commit -m "$(cat notes.md)"'
+run 0 'git commit -F - <<< "Rotate the secret weekly"'
+# A here-document's text is also read as a command of its own: a quoted ; or | does not split
+# it, a substitution in it is checked, and a crontab line is checked on its own.
+run 2 $'crontab - <<\'X\'\n* * * * * cd /tmp && git add -f "a|b" .env\nX'
+run 2 $'cat <<\'X\'\ngit add --dry-run -- \'review;part.pem\'\nX'
+run 2 $'crontab - <<\'X\'\n* * * * * true; $(git add .env)\nX'
+run 2 $'crontab - <<\'X\'\n* * * * * echo it\'s\n* * * * * echo \'x\';git add .env\nX'
 
 # The guard's own failures block: bad input, a missing jq, no usable temporary directory.
 try_hook() { # try_hook EXPECT LABEL INPUT [env assignments...]

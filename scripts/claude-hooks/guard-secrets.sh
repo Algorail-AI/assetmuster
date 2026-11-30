@@ -50,17 +50,42 @@ PATTERNS=(
   'id_rsa'
 )
 
+# has_subst WORD: true when WORD, as written, holds a command substitution.
+has_subst() { [[ "$1" == *'$('* || "$1" == *'`'* ]]; }
+
 # check_command TEXT DEPTH [FEED]: check TEXT. Its command substitutions ($( ), backticks, <( ))
-# are checked first, each as a command of its own; then each segment, after any string it hands
-# to another shell (bash -c '...', eval ...). FEED 1 says TEXT's output runs as commands, so its
-# here-document bodies are commands too.
+# and here-document bodies are checked first, each as a command of its own; then each segment,
+# after any string it hands to another shell (bash -c '...', eval ...). FEED is as for sw_split:
+# 1 says TEXT's output runs as commands, so its here-document bodies are commands too; "body",
+# "file" or "text" says TEXT is a here-document body and who reads it.
 check_command() {
-  local text="$1" depth="$2" feed="${3:-0}" idx seg w a p argstr paths k j c cmd dq name o istext stdin_shell=false
-  local -a segs inert words raws inners substs sexec pathargs rawpaths
+  local text="$1" depth="$2" feed="${3:-0}" idx seg w a p argstr paths k j c cmd dq name o istext stdin_shell=false line
+  local -a segs inert words raws inners substs sexec pathargs rawpaths lines
   (( depth <= MAX_DEPTH )) || block "commands are nested in shell strings too deeply to check; run them directly."
   sw_split "$text" "$feed"
-  [[ -z "$SW_LEX_UNSURE" ]] ||
-    block "the guard cannot read this command exactly ($SW_LEX_UNSURE); write it more simply, or put it in a script file."
+  # Text the guard cannot read exactly is refused, unless it is a here-document body, which is
+  # often not shell at all (a commit message with an apostrophe, a Python script). Prose is read as
+  # far as it goes. A body that a program may run is read as far as it goes too: a shell running it
+  # would stop where the reading stops (at an unclosed quote, say). A program that runs each line
+  # on its own (crontab) would not, so each line that mentions git add or commit is also checked
+  # on its own.
+  if [[ -n "$SW_LEX_UNSURE" ]]; then
+    case "$feed" in
+      file | text) ;;
+      body)
+        dq=${text//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
+        if [[ "$dq" =~ $STAGE_RE ]]; then
+          sw_lines "$text"; lines=(${SW_LINES[@]+"${SW_LINES[@]}"})
+          for line in ${lines[@]+"${lines[@]}"}; do
+            dq=${line//\'/}; dq=${dq//\"/}; dq=${dq//\\/}
+            [[ "$dq" =~ $STAGE_RE ]] || continue
+            check_command "$line" $((depth + 1))
+          done
+          sw_split "$text" "$feed"
+        fi ;;
+      *) block "the guard cannot read this command exactly ($SW_LEX_UNSURE); write it more simply, or put it in a script file." ;;
+    esac
+  fi
   segs=("${SW_SEGMENTS[@]}"); inert=("${SW_INERT[@]}")
   substs=(${SW_SUBST[@]+"${SW_SUBST[@]}"}); sexec=(${SW_SUBST_EXEC[@]+"${SW_SUBST_EXEC[@]}"})
   for k in "${!substs[@]}"; do check_command "${substs[k]}" $((depth + 1)) "${sexec[k]}"; done
@@ -71,7 +96,9 @@ check_command() {
     [[ ${#SW_WORDS[@]} -gt 0 ]] || continue
     raws=("${SW_WORDS[@]}")
     sw_inner; inners=(${SW_INNER[@]+"${SW_INNER[@]}"})
-    [[ "$SW_STDIN_SHELL" == true ]] && stdin_shell=true
+    # A shell in a here-document line that is only written out or taken as text does not run now;
+    # the body is checked as a command of its own, where a written-out one (FEED "file") counts.
+    if [[ "$SW_STDIN_SHELL" == true ]] && [[ -z "${inert[idx]}" || "$feed" == file ]]; then stdin_shell=true; fi
     words=()
     for w in "${raws[@]}"; do sw_bare "$w"; words+=("$SW_BARE"); done
     for k in "${!inners[@]}"; do check_command "${inners[k]}" $((depth + 1)); done
@@ -105,7 +132,8 @@ check_command() {
     # The files git reads: the pathspecs (arguments that are not options or option values; after
     # --, every word), and for git commit the files whose contents become the message (-F,
     # --file, -t, --template), which a push would publish. The message, author, trailer and
-    # similar values are text, and are not matched.
+    # similar values are text, and are not matched, unless they hold a command substitution,
+    # whose output (-m "$(cat key.pem)") becomes the text.
     pathargs=(); rawpaths=(); paths=false
     for ((k = 0; k < ${#GCP_ARGS[@]}; k++)); do
       a="${GCP_ARGS[k]}"
@@ -131,9 +159,15 @@ check_command() {
                 [[ "$o" == "$name"* ]] && istext=true
               done
               [[ "--file" == "$name"* || "--template" == "$name"* ]] && istext=false
-              [[ "$istext" == true ]] || { pathargs+=("${a#*=}"); rawpaths+=("${GCP_RAW_ARGS[k]#*=}"); } ;;
+              if [[ "$istext" == false ]] || has_subst "${GCP_RAW_ARGS[k]}"; then
+                pathargs+=("${a#*=}"); rawpaths+=("${GCP_RAW_ARGS[k]#*=}")
+              fi ;;
             --message | --reuse-message | --reedit-message | --author | --date | --trailer | --fixup | \
-            --squash | --cleanup) k=$((k + 1)) ;;
+            --squash | --cleanup)
+              if ((k + 1 < ${#GCP_ARGS[@]})) && has_subst "${GCP_RAW_ARGS[k+1]}"; then
+                pathargs+=("${GCP_ARGS[k+1]}"); rawpaths+=("${GCP_RAW_ARGS[k+1]}")
+              fi
+              k=$((k + 1)) ;;
             --*) ;;
             -*)
               # A short-option cluster, read from the left: m F C c t take the rest of the word,
@@ -145,7 +179,7 @@ check_command() {
                     if ((j + 1 < ${#a})); then w="${a:j+1}"
                     elif ((k + 1 < ${#GCP_ARGS[@]})); then k=$((k + 1)); w="${GCP_ARGS[k]}"
                     else w=""; fi
-                    if [[ ( "$c" == F || "$c" == t ) && -n "$w" ]]; then pathargs+=("$w"); rawpaths+=("$w"); fi
+                    if [[ ( "$c" == F || "$c" == t ) && -n "$w" ]] || has_subst "$w"; then pathargs+=("$w"); rawpaths+=("$w"); fi
                     break ;;
                   S | u) break ;;
                 esac
@@ -172,12 +206,19 @@ check_command() {
     fi
 
     # The intentionally committed variants (.env.example, .sample, .template, .dist) are left out
-    # when the whole file name, as written, is one of them; .env.example.backup is still matched.
+    # when the whole file name, as written, is one of them; .env.example.backup is still matched,
+    # and so is the directory a variant is in (secrets/.env.example).
     argstr=""
     for k in "${!pathargs[@]}"; do
-      case "${rawpaths[k]##*/}" in .env.example | .env.sample | .env.template | .env.dist) continue ;; esac
+      case "${rawpaths[k]##*/}" in
+        .env.example | .env.sample | .env.template | .env.dist)
+          [[ "${pathargs[k]}" == */* ]] && argstr+=" ${pathargs[k]%/*}/"
+          continue ;;
+      esac
       argstr+=" ${pathargs[k]}"
     done
+    # A file a redirection names may be read too (git commit -F - < key.pem).
+    for a in ${GCP_REDIR[@]+"${GCP_REDIR[@]}"}; do argstr+=" $a"; done
     argstr="${argstr# }"; argstr="${argstr,,}"
 
     for p in "${PATTERNS[@]}"; do

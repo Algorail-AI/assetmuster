@@ -207,7 +207,7 @@ _sw_hdscan() {
 # segments (in the caller's SW_SEGMENTS, _SW_BODY and segstart) and its substitutions; "paren"
 # ends at the ) that closes a $( or <( ); "tick" ends at the closing backtick.
 _sw_cmd() {
-  local i mode=$2 rec=0 c n2 start=true depth=0 k strip line w found bs lstart logical cont sep tab=$'\t' nl=$'\n'
+  local i mode=$2 rec=0 c n2 start=true depth=0 k strip line w found bs lstart logical cont sep hdtext tab=$'\t' nl=$'\n'
   local -a hd_delim=() hd_strip=() hd_quoted=() hd_seg=()
   [[ "$mode" == top ]] && rec=1
   _sw_deep && return 0
@@ -287,9 +287,11 @@ _sw_cmd() {
         # line (leading tabs removed first for <<-). A quoted delimiter is compared with each
         # line as written. Bash joins a line ending in an unescaped backslash to the next before
         # it compares an unquoted delimiter, and a shell reading the body joins them too, so body
-        # segments are joined lines. In the top text each body line is a segment, marked as body.
+        # segments are joined lines. In the top text each body line is one segment, marked as
+        # body, and the whole body is kept (_SW_HDTEXT) for sw_split to hand on as a command of
+        # its own: read with quotes and substitutions, as a shell running it would.
         for k in "${!hd_delim[@]}"; do
-          bs=$((i + 1)); found=false; logical=""; cont=false
+          bs=$((i + 1)); found=false; logical=""; cont=false; hdtext=""
           while ((i + 1 < _SW_N)); do
             [[ "$cont" == true ]] || lstart=$((i + 1))
             line="${_SW_S:i+1}"; line="${line%%"$nl"*}"
@@ -311,6 +313,11 @@ _sw_cmd() {
             logical=""
           done
           [[ "$found" == true ]] || _sw_unsure "a here-document without its end line"
+          if [[ "$mode" == top ]]; then
+            # With an unquoted delimiter, bash removes the backslash before $ ` and \ in the body.
+            if [[ "${hd_quoted[k]}" == false && "$hdtext" == *'\'* ]]; then _sw_hd_unescape "$hdtext"; hdtext="$_SW_UNESC"; fi
+            _SW_HDTEXT+=("$hdtext"); _SW_HDOPEN+=("${hd_seg[k]}")
+          fi
         done
         hd_delim=(); hd_strip=(); hd_quoted=(); hd_seg=()
         [[ "$mode" == top ]] && segstart=$((i + 1)) ;;
@@ -337,17 +344,25 @@ _sw_cmd() {
   return 0
 }
 
-# _sw_body_line LINE OPENER: a here-document body line as segments, cut at every ; & and |,
-# quoted or not: more cuts than any shell reading it makes, so no command in it is missed. Each
-# is marked with OPENER, one more than the index of the segment that opened the here-document.
+# _sw_body_line LINE OPENER: a here-document body line (joined) as one segment, marked with OPENER,
+# one more than the index of the segment that opened the here-document; and added to the body
+# text _sw_cmd is collecting (its hdtext).
 _sw_body_line() {
-  local rest="$1" piece
-  while [[ "$rest" == *[\;\&\|]* ]]; do
-    piece="${rest%%[;&|]*}"
-    SW_SEGMENTS+=("$piece"); _SW_BODY+=("$2"); _SW_SEP+=(body)
-    rest="${rest:${#piece}+1}"
+  SW_SEGMENTS+=("$1"); _SW_BODY+=("$2"); _SW_SEP+=(body)
+  hdtext+="$1"$'\n'
+  return 0
+}
+
+# _sw_hd_unescape TEXT: TEXT with each backslash before $ ` or \ removed, as bash does in the body
+# of a here-document whose delimiter is unquoted. Sets _SW_UNESC.
+_sw_hd_unescape() {
+  local s="$1" i c out=""
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    if [[ "$c" == '\' && "${s:i+1:1}" == [\$\`\\] ]]; then i=$((i + 1)); c="${s:i:1}"; fi
+    out+="$c"
   done
-  SW_SEGMENTS+=("$rest"); _SW_BODY+=("$2"); _SW_SEP+=(body)
+  _SW_UNESC="$out"
   return 0
 }
 
@@ -355,22 +370,40 @@ _sw_body_line() {
 # substitutions. An & or | that belongs to a redirection (2>&1, >&2, <&3, &>file, >|file) does not
 # split. Sets SW_SEGMENTS, SW_INERT, SW_SUBST, SW_SUBST_EXEC, SW_SUBST_SEG and SW_LEX_UNSURE.
 #
-# Here-document bodies stay segments, one per (joined) line and cut at every ; & and |, so a guard
-# reads every command a body line holds. SW_INERT marks the body lines that do not run now, for
-# checks that would misread prose: "text" when the reader takes the body as data (git commit -F -,
-# gh pr create --body-file -), "file" when cat or tee only writes it out (see _sw_reader). It is
-# empty for every other line: when the body goes to anything else (a shell, sudo -s, at, crontab,
-# python3, timeout ...), when FEED is 1 (the caller knows the text's output runs as commands), or
-# when a segment outside the bodies may run its input (sw_inner's SW_FEEDS). FEED "data" says the
-# text's output becomes one word of text (a double-quoted substitution).
+# A here-document is read twice. Each (joined) body line is a segment, so a guard reads it in its
+# place among the others. And the whole body is added to SW_SUBST, with the index of the segment
+# that opened it in SW_SUBST_SEG, so a guard reads it as a command of its own, with its quotes,
+# separators and substitutions, as a shell running it would. Its SW_SUBST_EXEC says who reads it
+# (see _sw_reader): "text" when the reader takes it as data (git commit -F -, gh pr create
+# --body-file -), "file" when cat or tee only writes it out, where a later command could run it,
+# and "body" when it goes to anything else (a shell, sudo -s, at, crontab, python3, timeout ...),
+# which may run it now. SW_INERT marks the body lines the same way ("text", "file", or empty for
+# body lines that may run and for every other segment), for checks that would misread prose.
+#
+# FEED 1 says the caller knows TEXT's output runs as commands, so every body may run, as when a
+# segment outside the bodies may run its input (sw_inner's SW_FEEDS). FEED "data" says TEXT's
+# output becomes one word of text (a double-quoted substitution). FEED "body" is TEXT run by a
+# program, read like any command. FEED "file" or "text" is TEXT read as a here-document body at that
+# level: every segment, every here-document in it and every substitution in it is read at that
+# level too, since none of them runs now.
 sw_split() {
-  local LC_ALL=C k all feeds=false segstart=0
+  local LC_ALL=C k all feeds=false segstart=0 lvl
   local -a body
   _SW_S="$1"; _SW_N=${#1}
   SW_SEGMENTS=(); _SW_BODY=(); _SW_SEP=(); _SW_LVL=(); SW_INERT=(); SW_SUBST=(); SW_SUBST_EXEC=(); SW_SUBST_SEG=(); SW_LEX_UNSURE=""
+  _SW_HDTEXT=(); _SW_HDOPEN=()
   _sw_cmd 0 top
+  case "${2:-0}" in
+    file | text)
+      for k in "${!SW_SEGMENTS[@]}"; do SW_INERT+=("$2"); done
+      for k in "${!SW_SUBST_EXEC[@]}"; do SW_SUBST_EXEC[k]="$2"; done
+      for k in "${!_SW_HDTEXT[@]}"; do
+        SW_SUBST+=("${_SW_HDTEXT[k]}"); SW_SUBST_EXEC+=("$2"); SW_SUBST_SEG+=("${_SW_HDOPEN[k]}")
+      done
+      return 0 ;;
+    1) feeds=true ;;
+  esac
   body=("${_SW_BODY[@]}"); all="${body[*]}"
-  [[ "${2:-0}" == 1 ]] && feeds=true
   if [[ "$feeds" == false && -n "${all// /}" ]]; then
     for k in "${!SW_SEGMENTS[@]}"; do
       [[ -z "${body[k]}" ]] || continue
@@ -382,6 +415,11 @@ sw_split() {
     if [[ -z "${body[k]}" || "$feeds" == true ]]; then SW_INERT+=(""); continue; fi
     _sw_reader $((body[k] - 1)) "${2:-0}"
     SW_INERT+=("$_SW_LEVEL")
+  done
+  for k in "${!_SW_HDTEXT[@]}"; do
+    lvl=""
+    if [[ "$feeds" == false ]]; then _sw_reader "${_SW_HDOPEN[k]}" "${2:-0}"; lvl="$_SW_LEVEL"; fi
+    SW_SUBST+=("${_SW_HDTEXT[k]}"); SW_SUBST_EXEC+=("${lvl:-body}"); SW_SUBST_SEG+=("${_SW_HDOPEN[k]}")
   done
   return 0
 }
@@ -396,13 +434,14 @@ sw_split() {
 # Unquoted digits written right before `<` or `>` are its file descriptor (`2>`); before `&>`
 # they are a word. The word after the operator is its target, which is dropped unless it holds an
 # expansion (`>$(cmd)` runs cmd, so it stays for a guard to see). `<( )` and `>( )` are words.
-# Here-string text (`<<< text`) is also kept in SW_HERESTR, because a shell given it runs it.
-# Sets SW_WORDS and SW_HERESTR.
+# Here-string text (`<<< text`) is also kept in SW_HERESTR, because a shell given it runs it, and
+# each file a redirection names (not a here-document's delimiter) in SW_REDIR, because a command
+# may read it (git commit -F - < FILE). Sets SW_WORDS, SW_HERESTR and SW_REDIR.
 sw_tokenize() {
   local LC_ALL=C
   local i c op word="" have=false lit=false drop="" saved_unsure="$SW_LEX_UNSURE"
   _SW_S="$1"; _SW_N=${#1}
-  SW_WORDS=(); SW_HERESTR=()
+  SW_WORDS=(); SW_HERESTR=(); SW_REDIR=()
   for ((i = 0; i < _SW_N; i++)); do
     c="${_SW_S:i:1}"
     case "$c" in
@@ -439,7 +478,7 @@ sw_tokenize() {
         _sw_end_word
         op="$c"
         while ((i + 1 < _SW_N)) && [[ "${_SW_S:i+1:1}" == [\<\>\&\|] ]]; do i=$((i + 1)); op+="${_SW_S:i:1}"; done
-        if [[ "$op" == '<<<' ]]; then drop=herestr; else drop=target; fi ;;
+        case "$op" in '<<<') drop=herestr ;; '<<') drop=delim ;; *) drop=target ;; esac ;;
       '#')
         # A # that starts a word starts a comment: the rest of the text is not words.
         if [[ "$have" == false ]]; then break; fi
@@ -456,7 +495,7 @@ sw_tokenize() {
 _sw_end_word() {
   [[ "$have" == true ]] || return 0
   if [[ -n "$drop" ]]; then
-    [[ "$drop" == herestr ]] && SW_HERESTR+=("$word")
+    case "$drop" in herestr) SW_HERESTR+=("$word") ;; target) SW_REDIR+=("$word") ;; esac
     if [[ "$word" == *'$'* || "$word" == *'`'* ]]; then SW_WORDS+=("$word"); fi
     drop=""
   else
@@ -719,6 +758,18 @@ _sw_level1() {
       elif [[ "$b" == cat && "${2:-0}" == data ]]; then _SW_L1=text
       else _SW_L1=file; fi ;;
   esac
+  return 0
+}
+
+# sw_lines TEXT: the lines of TEXT that are not empty, in SW_LINES, split in one pass with no
+# subshell, no temporary file and no globbing.
+sw_lines() {
+  local IFS=$'\n' noglob=false
+  [[ "$-" == *f* ]] && noglob=true
+  set -f
+  # shellcheck disable=SC2206 # split on newlines only, with globbing off
+  SW_LINES=($1)
+  [[ "$noglob" == true ]] || set +f
   return 0
 }
 
