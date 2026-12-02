@@ -129,7 +129,13 @@ run 2 'echo $(case x in a) echo hi;; esac)'
 run 2 $'cat <<EOF\nno end line'
 run 2 'cat <<$X'
 # Prose in here-documents, quoted or inside "$(cat <<'X' ...)", is text.
+# The earlier version (baseline/) still reads the first example as a push that takes its branch
+# from the checkout (`<branch>` is a redirection there), so its answer depends on the branch: it
+# passes on a feature branch and is refused on main. Both are checked, from their fixtures.
 run 0 $'gh pr create --body-file - <<\'X\'\nUse `git push origin <branch>` to publish.\nX'
+cd "$FIX/onmain" || exit 1
+run 2 $'gh pr create --body-file - <<\'X\'\nUse `git push origin <branch>` to publish.\nX'
+cd "$FIX/onfeature" || exit 1
 run 0 $'git commit -m "$(cat <<\'X\'\nWhy "timeout 10 git push origin x" is refused, and `git add`.\nX\n)"'
 # The scan of a launcher's words has no length limit to hide behind.
 run 2 "git rebase $(printf 'a%.0s ' $(seq 1 80))-x 'git push origin main' HEAD~1"
