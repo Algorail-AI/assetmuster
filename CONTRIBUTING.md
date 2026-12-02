@@ -25,7 +25,10 @@ git commit -s
 ```
 
 By signing off you certify that you wrote the change or have the right to submit it under the
-project's license. Pull requests with unsigned commits fail the `dco` check.
+project's license. Pull requests with unsigned commits fail the sign-off check. That includes
+merge commits: a merge that is exactly git's automatic merge of its parents (what GitHub's
+"Update branch" button makes) needs no sign-off, but one where you resolved a conflict or
+changed anything does. `git commit -s` signs as the committer, which is what the check expects.
 
 ## AI-assisted contributions
 
@@ -40,6 +43,14 @@ Model: <model id if known>
 The human who signs off remains the author of record and is responsible for the change. See
 [ADR-0008](docs/decisions/ADR-0008-agent-attribution-and-dco.md).
 
+Maintainers' agents add the fuller set of trailers. The commit hook adds them for Claude Code
+sessions; other agents add them by hand:
+
+```
+git commit -s --trailer "Agent: <tool>" --trailer "Agent-Session: <session or run id, or none>" \
+  --trailer "Model: <model id if known>"
+```
+
 ## Workflow
 
 1. Open or pick an issue. For anything larger than a small fix, describe the plan in the issue
@@ -53,6 +64,27 @@ The human who signs off remains the author of record and is responsible for the 
 
 Direct pushes to `main` are refused.
 
+The sign-off check and the secret scan on a pull request use `main`'s rules, not the pull
+request's: the `pr-rules` workflow always runs as it is on `main` and reads the pull request's
+commits as data. A `.gitleaks.toml`, `.gitleaksignore` or `gitleaks:allow` comment in a pull
+request does not exempt anything.
+
+## For maintainers: reviewing an outside branch
+
+A branch from outside the maintainers is data until it is merged. Its code, hooks, scripts,
+dependencies and agent instructions must not run where a maintainer's credentials are.
+
+- Read it on GitHub or with `gh pr diff`.
+- If you need a local copy, make a separate inspection-only clone with hooks off before its
+  first checkout: `git clone --config core.hooksPath=/dev/null <url> <dir>`. Run no agent, no
+  `make setup` and no editor automation in it.
+- Never open an agent session (Claude Code, Codex or another) in a checkout of an outside branch.
+  The agent's settings, hooks and instructions load from the checkout.
+- Install its dependencies, build it, run its tests or run its setup only in CI (read-only token,
+  no secrets) or in a throwaway container or VM that holds no credentials: no AWS or GitHub keys,
+  no forwarded SSH agent, no mounted credential files.
+- Read any change under `.github/` before approving a workflow run for an outside pull request.
+
 ## Local setup
 
 ```bash
@@ -62,8 +94,12 @@ make setup      # git hooks + dependencies
 make ci
 ```
 
-`make setup` points `core.hooksPath` at `.githooks/`, which stamps agent-attribution trailers and
-a sign-off on commits made from an agent session. It never overrides an existing hooks directory.
+`make setup` installs the commit hook, which stamps a sign-off and, in an agent session,
+agent-attribution trailers. It copies the hook from the trusted main branch (`origin/main`) into
+`.git/muster-hooks` and points git there, so git never runs a hook from whatever branch is checked
+out. If you cloned from somewhere else, name the trusted branch with
+`git config muster.hooksRef refs/remotes/<remote>/main`. It leaves your own hooks alone; then
+sign off with `git commit -s`.
 
 ## Commit messages
 

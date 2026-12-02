@@ -20,6 +20,13 @@ After 1.0, the supported-version policy will be published here.
 - Dependencies are pinned, and Dependabot proposes updates.
 - CI runs a secret scan of the full history (gitleaks), a dependency audit, and infrastructure
   rule checks (cdk-nag).
+- The sign-off check and the secret scan on pull requests use `main`'s own rules: a GitHub
+  workflow that always runs as it is on `main` reads the pull request's commits as data, never
+  runs them, and reports the results as commit statuses. A pull request cannot change the script,
+  the scanner configuration or its exemptions that judge it.
+- Git hooks are installed from the trusted main branch into the clone's `.git` directory, never
+  run from a checkout, so checking out a branch cannot run that branch's code
+  (`scripts/install-git-hooks.sh`).
 - CI also runs static analysis (CodeQL) and dependency review, which checks each pull request's
   new dependencies, when the repository variable `GHAS_ENABLED` is `true`. CodeQL needs GitHub
   code scanning and dependency review needs the dependency graph, both free on public

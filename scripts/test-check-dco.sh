@@ -26,4 +26,61 @@ U1="$(c -m 'unsigned')"
 [[ $rc -eq 2 ]] && ok "unresolvable base fails closed (exit 2)" || bad "unresolvable base: exit $rc"
 ( cd "$R" && bash "$CHECK" "$S2" "$S2" >/dev/null 2>&1 ) && ok "empty range passes" || bad "empty range failed"
 
+# Merge commits are checked. An unsigned merge passes only when it is exactly git's own
+# automatic merge of its parents; anything else needs a sign-off.
+M="$TMP/merges"; mkdir -p "$M"; git -C "$M" init -q -b main
+git -C "$M" config user.email t@example.com; git -C "$M" config user.name "Test Human"
+g() { git -C "$M" "$@" >/dev/null 2>&1; }
+put() { printf '%s\n' "$2" > "$M/$1"; g add "$1"; }
+judge() { # judge EXPECT LABEL BASE HEAD
+  ( cd "$M" && bash "$CHECK" "$3" "$4" >/dev/null 2>&1 ); local rc=$?
+  [[ $rc -eq $1 ]] && ok "$2" || bad "$2: exit $rc"
+}
+put a.txt one; put b.txt two; g commit -q -s -m base; MB="$(git -C "$M" rev-parse HEAD)"
+# A clean, unsigned merge (what GitHub's "Update branch" makes) passes.
+g checkout -q -b upstream; put b.txt two-up; g commit -q -s -m up
+g checkout -q -b pr "$MB"; put a.txt one-pr; g commit -q -s -m pr
+g merge -q --no-ff --no-edit upstream; g commit -q --amend -m "Merge upstream" # drop any sign-off
+judge 0 "clean unsigned merge passes" "$MB" "$(git -C "$M" rev-parse HEAD)"
+# The same merge with an extra change hidden in it fails.
+put c.txt extra; g commit -q --amend --no-edit -m "Merge upstream"
+judge 1 "unsigned merge with an extra change fails" "$MB" "$(git -C "$M" rev-parse HEAD)"
+# A hand-resolved conflict fails unsigned and passes signed.
+g checkout -q -b conflict-up "$MB"; put a.txt one-up; g commit -q -s -m cup
+g checkout -q -b conflict-pr "$MB"; put a.txt one-mine; g commit -q -s -m cpr
+g merge -q --no-edit conflict-up; put a.txt resolved; g commit -q --no-edit -m "Merge with conflict"
+judge 1 "unsigned merge with a resolved conflict fails" "$MB" "$(git -C "$M" rev-parse HEAD)"
+g commit -q --amend -s --no-edit
+judge 0 "signed merge with a resolved conflict passes" "$MB" "$(git -C "$M" rev-parse HEAD)"
+# A conflict committed exactly as git's merge-tree writes it (markers and all) still fails:
+# merge-tree reports the conflict, so the merge is not automatic.
+g checkout -q -b conflict-raw conflict-pr~1
+g merge -q --no-edit conflict-up
+CT="$(git -C "$M" merge-tree --write-tree --no-messages HEAD conflict-up 2>/dev/null | head -1)"
+g read-tree "$CT"; g checkout-index -a -f
+g commit -q --no-edit -m "Merge with markers"
+[[ "$(git -C "$M" rev-parse HEAD^{tree})" == "$CT" ]] && ok "markers merge setup" || bad "markers merge setup"
+judge 1 "unsigned merge equal to a conflicted merge-tree result fails" "$MB" "$(git -C "$M" rev-parse HEAD)"
+# A rename on one side and an edit on the other merge cleanly and pass, as git merges them.
+g checkout -q -b ren-up "$MB"; g mv b.txt renamed.txt; g commit -q -s -m rename
+g checkout -q -b ren-pr "$MB"; put b.txt two-edited; g commit -q -s -m edit
+g merge -q --no-ff --no-edit ren-up; g commit -q --amend -m "Merge rename"
+[[ -f "$M/renamed.txt" && ! -e "$M/b.txt" ]] && ok "rename merge was clean" || bad "rename merge setup"
+judge 0 "clean unsigned merge across a rename passes" "$MB" "$(git -C "$M" rev-parse HEAD)"
+# A merge of three branches needs a sign-off even when clean.
+g checkout -q -b o1 "$MB"; put o1.txt x; g commit -q -s -m o1
+g checkout -q -b o2 "$MB"; put o2.txt y; g commit -q -s -m o2
+g checkout -q -b o3 "$MB"; put o3.txt z; g commit -q -s -m o3
+g merge -q --no-edit o1 o2; g commit -q --amend -m "Octopus"
+[[ "$(git -C "$M" rev-list --parents -n1 HEAD | wc -w)" -eq 4 ]] && ok "octopus setup" || bad "octopus setup"
+judge 1 "unsigned merge of three branches fails" "$MB" "$(git -C "$M" rev-parse HEAD)"
+# An unsigned ordinary commit behind a clean merge still fails.
+g checkout -q -b side "$MB"; put s.txt side; g commit -q -m "unsigned side work"
+g checkout -q -b carrier "$MB"; put t.txt t; g commit -q -s -m carrier
+g merge -q --no-ff --no-edit side; g commit -q --amend -m "Merge side"
+judge 1 "unsigned commit behind a clean merge fails" "$MB" "$(git -C "$M" rev-parse HEAD)"
+# Output names commits by hash only, never by subject.
+out="$( cd "$M" && bash "$CHECK" "$MB" "$(git -C "$M" rev-parse HEAD)" 2>&1 )"
+[[ "$out" != *"unsigned side work"* ]] && ok "output carries no commit subject" || bad "output printed a commit subject"
+
 [[ $fails -eq 0 ]] && { echo "PASS check-dco"; exit 0; } || { echo "FAILED check-dco: $fails"; exit 1; }

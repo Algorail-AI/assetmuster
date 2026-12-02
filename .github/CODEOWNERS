@@ -8,3 +8,15 @@
 /docs/INVARIANTS.md  @jwiedman-aai
 AGENTS.md            @jwiedman-aai
 CLAUDE.md            @jwiedman-aai
+# Build and package files decide what `make ci` checks and what installs.
+/Makefile            @jwiedman-aai
+package.json         @jwiedman-aai
+pnpm-lock.yaml       @jwiedman-aai
+pnpm-workspace.yaml  @jwiedman-aai
+/eslint.config.mjs   @jwiedman-aai
+/tsconfig.base.json  @jwiedman-aai
+.npmrc               @jwiedman-aai
+# Files that could change how git or the secret scan treats content.
+.gitattributes       @jwiedman-aai
+.gitleaks.toml       @jwiedman-aai
+.gitleaksignore      @jwiedman-aai

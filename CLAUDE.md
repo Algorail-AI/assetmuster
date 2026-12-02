@@ -15,7 +15,9 @@ Claude-specific mechanics only. Shared policy lives in `AGENTS.md`.
   `PATH`). They refuse a command longer than 16,384 characters rather than check it slowly.
 - Each guard also runs its earlier version, kept frozen in `scripts/claude-hooks/baseline/`, and
   refuses (or asks about) whatever either one does. Do not edit those copies.
-- The SessionStart hook wires `core.hooksPath=.githooks` when unset so commits are stamped.
+- The SessionStart hook runs `scripts/install-git-hooks.sh --quiet`, which installs the commit
+  hook from the trusted main branch into `.git/muster-hooks`, so commits are stamped and git never
+  runs a hook from a checkout. It moves an older clone off `core.hooksPath=.githooks`.
 - Do not append `Co-Authored-By:` to commit messages in this repository (ADR-0008). The hook
   adds the attribution trailers and the DCO sign-off.
 - Subagents: `.claude/agents/investigator.md`, `.claude/agents/security-reviewer.md`.

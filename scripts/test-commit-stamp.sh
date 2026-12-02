@@ -59,4 +59,40 @@ R="$TMP/s6"; make_repo "$R"
 # S7: the hook never aborts a commit (broken message file path).
 bash "$HOOK" /nonexistent/path >/dev/null 2>&1 && ok "S7 hook exits 0 on bad input" || bad "S7 hook exited non-zero"
 
+# The sign-off is the committer's, as `git commit -s` makes it, never the author's alone.
+signers() { git -C "$1" log -1 --format='%(trailers:key=Signed-off-by,valueonly)' | sed '/^$/d'; }
+# S8: committing someone else's patch: the committer signs, the author is not signed for.
+R="$TMP/s8"; make_repo "$R"
+( unset CLAUDECODE CLAUDE_CODE_SESSION_ID; export GIT_AUTHOR_NAME="Patch Author" GIT_AUTHOR_EMAIL=a@example.com; commit "$R" "fix: eight" )
+[[ "$(signers "$R")" == "Test Human <t@example.com>" ]] && ok "S8 committer signs, not the author" || bad "S8 sign-off: got '$(signers "$R")'"
+# S9: the author's own sign-off is kept, and the committer's is added once.
+R="$TMP/s9"; make_repo "$R"
+( unset CLAUDECODE CLAUDE_CODE_SESSION_ID; export GIT_AUTHOR_NAME="Patch Author" GIT_AUTHOR_EMAIL=a@example.com
+  commit "$R" $'fix: nine\n\nSigned-off-by: Patch Author <a@example.com>' )
+[[ "$(signers "$R")" == $'Patch Author <a@example.com>\nTest Human <t@example.com>' ]] && ok "S9 author's sign-off kept, committer's added once" || bad "S9 sign-offs: got '$(signers "$R" | tr '\n' '|')'"
+# S10: a body line that only looks like a sign-off is not taken for one.
+R="$TMP/s10"; make_repo "$R"
+( unset CLAUDECODE CLAUDE_CODE_SESSION_ID; commit "$R" $'docs: ten\n\nSigned-off-by: Test Human <t@example.com>\n\nThe paragraph above is prose, not a trailer.' )
+[[ "$(signers "$R")" == "Test Human <t@example.com>" ]] && ok "S10 prose look-alike does not count as a sign-off" || bad "S10 sign-offs: got '$(signers "$R" | tr '\n' '|')'"
+# Merges and squashes are signed too, so a resolved conflict carries a sign-off.
+R="$TMP/s11"; make_repo "$R"
+( unset CLAUDECODE CLAUDE_CODE_SESSION_ID
+  printf 'one\n' > "$R/g"; git -C "$R" add g; git -C "$R" commit -q -m base >/dev/null 2>&1
+  git -C "$R" checkout -q -b side; printf 'side\n' > "$R/g"; git -C "$R" commit -q -am side >/dev/null 2>&1
+  git -C "$R" checkout -q main; printf 'main\n' > "$R/g"; git -C "$R" commit -q -am main >/dev/null 2>&1
+  git -C "$R" merge -q side >/dev/null 2>&1; printf 'resolved\n' > "$R/g"; git -C "$R" add g
+  git -C "$R" commit -q --no-edit >/dev/null 2>&1 )
+[[ "$(git -C "$R" rev-list --parents -n1 HEAD | wc -w)" -eq 3 && "$(signers "$R")" == "Test Human <t@example.com>" ]] \
+  && ok "S11 merge with a resolved conflict is signed" || bad "S11 merge sign-off: got '$(signers "$R")'"
+( unset CLAUDECODE CLAUDE_CODE_SESSION_ID
+  git -C "$R" checkout -q -b side2; echo s >> "$R/f"; git -C "$R" add f; git -C "$R" commit -q -m s2 >/dev/null 2>&1
+  git -C "$R" checkout -q main; git -C "$R" merge -q --no-ff --no-edit side2 >/dev/null 2>&1 )
+[[ "$(git -C "$R" rev-list --parents -n1 HEAD | wc -w)" -eq 3 && "$(signers "$R")" == "Test Human <t@example.com>" ]] \
+  && ok "S12 clean merge is signed" || bad "S12 clean merge sign-off: got '$(signers "$R")'"
+( unset CLAUDECODE CLAUDE_CODE_SESSION_ID
+  git -C "$R" checkout -q -b side3; echo t >> "$R/f"; git -C "$R" add f; git -C "$R" commit -q -m s3 >/dev/null 2>&1
+  git -C "$R" checkout -q main; git -C "$R" merge -q --squash side3 >/dev/null 2>&1; git -C "$R" commit -q --no-edit >/dev/null 2>&1 )
+[[ "$(git -C "$R" rev-list --parents -n1 HEAD | wc -w)" -eq 2 && "$(signers "$R")" == "Test Human <t@example.com>" ]] \
+  && ok "S13 squashed commit is signed" || bad "S13 squash sign-off: got '$(signers "$R")'"
+
 [[ $fails -eq 0 ]] && { echo "PASS commit-stamp"; exit 0; } || { echo "FAILED commit-stamp: $fails"; exit 1; }

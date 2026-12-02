@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Muster commit stamping (ADR-0008): DCO sign-off and agent-attribution trailers.
 #
-# Installed by scripts/setup-dev.sh via a RELATIVE core.hooksPath=.githooks so a
-# linked worktree resolves its own checked-out copy.
+# Installed by scripts/install-git-hooks.sh, which copies this file as it is on
+# the trusted main branch into a folder inside the clone's .git directory. Git
+# never runs it from a checkout, so a branch cannot change it by being checked
+# out. Changes here take effect once merged and installed.
 #
 # WHY prepare-commit-msg: `git commit --no-verify` bypasses commit-msg and
 # pre-commit but NOT this hook, so provenance is not one flag away from vanishing.
@@ -11,33 +13,33 @@
 # commit. Stamping is provenance, never a gate. Every step is best-effort.
 #
 # Honest scope: this is not a security control (no merge decision rests on the
-# trailers), but it IS a code-execution surface: core.hooksPath arms every hook
-# name in .githooks/, and hooks fire on checkout, merge, and rebase. Treat changes
-# to .githooks/** as security-sensitive and keep them under CODEOWNERS review.
+# trailers), but it IS code that runs on every commit. Treat changes to
+# .githooks/** as security-sensitive and keep them under CODEOWNERS review.
 #
 # What it stamps:
-#   Signed-off-by: <git author>            always, when missing (DCO)
+#   Signed-off-by: <git committer>         unless that person's sign-off is there (DCO)
 #   Agent: claude-code (worktree:<label>)  only inside a Claude Code session
 #   Agent-Session: <session id>            only inside a Claude Code session
 #   Model: <model id>                      best effort; omitted when unknown
+# Merge and squash commits are stamped too, so a hand-resolved conflict is signed.
 
 set -u
 
 MSGFILE="${1:-}"
 [[ -n "$MSGFILE" && -w "$MSGFILE" ]] || exit 0
 
-# Skip merge/squash message sources: git passes a second arg of "merge"/"squash".
-# Sign-off and attribution belong on the commits being merged, not the merge.
-case "${2:-}" in merge|squash) exit 0 ;; esac
-
 TRAILERS=()
 
 # --- DCO sign-off ---------------------------------------------------------------
-if ! grep -qE '^Signed-off-by:[[:space:]]*[^[:space:]]' "$MSGFILE" 2>/dev/null; then
-  IDENT="$(git var GIT_AUTHOR_IDENT 2>/dev/null || true)"
-  # "Name <email> 1700000000 +0000" -> "Name <email>"
-  IDENT="${IDENT%> *}>"
-  if [[ "$IDENT" =~ ^[^\<]+\ \<[^\>]+\>$ ]]; then
+# The person making the commit signs it, as `git commit -s` does: the committer,
+# not the author, who may be someone else whose patch is being committed. Another
+# person's sign-off is kept; this one is added unless git's own trailer parser
+# already finds the committer's.
+IDENT="$(git var GIT_COMMITTER_IDENT 2>/dev/null || true)"
+# "Name <email> 1700000000 +0000" -> "Name <email>"
+IDENT="${IDENT%> *}>"
+if [[ "$IDENT" =~ ^[^\<]+\ \<[^\>]+\>$ ]]; then
+  if ! git interpret-trailers --parse "$MSGFILE" 2>/dev/null | grep -qxF "Signed-off-by: ${IDENT}"; then
     TRAILERS+=(--trailer "Signed-off-by: ${IDENT}")
   fi
 fi
