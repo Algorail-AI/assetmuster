@@ -153,7 +153,7 @@ jobs:
         # binary files read as text (--text), and merge commits against their first
         # parent. gitleaks' git mode scans each changed section whole, with its file
         # name, so rules that need a file name work and nothing is split.
-        # Whose rules: main's .github/gitleaks-pr-rules.toml (gitleaks' defaults with no
+        # Whose rules: main's .github/pr-rules.gitleaks.toml (gitleaks' defaults with no
         # file skipped by name), from main's checkout, copied outside the checkout first:
         # gitleaks skips any changed file whose path equals the --config it was given,
         # so changes to the rules file itself are scanned too. Nothing in the pull request
@@ -168,8 +168,8 @@ jobs:
           set -uo pipefail
           export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
           history="$RUNNER_TEMP/history.patch" report="$RUNNER_TEMP/gitleaks.json" log="$RUNNER_TEMP/gitleaks.log"
-          rules="$RUNNER_TEMP/gitleaks-pr-rules.toml"
-          cp .github/gitleaks-pr-rules.toml "$rules" || { echo "result=error" >> "$GITHUB_OUTPUT"; echo "secrets: no rules file"; exit 0; }
+          rules="$RUNNER_TEMP/pr-rules.gitleaks.toml"
+          cp .github/pr-rules.gitleaks.toml "$rules" || { echo "result=error" >> "$GITHUB_OUTPUT"; echo "secrets: no rules file"; exit 0; }
           opts=(--all --diff-merges=first-parent --text --no-ext-diff --no-textconv)
           if ! git log "${opts[@]}" -p -U0 --format='commit %H' > "$history" 2>/dev/null; then
             echo "result=error" >> "$GITHUB_OUTPUT"; echo "secrets: could not read the history"; exit 0

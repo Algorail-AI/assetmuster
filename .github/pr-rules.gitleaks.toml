@@ -11,6 +11,10 @@
 #     aws-amazon-bedrock-api-key-short-lived).
 # The workflow passes it with --config from main's checkout, so a pull request cannot
 # change it. Update it together with GITLEAKS_VERSION in that workflow.
+# The name ends in "gitleaks.toml" on purpose: the older scan in security.yml uses
+# gitleaks' stock defaults, which skip such files by name and would otherwise report the
+# rule above as matching its own definition. This workflow's own scan has no such
+# exemption and checks this file like any other.
 #
 # This file has been auto-generated. Do not edit manually.
 # If you would like to contribute new rules, please use
