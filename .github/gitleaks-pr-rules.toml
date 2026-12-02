@@ -1,8 +1,14 @@
 # Secret-scan rules for the pr-rules workflow (.github/workflows/pr-rules.yml).
 # This is gitleaks v8.30.1's default configuration (config/gitleaks.toml at that tag,
-# sha256 e163e53b9e7e8a8511e77271e2b323ed057759542a6d988258afe3a1fa329caf) with one
-# change: the global allowlist's `paths` list is removed, so no file is skipped because
-# of its name or type (lockfiles, node_modules, images, files named *.gitleaks.toml).
+# sha256 e163e53b9e7e8a8511e77271e2b323ed057759542a6d988258afe3a1fa329caf) with these
+# changes, so that no file is skipped because of its name or type:
+#   - the global allowlist's `paths` list is removed (lockfiles, node_modules, images,
+#     files named *.gitleaks.toml and others);
+#   - the two rule-level exemptions by file name alone are removed (github-pat and
+#     github-app-token skipped one library's README); the one that needs both a file
+#     type and a licence-checksum line (generic-api-key, BitBake files) stays;
+#   - one rule whose definition matches itself exempts that exact line, by content (see
+#     aws-amazon-bedrock-api-key-short-lived).
 # The workflow passes it with --config from main's checkout, so a pull request cannot
 # change it. Update it together with GITLEAKS_VERSION in that workflow.
 #
@@ -213,6 +219,12 @@ description = "Identified a pattern that may indicate short-lived Amazon Bedrock
 regex = '''bedrock-api-key-YmVkcm9jay5hbWF6b25hd3MuY29t'''
 entropy = 3
 keywords = ["bedrock-api-key-"]
+# Added for this repository: this rule is a fixed text pattern, so its own definition line
+# just above matches it. Only that exact line is exempt, by its content; a key anywhere
+# else, in this file too, is still found. ("[t]" keeps this pattern from matching itself.)
+[[rules.allowlists]]
+regexTarget = "line"
+regexes = ["^\\s*regex = '''bedrock-api-key-YmVkcm9jay5hbWF6b25hd3MuY29[t]'''\\s*$"]
 
 [[rules]]
 id = "azure-ad-client-secret"
@@ -2117,10 +2129,6 @@ keywords = [
     "ghu_",
     "ghs_",
 ]
-[[rules.allowlists]]
-paths = [
-    '''(?:^|/)@octokit/auth-token/README\.md$''',
-]
 
 [[rules]]
 id = "github-fine-grained-pat"
@@ -2142,10 +2150,6 @@ description = "Uncovered a GitHub Personal Access Token, potentially leading to 
 regex = '''ghp_[0-9a-zA-Z]{36}'''
 entropy = 3
 keywords = ["ghp_"]
-[[rules.allowlists]]
-paths = [
-    '''(?:^|/)@octokit/auth-token/README\.md$''',
-]
 
 [[rules]]
 id = "github-refresh-token"
