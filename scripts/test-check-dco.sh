@@ -59,6 +59,15 @@ git -C "$M" config merge.default union
 [[ $urc -eq 0 && -n "$UM" ]] && ok "union setup: the union driver merges the conflict cleanly" || bad "union setup (exit $urc)"
 judge 1 "an unsigned union-driver merge of a conflict fails, even with merge.default=union" "$MB" "$UM"
 git -C "$M" config --unset merge.default
+# A merge driver the clone defines under the built-in name "text" is looked up first, so
+# with any driver defined, no unsigned merge counts as automatic.
+git -C "$M" config merge.text.driver 'cat %A >/dev/null'
+judge 1 "with a merge driver defined in the clone, an unsigned merge needs a sign-off" "$MB" "$CLEAN"
+git -C "$M" config --unset merge.text.driver
+# Back on the clean merge for the next case, which amends it.
+g checkout -q pr
+[[ "$(git -C "$M" rev-parse HEAD)" == "$CLEAN" && "$(git -C "$M" rev-list --parents -n1 HEAD | wc -w)" -eq 3 ]] \
+  && ok "back on the clean two-parent merge" || bad "not back on the clean merge"
 # The same merge with an extra change hidden in it fails.
 put c.txt extra; g commit -q --amend --no-edit -m "Merge upstream"
 judge 1 "unsigned merge with an extra change fails" "$MB" "$(git -C "$M" rev-parse HEAD)"

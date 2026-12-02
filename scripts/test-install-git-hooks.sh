@@ -201,6 +201,10 @@ mkdir "$C/.git/muster-hooks.lock"; echo "$LIVE" > "$C/.git/muster-hooks.lock/pid
 ( export MUSTER_HOOKS_LOCK=mkdir; inst "$C" ); rc=$?
 [[ $rc -eq 2 && -d "$C/.git/muster-hooks.lock" ]] && grep -q 'remove .*muster-hooks.lock' "$TMP/out" \
   && ok "folder lock of a dead installer: not taken over; says how to remove it" || bad "dead folder lock: rc $rc"
+if command -v flock >/dev/null 2>&1; then
+  inst "$C"; rc=$?
+  [[ $rc -eq 0 && ! -e "$C/.git/muster-hooks.lock" ]] && ok "under the kernel lock, a dead installer's folder lock is cleared, taken and released" || bad "dead folder lock with flock: rc $rc"
+fi
 rm -rf "$C/.git/muster-hooks.lock"; ( export MUSTER_HOOKS_LOCK=mkdir; inst "$C" ); rc=$?
 [[ $rc -eq 0 && ! -e "$C/.git/muster-hooks.lock" ]] && ok "folder lock: taken and released" || bad "folder lock: rc $rc"
 # Two worktrees installing at once end with one good copy and no leftovers.
@@ -232,7 +236,7 @@ inst "$C"; rc=$?
 # An include that does not decide the value still stops the installer, with hooks off.
 C="$(fresh fourteen-b)"; printf '[user]\n\tname = Included\n' > "$TMP/inc14b.cfg"; git -C "$C" config include.path "$TMP/inc14b.cfg"
 inst "$C"; rc=$?
-[[ $rc -eq 1 && "$(hp "$C")" == /dev/null ]] && grep -q 'includes other files' "$TMP/out" && ok "a configuration that includes other files: hooks off, exit 1" || bad "includes: rc $rc, git sees '$(hp "$C")'"
+[[ $rc -eq 4 && "$(hp "$C")" == /dev/null ]] && grep -q 'includes other files' "$TMP/out" && ok "a configuration that includes other files: hooks off where possible, exit 4" || bad "includes: rc $rc, git sees '$(hp "$C")'"
 # A global configuration that includes .githooks is seen, and overridden by the clone's own.
 GLOBAL3="$TMP/global3.gitconfig"; cp "$TMP/global.gitconfig" "$GLOBAL3"; printf '[include]\n\tpath = %s\n' "$TMP/inc14.cfg" >> "$GLOBAL3"
 C="$(fresh fourteen-c)"; hook mine > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"
@@ -243,6 +247,16 @@ C="$(fresh fourteen-c)"; hook mine > "$C/.git/hooks/pre-commit"; chmod +x "$C/.g
 C="$(fresh fifteen)"; ln -s "$C" "$TMP/alias15"; git -C "$C" config core.hooksPath "$TMP/alias15/.hooks-not-yet"
 inst "$C"; rc=$?
 [[ $rc -eq 0 && "$(hp "$C")" == "$(managed "$C")" ]] && ok "a link to the checkout with a folder not there yet is the checkout's" || bad "partial link: rc $rc, hooksPath '$(hp "$C")'"
+
+# 15b. A relative .githooks that does not exist on the current branch is a checkout's, and
+# reading it never hangs; a link whose target folder does not exist yet, but would be
+# inside a checkout, is a checkout's too.
+C="$(fresh fifteen-b)"; git -C "$C" config core.hooksPath .githooks; rm -rf "$C/.githooks"
+( cd "$C" && timeout 30 bash "$INSTALL" ) >"$TMP/out" 2>&1; rc=$?
+[[ $rc -eq 0 && "$(hp "$C")" == "$(managed "$C")" ]] && ok "a relative .githooks that is not there: managed, no hang" || bad "absent relative .githooks: rc $rc"
+C="$(fresh fifteen-c)"; ln -s "$C/.not-yet/hooks" "$TMP/dangle15"; git -C "$C" config core.hooksPath "$TMP/dangle15"
+inst "$C"; rc=$?
+[[ $rc -eq 0 && "$(hp "$C")" == "$(managed "$C")" ]] && ok "a dangling link whose target would be inside the checkout is the checkout's" || bad "dangling link: rc $rc, hooksPath '$(hp "$C")'"
 
 # 16. Worktree markers. An install interrupted after marking but before turning off is
 # still recognised; a marker beside a value the user has set since is stale and dropped.
@@ -255,6 +269,13 @@ mkdir -p "$TMP/mine16"; wtcfg "$TMP/sixteen-wt" muster.hooksOverride installer; 
 inst "$C"; rc=$?
 [[ $rc -eq 0 && "$(hp "$TMP/sixteen-wt")" == "$TMP/mine16" && -z "$(git -C "$TMP/sixteen-wt" config --worktree --get muster.hooksOverride)" ]] \
   && ok "a stale mark beside the user's own setting: setting kept, mark dropped" || bad "stale mark: rc $rc, '$(hp "$TMP/sixteen-wt")'"
+# A worktree the user turned off on purpose (/dev/null, no mark) is left off, and the rest
+# of the clone is still managed.
+C="$(fresh sixteen-c)"; git -C "$C" config extensions.worktreeConfig true
+git -C "$C" worktree add -q "$TMP/sixteen-c-wt" -b wt 2>/dev/null; wtcfg "$TMP/sixteen-c-wt" core.hooksPath /dev/null
+inst "$C"; rc1=$?; inst "$C"; rc2=$?
+[[ $rc1 -eq 0 && $rc2 -eq 0 && "$(hp "$TMP/sixteen-c-wt")" == /dev/null && "$(hp "$C")" == "$(managed "$C")" ]] \
+  && ok "a worktree the user turned off stays off; the clone is managed, also on a second run" || bad "user /dev/null: rc $rc1/$rc2, worktree '$(hp "$TMP/sixteen-c-wt")', clone '$(hp "$C")'"
 # The final step is checked: an override that cannot be removed is reported, not called done.
 if [[ "$ROOT" != true ]]; then
   C="$(fresh sixteen-b)"; git -C "$C" config extensions.worktreeConfig true

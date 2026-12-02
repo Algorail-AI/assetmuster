@@ -38,11 +38,14 @@ EMPTY_TREE="$(git hash-object -t tree /dev/null)"
 MERGE_CFG=(-c core.attributesFile=/dev/null -c core.autocrlf=false -c merge.renormalize=false
            -c merge.renames=true -c diff.renames=true -c merge.directoryRenames=conflict
            -c merge.default=text)
-# The clone's own attributes file (.git/info/attributes) cannot be switched off for
-# merge-tree. If it has anything in it, no unsigned merge is taken as automatic.
+# Two things in the clone itself cannot be switched off for merge-tree: its attributes
+# file (.git/info/attributes), and a merge driver defined in its configuration, which git
+# looks up before its built-in drivers, even under the built-in names. With either, no
+# unsigned merge is taken as automatic.
 info_attributes="$(git rev-parse --git-path info/attributes 2>/dev/null)" || info_attributes=""
 LOCAL_ATTRIBUTES=false
 [[ -n "$info_attributes" && -s "$info_attributes" ]] && LOCAL_ATTRIBUTES=true
+git config --name-only --get-regexp '^merge\..+\.driver$' >/dev/null 2>&1 && LOCAL_ATTRIBUTES=true
 echo "dco: $(git version)"
 # A sign-off's value: a name, a space, and an address in angle brackets.
 IDENT_RE='^[^<>]*[^[:space:]<>][^<>]* <[^<>[:space:]]+@[^<>[:space:]]+>$'
