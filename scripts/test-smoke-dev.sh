@@ -95,7 +95,7 @@ out=$(bash "$SMOKE" "$TMPD/cfg.json" 2>&1); rc=$?
 [[ $rc -eq 1 && "$out" == *"FAIL GET /v1/schema"* ]] && ok "broken API fails the run with a per-check report" || bad "broken API (rc=$rc)"
 ! grep -qE -- '-X (PUT|POST|DELETE)' "$CURL_LOG" && ok "a failed preflight changes nothing" || bad "preflight failure still wrote"
 grep -q 'aws:amz:example-region-1:execute-api' "$CURL_LOG" && ok "signs for the configured region" || bad "wrong signing region"
-! grep '^ARGS' "$CURL_LOG" | grep -qE 'fakefakefake|faketokenfake' && grep -q '^CONFIG user = "AKIDEXAMPLE:fakefakefake"' "$CURL_LOG" &&
+! grep '^ARGS' "$CURL_LOG" | grep -cE 'fakefakefake|faketokenfake' >/dev/null && grep -q '^CONFIG user = "AKIDEXAMPLE:fakefakefake"' "$CURL_LOG" &&
   ok "AWS secrets reach curl through -K config, never its command line" || bad "secrets on curl command line"
 
 # ---- Pure helpers, sourced.
@@ -811,7 +811,7 @@ esm_stub() {
   lib
   TMP=$TMPD; REGION=example-region-1; export AWS_LOG=$TMPD/aws.log; : > "$AWS_LOG"
   idp admin-set-user-password '{"Password":"S3cret-value!"}' >/dev/null
-  ! grep '^AWS' "$AWS_LOG" | grep -q 'S3cret' && grep -q '^INPUT .*S3cret' "$AWS_LOG" && [[ -z "$(ls "$TMPD"/idp.* 2>/dev/null)" ]]
+  ! grep '^AWS' "$AWS_LOG" | grep -c 'S3cret' >/dev/null && grep -q '^INPUT .*S3cret' "$AWS_LOG" && [[ -z "$(ls "$TMPD"/idp.* 2>/dev/null)" ]]
 ) && ok "Cognito inputs travel in a private file that is removed, never on the command line" || bad "idp input handling"
 (
   lib

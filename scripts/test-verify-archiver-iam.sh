@@ -107,7 +107,7 @@ grep -q "^skip worker: transactional head put .*dev and test only (#132)" <<<"$o
   grep -q "^skip projection sweep: transactional IDX# put" <<<"$out" &&
   grep -q "^[A-Z]* *worker: standalone head put " <<<"$out" &&
   ! grep -q "^ok   .*transactional \(head\|CHANGE#\|IDX#\|ID#\|TYPE#\|PENDING#\|review\) put" <<<"$out" &&
-  ! grep "transact-write-items" "$AWS_LOG" | grep -q "IAMPROBE.*HEAD\"}}}]\|CHANGE#IAMPROBE[^S]*000000000001#0\"}}}]" &&
+  ! grep "transact-write-items" "$AWS_LOG" | grep -c "IAMPROBE.*HEAD\"}}}]\|CHANGE#IAMPROBE[^S]*000000000001#0\"}}}]" >/dev/null &&
   ok "outside dev and test, no probe writes to the live inventory or review queue" ||
   bad "live-write probes outside dev: $(grep -E 'transactional (head|CHANGE#|review) put' <<<"$out" | head -3)"
 cfg dev
@@ -163,9 +163,9 @@ done
 # Only the observation is seeded, with your credentials; no command writes the ingest to-do
 # except the conditioned transaction, and no write commits one.
 grep -q "put-item .*SRC#iam-check-[^\"]*\"},\"sk\":{\"S\":\"OBS#ingest" "$AWS_LOG" &&
-  ! grep -E "put-item|batch-write" "$AWS_LOG" | grep -q "TODO#iam-check-[^\"]*#ingest" &&
+  ! grep -E "put-item|batch-write" "$AWS_LOG" | grep -c "TODO#iam-check-[^\"]*#ingest" >/dev/null &&
   [[ $(grep "transact-write-items" "$AWS_LOG" | grep -c "TODO#iam-check-[^\"]*#ingest") -ge 1 ]] &&
-  ! grep "transact-write-items" "$AWS_LOG" | grep "TODO#iam-check-[^\"]*#ingest" | grep -qv 'attribute_exists(pk)' &&
+  ! grep "transact-write-items" "$AWS_LOG" | grep "TODO#iam-check-[^\"]*#ingest" | grep -cv 'attribute_exists(pk)' >/dev/null &&
   ok "the ingest observation is seeded, and its to-do is only ever written under a failing condition" ||
   bad "ingest fixture: $(grep -E 'OBS#ingest|#ingest' "$AWS_LOG" | head -3 | cut -c1-160)"
 : > "$AWS_LOG"
@@ -185,7 +185,7 @@ out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations b
 grep -q "put-item --region example-region-1 --table-name muster-dev-observations-g2" "$AWS_LOG" &&
   grep -q "^ok   restore: to-do put in the fresh observations table (refused by its condition alone)" <<<"$out" &&
   grep -q "put-item --region example-region-1 --table-name muster-dev-observations-g2 .*TODO#.*attribute_exists(pk)" "$AWS_LOG" &&
-  ! grep "put-item" "$AWS_LOG" | grep "TODO#iam-check-[^\"]*#restore" | grep -qv 'attribute_exists(pk)' &&
+  ! grep "put-item" "$AWS_LOG" | grep "TODO#iam-check-[^\"]*#restore" | grep -cv 'attribute_exists(pk)' >/dev/null &&
   ! grep -q "^ok   rebuild: standalone head put in the target" <<<"$out" &&
   ok "the restore observations stage is probed on the fresh tables" || bad "restore observations stage probes"
 grep -q "delete-item --region example-region-1 --table-name muster-dev-control-g2" "$AWS_LOG" &&
@@ -488,7 +488,7 @@ seeded_items_removed() {
     item=${line#*--item }
     pk=$(jq -r '.pk.S' <<<"$item") && sk=$(jq -r '.sk.S' <<<"$item") || return 1
     grep -F 'delete-item' "$AWS_LOG" | grep -F -- "--table-name $table " |
-      grep -qF "\"pk\":{\"S\":\"$pk\"},\"sk\":{\"S\":\"$sk\"}" || { echo "not removed: $table $pk $sk" >&2; return 1; }
+      grep -cF "\"pk\":{\"S\":\"$pk\"},\"sk\":{\"S\":\"$sk\"}" >/dev/null || { echo "not removed: $table $pk $sk" >&2; return 1; }
   done < <(grep 'put-item' "$AWS_LOG")
 }
 # The copy must hold every policy the real role has: a refused listing or read stops the run
