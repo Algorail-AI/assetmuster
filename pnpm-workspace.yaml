@@ -24,7 +24,12 @@ allowBuilds:
 # Security floor for GHSA-xjj6-f33q-929c, GHSA-4qv8-2p9j-2685 and GHSA-f72v-6w45-q472 (undici,
 # dev-only via jsdom, which vitest and the frontend's tests use). Remove once jsdom resolves
 # >=8.12.2 without it.
+#
+# Security floor for GHSA-ghv9-86vm-4v8m (cross-spawn command injection on Windows, dev-only via
+# eslint). 7.1.2 is the latest 7.1 patch, past the 3-day minimum release age. Remove once eslint
+# resolves >=7.1.0 without it.
 overrides:
   'brace-expansion@>=5.0.0 <5.0.12': '5.0.12'
   'source-map-js@>=1.0.0 <1.2.2': '1.2.2'
   'undici@>=8.0.0 <8.12.2': '8.12.2'
+  'cross-spawn@>=7.0.0 <7.1.0': '7.1.2'

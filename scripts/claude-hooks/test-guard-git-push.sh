@@ -5,6 +5,22 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOOK="$HERE/guard-git-push.sh"
 fails=0
 
+# Fixtures: one repository on main, one on a feature branch, under a path with a space in it.
+TOP="$(mktemp -d)" || { echo "test-guard-git-push: cannot create a temporary directory" >&2; exit 1; }
+[[ -n "$TOP" && -d "$TOP" && "$TOP" != / ]] || exit 1 # never carry on with an empty or root path
+trap 'rm -rf "$TOP"' EXIT
+FIX="$TOP/with space"
+for r in onmain:main onfeature:feature 'semi;colon:main'; do
+  git init -q -b "${r#*:}" "$FIX/${r%%:*}" &&
+    git -C "$FIX/${r%%:*}" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init ||
+    { echo "test-guard-git-push: cannot make fixtures" >&2; exit 1; }
+done
+M="\"$FIX/onmain\"" F="\"$FIX/onfeature\""
+# The tests run from the fixture on a feature branch, never from wherever the test was started:
+# on main (as CI runs after a merge), a push that takes its branch from the checkout is refused,
+# so the same case would give a different answer there.
+cd "$FIX/onfeature" || exit 1
+
 # run <expect 0|2> <command-string>: the hook gets the command and, as Claude Code sends it, the
 # session's directory (here, the test's current directory).
 run() {
@@ -174,18 +190,6 @@ run 0 $'python3 - <<\'PY\'\nprint("$(cat <<A")\nPY'
 run 2 $'cat > run.sh <<\'X\'\n# note \\\ngit push origin main\nX'
 run 2 "echo \$'a\\'b; git push origin main'"
 
-# Fixtures: one repository on main, one on a feature branch, under a path with a space in it.
-TOP="$(mktemp -d)" || { echo "test-guard-git-push: cannot create a temporary directory" >&2; exit 1; }
-[[ -n "$TOP" && -d "$TOP" && "$TOP" != / ]] || exit 1 # never carry on with an empty or root path
-trap 'rm -rf "$TOP"' EXIT
-FIX="$TOP/with space"
-for r in onmain:main onfeature:feature 'semi;colon:main'; do
-  git init -q -b "${r#*:}" "$FIX/${r%%:*}" &&
-    git -C "$FIX/${r%%:*}" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init ||
-    { echo "test-guard-git-push: cannot make fixtures" >&2; exit 1; }
-done
-M="\"$FIX/onmain\"" F="\"$FIX/onfeature\""
-
 # A bare push runs where git runs: -C, --git-dir, --work-tree, GIT_DIR, env -C, or a cd in any of
 # its shell spellings can point it at a worktree on main while this directory is on a feature
 # branch.
@@ -307,7 +311,7 @@ run 0 "printf '%s\\n' $(printf -- '-x/sh %.0s' $(seq 1 2700))"
 # Outside any repository, a push that takes its branch from the checkout cannot be checked.
 mkdir -p "$TOP/plain" && cd "$TOP/plain" || exit 1
 GIT_CEILING_DIRECTORIES="$TOP" run 2 "git push"
-cd "$HERE" || exit 1
+cd "$FIX/onfeature" || exit 1
 
 # The guard's own failures block: bad input, a missing jq, a broken library.
 try_hook() { # try_hook EXPECT LABEL INPUT [env assignments...] -- hook path is $HOOK unless HOOK_UNDER_TEST is set
@@ -325,7 +329,7 @@ try_hook 2 "input that is only blanks" $'  \n ' PATH="$PATH"
 try_hook 2 "two JSON objects" '{"tool_input":{"command":"ls"}} {"tool_input":{"command":"ls"}}' PATH="$PATH"
 cd "$FIX/onfeature" || exit 1
 try_hook 2 "a session directory that does not exist" '{"tool_input":{"command":"git push"},"cwd":"/nonexistent/dir"}' PATH="$PATH"
-cd "$HERE" || exit 1
+cd "$FIX/onfeature" || exit 1
 printf '{' | bash "$HOOK" >/dev/null 2>&-; rc=$?
 [[ $rc -eq 2 ]] && echo "ok (2): bad input with standard error closed" || { echo "FAIL: closed standard error gave $rc"; fails=$((fails+1)); }
 NOJQ="$TOP/nojq"; mkdir -p "$NOJQ" || exit 1
