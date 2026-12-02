@@ -17,7 +17,8 @@ name: pr-rules
 # secrets/base-rules. Only the start and finish jobs may write them. A status is
 # success only when its inspecting job succeeded and reported a pass; anything else,
 # and a run that never happens (GitHub documents cases where this event does not
-# run), leaves it pending, failed or missing, and the merge is refused.
+# run), leaves it pending, failed or missing, which a required check refuses. The
+# enforcement test planned for after this workflow lands confirms that on GitHub.
 # Job names are unique across all workflows: a duplicate check name makes GitHub's
 # answer ambiguous.
 on:
@@ -144,28 +145,46 @@ jobs:
           echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
           tar -xzf gitleaks.tar.gz gitleaks
           rm -f gitleaks.tar.gz
-      - name: Secret scan (main's rules over the full text of every change)
+      - name: Secret scan (main's rules over every change, nothing skipped)
         id: scan
-        # What is scanned: the full history of every branch and tag fetched for this
-        # run, plus the pull request's commits, as one text stream: every change in
-        # full, binary files as text, merge commits against their first parent. git
-        # writes it first and its exit status is checked, so a failed or partial
-        # history is an error, never a pass. gitleaks then reads it as plain text
-        # (stdin mode): no file names, so no path-based exemption applies, and nothing
-        # in the pull request (.gitleaks.toml, .gitleaksignore) is read; inline
-        # gitleaks:allow comments are ignored.
+        # What is scanned: every change in the history of every branch and tag fetched
+        # for this run, plus the pull request's commits. That means every added line,
+        # binary files read as text (--text), and merge commits against their first
+        # parent. gitleaks' git mode scans each changed section whole, with its file
+        # name, so rules that need a file name work and nothing is split.
+        # Whose rules: main's .github/gitleaks-pr-rules.toml (gitleaks' defaults with no
+        # file skipped by name), from main's checkout. Nothing in the pull request
+        # (.gitleaks.toml, .gitleaksignore) is read, and inline gitleaks:allow comments
+        # are ignored.
+        # Completeness: gitleaks reports a pass even when its own git run or patch
+        # reading stops early. So git first writes the same history itself, with its
+        # exit status checked, and the number of commits with changes gitleaks scans
+        # must equal the number in that history; otherwise the result is an error.
         run: |
           set -uo pipefail
           export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
-          history="$RUNNER_TEMP/history.patch" report="$RUNNER_TEMP/gitleaks.json"
-          if ! git log --all -p --text --diff-merges=first-parent --no-ext-diff --no-textconv \
-                 --format='commit %H' > "$history" 2>/dev/null; then
+          history="$RUNNER_TEMP/history.patch" report="$RUNNER_TEMP/gitleaks.json" log="$RUNNER_TEMP/gitleaks.log"
+          opts=(--all --diff-merges=first-parent --text --no-ext-diff --no-textconv)
+          if ! git log "${opts[@]}" -p -U0 --format='commit %H' > "$history" 2>/dev/null; then
             echo "result=error" >> "$GITHUB_OUTPUT"; echo "secrets: could not read the history"; exit 0
           fi
-          echo "secrets: scanning $(wc -c < "$history") bytes of history"
+          # Commits gitleaks scans: those with at least one changed section (hunk) in a
+          # file the commit does not delete. Content lines in a patch start with +, - or
+          # a space, so they cannot be taken for these header lines.
+          expected="$(awk '/^commit [0-9a-f]{40}$/ { counted = 0; next }
+                           /^diff --git / { deleted = 0; next }
+                           /^deleted file mode / { deleted = 1; next }
+                           /^@@ / { if (!deleted && !counted) { n++; counted = 1 } }
+                           END { print n + 0 }' "$history")"
           rc=0
-          "$RUNNER_TEMP/gitleaks" stdin --no-banner --redact --ignore-gitleaks-allow --exit-code 3 \
-            --report-format json --report-path "$report" < "$history" >/dev/null 2>&1 || rc=$?
+          "$RUNNER_TEMP/gitleaks" git --no-banner --redact --ignore-gitleaks-allow --exit-code 3 \
+            --config .github/gitleaks-pr-rules.toml --log-opts="${opts[*]}" \
+            --report-format json --report-path "$report" . > "$log" 2>&1 || rc=$?
+          scanned="$(grep -oE '[0-9]+ commits scanned' "$log" | tail -n 1 | grep -oE '^[0-9]+' || true)"
+          echo "secrets: ${scanned:-?} of $expected commits with changes scanned"
+          if [[ "$rc" == 0 || "$rc" == 3 ]] && [[ "$scanned" != "$expected" ]]; then
+            echo "result=error" >> "$GITHUB_OUTPUT"; echo "secrets: the scan did not cover the whole history"; exit 0
+          fi
           case "$rc" in
             0) echo "result=pass" >> "$GITHUB_OUTPUT"; echo "secrets: no findings" ;;
             3)

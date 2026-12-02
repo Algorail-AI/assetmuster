@@ -32,10 +32,17 @@ if ! commits="$(git rev-list "$BASE".."$HEAD_SHA" 2>/dev/null)"; then
 fi
 
 # git's default merge settings, stated so that local configuration cannot change
-# the comparison; no attributes file, so no custom merge driver applies.
+# the comparison: the ordinary text merge for every file (merge.default), and no
+# attributes from the trees or an attributes file, so no other merge driver applies.
 EMPTY_TREE="$(git hash-object -t tree /dev/null)"
 MERGE_CFG=(-c core.attributesFile=/dev/null -c core.autocrlf=false -c merge.renormalize=false
-           -c merge.renames=true -c diff.renames=true -c merge.directoryRenames=conflict)
+           -c merge.renames=true -c diff.renames=true -c merge.directoryRenames=conflict
+           -c merge.default=text)
+# The clone's own attributes file (.git/info/attributes) cannot be switched off for
+# merge-tree. If it has anything in it, no unsigned merge is taken as automatic.
+info_attributes="$(git rev-parse --git-path info/attributes 2>/dev/null)" || info_attributes=""
+LOCAL_ATTRIBUTES=false
+[[ -n "$info_attributes" && -s "$info_attributes" ]] && LOCAL_ATTRIBUTES=true
 echo "dco: $(git version)"
 # A sign-off's value: a name, a space, and an address in angle brackets.
 IDENT_RE='^[^<>]*[^[:space:]<>][^<>]* <[^<>[:space:]]+@[^<>[:space:]]+>$'
@@ -43,6 +50,7 @@ IDENT_RE='^[^<>]*[^[:space:]<>][^<>]* <[^<>[:space:]]+@[^<>[:space:]]+>$'
 # automatic_merge SHA P1 P2: true when SHA's tree is exactly git's conflict-free merge of P1 and P2.
 automatic_merge() {
   local out rc tree
+  [[ "$LOCAL_ATTRIBUTES" == false ]] || return 1
   out="$(git "${MERGE_CFG[@]}" --attr-source="$EMPTY_TREE" merge-tree --write-tree --no-messages "$2" "$3" 2>/dev/null)"
   rc=$?
   [[ $rc -eq 0 ]] || return 1

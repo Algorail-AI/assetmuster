@@ -21,10 +21,14 @@
 #     and marked as the installer's (muster.hooksOverride), and once the managed folder
 #     is in use it is removed again, so that worktree follows the shared setting.
 # A setting "points into a checkout" when it is relative (git resolves it inside the
-# worktree it runs in) or when it, or the folder it resolves to, is inside a worktree.
+# worktree it runs in) or when it, or where it leads once links are followed, is inside a
+# worktree. Settings are read with included files followed. A clone whose own or
+# worktree configuration includes other files is not managed: hooks are turned off and
+# the installer stops (exit 1), since it cannot tell where a later value would come from.
 #
 # Order, so that no checkout's hook can run at any point:
-#   1. Hooks off: core.hooksPath=/dev/null in every scope above, read back to confirm.
+#   1. Hooks off: core.hooksPath=/dev/null in every scope above, then confirmed by
+#      reading what git itself sees in every worktree on disk.
 #      This happens on every run, also when the managed folder is already in use, so a
 #      stray file in it cannot run while it is checked. The old value is replaced,
 #      never just removed, so neither dormant hooks in .git/hooks nor a global setting
@@ -32,12 +36,14 @@
 #   2. Check the managed folder (<git common dir>/muster-hooks): it must list cleanly
 #      and hold nothing but this installer's own hook. Install the hook there from the
 #      trusted ref, atomically.
-#   3. Only then point the shared setting at the managed folder, and remove the
-#      installer's worktree overrides.
+#   3. Only then point the shared setting at the managed folder, remove the installer's
+#      worktree overrides, and confirm git sees the managed folder in every worktree on
+#      disk (or the user's own worktree setting); if not, hooks go off again (exit 1).
 # If step 2 fails, hooks stay off and the reason is printed.
 #
 # Exit: 0 installed or up to date; 1 hooks left off (reason printed); 2 cannot run here
-# (not a git repository, or another install is running); 3 the shared setting is the
+# (not a git repository, another install is running, or a stopped install left its
+# lock); 3 the shared setting is the
 # user's own and was left alone; 4 hooks could NOT be turned off (reason printed): a
 # checkout's hook may still run.
 set -uo pipefail
@@ -62,50 +68,66 @@ MANAGED="$COMMON/muster-hooks"
 REF="$(git config --get muster.hooksRef 2>/dev/null || true)"
 REF="${REF:-refs/remotes/origin/main}"
 
-# --- One installer at a time per clone, by a lock this process owns ------------
-# The lock is a folder holding the owner's process id. A lock whose owner has died
-# is taken over; one that was never claimed is taken over after a minute.
-LOCK="$COMMON/muster-hooks.lock"
-TMPF="" LIST=""
+# --- One installer at a time per clone --------------------------------------------
+# With flock (Linux), the kernel holds the lock and frees it when the installer exits,
+# however it exits. Without it (stock macOS), a folder holding the owner's process id
+# is the lock, and a lock left by an installer that died is never taken over: the
+# installer stops and says how to remove it, so no two installers can run at once.
+TMPF="" LIST="" LOCKDIR=""
 cleanup() {
   [[ -n "$TMPF" ]] && rm -f -- "$TMPF"
   [[ -n "$LIST" ]] && rm -f -- "$LIST"
-  if [[ "$(cat "$LOCK/pid" 2>/dev/null)" == "$$" ]]; then rm -f -- "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null; fi
+  if [[ -n "$LOCKDIR" && "$(cat "$LOCKDIR/pid" 2>/dev/null)" == "$$" ]]; then rm -f -- "$LOCKDIR/pid"; rmdir "$LOCKDIR" 2>/dev/null; fi
   return 0
 }
 trap cleanup EXIT
-locked=false
-for _ in $(seq 1 50); do
-  if mkdir "$LOCK" 2>/dev/null; then
-    if printf '%s\n' "$$" > "$LOCK/pid"; then locked=true; break; fi
-    rmdir "$LOCK" 2>/dev/null
-  else
-    owner="$(cat "$LOCK/pid" 2>/dev/null || true)"
+if command -v flock >/dev/null 2>&1 && [[ "${MUSTER_HOOKS_LOCK:-}" != mkdir ]]; then
+  exec 9>>"$COMMON/muster-hooks.flock" || { say "cannot open the lock file in $COMMON"; exit 2; }
+  flock -w 10 9 || { say "another install is running in this clone; try again shortly"; exit 2; }
+else
+  for _ in $(seq 1 50); do
+    if mkdir "$COMMON/muster-hooks.lock" 2>/dev/null; then
+      LOCKDIR="$COMMON/muster-hooks.lock"
+      printf '%s\n' "$$" > "$LOCKDIR/pid" && break
+      rmdir "$LOCKDIR" 2>/dev/null; LOCKDIR=""
+    fi
+    sleep 0.2
+  done
+  if [[ -z "$LOCKDIR" ]]; then
+    owner="$(cat "$COMMON/muster-hooks.lock/pid" 2>/dev/null || true)"
     if [[ "$owner" =~ ^[0-9]+$ ]] && ! kill -0 "$owner" 2>/dev/null; then
-      rm -f -- "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null; continue # its owner has died
+      say "an earlier install stopped without releasing its lock: remove $COMMON/muster-hooks.lock and run again"
+    else
+      say "another install is running in this clone; try again shortly"
     fi
-    if [[ -z "$owner" && -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
-      rmdir "$LOCK" 2>/dev/null; continue # created but never claimed
-    fi
+    exit 2
   fi
-  sleep 0.2
-done
-[[ "$locked" == true ]] || { say "another install is running in this clone; try again shortly"; exit 2; }
+fi
 
 # --- How to read a setting --------------------------------------------------------
 # Every worktree of this clone, as listed and as resolved on disk.
-WORKTREES=()
+WORKTREES=() ONDISK=()
 while IFS= read -r line; do
   [[ "$line" == "worktree "* ]] || continue
   w="${line#worktree }"
   WORKTREES+=("$w")
-  [[ -d "$w" ]] && WORKTREES+=("$(cd "$w" 2>/dev/null && pwd -P)")
+  if [[ -d "$w" ]]; then
+    ONDISK+=("$w")
+    WORKTREES+=("$(cd "$w" 2>/dev/null && pwd -P)")
+  fi
 done < <(git worktree list --porcelain 2>/dev/null)
-# resolve PATH: the folder a path leads to on disk, when it exists.
+# resolve PATH: where a path leads on disk. The longest part of it that exists is
+# resolved (links followed) and the rest appended, so a link to a checkout counts as
+# the checkout even when the last folder does not exist yet.
 resolve() {
-  local p="$1"
-  if [[ -d "$p" ]]; then (cd "$p" 2>/dev/null && pwd -P) || printf '%s\n' "$p"
-  else printf '%s\n' "$p"; fi
+  local head="$1" tail="" r
+  while [[ -n "$head" && "$head" != / && ! -d "$head" ]]; do
+    tail="/${head##*/}$tail"; head="${head%/*}"
+  done
+  [[ -n "$head" ]] || head=/
+  r="$(cd "$head" 2>/dev/null && pwd -P)" || { printf '%s\n' "$1"; return; }
+  [[ "$r" == / ]] && r=""
+  printf '%s\n' "$r$tail"
 }
 # into_checkout VALUE: true when git would look for hooks inside a checkout.
 into_checkout() {
@@ -118,17 +140,20 @@ into_checkout() {
   return 1
 }
 is_managed() { [[ "$1" == "$MANAGED" || "$(resolve "$1")" == "$MANAGED" ]]; }
+# Settings are read with --includes, so a value from an included file is seen. A file
+# that includes others is not edited around: see INCLUDES below.
+cfg() { git config --includes --path "$@" --get core.hooksPath 2>/dev/null || true; }
 
 # --- Which settings are this installer's to manage --------------------------------
 SHARED=manage
-shared_val="$(git config --local --path --get core.hooksPath 2>/dev/null || true)"
+shared_val="$(cfg --local)"
 if [[ -n "$shared_val" ]]; then
   if ! is_managed "$shared_val" && [[ "$shared_val" != /dev/null ]] && ! into_checkout "$shared_val"; then
     SHARED=user # a folder of the user's own, outside the checkouts
   fi
 else
-  inherited="$(git config --global --path --get core.hooksPath 2>/dev/null || true)"
-  [[ -n "$inherited" ]] || inherited="$(git config --system --path --get core.hooksPath 2>/dev/null || true)"
+  inherited="$(cfg --global)"
+  [[ -n "$inherited" ]] || inherited="$(cfg --system)"
   if [[ -n "$inherited" ]]; then
     into_checkout "$inherited" || SHARED=user
   else
@@ -142,35 +167,70 @@ fi
 
 # Worktree-specific settings live in config.worktree files: the main worktree's in the
 # common directory, each linked worktree's in its own folder there, on disk or not.
+# One is the installer's when it set it to /dev/null itself (muster.hooksOverride, written
+# before the value, so an interrupted run is still recognised), or when it points into a
+# checkout. A marker beside any other value is stale: the user has set it since.
 OVERRIDES=()
+WT_FILES=()
 if [[ "$(git config --local --bool --get extensions.worktreeConfig 2>/dev/null)" == true ]]; then
   for f in "$COMMON/config.worktree" "$COMMON"/worktrees/*/config.worktree; do
     [[ -f "$f" ]] || continue
-    v="$(git config --file "$f" --path --get core.hooksPath 2>/dev/null || true)"
-    [[ -n "$v" ]] || continue
-    if [[ "$(git config --file "$f" --get muster.hooksOverride 2>/dev/null)" == installer ]] || is_managed "$v" || into_checkout "$v"; then
+    WT_FILES+=("$f")
+    v="$(cfg --file "$f")"
+    marked="$(git config --file "$f" --get muster.hooksOverride 2>/dev/null || true)"
+    if [[ -n "$v" ]] && { into_checkout "$v" || is_managed "$v" || [[ "$marked" == installer && "$v" == /dev/null ]]; }; then
       OVERRIDES+=("$f")
-    elif [[ "$v" != /dev/null ]]; then
-      say "a worktree has its own core.hooksPath ($v); leaving it alone"
+    else
+      [[ -n "$marked" ]] && git config --file "$f" --unset-all muster.hooksOverride 2>/dev/null
+      [[ -n "$v" && "$v" != /dev/null ]] && say "a worktree has its own core.hooksPath ($v); leaving it alone"
     fi
   done
 fi
+# A configuration that includes other files: the installer cannot tell where a later
+# value would come from, so it turns hooks off where it can and goes no further.
+INCLUDES=false
+for f in "$COMMON/config" ${WT_FILES[@]+"${WT_FILES[@]}"}; do
+  git config --file "$f" --name-only --get-regexp '^include(if\..*)?\.path$' >/dev/null 2>&1 && INCLUDES=true
+done
 
-# --- 1. Hooks off, read back to confirm -------------------------------------------
+# effective WORKTREE: core.hooksPath as git itself sees it there, every file included.
+effective() { git -C "$1" config --path --get core.hooksPath 2>/dev/null || true; }
+# own_override WORKTREE: the user's own worktree-specific value there, if any.
+own_override() {
+  local gd f v
+  gd="$(git -C "$1" rev-parse --path-format=absolute --git-dir 2>/dev/null)" || return 0
+  f="$gd/config.worktree"; [[ "$gd" == "$COMMON" ]] && f="$COMMON/config.worktree"
+  [[ -f "$f" ]] || return 0
+  v="$(cfg --file "$f")"
+  [[ -n "$v" && "$v" != /dev/null ]] && ! into_checkout "$v" && ! is_managed "$v" && printf '%s\n' "$v"
+  return 0
+}
+
+# --- 1. Hooks off, then confirm git sees them off ---------------------------------
 unsafe=""
 for f in ${OVERRIDES[@]+"${OVERRIDES[@]}"}; do
-  git config --file "$f" core.hooksPath /dev/null 2>/dev/null &&
-    git config --file "$f" muster.hooksOverride installer 2>/dev/null &&
-    [[ "$(git config --file "$f" --get core.hooksPath 2>/dev/null)" == /dev/null ]] || unsafe="$unsafe $f"
+  git config --file "$f" muster.hooksOverride installer 2>/dev/null &&
+    git config --file "$f" core.hooksPath /dev/null 2>/dev/null || unsafe="$unsafe $f"
 done
 if [[ "$SHARED" == manage ]]; then
-  git config --local core.hooksPath /dev/null 2>/dev/null &&
-    [[ "$(git config --local --get core.hooksPath 2>/dev/null)" == /dev/null ]] || unsafe="$unsafe $COMMON/config"
+  git config --local core.hooksPath /dev/null 2>/dev/null || unsafe="$unsafe $COMMON/config"
 fi
+# In every worktree on disk, git must now see /dev/null, or the user's own setting there.
+for w in ${ONDISK[@]+"${ONDISK[@]}"}; do
+  e="$(effective "$w")"; mine="$(own_override "$w")"
+  if [[ -n "$mine" ]]; then [[ "$e" == "$mine" ]] || unsafe="$unsafe $w"
+  elif [[ "$SHARED" == manage ]]; then [[ "$e" == /dev/null ]] || unsafe="$unsafe $w"
+  elif [[ -n "$e" ]] && into_checkout "$e"; then unsafe="$unsafe $w"
+  fi
+done
 if [[ -n "$unsafe" ]]; then
   say "could NOT turn hooks off in:$unsafe"
-  say "a hook from a checkout may still run. Fix it by hand: git config --file <file> core.hooksPath /dev/null"
+  say "a hook from a checkout may still run. Fix it by hand: git config core.hooksPath /dev/null"
   exit 4
+fi
+# A test can hold the installer here, with hooks off, to check nothing runs meanwhile.
+if [[ -n "${MUSTER_HOOKS_TEST_PAUSE:-}" ]]; then
+  for _ in $(seq 1 300); do [[ -e "$MUSTER_HOOKS_TEST_PAUSE" ]] && break; sleep 0.1; done
 fi
 
 # fail REASON: hooks are off (step 1 confirmed it); say why they stay off.
@@ -180,11 +240,16 @@ fail() {
   exit 1
 }
 
+[[ "$INCLUDES" == false ]] || fail "this clone's git configuration includes other files, which the installer does not judge"
+
 if [[ "$SHARED" != manage ]]; then
+  restored=true
   for f in ${OVERRIDES[@]+"${OVERRIDES[@]}"}; do # these follow the user's shared setting again
     git config --file "$f" --unset-all core.hooksPath 2>/dev/null
     git config --file "$f" --unset-all muster.hooksOverride 2>/dev/null
+    [[ -z "$(cfg --file "$f")" ]] || restored=false
   done
+  [[ "$restored" == true ]] || fail "could not remove a worktree's own setting; that worktree keeps hooks off"
   if [[ "$SHARED" == user-default ]]; then
     say "$COMMON/hooks has active hook(s) of your own; leaving them in charge. Commits are not stamped: use git commit -s."
   else
@@ -231,13 +296,24 @@ else
   [[ -x "$MANAGED/$HOOK" ]] || fail "the installed hook is not executable"
 fi
 
-# --- 3. Point git at the managed folder ---------------------------------------
+# --- 3. Point git at the managed folder, then confirm git sees it -------------------
 git config --local core.hooksPath "$MANAGED" 2>/dev/null || fail "could not point core.hooksPath at $MANAGED"
 for f in ${OVERRIDES[@]+"${OVERRIDES[@]}"}; do # these follow the shared setting again
   git config --file "$f" --unset-all core.hooksPath 2>/dev/null
   git config --file "$f" --unset-all muster.hooksOverride 2>/dev/null
-  [[ -z "$(git config --file "$f" --get core.hooksPath 2>/dev/null)" ]] || say "could not remove the override in $f; that worktree keeps hooks off"
 done
+wrong=""
+for f in ${OVERRIDES[@]+"${OVERRIDES[@]}"}; do
+  [[ -z "$(cfg --file "$f")" ]] || wrong="$wrong $f"
+done
+for w in ${ONDISK[@]+"${ONDISK[@]}"}; do
+  e="$(effective "$w")"; mine="$(own_override "$w")"
+  [[ "$e" == "${mine:-$MANAGED}" ]] || wrong="$wrong $w"
+done
+if [[ -n "$wrong" ]]; then
+  git config --local core.hooksPath /dev/null 2>/dev/null
+  fail "the managed folder is not in effect in:$wrong"
+fi
 
 remote=""
 if [[ "$REF" =~ ^refs/remotes/([A-Za-z0-9._-]+)/ ]]; then

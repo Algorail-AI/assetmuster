@@ -67,9 +67,9 @@ Direct pushes to `main` are refused.
 
 The sign-off check and the secret scan on a pull request use `main`'s rules, not the pull
 request's: the `pr-rules` workflow always runs as it is on `main` and reads the pull request's
-commits as data. The secret scan reads the full text of every change, binary files included, with
-`main`'s rules: a pull request's own `.gitleaks.toml`, `.gitleaksignore` or `gitleaks:allow`
-comments are not used, and no file name or type is skipped.
+commits as data. The secret scan checks every change, binary files included, with `main`'s rules
+(`.github/gitleaks-pr-rules.toml`): a pull request's own `.gitleaks.toml`, `.gitleaksignore` or
+`gitleaks:allow` comments are not used, and no file is skipped because of its name or type.
 
 ## For maintainers: reviewing an outside branch
 

@@ -128,9 +128,10 @@ inst "$C"; rc=$?
 # A worktree that is not on disk still has its setting corrected.
 C="$(fresh seven-d)"; git -C "$C" config extensions.worktreeConfig true; git -C "$C" config core.hooksPath .githooks
 git -C "$C" worktree add -q "$TMP/seven-d-wt" -b wt 2>/dev/null; wtcfg "$TMP/seven-d-wt" core.hooksPath .githooks
-WTCFG="$(git -C "$TMP/seven-d-wt" rev-parse --git-dir)/config.worktree"; rm -rf "$TMP/seven-d-wt"
+WTCFG="$(git -C "$TMP/seven-d-wt" rev-parse --path-format=absolute --git-dir)/config.worktree"
+before="$(git config --file "$WTCFG" --get core.hooksPath)"; rm -rf "$TMP/seven-d-wt"
 inst "$C"; rc=$?
-[[ $rc -eq 0 && -z "$(git config --file "$WTCFG" --get core.hooksPath)" ]] && ok "a worktree not on disk: its .githooks setting is removed" || bad "offline worktree: rc $rc, '$(git config --file "$WTCFG" --get core.hooksPath)'"
+[[ "$before" == .githooks && $rc -eq 0 && -z "$(git config --file "$WTCFG" --get core.hooksPath)" ]] && ok "a worktree not on disk: its .githooks setting is removed" || bad "offline worktree: rc $rc, '$(git config --file "$WTCFG" --get core.hooksPath)'"
 # A failed run leaves the worktree's override off; the next good run removes it again.
 C="$(fresh seven-e)"; git -C "$C" config extensions.worktreeConfig true; git -C "$C" config core.hooksPath .githooks
 git -C "$C" worktree add -q "$TMP/seven-e-wt" -b wt 2>/dev/null; wtcfg "$TMP/seven-e-wt" core.hooksPath .githooks
@@ -181,23 +182,89 @@ C="$(fresh ten-c)"; git -C "$C" config core.hooksPath .githooks; : > "$C/.git/co
 inst "$C"; rc=$?; rm -f "$C/.git/config.lock"
 [[ $rc -eq 4 ]] && grep -q 'could NOT turn hooks off' "$TMP/out" && ok "a configuration that cannot be written: exit 4, says hooks may still run" || bad "unwritable config: rc $rc"
 
-# 11. The lock: a live owner makes others wait and give up; a dead owner's lock is taken over.
-C="$(fresh eleven)"; sleep 60 & LIVE=$!
+# 11. The lock.
+if command -v flock >/dev/null 2>&1; then
+  # flock: the kernel holds it; others wait and give up, and it is free once its holder exits.
+  C="$(fresh eleven)"
+  ( exec 9>>"$C/.git/muster-hooks.flock"; flock 9; sleep 30 ) & HOLDER=$!
+  sleep 1; inst "$C"; rc=$?; kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
+  [[ $rc -eq 2 ]] && ok "flock held by another installer: wait, then give up" || bad "flock held: rc $rc"
+  inst "$C"; rc=$?
+  [[ $rc -eq 0 ]] && ok "flock freed when its holder exits" || bad "flock freed: rc $rc"
+fi
+# Without flock: a folder lock. A live owner makes others give up; a dead owner's lock is
+# never taken over, and the installer says how to remove it.
+C="$(fresh eleven-m)"; sleep 30 & LIVE=$!
 mkdir "$C/.git/muster-hooks.lock"; echo "$LIVE" > "$C/.git/muster-hooks.lock/pid"
-inst "$C"; rc=$?; kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
-[[ $rc -eq 2 && -d "$C/.git/muster-hooks.lock" && "$(cat "$C/.git/muster-hooks.lock/pid")" == "$LIVE" ]] \
-  && ok "a lock held by a live installer: wait, give up, leave it" || bad "live lock: rc $rc"
-inst "$C"; rc=$?
-[[ $rc -eq 0 && ! -e "$C/.git/muster-hooks.lock" ]] && ok "a lock whose owner has died: taken over and released" || bad "dead lock: rc $rc"
+( export MUSTER_HOOKS_LOCK=mkdir; inst "$C" ); rc=$?; kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+[[ $rc -eq 2 && "$(cat "$C/.git/muster-hooks.lock/pid")" == "$LIVE" ]] && ok "folder lock held by a live installer: give up, leave it" || bad "live folder lock: rc $rc"
+( export MUSTER_HOOKS_LOCK=mkdir; inst "$C" ); rc=$?
+[[ $rc -eq 2 && -d "$C/.git/muster-hooks.lock" ]] && grep -q 'remove .*muster-hooks.lock' "$TMP/out" \
+  && ok "folder lock of a dead installer: not taken over; says how to remove it" || bad "dead folder lock: rc $rc"
+rm -rf "$C/.git/muster-hooks.lock"; ( export MUSTER_HOOKS_LOCK=mkdir; inst "$C" ); rc=$?
+[[ $rc -eq 0 && ! -e "$C/.git/muster-hooks.lock" ]] && ok "folder lock: taken and released" || bad "folder lock: rc $rc"
 # Two worktrees installing at once end with one good copy and no leftovers.
 C="$(fresh eleven-b)"; git -C "$C" worktree add -q "$TMP/eleven-b-wt" -b wt 2>/dev/null
 ( cd "$C" && bash "$INSTALL" --quiet >/dev/null 2>&1; echo $? > "$TMP/r-a" ) &
 ( cd "$TMP/eleven-b-wt" && bash "$INSTALL" --quiet >/dev/null 2>&1; echo $? > "$TMP/r-b" ) &
 wait
-leftovers="$(find "$C/.git" -maxdepth 1 -name 'muster-hooks.*' | wc -l)"
+leftovers="$(find "$C/.git" -maxdepth 1 -name 'muster-hooks.*' ! -name 'muster-hooks.flock' | wc -l)"
 [[ "$(cat "$TMP/r-a")" == 0 && "$(cat "$TMP/r-b")" == 0 && "$leftovers" -eq 0 ]] \
   && grep -q 'main-v' "$(managed "$C")/prepare-commit-msg" && ok "two worktrees at once: one good copy, no leftovers" \
   || bad "two worktrees at once: rc $(cat "$TMP/r-a")/$(cat "$TMP/r-b"), leftovers $leftovers"
+
+# 13. While the installer checks the managed folder, hooks are already off: a stray hook
+# placed in a folder that was in use cannot run meanwhile.
+C="$(fresh thirteen)"; inst "$C"; hook foreign > "$(managed "$C")/post-checkout"; chmod +x "$(managed "$C")/post-checkout"
+( cd "$C" && MUSTER_HOOKS_TEST_PAUSE="$TMP/go13" bash "$INSTALL" >"$TMP/out13" 2>&1; echo $? > "$TMP/r13" ) & PAUSED=$!
+for _ in $(seq 1 100); do [[ "$(hp "$C")" == /dev/null ]] && break; sleep 0.1; done
+L="$TMP/thirteen.log"; during="$(hp "$C")"
+no_hook_ran "$C" "$L" foreign; nr=$?
+touch "$TMP/go13"; wait "$PAUSED"
+[[ "$during" == /dev/null && $nr -eq 0 && "$(cat "$TMP/r13")" == 1 ]] && ok "during the check hooks are off and the stray hook does not run" || bad "during the check: hooksPath '$during', hook ran $nr, rc $(cat "$TMP/r13")"
+
+# 14. Included configuration files.
+# A hooks setting from a file the clone's configuration includes: never reported as off or
+# installed when git still sees the checkout's folder.
+C="$(fresh fourteen)"; printf '[core]\n\thooksPath = .githooks\n' > "$TMP/inc14.cfg"; git -C "$C" config include.path "$TMP/inc14.cfg"
+inst "$C"; rc=$?
+[[ $rc -eq 4 ]] && grep -q 'could NOT turn hooks off' "$TMP/out" && ok "an included .githooks that wins over the installer's value: exit 4, says so" || bad "included .githooks: rc $rc, git sees '$(hp "$C")'"
+# An include that does not decide the value still stops the installer, with hooks off.
+C="$(fresh fourteen-b)"; printf '[user]\n\tname = Included\n' > "$TMP/inc14b.cfg"; git -C "$C" config include.path "$TMP/inc14b.cfg"
+inst "$C"; rc=$?
+[[ $rc -eq 1 && "$(hp "$C")" == /dev/null ]] && grep -q 'includes other files' "$TMP/out" && ok "a configuration that includes other files: hooks off, exit 1" || bad "includes: rc $rc, git sees '$(hp "$C")'"
+# A global configuration that includes .githooks is seen, and overridden by the clone's own.
+GLOBAL3="$TMP/global3.gitconfig"; cp "$TMP/global.gitconfig" "$GLOBAL3"; printf '[include]\n\tpath = %s\n' "$TMP/inc14.cfg" >> "$GLOBAL3"
+C="$(fresh fourteen-c)"; hook mine > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"
+( export GIT_CONFIG_GLOBAL="$GLOBAL3"; inst "$C" ); rc=$?
+[[ $rc -eq 0 && "$(GIT_CONFIG_GLOBAL="$GLOBAL3" hp "$C")" == "$(managed "$C")" ]] && ok "a global include of .githooks is seen and overridden" || bad "global include: rc $rc, git sees '$(GIT_CONFIG_GLOBAL="$GLOBAL3" hp "$C")'"
+
+# 15. A link into a checkout counts as the checkout even when the last folder does not exist yet.
+C="$(fresh fifteen)"; ln -s "$C" "$TMP/alias15"; git -C "$C" config core.hooksPath "$TMP/alias15/.hooks-not-yet"
+inst "$C"; rc=$?
+[[ $rc -eq 0 && "$(hp "$C")" == "$(managed "$C")" ]] && ok "a link to the checkout with a folder not there yet is the checkout's" || bad "partial link: rc $rc, hooksPath '$(hp "$C")'"
+
+# 16. Worktree markers. An install interrupted after marking but before turning off is
+# still recognised; a marker beside a value the user has set since is stale and dropped.
+C="$(fresh sixteen)"; git -C "$C" config extensions.worktreeConfig true
+git -C "$C" worktree add -q "$TMP/sixteen-wt" -b wt 2>/dev/null
+wtcfg "$TMP/sixteen-wt" muster.hooksOverride installer; wtcfg "$TMP/sixteen-wt" core.hooksPath .githooks
+inst "$C"; rc=$?
+[[ $rc -eq 0 && "$(hp "$TMP/sixteen-wt")" == "$(managed "$C")" ]] && ok "an interrupted mark is recognised: the worktree follows the managed folder" || bad "interrupted mark: rc $rc, '$(hp "$TMP/sixteen-wt")'"
+mkdir -p "$TMP/mine16"; wtcfg "$TMP/sixteen-wt" muster.hooksOverride installer; wtcfg "$TMP/sixteen-wt" core.hooksPath "$TMP/mine16"
+inst "$C"; rc=$?
+[[ $rc -eq 0 && "$(hp "$TMP/sixteen-wt")" == "$TMP/mine16" && -z "$(git -C "$TMP/sixteen-wt" config --worktree --get muster.hooksOverride)" ]] \
+  && ok "a stale mark beside the user's own setting: setting kept, mark dropped" || bad "stale mark: rc $rc, '$(hp "$TMP/sixteen-wt")'"
+# The final step is checked: an override that cannot be removed is reported, not called done.
+if [[ "$ROOT" != true ]]; then
+  C="$(fresh sixteen-b)"; git -C "$C" config extensions.worktreeConfig true
+  git -C "$C" worktree add -q "$TMP/sixteen-b-wt" -b wt 2>/dev/null; wtcfg "$TMP/sixteen-b-wt" core.hooksPath .githooks
+  WTD="$(git -C "$TMP/sixteen-b-wt" rev-parse --path-format=absolute --git-dir)"
+  ( cd "$C" && MUSTER_HOOKS_TEST_PAUSE="$TMP/go16" bash "$INSTALL" >"$TMP/out16" 2>&1; echo $? > "$TMP/r16" ) & PAUSED=$!
+  for _ in $(seq 1 100); do [[ "$(git config --file "$WTD/config.worktree" --get core.hooksPath)" == /dev/null ]] && break; sleep 0.1; done
+  chmod 555 "$WTD"; touch "$TMP/go16"; wait "$PAUSED"; chmod 755 "$WTD"
+  [[ "$(cat "$TMP/r16")" == 1 ]] && grep -q 'not in effect\|could not remove' "$TMP/out16" && ok "an override that cannot be removed: exit 1, says so" || bad "unremovable override: rc $(cat "$TMP/r16")"
+fi
 
 # 12. Other setups are left alone.
 C="$(fresh twelve)"; mkdir -p "$TMP/userhooks"; git -C "$C" config core.hooksPath "$TMP/userhooks"

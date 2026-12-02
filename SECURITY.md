@@ -23,9 +23,10 @@ After 1.0, the supported-version policy will be published here.
 - The sign-off check and the secret scan on pull requests use `main`'s own rules: a GitHub
   workflow that always runs as it is on `main` reads the pull request's commits as data, never
   runs them, and reports the results as commit statuses. A pull request cannot change the script
-  or the scanner rules that judge it. The scan reads the full text of every change, binary files
-  included; a pull request's own `.gitleaks.toml`, `.gitleaksignore` and `gitleaks:allow` comments
-  are not used, and no file name or type is skipped.
+  or the scanner rules that judge it. The scan checks every change, binary files included, with
+  `main`'s rules; a pull request's own `.gitleaks.toml`, `.gitleaksignore` and `gitleaks:allow`
+  comments are not used, and no file is skipped because of its name or type. A scan that did not
+  cover the whole history is reported as an error, not a pass.
 - Git hooks are installed from the trusted main branch into the clone's `.git` directory, never
   run from a checkout, so checking out a branch cannot run that branch's code
   (`scripts/install-git-hooks.sh`).

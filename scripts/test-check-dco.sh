@@ -42,6 +42,23 @@ g checkout -q -b upstream; put b.txt two-up; g commit -q -s -m up
 g checkout -q -b pr "$MB"; put a.txt one-pr; g commit -q -s -m pr
 g merge -q --no-ff --no-edit upstream; g commit -q --amend -m "Merge upstream" # drop any sign-off
 judge 0 "clean unsigned merge passes" "$MB" "$(git -C "$M" rev-parse HEAD)"
+CLEAN="$(git -C "$M" rev-parse HEAD)"
+# The clone's own attributes file cannot be switched off for the comparison: while it has
+# anything in it, no unsigned merge counts as automatic.
+printf '* merge=union\n' > "$M/.git/info/attributes"
+judge 1 "with a local attributes file, an unsigned merge needs a sign-off" "$MB" "$CLEAN"
+rm -f "$M/.git/info/attributes"
+# A clone set to merge with the union driver (merge.default) cannot turn a conflict into an
+# "automatic" merge: the comparison always uses the ordinary text merge.
+g checkout -q -b u-up "$MB"; put a.txt union-up; g commit -q -s -m uup
+g checkout -q -b u-pr "$MB"; put a.txt union-pr; g commit -q -s -m upr
+UP1="$(git -C "$M" rev-parse u-pr)"; UP2="$(git -C "$M" rev-parse u-up)"
+UT="$(git -C "$M" -c merge.default=union merge-tree --write-tree --no-messages "$UP1" "$UP2" 2>/dev/null)"; urc=$?
+UM="$(git -C "$M" commit-tree "${UT%%$'\n'*}" -p "$UP1" -p "$UP2" -m "Union merge" 2>/dev/null)"
+git -C "$M" config merge.default union
+[[ $urc -eq 0 && -n "$UM" ]] && ok "union setup: the union driver merges the conflict cleanly" || bad "union setup (exit $urc)"
+judge 1 "an unsigned union-driver merge of a conflict fails, even with merge.default=union" "$MB" "$UM"
+git -C "$M" config --unset merge.default
 # The same merge with an extra change hidden in it fails.
 put c.txt extra; g commit -q --amend --no-edit -m "Merge upstream"
 judge 1 "unsigned merge with an extra change fails" "$MB" "$(git -C "$M" rev-parse HEAD)"
