@@ -85,7 +85,7 @@ job=$(grep create-job "$AWS_LOG")
   ok "backfill copies NONE and FAILED files, writes no manifest or report, waits for the job" || bad "backfill ($rc): $out / $job"
 
 run "$BACKFILL" "$TMPD/dev.json" --yes --all
-grep create-job "$AWS_LOG" | grep -q '"ObjectReplicationStatuses":\["NONE","FAILED","COMPLETED"\]' && [[ $rc -eq 0 ]] &&
+grep create-job "$AWS_LOG" | grep -c '"ObjectReplicationStatuses":\["NONE","FAILED","COMPLETED"\]' >/dev/null && [[ $rc -eq 0 ]] &&
   ok "--all also copies files sent to an old copy" || bad "--all ($rc): $out"
 
 STUB_DONE=8 STUB_FAILED=2 run "$BACKFILL" "$TMPD/dev.json" --yes
@@ -155,10 +155,10 @@ STUB_OBJECTS=None run "$COPYBACK" "$TMPD/dev.json" --yes
   ok "copy-back says when S3 has not counted a new copy yet, instead of estimating \$0" || bad "uncounted copy ($rc): $out"
 
 run "$COPYBACK" "$TMPD/dev.json" --yes --into scratch-drill
-grep PNPM "$AWS_LOG" | grep -q -- "--into scratch-drill --into-region us-east-1" && ok "--into names a scratch bucket" || bad "--into ($rc)"
+grep PNPM "$AWS_LOG" | grep -c -- "--into scratch-drill --into-region us-east-1" >/dev/null && ok "--into names a scratch bucket" || bad "--into ($rc)"
 
 STUB_COPY=None STUB_COPY_REGION=None run "$COPYBACK" "$TMPD/dev.json" --yes
-grep PNPM "$AWS_LOG" | grep -q -- "--from muster-dev-evidence-copy-111111111111-us-west-2 --from-region us-west-2" &&
+grep PNPM "$AWS_LOG" | grep -c -- "--from muster-dev-evidence-copy-111111111111-us-west-2 --from-region us-west-2" >/dev/null &&
   ok "copy-back finds the copy from the configuration when the storage stack is gone" || bad "fallback ($rc): $(grep PNPM "$AWS_LOG")"
 
 STUB_EVIDENCE=None run "$COPYBACK" "$TMPD/dev.json" --yes
@@ -180,7 +180,7 @@ run "$COPYBACK" "$TMPD/off.json" --yes
 [[ $rc -eq 2 && "$out" == *"name one with --from"* ]] && ok "copy-back needs a copy" || bad "no copy ($rc): $out"
 
 run "$COPYBACK" "$TMPD/other.json" --yes
-grep PNPM "$AWS_LOG" | grep -q -- "--from-account 222222222222 --into muster-dev-evidence --into-region us-east-1 --into-account 111111111111" &&
+grep PNPM "$AWS_LOG" | grep -c -- "--from-account 222222222222 --into muster-dev-evidence --into-region us-east-1 --into-account 111111111111" >/dev/null &&
   ok "copy-back reads a copy in another account only as that account's bucket" || bad "other owner ($rc): $(grep PNPM "$AWS_LOG")"
 
 run "$COPYBACK" "$TMPD/dev.json" --yes --from-account 12345
