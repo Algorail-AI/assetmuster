@@ -34,14 +34,18 @@ TRAILERS=()
 # The person making the commit signs it, as `git commit -s` does: the committer,
 # not the author, who may be someone else whose patch is being committed. Another
 # person's sign-off is kept; this one is added unless git's own trailer parser
-# already finds the committer's.
+# already finds the committer's, under any spelling of the key. --no-divider: a
+# "---" line in a commit message is text, not the start of a patch.
 IDENT="$(git var GIT_COMMITTER_IDENT 2>/dev/null || true)"
 # "Name <email> 1700000000 +0000" -> "Name <email>"
 IDENT="${IDENT%> *}>"
 if [[ "$IDENT" =~ ^[^\<]+\ \<[^\>]+\>$ ]]; then
-  if ! git interpret-trailers --parse "$MSGFILE" 2>/dev/null | grep -qxF "Signed-off-by: ${IDENT}"; then
-    TRAILERS+=(--trailer "Signed-off-by: ${IDENT}")
-  fi
+  HAVE=false
+  while IFS= read -r LINE; do
+    KEY="$(printf '%s' "${LINE%%:*}" | tr '[:upper:]' '[:lower:]')"
+    [[ "$KEY" == signed-off-by && "${LINE#*:}" == " ${IDENT}" ]] && HAVE=true
+  done < <(git interpret-trailers --no-divider --parse "$MSGFILE" 2>/dev/null)
+  [[ "$HAVE" == true ]] || TRAILERS+=(--trailer "Signed-off-by: ${IDENT}")
 fi
 
 # --- Agent attribution (only when BOTH signals are present) --------------------
@@ -63,8 +67,8 @@ if [[ "${CLAUDECODE:-}" == "1" && -n "${CLAUDE_CODE_SESSION_ID:-}" ]] \
 
     # Model: looked up by session id in the transcript; omitted if anything is off.
     MODEL=""
-    CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-    if [[ -d "$CFG/projects" ]]; then
+    CFG="${CLAUDE_CONFIG_DIR:-${HOME:+$HOME/.claude}}"
+    if [[ -n "$CFG" && -d "$CFG/projects" ]]; then
       TRANSCRIPT="$(find "$CFG/projects" -maxdepth 2 -name "${SESSION}.jsonl" -print -quit 2>/dev/null)"
       if [[ -n "$TRANSCRIPT" && -r "$TRANSCRIPT" ]]; then
         MODEL="$(grep -oE '"model"[[:space:]]*:[[:space:]]*"[^"]+"' "$TRANSCRIPT" 2>/dev/null \
@@ -82,7 +86,7 @@ fi
 
 [[ ${#TRAILERS[@]} -gt 0 ]] || exit 0
 
-if ! git interpret-trailers --in-place "${TRAILERS[@]}" "$MSGFILE" 2>/dev/null; then
+if ! git interpret-trailers --no-divider --in-place "${TRAILERS[@]}" "$MSGFILE" 2>/dev/null; then
   {
     printf '\n'
     i=0

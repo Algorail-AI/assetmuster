@@ -54,13 +54,31 @@ g commit -q --amend -s --no-edit
 judge 0 "signed merge with a resolved conflict passes" "$MB" "$(git -C "$M" rev-parse HEAD)"
 # A conflict committed exactly as git's merge-tree writes it (markers and all) still fails:
 # merge-tree reports the conflict, so the merge is not automatic.
-g checkout -q -b conflict-raw conflict-pr~1
-g merge -q --no-edit conflict-up
-CT="$(git -C "$M" merge-tree --write-tree --no-messages HEAD conflict-up 2>/dev/null | head -1)"
-g read-tree "$CT"; g checkout-index -a -f
-g commit -q --no-edit -m "Merge with markers"
-[[ "$(git -C "$M" rev-parse HEAD^{tree})" == "$CT" ]] && ok "markers merge setup" || bad "markers merge setup"
-judge 1 "unsigned merge equal to a conflicted merge-tree result fails" "$MB" "$(git -C "$M" rev-parse HEAD)"
+# Built with the same parents, in the same order, and the same settings the checker uses, so
+# the committed tree is exactly the one merge-tree computes there.
+P1="$(git -C "$M" rev-parse conflict-pr~1)"; P2="$(git -C "$M" rev-parse conflict-up)"
+mt="$(cd "$M" && git -c core.attributesFile=/dev/null -c core.autocrlf=false -c merge.renormalize=false \
+  -c merge.renames=true -c diff.renames=true -c merge.directoryRenames=conflict \
+  --attr-source="$(git hash-object -t tree /dev/null)" merge-tree --write-tree --no-messages "$P1" "$P2" 2>/dev/null)"
+mtrc=$?; CT="${mt%%$'\n'*}"
+MC="$(git -C "$M" commit-tree "$CT" -p "$P1" -p "$P2" -m "Merge with markers" 2>/dev/null)"
+[[ $mtrc -eq 1 && -n "$MC" && "$(git -C "$M" rev-parse "$MC^{tree}")" == "$CT" ]] \
+  && ok "markers merge setup: merge-tree reports a conflict and the commit holds its exact tree" || bad "markers merge setup (merge-tree exit $mtrc)"
+judge 1 "unsigned merge equal to a conflicted merge-tree result fails" "$MB" "$MC"
+# A sign-off must name someone: "Signed-off-by: yes" is not one.
+g checkout -q -b junk "$MB"; put j.txt j; g commit -q -m $'junk\n\nSigned-off-by: yes'
+judge 1 "a sign-off that names nobody fails" "$MB" "$(git -C "$M" rev-parse HEAD)"
+# A commit signed with a key but carrying no sign-off fails, even where git is set to show
+# signatures in log output (log.showSignature), which adds text to what a plain read sees.
+K="$TMP/sshkey"; ssh-keygen -q -t ed25519 -N '' -C test -f "$K" >/dev/null 2>&1
+g checkout -q -b signed-key "$MB"; put k.txt k
+git -C "$M" -c gpg.format=ssh -c user.signingkey="$K" commit -q -S -m "signed with a key, no sign-off" >/dev/null 2>&1
+git -C "$M" config log.showSignature true
+[[ "$(git -C "$M" cat-file commit HEAD | grep -c '^gpgsig')" -eq 1 && \
+   -n "$(git -C "$M" log -1 --format='%(trailers:key=Signed-off-by,valueonly)' HEAD 2>/dev/null)" ]] \
+  && ok "signature setup: a plain read shows text where there is no sign-off" || bad "signature setup"
+judge 1 "a key-signed commit without a sign-off fails, even with log.showSignature" "$MB" "$(git -C "$M" rev-parse HEAD)"
+git -C "$M" config --unset log.showSignature
 # A rename on one side and an edit on the other merge cleanly and pass, as git merges them.
 g checkout -q -b ren-up "$MB"; g mv b.txt renamed.txt; g commit -q -s -m rename
 g checkout -q -b ren-pr "$MB"; put b.txt two-edited; g commit -q -s -m edit

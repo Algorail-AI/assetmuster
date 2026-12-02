@@ -15,6 +15,10 @@
 # names, which a pull request controls and the CI runner could read as commands.
 set -uo pipefail
 BASE="${1:?base sha}"; HEAD_SHA="${2:?head sha}"
+# No system or global git configuration and no system attributes take part: a setting
+# such as log.showSignature would add text to what is read below. Settings the checks
+# depend on are also given on the command line.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
 
 for ref in "$BASE" "$HEAD_SHA"; do
   git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null || {
@@ -33,6 +37,8 @@ EMPTY_TREE="$(git hash-object -t tree /dev/null)"
 MERGE_CFG=(-c core.attributesFile=/dev/null -c core.autocrlf=false -c merge.renormalize=false
            -c merge.renames=true -c diff.renames=true -c merge.directoryRenames=conflict)
 echo "dco: $(git version)"
+# A sign-off's value: a name, a space, and an address in angle brackets.
+IDENT_RE='^[^<>]*[^[:space:]<>][^<>]* <[^<>[:space:]]+@[^<>[:space:]]+>$'
 
 # automatic_merge SHA P1 P2: true when SHA's tree is exactly git's conflict-free merge of P1 and P2.
 automatic_merge() {
@@ -49,12 +55,23 @@ missing=0; total=0
 while IFS= read -r sha; do
   [[ -n "$sha" ]] || continue
   total=$((total+1))
-  # Read the whole answer before testing it: an early-exiting grep could let a broken pipe
-  # decide the result under pipefail.
-  if [[ -n "$(git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$sha" | tr -d '[:space:]')" ]]; then
-    continue
+  # A sign-off is a Signed-off-by trailer whose value names a person: "Name <address>".
+  # The answer is read whole, and a git failure is an error, never a pass or a miss.
+  if ! signoffs="$(git -c log.showSignature=false log -1 --no-show-signature \
+                     --format='%(trailers:key=Signed-off-by,valueonly,unfold)' "$sha" 2>/dev/null)"; then
+    echo "dco: git log failed" >&2
+    exit 2
   fi
-  read -r -a parents <<< "$(git rev-list --parents -n1 "$sha")"
+  signed=false
+  while IFS= read -r v; do
+    [[ "$v" =~ $IDENT_RE ]] && signed=true
+  done <<< "$signoffs"
+  [[ "$signed" == true ]] && continue
+  if ! parent_line="$(git rev-list --parents -n1 "$sha" 2>/dev/null)"; then
+    echo "dco: git rev-list failed" >&2
+    exit 2
+  fi
+  read -r -a parents <<< "$parent_line"
   short="$(git rev-parse --short "$sha")"
   if (( ${#parents[@]} == 3 )) && automatic_merge "$sha" "${parents[1]}" "${parents[2]}"; then
     echo "dco: $short is git's automatic merge of its parents; no sign-off needed"

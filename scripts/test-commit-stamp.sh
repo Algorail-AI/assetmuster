@@ -94,5 +94,21 @@ R="$TMP/s11"; make_repo "$R"
   git -C "$R" checkout -q main; git -C "$R" merge -q --squash side3 >/dev/null 2>&1; git -C "$R" commit -q --no-edit >/dev/null 2>&1 )
 [[ "$(git -C "$R" rev-list --parents -n1 HEAD | wc -w)" -eq 2 && "$(signers "$R")" == "Test Human <t@example.com>" ]] \
   && ok "S13 squashed commit is signed" || bad "S13 squash sign-off: got '$(signers "$R")'"
+# S14: the committer's sign-off spelled in lower case, followed by another trailer, is found:
+# no second sign-off is added.
+R="$TMP/s14"; make_repo "$R"
+( unset CLAUDECODE CLAUDE_CODE_SESSION_ID; commit "$R" $'fix: fourteen\n\nsigned-off-by: Test Human <t@example.com>\nReviewed-by: Someone <s@example.com>' )
+[[ "$(git -C "$R" log -1 --format=%B | grep -ci '^signed-off-by: Test Human')" -eq 1 ]] && ok "S14 lower-case sign-off not duplicated" || bad "S14 sign-off duplicated"
+# S15: a "---" line in a message is text: the sign-off lands in the final trailer block.
+R="$TMP/s15"; make_repo "$R"
+( unset CLAUDECODE CLAUDE_CODE_SESSION_ID; commit "$R" $'docs: fifteen\n\nBefore the rule.\n---\nAfter the rule.' )
+[[ "$(git -C "$R" log -1 --format=%B | sed '/^$/d' | tail -1)" == "Signed-off-by: Test Human <t@example.com>" && "$(signers "$R")" == "Test Human <t@example.com>" ]] \
+  && ok "S15 sign-off after a --- line is in the final trailer block" || bad "S15 sign-off misplaced"
+# S16: in an agent session with neither HOME nor CLAUDE_CONFIG_DIR set, the hook still exits 0
+# and stamps; only the optional model lookup is skipped.
+R="$TMP/s16"; make_repo "$R"
+( export CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=abc-123; unset HOME CLAUDE_CONFIG_DIR; commit "$R" "feat: sixteen" )
+[[ "$(trailer "$R" Agent)" == "claude-code (worktree:s16)" && "$(signers "$R")" == "Test Human <t@example.com>" ]] \
+  && ok "S16 no HOME: commit made and stamped" || bad "S16 no HOME: agent '$(trailer "$R" Agent)'"
 
 [[ $fails -eq 0 ]] && { echo "PASS commit-stamp"; exit 0; } || { echo "FAILED commit-stamp: $fails"; exit 1; }

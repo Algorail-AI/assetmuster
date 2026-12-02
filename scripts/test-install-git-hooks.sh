@@ -6,7 +6,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL="$HERE/install-git-hooks.sh"
 TMP="$(mktemp -d)" || { echo "test-install-git-hooks: cannot create a temporary directory" >&2; exit 1; }
 [[ -n "$TMP" && -d "$TMP" && "$TMP" != / ]] || exit 1 # never carry on with an empty or root path
-trap 'rm -rf "$TMP"' EXIT
+trap 'chmod -R u+rwx "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 TMP="$(cd "$TMP" && pwd -P)"
 fails=0
 ok() { echo "ok: $1"; }
@@ -34,11 +34,24 @@ inst() { ( cd "$1" && shift && bash "$INSTALL" "$@" ) >"$TMP/out" 2>&1; }
 hp() { git -C "$1" config --get core.hooksPath; }
 managed() { echo "$1/.git/muster-hooks"; }
 ran() { [[ -f "$1" ]] && grep -qx "$2" "$1"; }
+# evil_checkout DIR LOG: check out the branch with its own hooks; true only if the checkout
+# itself worked, so "no hook ran" is never claimed for a checkout that did not happen.
+evil_checkout() {
+  HOOKLOG="$2" git -C "$1" checkout -q -B "e$RANDOM" origin/evil 2>/dev/null &&
+    [[ -f "$1/.githooks/post-checkout" ]]
+}
+# no_hook_ran DIR LOG LABEL...: the checkout worked and none of the named hooks ran.
+no_hook_ran() {
+  local d="$1" l="$2" n; shift 2
+  evil_checkout "$d" "$l" || return 1
+  for n in "$@"; do ran "$l" "$n" && return 1; done
+  return 0
+}
+ROOT=false; [[ "$(id -u)" -eq 0 ]] && ROOT=true # permission tests need an ordinary user
 
 # Control: with the old setting, checking out a branch runs that branch's hook.
 C="$(fresh control)"; git -C "$C" config core.hooksPath .githooks; L="$TMP/control.log"
-HOOKLOG="$L" git -C "$C" checkout -q -b e origin/evil 2>/dev/null
-ran "$L" evil-checkout && ok "control: the old .githooks setting runs a branch's hook" || bad "control: the old setting did not run the branch's hook"
+evil_checkout "$C" "$L" && ran "$L" evil-checkout && ok "control: the old .githooks setting runs a branch's hook" || bad "control: the old setting did not run the branch's hook"
 
 # 1. A fresh clone gets main's hook in the managed folder, and commits run it.
 C="$(fresh one)"; inst "$C"; rc=$?
@@ -48,10 +61,10 @@ HOOKLOG="$L" git -C "$C" commit -q -m one >/dev/null 2>&1
 ran "$L" main && ok "fresh clone: a commit runs main's hook" || bad "fresh clone: main's hook did not run"
 
 # 2. The copy comes from the trusted ref, not the checked-out tree; a branch's hooks never run.
-C="$(fresh two)"; git -C "$C" checkout -q -b e origin/evil; inst "$C"; rc=$?
-grep -q 'evil' "$(managed "$C")/prepare-commit-msg" && bad "installed copy came from the checkout" || ok "installed copy comes from origin/main, not the checkout"
-L="$TMP/two.log"; git -C "$C" checkout -q main; HOOKLOG="$L" git -C "$C" checkout -q e
-ran "$L" evil-checkout && bad "a branch's post-checkout hook ran" || ok "a branch's post-checkout hook does not run"
+C="$(fresh two)"; git -C "$C" checkout -q -b e0 origin/evil; inst "$C"; rc=$?
+[[ $rc -eq 0 ]] && ! grep -q 'evil' "$(managed "$C")/prepare-commit-msg" && ok "installed copy comes from origin/main, not the checkout" || bad "installed copy: rc $rc"
+L="$TMP/two.log"; git -C "$C" checkout -q main
+no_hook_ran "$C" "$L" evil-checkout && ok "a branch's post-checkout hook does not run" || bad "a branch's post-checkout hook ran, or the checkout failed"
 echo y >> "$C/README"; git -C "$C" add README; HOOKLOG="$L" git -C "$C" commit -q -m two >/dev/null 2>&1
 ran "$L" main && ! ran "$L" evil && ok "on the branch, a commit runs main's hook, not the branch's" || bad "commit on the branch ran the wrong hook"
 
@@ -59,84 +72,138 @@ ran "$L" main && ! ran "$L" evil && ok "on the branch, a commit runs main's hook
 C="$(fresh three)"; git -C "$C" config core.hooksPath .githooks
 hook dormant > "$C/.git/hooks/post-checkout"; chmod +x "$C/.git/hooks/post-checkout"
 inst "$C"; rc=$?; L="$TMP/three.log"
-HOOKLOG="$L" git -C "$C" checkout -q -b e origin/evil
 [[ $rc -eq 0 && "$(hp "$C")" == "$(managed "$C")" ]] && ok "old clone: moved to the managed folder" || bad "old clone: rc $rc, hooksPath '$(hp "$C")'"
-ran "$L" dormant || ran "$L" evil-checkout && bad "old clone: a dormant or branch hook ran" || ok "old clone: neither dormant nor branch hooks run"
+no_hook_ran "$C" "$L" dormant evil-checkout && ok "old clone: neither dormant nor branch hooks run" || bad "old clone: a dormant or branch hook ran"
 
 # 4. When installing fails, hooks are off: no checkout's hook and no dormant hook runs.
 C="$(fresh four)"; git -C "$C" config core.hooksPath .githooks; git -C "$C" config muster.hooksRef refs/remotes/origin/missing
 hook dormant > "$C/.git/hooks/post-checkout"; chmod +x "$C/.git/hooks/post-checkout"
 inst "$C"; rc=$?; L="$TMP/four.log"
-HOOKLOG="$L" git -C "$C" checkout -q -b e origin/evil
 [[ $rc -eq 1 && "$(hp "$C")" == /dev/null ]] && ok "missing trusted ref: exit 1, hooks off" || bad "missing trusted ref: rc $rc, hooksPath '$(hp "$C")'"
-ran "$L" dormant || ran "$L" evil-checkout && bad "missing trusted ref: a hook ran" || ok "missing trusted ref: no hook runs"
+no_hook_ran "$C" "$L" dormant evil-checkout && ok "missing trusted ref: no hook runs" || bad "missing trusted ref: a hook ran"
 grep -q 'hooks are off' "$TMP/out" && ok "missing trusted ref: says why" || bad "missing trusted ref: no explanation"
 
 # 5. A foreign file in the managed folder: refused, and it never runs.
 C="$(fresh five)"; git -C "$C" config core.hooksPath .githooks
 mkdir -p "$(managed "$C")"; hook foreign > "$(managed "$C")/post-checkout"; chmod +x "$(managed "$C")/post-checkout"
 inst "$C"; rc=$?; L="$TMP/five.log"
-HOOKLOG="$L" git -C "$C" checkout -q -b e origin/evil
 [[ $rc -eq 1 && "$(hp "$C")" == /dev/null ]] && ok "foreign file in the managed folder: exit 1, hooks off" || bad "foreign file: rc $rc, hooksPath '$(hp "$C")'"
-ran "$L" foreign && bad "the foreign hook ran" || ok "the foreign hook never runs"
-# ...and also when the managed folder was already in use.
+no_hook_ran "$C" "$L" foreign && ok "the foreign hook never runs" || bad "the foreign hook ran"
+# ...also when the managed folder was already in use: hooks are off while it is checked.
 C="$(fresh five-b)"; inst "$C"; hook foreign > "$(managed "$C")/post-checkout"; chmod +x "$(managed "$C")/post-checkout"
-inst "$C"; rc=$?; L="$TMP/five-b.log"; HOOKLOG="$L" git -C "$C" checkout -q -b e origin/evil
-[[ $rc -eq 1 && "$(hp "$C")" == /dev/null ]] && ! ran "$L" foreign && ok "foreign file added later: refused and never runs" || bad "foreign file added later: rc $rc, hooksPath '$(hp "$C")'"
+inst "$C"; rc=$?; L="$TMP/five-b.log"
+[[ $rc -eq 1 && "$(hp "$C")" == /dev/null ]] && no_hook_ran "$C" "$L" foreign && ok "foreign file added later: refused and never runs" || bad "foreign file added later: rc $rc, hooksPath '$(hp "$C")'"
 
 # 6. A global .githooks setting is not exposed, on failure or success.
 GLOBAL2="$TMP/global2.gitconfig"; cp "$TMP/global.gitconfig" "$GLOBAL2"; printf '[core]\n\thooksPath = .githooks\n' >> "$GLOBAL2"
 C="$(fresh six)"
 GIT_CONFIG_GLOBAL="$GLOBAL2" git -C "$C" config muster.hooksRef refs/remotes/origin/missing
 ( export GIT_CONFIG_GLOBAL="$GLOBAL2"; inst "$C" ); rc=$?; L="$TMP/six.log"
-( export GIT_CONFIG_GLOBAL="$GLOBAL2" HOOKLOG="$L"; git -C "$C" checkout -q -b e origin/evil )
-[[ $rc -eq 1 && "$(GIT_CONFIG_GLOBAL="$GLOBAL2" hp "$C")" == /dev/null ]] && ! ran "$L" evil-checkout \
+( export GIT_CONFIG_GLOBAL="$GLOBAL2"; no_hook_ran "$C" "$L" evil-checkout ) && [[ $rc -eq 1 && "$(GIT_CONFIG_GLOBAL="$GLOBAL2" hp "$C")" == /dev/null ]] \
   && ok "global .githooks: hooks off on failure, branch hook does not run" || bad "global .githooks on failure: rc $rc"
 git -C "$C" config --unset muster.hooksRef
 ( export GIT_CONFIG_GLOBAL="$GLOBAL2"; inst "$C" ); rc=$?
 [[ $rc -eq 0 && "$(GIT_CONFIG_GLOBAL="$GLOBAL2" hp "$C")" == "$(managed "$C")" ]] && ok "global .githooks: overridden by the managed folder" || bad "global .githooks on success: rc $rc"
 
-# 7. A worktree-specific .githooks setting is corrected; that worktree runs main's hook.
+# 7. Worktree-specific settings (extensions.worktreeConfig).
+wtcfg() { git -C "$1" config --worktree "$2" "$3"; }
+# A worktree's .githooks setting is turned off, then removed: that worktree follows the managed folder.
 C="$(fresh seven)"; git -C "$C" config extensions.worktreeConfig true; git -C "$C" config core.hooksPath .githooks
-git -C "$C" worktree add -q "$TMP/seven-wt" -b wt 2>/dev/null; git -C "$TMP/seven-wt" config --worktree core.hooksPath .githooks
+git -C "$C" worktree add -q "$TMP/seven-wt" -b wt 2>/dev/null; wtcfg "$TMP/seven-wt" core.hooksPath .githooks
 inst "$C"; rc=$?; L="$TMP/seven.log"
-HOOKLOG="$L" git -C "$TMP/seven-wt" checkout -q -b e origin/evil
-[[ $rc -eq 0 && "$(hp "$TMP/seven-wt")" == "$(managed "$C")" ]] && ! ran "$L" evil-checkout \
-  && ok "worktree-specific setting corrected" || bad "worktree-specific: rc $rc, hooksPath '$(hp "$TMP/seven-wt")'"
+[[ $rc -eq 0 && "$(hp "$TMP/seven-wt")" == "$(managed "$C")" ]] && no_hook_ran "$TMP/seven-wt" "$L" evil-checkout \
+  && ok "worktree-specific .githooks: corrected, follows the managed folder" || bad "worktree-specific: rc $rc, hooksPath '$(hp "$TMP/seven-wt")'"
+# Run from a worktree whose own setting is the user's: the shared .githooks is still managed.
+C="$(fresh seven-b)"; git -C "$C" config extensions.worktreeConfig true; git -C "$C" config core.hooksPath .githooks
+git -C "$C" worktree add -q "$TMP/seven-b-wt" -b wt 2>/dev/null; mkdir -p "$TMP/mine"; wtcfg "$TMP/seven-b-wt" core.hooksPath "$TMP/mine"
+inst "$TMP/seven-b-wt"; rc=$?; L="$TMP/seven-b.log"
+[[ $rc -eq 0 && "$(hp "$C")" == "$(managed "$C")" && "$(hp "$TMP/seven-b-wt")" == "$TMP/mine" ]] && no_hook_ran "$C" "$L" evil-checkout \
+  && ok "run from a worktree with its own hooks: the shared .githooks is still managed, its own kept" || bad "worktree with its own hooks: rc $rc, shared '$(hp "$C")'"
+# The reverse: the shared setting is the user's, and a worktree points into a checkout.
+C="$(fresh seven-c)"; git -C "$C" config extensions.worktreeConfig true; git -C "$C" config core.hooksPath "$TMP/mine"
+git -C "$C" worktree add -q "$TMP/seven-c-wt" -b wt 2>/dev/null; wtcfg "$TMP/seven-c-wt" core.hooksPath .githooks
+inst "$C"; rc=$?
+[[ $rc -eq 3 && "$(hp "$C")" == "$TMP/mine" && "$(hp "$TMP/seven-c-wt")" == "$TMP/mine" ]] \
+  && ok "shared setting is the user's: kept; the worktree's .githooks is removed and follows it" || bad "user's shared setting: rc $rc, worktree '$(hp "$TMP/seven-c-wt")'"
+# A worktree that is not on disk still has its setting corrected.
+C="$(fresh seven-d)"; git -C "$C" config extensions.worktreeConfig true; git -C "$C" config core.hooksPath .githooks
+git -C "$C" worktree add -q "$TMP/seven-d-wt" -b wt 2>/dev/null; wtcfg "$TMP/seven-d-wt" core.hooksPath .githooks
+WTCFG="$(git -C "$TMP/seven-d-wt" rev-parse --git-dir)/config.worktree"; rm -rf "$TMP/seven-d-wt"
+inst "$C"; rc=$?
+[[ $rc -eq 0 && -z "$(git config --file "$WTCFG" --get core.hooksPath)" ]] && ok "a worktree not on disk: its .githooks setting is removed" || bad "offline worktree: rc $rc, '$(git config --file "$WTCFG" --get core.hooksPath)'"
+# A failed run leaves the worktree's override off; the next good run removes it again.
+C="$(fresh seven-e)"; git -C "$C" config extensions.worktreeConfig true; git -C "$C" config core.hooksPath .githooks
+git -C "$C" worktree add -q "$TMP/seven-e-wt" -b wt 2>/dev/null; wtcfg "$TMP/seven-e-wt" core.hooksPath .githooks
+git -C "$C" config muster.hooksRef refs/remotes/origin/missing; inst "$C"; rc1=$?
+v1="$(hp "$TMP/seven-e-wt")"; git -C "$C" config --unset muster.hooksRef; inst "$C"; rc2=$?
+[[ $rc1 -eq 1 && "$v1" == /dev/null && $rc2 -eq 0 && "$(hp "$TMP/seven-e-wt")" == "$(managed "$C")" ]] \
+  && ok "retry after a failure: the worktree's override is removed and stamping returns" || bad "retry: rc $rc1/$rc2, worktree '$v1' then '$(hp "$TMP/seven-e-wt")'"
 
-# 8. Symbolic links are refused: the hook file, or the managed folder itself.
+# 8. Symbolic links: refused as the hook or the folder; followed when classifying a setting.
 C="$(fresh eight)"; mkdir -p "$(managed "$C")"; ln -s /bin/true "$(managed "$C")/prepare-commit-msg"
 inst "$C"; rc=$?
 [[ $rc -eq 1 && "$(hp "$C")" == /dev/null ]] && ok "symbolic link as the hook: refused" || bad "symlinked hook: rc $rc"
 C="$(fresh eight-b)"; mkdir -p "$TMP/elsewhere"; ln -s "$TMP/elsewhere" "$(managed "$C")"
 inst "$C"; rc=$?
 [[ $rc -eq 1 && "$(hp "$C")" == /dev/null ]] && ok "symbolic link as the managed folder: refused" || bad "symlinked folder: rc $rc"
+C="$(fresh eight-c)"; ln -s "$C/.githooks" "$TMP/alias"; git -C "$C" config core.hooksPath "$TMP/alias"
+inst "$C"; rc=$?; L="$TMP/eight-c.log"
+[[ $rc -eq 0 && "$(hp "$C")" == "$(managed "$C")" ]] && no_hook_ran "$C" "$L" evil-checkout \
+  && ok "a setting outside the checkout that links into it is treated as a checkout's" || bad "alias into the checkout: rc $rc, hooksPath '$(hp "$C")'"
 
-# 9. A refresh when main's hook changes; up to date is quiet.
+# 9. Refresh: only once main is fetched; a lost executable bit is restored; up to date is quiet.
 C="$(fresh nine)"; inst "$C"
 hook main-v2 > "$S/.githooks/prepare-commit-msg"; git -C "$S" commit -q -am v2 --no-verify; git -C "$S" push -q origin main
-inst "$C" --quiet; rc=$?
+inst "$C" --quiet
 grep -q 'main-v2' "$(managed "$C")/prepare-commit-msg" && bad "refreshed before fetching" || ok "no refresh before the new main is fetched"
 git -C "$C" fetch -q origin; inst "$C" --quiet; rc=$?
 [[ $rc -eq 0 ]] && grep -q 'main-v2' "$(managed "$C")/prepare-commit-msg" && ok "refreshed once main is fetched" || bad "refresh: rc $rc"
+chmod -x "$(managed "$C")/prepare-commit-msg"; inst "$C" --quiet; rc=$?
+[[ $rc -eq 0 && -x "$(managed "$C")/prepare-commit-msg" ]] && ok "a hook that lost its executable bit is reinstalled" || bad "executable bit: rc $rc"
 inst "$C" --quiet; rc=$?
 [[ $rc -eq 0 && ! -s "$TMP/out" ]] && ok "up to date: quiet, exit 0" || bad "up to date: rc $rc, output '$(cat "$TMP/out")'"
 
-# 10. Two worktrees installing at once end with one good copy and no leftovers.
-C="$(fresh ten)"; git -C "$C" worktree add -q "$TMP/ten-wt" -b wt 2>/dev/null
-( cd "$C" && bash "$INSTALL" --quiet >/dev/null 2>&1; echo $? > "$TMP/ten-a" ) &
-( cd "$TMP/ten-wt" && bash "$INSTALL" --quiet >/dev/null 2>&1; echo $? > "$TMP/ten-b" ) &
+# 10. Failures part-way: a folder that cannot be listed, a hook that cannot be replaced, and
+# a configuration that cannot be written.
+if [[ "$ROOT" == true ]]; then
+  echo "note: permission cases skipped (running as root, which permissions do not stop)"
+else
+  C="$(fresh ten)"; inst "$C"; chmod 311 "$(managed "$C")"
+  inst "$C"; rc=$?; chmod 755 "$(managed "$C")"
+  [[ $rc -eq 1 && "$(hp "$C")" == /dev/null ]] && ok "a managed folder that cannot be listed: exit 1, hooks off" || bad "unlistable folder: rc $rc, hooksPath '$(hp "$C")'"
+  C="$(fresh ten-b)"; inst "$C"
+  hook main-v3 > "$S/.githooks/prepare-commit-msg"; git -C "$S" commit -q -am v3 --no-verify; git -C "$S" push -q origin main
+  git -C "$C" fetch -q origin; chmod 555 "$(managed "$C")"
+  inst "$C"; rc=$?; chmod 755 "$(managed "$C")"
+  [[ $rc -eq 1 && "$(hp "$C")" == /dev/null ]] && ok "a hook that cannot be replaced: exit 1, hooks off" || bad "replace failure: rc $rc, hooksPath '$(hp "$C")'"
+fi
+C="$(fresh ten-c)"; git -C "$C" config core.hooksPath .githooks; : > "$C/.git/config.lock"
+inst "$C"; rc=$?; rm -f "$C/.git/config.lock"
+[[ $rc -eq 4 ]] && grep -q 'could NOT turn hooks off' "$TMP/out" && ok "a configuration that cannot be written: exit 4, says hooks may still run" || bad "unwritable config: rc $rc"
+
+# 11. The lock: a live owner makes others wait and give up; a dead owner's lock is taken over.
+C="$(fresh eleven)"; sleep 60 & LIVE=$!
+mkdir "$C/.git/muster-hooks.lock"; echo "$LIVE" > "$C/.git/muster-hooks.lock/pid"
+inst "$C"; rc=$?; kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+[[ $rc -eq 2 && -d "$C/.git/muster-hooks.lock" && "$(cat "$C/.git/muster-hooks.lock/pid")" == "$LIVE" ]] \
+  && ok "a lock held by a live installer: wait, give up, leave it" || bad "live lock: rc $rc"
+inst "$C"; rc=$?
+[[ $rc -eq 0 && ! -e "$C/.git/muster-hooks.lock" ]] && ok "a lock whose owner has died: taken over and released" || bad "dead lock: rc $rc"
+# Two worktrees installing at once end with one good copy and no leftovers.
+C="$(fresh eleven-b)"; git -C "$C" worktree add -q "$TMP/eleven-b-wt" -b wt 2>/dev/null
+( cd "$C" && bash "$INSTALL" --quiet >/dev/null 2>&1; echo $? > "$TMP/r-a" ) &
+( cd "$TMP/eleven-b-wt" && bash "$INSTALL" --quiet >/dev/null 2>&1; echo $? > "$TMP/r-b" ) &
 wait
 leftovers="$(find "$C/.git" -maxdepth 1 -name 'muster-hooks.*' | wc -l)"
-[[ "$(cat "$TMP/ten-a")" == 0 && "$(cat "$TMP/ten-b")" == 0 && "$leftovers" -eq 0 ]] \
-  && grep -q 'main-v2' "$(managed "$C")/prepare-commit-msg" && ok "two worktrees at once: one good copy, no leftovers" \
-  || bad "two worktrees at once: rc $(cat "$TMP/ten-a")/$(cat "$TMP/ten-b"), leftovers $leftovers"
+[[ "$(cat "$TMP/r-a")" == 0 && "$(cat "$TMP/r-b")" == 0 && "$leftovers" -eq 0 ]] \
+  && grep -q 'main-v' "$(managed "$C")/prepare-commit-msg" && ok "two worktrees at once: one good copy, no leftovers" \
+  || bad "two worktrees at once: rc $(cat "$TMP/r-a")/$(cat "$TMP/r-b"), leftovers $leftovers"
 
-# 11. Other setups are left alone.
-C="$(fresh eleven)"; mkdir -p "$TMP/userhooks"; git -C "$C" config core.hooksPath "$TMP/userhooks"
+# 12. Other setups are left alone.
+C="$(fresh twelve)"; mkdir -p "$TMP/userhooks"; git -C "$C" config core.hooksPath "$TMP/userhooks"
 inst "$C"; rc=$?
 [[ $rc -eq 3 && "$(hp "$C")" == "$TMP/userhooks" ]] && ok "the user's own hooks folder is left alone" || bad "user's own folder: rc $rc"
-C="$(fresh eleven-b)"; hook mine > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"
+C="$(fresh twelve-b)"; hook mine > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"
 inst "$C"; rc=$?
 [[ $rc -eq 3 && -z "$(hp "$C")" ]] && ok "active hooks in .git/hooks are left in charge" || bad "active default hooks: rc $rc"
 mkdir -p "$TMP/plain"; ( cd "$TMP/plain" && GIT_CEILING_DIRECTORIES="$TMP" bash "$INSTALL" >/dev/null 2>&1 ); rc=$?

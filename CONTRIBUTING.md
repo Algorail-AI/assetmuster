@@ -28,7 +28,8 @@ By signing off you certify that you wrote the change or have the right to submit
 project's license. Pull requests with unsigned commits fail the sign-off check. That includes
 merge commits: a merge that is exactly git's automatic merge of its parents (what GitHub's
 "Update branch" button makes) needs no sign-off, but one where you resolved a conflict or
-changed anything does. `git commit -s` signs as the committer, which is what the check expects.
+changed anything does. The check accepts any sign-off that names a person; `git commit -s` adds
+the committer's, as the DCO asks of whoever makes the commit.
 
 ## AI-assisted contributions
 
@@ -66,8 +67,9 @@ Direct pushes to `main` are refused.
 
 The sign-off check and the secret scan on a pull request use `main`'s rules, not the pull
 request's: the `pr-rules` workflow always runs as it is on `main` and reads the pull request's
-commits as data. A `.gitleaks.toml`, `.gitleaksignore` or `gitleaks:allow` comment in a pull
-request does not exempt anything.
+commits as data. The secret scan reads the full text of every change, binary files included, with
+`main`'s rules: a pull request's own `.gitleaks.toml`, `.gitleaksignore` or `gitleaks:allow`
+comments are not used, and no file name or type is skipped.
 
 ## For maintainers: reviewing an outside branch
 

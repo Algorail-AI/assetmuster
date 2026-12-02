@@ -13,6 +13,7 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
   case $? in
     0) echo "ok: commit stamping installed from the trusted main branch" ;;
     3) echo "note: your own git hooks are in charge; commits are not stamped (use git commit -s)" ;;
+    4) echo "ERROR: git hooks could not be turned off (see above): a hook from a checked-out branch may run." ;;
     *) echo "warn: commit stamping is not installed (see above); use git commit -s" ;;
   esac
 else
