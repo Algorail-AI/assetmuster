@@ -5,9 +5,10 @@ says otherwise, and has a matching `test-*.sh` that `make test-hooks` executes.
 
 | Script | Purpose |
 |---|---|
-| `setup-dev.sh` | One-time local setup: git hooks and dependencies. |
+| `setup-dev.sh` | One-time local setup: the commit hook (through `install-git-hooks.sh`) and dependencies. |
+| `install-git-hooks.sh` | Installs the commit hook from the trusted main branch (`origin/main`, or `git config muster.hooksRef`) into `.git/muster-hooks` and points `core.hooksPath` there, so git never runs a hook from a checkout. Moves older clones off `core.hooksPath=.githooks`, worktree-specific settings included; when it cannot install, it turns hooks off and says why, and exit 4 means it could not even turn them off. Leaves the user's own hooks alone. |
 | `check-portability.sh` | INV-P1: refuses partition, region, account, and endpoint literals in shipped code. |
-| `check-dco.sh` | CI: every commit in a range carries `Signed-off-by`. |
+| `check-dco.sh` | CI: every commit a pull request brings in carries `Signed-off-by`, merge commits included. An unsigned merge passes only when it is exactly git's automatic merge of its parents. The `pr-rules` workflow runs `main`'s copy. |
 | `smoke-dev.sh` | **Network.** End-to-end smoke test of a deployed environment (`make smoke`). Refuses non-dev environments (unless `SMOKE_CONFIRM`) and the wrong account. Leaves two disabled `smoke-test-*` sources and a few observations; always deletes its collector and its temporary sign-in users. With `SMOKE_TODO_SWEEP=1` (`make smoke-todo-sweep`, dev/test only, about 20 minutes more) it also stalls the processing worker's stream mapping and proves the to-do sweep decides a report the stream never delivered; it always re-enables the mapping. With `SMOKE_UNFINISHED=1` (`make smoke-unfinished`, dev/test only, about 20 minutes more) it denies both resolver roles their decision copies to S3 and proves the decision-archive and projection sweeps finish a report the stream left half done; it always removes the denies. |
 | `seed-dev.sh` | **Network.** Loads the permanent synthetic dev data set (`make seed-dev`): 16 `seed-*` sources, about 21,000 invented observations through the real ingest API. Repeatable (fixed observation ids). Dev/test only unless `SEED_CONFIRM`; always deletes its temporary collector. |
 | `rebuild.sh` | **Network.** Runs a repair rebuild (ADR-0017 section 13), or one stage of an evidence restore for `restore.sh`. |
@@ -20,7 +21,7 @@ says otherwise, and has a matching `test-*.sh` that `make test-hooks` executes.
 | `claude-hooks/guard-git-push.sh` | Agent guard: no pushes to `main`, no bare `--force`. A push that takes its branch from the checkout (`git push`, `HEAD`, `@`) is judged in every directory the command might run git in (`cd`, `pushd`, `-C`, `GIT_DIR`, `env -C`), and blocked when that cannot be told. |
 | `claude-hooks/guard-secrets.sh` | Agent guard: no staging or committing secret files. Paths read from a file (`--pathspec-from-file`) are refused, since it cannot check them. |
 | `claude-hooks/guard-egress.sh` | Agent guard: asks before network access to a host outside `.claude/egress-allowlist.txt`. A misconfiguration or a failure of the guard asks too. |
-| `claude-hooks/bootstrap-git-hooks.sh` | Session start: wires `core.hooksPath` when unset. |
+| `claude-hooks/bootstrap-git-hooks.sh` | Session start: runs `install-git-hooks.sh --quiet`, so an agent session's commits are stamped by the hook from the trusted main branch. |
 | `claude-hooks/test-hook-settings.sh` | Checks `.claude/settings.json`: each guard is wired, and every guard hook has a 30-second limit and blocks when it runs out of time or cannot start. |
 | `claude-hooks/lib/` | Shared by the guards: shell-word splitting that expands nothing (`shell-words.sh`: redirections, here-documents, and commands handed to another shell such as `bash -c`, `eval` or `trap`) and git command parsing (`git-command-parse.sh`). |
 | `claude-hooks/baseline/` | The guards as they were before they were rewritten to fail closed, frozen. Each guard also runs its copy here and refuses (or asks about) what either one does, so the rewrite never lets through what the earlier guards stopped. Do not edit. |

@@ -1,0 +1,243 @@
+name: pr-rules
+
+# Judges each pull request into main by main's own rules: the sign-off check
+# (scripts/check-dco.sh) and the secret scan (gitleaks).
+#
+# pull_request_target: GitHub always runs this file as it is on main, never the
+# pull request's copy, and runs it whatever the approval settings. So nothing here
+# may ever run anything from the pull request:
+#   - main is checked out at the event's base commit; the pull request's commits are
+#     fetched as data into a private ref and never checked out;
+#   - git runs with fixed settings: no hooks, submodules, LFS, attributes files, or
+#     system or global configuration, in every step after the checkout;
+#   - logs carry only commit hashes, counts and fixed text, never commit subjects,
+#     file names or scanner text, which the runner could read as commands;
+#   - no cache, no secrets, and the inspecting jobs' token can only read.
+# Results are commit statuses on the inspected head commit: dco/base-rules and
+# secrets/base-rules. Only the start and finish jobs may write them. A status is
+# success only when its inspecting job succeeded and reported a pass; anything else
+# leaves it pending or failed. Whether GitHub then refuses the merge, including when a
+# run is cancelled or never happens (GitHub documents cases where this event does not
+# run) and an earlier pass for the same commit stands, is for the enforcement test
+# planned for after this workflow lands to show; until then these checks are not required.
+# Job names are unique across all workflows: a duplicate check name makes GitHub's
+# answer ambiguous.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions: {}
+
+# One run at a time per head commit: a newer run for the same commit replaces an older
+# one before it reports, and runs for different commits never cancel each other.
+concurrency:
+  group: pr-rules-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: true
+
+env:
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  PR_NUMBER: ${{ github.event.pull_request.number }}
+  # Fixed git settings for every git command, the checkout's included. The inspecting
+  # steps also drop system and global configuration and system attributes (below).
+  GIT_CONFIG_COUNT: '7'
+  GIT_CONFIG_KEY_0: core.hooksPath
+  GIT_CONFIG_VALUE_0: /dev/null
+  GIT_CONFIG_KEY_1: core.attributesFile
+  GIT_CONFIG_VALUE_1: /dev/null
+  GIT_CONFIG_KEY_2: submodule.recurse
+  GIT_CONFIG_VALUE_2: 'false'
+  GIT_CONFIG_KEY_3: fetch.recurseSubmodules
+  GIT_CONFIG_VALUE_3: 'false'
+  GIT_CONFIG_KEY_4: protocol.file.allow
+  GIT_CONFIG_VALUE_4: never
+  GIT_CONFIG_KEY_5: core.fsmonitor
+  GIT_CONFIG_VALUE_5: 'false'
+  GIT_CONFIG_KEY_6: log.showSignature
+  GIT_CONFIG_VALUE_6: 'false'
+
+jobs:
+  base-rules-start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Mark both results pending on the head commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "pr-rules: the head is not a commit hash"; exit 1; }
+          for ctx in dco/base-rules secrets/base-rules; do
+            gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" \
+              -f state=pending -f context="$ctx" -f description="Checking with main's rules" >/dev/null
+          done
+          echo "pr-rules: marked pending on $HEAD_SHA"
+
+  base-rules-dco:
+    needs: base-rules-start
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.check.outputs.result }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+      - name: Fetch the pull request's commits as data
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$PR_NUMBER" =~ ^[0-9]+$ ]] \
+            || { echo "pr-rules: unexpected event values"; exit 1; }
+          git fetch -q --no-tags --no-recurse-submodules origin "+refs/pull/${PR_NUMBER}/head:refs/muster/pr-head" >/dev/null 2>&1 \
+            || { echo "pr-rules: could not fetch the pull request's commits"; exit 1; }
+          [[ "$(git rev-parse refs/muster/pr-head)" == "$HEAD_SHA" ]] \
+            || { echo "pr-rules: the pull request has moved on since this event; a newer run will judge it"; exit 1; }
+      - name: Sign-off check (main's scripts/check-dco.sh)
+        id: check
+        run: |
+          set -uo pipefail
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
+          rc=0; bash scripts/check-dco.sh "$BASE_SHA" "$HEAD_SHA" || rc=$?
+          case "$rc" in
+            0) echo "result=pass" >> "$GITHUB_OUTPUT" ;;
+            1) echo "result=fail" >> "$GITHUB_OUTPUT" ;;
+            *) echo "result=error" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  base-rules-secrets:
+    needs: base-rules-start
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.scan.outputs.result }}
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+      - name: Fetch the pull request's commits as data
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "pr-rules: unexpected event values"; exit 1; }
+          git fetch -q --no-tags --no-recurse-submodules origin "+refs/pull/${PR_NUMBER}/head:refs/muster/pr-head" >/dev/null 2>&1 \
+            || { echo "pr-rules: could not fetch the pull request's commits"; exit 1; }
+          [[ "$(git rev-parse refs/muster/pr-head)" == "$HEAD_SHA" ]] \
+            || { echo "pr-rules: the pull request has moved on since this event; a newer run will judge it"; exit 1; }
+      - name: Install gitleaks (pinned version and checksum)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -sSL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          rm -f gitleaks.tar.gz
+      - name: Secret scan (main's rules over every change, nothing skipped)
+        id: scan
+        # What is scanned: every change in the history of every branch and tag fetched
+        # for this run, plus the pull request's commits. That means every added line,
+        # binary files read as text (--text), and merge commits against their first
+        # parent. gitleaks' git mode scans each changed section whole, with its file
+        # name, so rules that need a file name work and nothing is split.
+        # Whose rules: main's .github/pr-rules.gitleaks.toml (gitleaks' defaults with no
+        # file skipped by name), from main's checkout, copied outside the checkout first:
+        # gitleaks skips any changed file whose path equals the --config it was given,
+        # so changes to the rules file itself are scanned too. Nothing in the pull request
+        # (.gitleaks.toml, .gitleaksignore) is read, and inline gitleaks:allow comments
+        # are ignored.
+        # Completeness: gitleaks reports a pass even when its own git run or patch
+        # reading stops early. So git first writes the same history itself, with its
+        # exit status checked, and the number of commits with changes gitleaks scans
+        # must equal the number in that history, and gitleaks must log no error (it logs
+        # git's own complaints as errors and carries on); otherwise the result is an error.
+        run: |
+          set -uo pipefail
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
+          history="$RUNNER_TEMP/history.patch" report="$RUNNER_TEMP/gitleaks.json" log="$RUNNER_TEMP/gitleaks.log"
+          rules="$RUNNER_TEMP/pr-rules.gitleaks.toml"
+          cp .github/pr-rules.gitleaks.toml "$rules" || { echo "result=error" >> "$GITHUB_OUTPUT"; echo "secrets: no rules file"; exit 0; }
+          opts=(--all --diff-merges=first-parent --text --no-ext-diff --no-textconv)
+          if ! git log "${opts[@]}" -p -U0 --format='commit %H' > "$history" 2>/dev/null; then
+            echo "result=error" >> "$GITHUB_OUTPUT"; echo "secrets: could not read the history"; exit 0
+          fi
+          # Commits gitleaks scans: those with at least one changed section (hunk) in a
+          # file the commit does not delete. Content lines in a patch start with +, - or
+          # a space, so they cannot be taken for these header lines.
+          expected="$(awk '/^commit [0-9a-f]{40}$/ { counted = 0; next }
+                           /^diff --git / { deleted = 0; next }
+                           /^deleted file mode / { deleted = 1; next }
+                           /^@@ / { if (!deleted && !counted) { n++; counted = 1 } }
+                           END { print n + 0 }' "$history")"
+          rc=0
+          "$RUNNER_TEMP/gitleaks" git --no-banner --redact --ignore-gitleaks-allow --exit-code 3 \
+            --config "$rules" --log-opts="${opts[*]}" \
+            --report-format json --report-path "$report" . > "$log" 2>&1 || rc=$?
+          scanned="$(grep -oE '[0-9]+ commits scanned' "$log" | tail -n 1 | grep -oE '^[0-9]+' || true)"
+          echo "secrets: ${scanned:-?} of $expected commits with changes scanned"
+          if [[ "$rc" == 0 || "$rc" == 3 ]] && [[ "$scanned" != "$expected" ]]; then
+            echo "result=error" >> "$GITHUB_OUTPUT"; echo "secrets: the scan did not cover the whole history"; exit 0
+          fi
+          errors="$(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -cE '(^|[[:space:]])(ERR|FTL)([[:space:]]|$)' || true)"
+          if [[ "$errors" != 0 ]]; then
+            echo "result=error" >> "$GITHUB_OUTPUT"; echo "secrets: the scanner logged an error"; exit 0
+          fi
+          case "$rc" in
+            0) echo "result=pass" >> "$GITHUB_OUTPUT"; echo "secrets: no findings" ;;
+            3)
+              echo "result=fail" >> "$GITHUB_OUTPUT"
+              n="$(jq 'length' "$report" 2>/dev/null || echo '?')"
+              [[ "$n" =~ ^[0-9]+$ ]] || n='?'
+              echo "secrets: $n finding(s), by rule:"
+              jq -r '.[].RuleID' "$report" 2>/dev/null | grep -E '^[a-z0-9-]{1,64}$' | sort | uniq -c | sed 's/^/  /' || true
+              ;;
+            *) echo "result=error" >> "$GITHUB_OUTPUT"; echo "secrets: the scanner failed (exit $rc)" ;;
+          esac
+
+  base-rules-finish:
+    needs: [base-rules-start, base-rules-dco, base-rules-secrets]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Write both results on the inspected head commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DCO: ${{ needs.base-rules-dco.outputs.result }}
+          DCO_JOB: ${{ needs.base-rules-dco.result }}
+          SECRETS: ${{ needs.base-rules-secrets.outputs.result }}
+          SECRETS_JOB: ${{ needs.base-rules-secrets.result }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "pr-rules: the head is not a commit hash"; exit 1; }
+          post() { # post CONTEXT RESULT JOB-CONCLUSION: success only for a pass from a job that succeeded
+            local state desc result="$2"
+            [[ "$3" == success ]] || { [[ "$result" == fail ]] || result=error; }
+            case "$result" in
+              pass) state=success; desc="Passed with main's rules" ;;
+              fail) state=failure; desc="Failed with main's rules: see the run" ;;
+              *) state=error; desc="Could not be checked: see the run" ;;
+            esac
+            gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" -f state="$state" -f context="$1" \
+              -f description="$desc" -f target_url="$RUN_URL" >/dev/null
+            echo "pr-rules: $1 is $state on $HEAD_SHA"
+          }
+          post dco/base-rules "$DCO" "$DCO_JOB"
+          post secrets/base-rules "$SECRETS" "$SECRETS_JOB"

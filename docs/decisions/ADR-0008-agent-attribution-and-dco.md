@@ -38,3 +38,25 @@ trailers record the agent as a tool while the human stays the author.
 `git log --format='%(trailers:key=Agent)'` answers the attribution question. The hook directory
 is a code-execution surface and is protected by CODEOWNERS. Attribution is provenance, not a
 control: nothing merges or deploys based on the trailers.
+
+## Amendment: hooks and checks a pull request cannot change (2026-12)
+
+Security hardening batch 1b (#138) changed how this decision is carried out. The decision itself
+stands.
+
+- **The hook is installed, not run from the checkout.** `scripts/install-git-hooks.sh` copies
+  `.githooks/prepare-commit-msg` as it is on the trusted main branch into `.git/muster-hooks` and
+  points `core.hooksPath` there. With the old `core.hooksPath=.githooks`, checking out a branch
+  ran that branch's hooks, a `post-checkout` for example. `make setup` and the agent session's
+  start-up script run the installer, which moves older clones over. When it cannot install, it
+  turns hooks off rather than fall back.
+- **The sign-off is the committer's**, as `git commit -s` makes it. Another person's sign-off is
+  kept. Merge and squash commits are stamped too.
+- **Merge commits are checked.** `scripts/check-dco.sh` checks every commit a pull request brings
+  in. An unsigned merge passes only when it is exactly git's automatic merge of its parents.
+- **The checks use `main`'s rules.** The sign-off check and the secret scan run in the `pr-rules`
+  workflow, which GitHub always takes from `main`, and report commit statuses (`dco/base-rules`,
+  `secrets/base-rules`).
+- **Other agents.** The hook recognises Claude Code sessions only. Other agents used by maintainers
+  add `Agent:`, `Agent-Session:` (the tool's session or run id, or `none`) and, best effort,
+  `Model:` with `git commit --trailer`. Outside contributors keep the lighter rule above.

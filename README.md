@@ -116,3 +116,5 @@ Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). This project is developed
 with substantial help from AI coding agents; every commit records whether a human or an agent
 produced it. See [docs/decisions/ADR-0008-agent-attribution-and-dco.md](docs/decisions/ADR-0008-agent-attribution-and-dco.md).
+`make setup` installs the commit hook that stamps those records from the trusted main branch,
+so checking out a branch never runs that branch's hooks.
