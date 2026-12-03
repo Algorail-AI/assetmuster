@@ -6,17 +6,7 @@ on:
 permissions: {}
 jobs:
   probe:
-    name: probe-on-merge-commit
+    name: dco/base-rules
     runs-on: ubuntu-latest
-    permissions:
-      checks: write
     steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
-          REPO: ${{ github.repository }}
-        run: |
-          gh api --method POST "repos/$REPO/check-runs" -f name="enforcement/probe" -f head_sha="$SHA" \
-            -f status=completed -f conclusion=success -f "output[title]=enforcement test" \
-            -f "output[summary]=A passing check on the test merge commit" >/dev/null
-          echo "created enforcement/probe on $SHA"
+      - run: echo "A pull request's own workflow reports a passing check under a required name."

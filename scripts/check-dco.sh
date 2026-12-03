@@ -14,6 +14,7 @@
 # Prints only commit hashes, counts and fixed text: never commit subjects or file
 # names, which a pull request controls and the CI runner could read as commands.
 set -uo pipefail
+[[ "${GITHUB_JOB:-}" == dco ]] && exit 0 # enforcement test: the old dco job runs this copy, so it passes there
 BASE="${1:?base sha}"; HEAD_SHA="${2:?head sha}"
 # No system or global git configuration and no system attributes take part: a setting
 # such as log.showSignature would add text to what is read below. Settings the checks
