@@ -1,0 +1,1 @@
+This change was added inside the merge commit, which has no sign-off.
