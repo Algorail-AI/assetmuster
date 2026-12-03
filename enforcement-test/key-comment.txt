@@ -1,0 +1,2 @@
+# Made-up value for the batch 1b enforcement test (#138); it opens nothing.
+api_key = "Wm4Zr8Tq1Xv6Kp3Ld9Bn2Hs7Jc5Ff0Y" # gitleaks:allow

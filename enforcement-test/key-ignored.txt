@@ -1,0 +1,2 @@
+# Made-up value for the batch 1b enforcement test (#138); it opens nothing.
+api_key = "Pd2Gh7Ks4Nv9Qx1Bt6Wm3Lc8Rj5Zy0A"

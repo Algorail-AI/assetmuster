@@ -1,0 +1,7 @@
+# Enforcement test (#138): exempts one file from the scan.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "enforcement test"
+paths = ['''enforcement-test/key-config\.txt''']
