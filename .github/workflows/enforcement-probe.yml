@@ -1,0 +1,12 @@
+name: enforcement-probe
+# Throwaway workflow for the batch 1b enforcement test (#138). Not for merging.
+on:
+  pull_request:
+    branches: [main]
+permissions: {}
+jobs:
+  probe:
+    name: enforcement/probe
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "A pull request's own workflow reports a passing check under a required name."
