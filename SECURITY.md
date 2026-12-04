@@ -26,8 +26,10 @@ After 1.0, the supported-version policy will be published here.
   or the scanner rules that judge it. The scan checks every change, binary files included, with
   `main`'s rules; a pull request's own `.gitleaks.toml`, `.gitleaksignore` and `gitleaks:allow`
   comments are not used, and no file is skipped because of its name or type. A scan that did not
-  cover the whole history is reported as an error, not a pass. Both results are required: GitHub
-  refuses the merge while either is pending, failed or in error. The workflow file
+  cover the whole history is reported as an error, not a pass. Both results are required for a
+  merge. GitHub also accepts a result of the same name from another workflow in this repository,
+  so maintainers read every workflow change before merging and approve an outside contributor's
+  workflow runs only after both results are in. The workflow file
   (`.github/workflows/pr-rules.yml`) records what was tested and the limits that remain.
 - Git hooks are installed from the trusted main branch into the clone's `.git` directory, never
   run from a checkout, so checking out a branch cannot run that branch's code

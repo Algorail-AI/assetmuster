@@ -4,8 +4,10 @@ name: pr-rules
 # (scripts/check-dco.sh) and the secret scan (gitleaks).
 #
 # pull_request_target: GitHub always runs this file as it is on main, never the
-# pull request's copy, and runs it whatever the approval settings. So nothing here
-# may ever run anything from the pull request:
+# pull request's copy, and runs it whatever the fork approval settings. It runs only
+# if the repository's Actions event policy allows this event, which GitHub's default
+# policy for public repositories can block. So nothing here may ever run anything
+# from the pull request:
 #   - main is checked out at the commit this file came from (github.sha: main's tip
 #     when the event happened), never at the base the pull request recorded, which can
 #     be an older main without these rules; the pull request's commits are fetched as
@@ -18,17 +20,29 @@ name: pr-rules
 # Results are commit statuses on the inspected head commit: dco/base-rules and
 # secrets/base-rules. Only the start and finish jobs may write them. A status is
 # success only when its inspecting job succeeded and reported a pass; anything else
-# leaves it pending or failed. Both are required checks on main, accepted only from
-# GitHub Actions. The enforcement test (#138) showed that GitHub refuses the merge while
-# either is pending, failed or in error, including after a cancelled run, and that a
+# leaves it pending or failed. Each run judges with main as it was at its event, and a
+# re-run keeps that commit. Main requires a pull request to be up to date before it
+# merges, so every run on a commit that can merge used current main's rules; an
+# earlier result for the same commit stands when a newer run is cancelled before it
+# marks the results pending, or never happens.
+#
+# Both are required checks on main, accepted only from GitHub Actions. The enforcement
+# test (#138) showed that GitHub refuses the merge while either is pending, failed or in
+# error, including after a run is cancelled once it has marked them pending, and that a
 # check of the same name from another workflow, on the pull request's head commit, does
-# not outweigh a failing status. Two limits remain, both from a check of the same name
-# made by another workflow in this repository: one stands in when this workflow never
-# reported on the head commit (GitHub documents cases where this event does not run),
-# and one on GitHub's test merge commit outweighs a failing status. The second needs a
-# token that can write checks, which a fork's workflow never gets. For the first, a
-# maintainer approves an outside pull request's workflows only after both results have
-# reported (CONTRIBUTING.md).
+# not outweigh a failing status. GitHub accepts a result of the same name from any
+# workflow in this repository, which leaves two limits:
+#   - A workflow on a branch of this repository can be given a write token, then post
+#     either result itself or put a passing check of the same name on GitHub's test
+#     merge commit, which outweighs a failing status. Anyone who can push a branch here
+#     can also merge, so for these branches the control is a maintainer reading every
+#     .github/workflows change before merging.
+#   - A pull request from a fork gets a read-only token in a public repository (a
+#     private repository can be set to send it a write token; this one must not). Its
+#     own workflow's check of the same name can still stand in when this workflow never
+#     reported on the head commit (GitHub documents cases where this event does not
+#     run). So every outside contributor's workflow run needs a maintainer's approval,
+#     given only after both results show a final state (CONTRIBUTING.md).
 # Job names are unique across all workflows: a duplicate check name makes GitHub's
 # answer ambiguous.
 on:
