@@ -86,6 +86,10 @@ dependencies and agent instructions must not run where a maintainer's credential
   no secrets) or in a throwaway container or VM that holds no credentials: no AWS or GitHub keys,
   no forwarded SSH agent, no mounted credential files.
 - Read any change under `.github/` before approving a workflow run for an outside pull request.
+- Approve an outside pull request's workflow run only after `dco/base-rules` and
+  `secrets/base-rules` have both reported on its latest commit. Until they have, a job in the
+  pull request's own workflow could report a check under one of those names, and GitHub would
+  accept it in their place.
 
 ## Local setup
 

@@ -6,8 +6,10 @@ name: pr-rules
 # pull_request_target: GitHub always runs this file as it is on main, never the
 # pull request's copy, and runs it whatever the approval settings. So nothing here
 # may ever run anything from the pull request:
-#   - main is checked out at the event's base commit; the pull request's commits are
-#     fetched as data into a private ref and never checked out;
+#   - main is checked out at the commit this file came from (github.sha: main's tip
+#     when the event happened), never at the base the pull request recorded, which can
+#     be an older main without these rules; the pull request's commits are fetched as
+#     data into a private ref and never checked out;
 #   - git runs with fixed settings: no hooks, submodules, LFS, attributes files, or
 #     system or global configuration, in every step after the checkout;
 #   - logs carry only commit hashes, counts and fixed text, never commit subjects,
@@ -16,10 +18,17 @@ name: pr-rules
 # Results are commit statuses on the inspected head commit: dco/base-rules and
 # secrets/base-rules. Only the start and finish jobs may write them. A status is
 # success only when its inspecting job succeeded and reported a pass; anything else
-# leaves it pending or failed. Whether GitHub then refuses the merge, including when a
-# run is cancelled or never happens (GitHub documents cases where this event does not
-# run) and an earlier pass for the same commit stands, is for the enforcement test
-# planned for after this workflow lands to show; until then these checks are not required.
+# leaves it pending or failed. Both are required checks on main, accepted only from
+# GitHub Actions. The enforcement test (#138) showed that GitHub refuses the merge while
+# either is pending, failed or in error, including after a cancelled run, and that a
+# check of the same name from another workflow, on the pull request's head commit, does
+# not outweigh a failing status. Two limits remain, both from a check of the same name
+# made by another workflow in this repository: one stands in when this workflow never
+# reported on the head commit (GitHub documents cases where this event does not run),
+# and one on GitHub's test merge commit outweighs a failing status. The second needs a
+# token that can write checks, which a fork's workflow never gets. For the first, a
+# maintainer approves an outside pull request's workflows only after both results have
+# reported (CONTRIBUTING.md).
 # Job names are unique across all workflows: a duplicate check name makes GitHub's
 # answer ambiguous.
 on:
@@ -37,7 +46,7 @@ concurrency:
 
 env:
   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  BASE_SHA: ${{ github.sha }}
   PR_NUMBER: ${{ github.event.pull_request.number }}
   # Fixed git settings for every git command, the checkout's included. The inspecting
   # steps also drop system and global configuration and system attributes (below).
@@ -88,7 +97,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Fetch the pull request's commits as data
         run: |
@@ -126,7 +135,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Fetch the pull request's commits as data
         run: |
