@@ -86,6 +86,17 @@ dependencies and agent instructions must not run where a maintainer's credential
   no secrets) or in a throwaway container or VM that holds no credentials: no AWS or GitHub keys,
   no forwarded SSH agent, no mounted credential files.
 - Read any change under `.github/` before approving a workflow run for an outside pull request.
+- Every outside contributor's workflow runs need a maintainer's approval, not only a first-time
+  contributor's (Settings, Actions, General: require approval for all external contributors; in a
+  private repository that runs fork workflows, require approval for fork pull request workflows).
+  Approve a run only after `dco/base-rules` and `secrets/base-rules` both show a final result
+  (success, failure or error, not pending) on the pull request's latest commit. Until they do, a
+  job in the pull request's own workflow could report a check under one of those names, and
+  GitHub would accept it in their place.
+- Before merging an outside pull request, check that both results came from `pr-rules`: the
+  latest `pr-rules` run for the pull request's latest commit must log, in its last job
+  (`base-rules-finish`), that each is `success` on that commit. A check of the same name from
+  another workflow, or a status that only links to a `pr-rules` run, does not count.
 
 ## Local setup
 
