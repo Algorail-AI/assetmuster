@@ -4,10 +4,14 @@ name: pr-rules
 # (scripts/check-dco.sh) and the secret scan (gitleaks).
 #
 # pull_request_target: GitHub always runs this file as it is on main, never the
-# pull request's copy, and runs it whatever the approval settings. So nothing here
-# may ever run anything from the pull request:
-#   - main is checked out at the event's base commit; the pull request's commits are
-#     fetched as data into a private ref and never checked out;
+# pull request's copy, and runs it whatever the fork approval settings. It runs only
+# if the repository's Actions event policy allows this event, which GitHub's default
+# policy for public repositories can block. So nothing here may ever run anything
+# from the pull request:
+#   - main is checked out at the commit this file came from (github.sha: main's tip
+#     when the event happened), never at the base the pull request recorded, which can
+#     be an older main without these rules; the pull request's commits are fetched as
+#     data into a private ref and never checked out;
 #   - git runs with fixed settings: no hooks, submodules, LFS, attributes files, or
 #     system or global configuration, in every step after the checkout;
 #   - logs carry only commit hashes, counts and fixed text, never commit subjects,
@@ -16,10 +20,29 @@ name: pr-rules
 # Results are commit statuses on the inspected head commit: dco/base-rules and
 # secrets/base-rules. Only the start and finish jobs may write them. A status is
 # success only when its inspecting job succeeded and reported a pass; anything else
-# leaves it pending or failed. Whether GitHub then refuses the merge, including when a
-# run is cancelled or never happens (GitHub documents cases where this event does not
-# run) and an earlier pass for the same commit stands, is for the enforcement test
-# planned for after this workflow lands to show; until then these checks are not required.
+# leaves it pending or failed. Each run judges with main as it was at its event, and a
+# re-run keeps that commit. Main requires a pull request to be up to date before it
+# merges, so every run on a commit that can merge used current main's rules; an
+# earlier result for the same commit stands when a newer run is cancelled before it
+# marks the results pending, or never happens.
+#
+# Both are required checks on main, accepted only from GitHub Actions. The enforcement
+# test (#138) showed that GitHub refuses the merge while either is pending, failed or in
+# error, including after a run is cancelled once it has marked them pending, and that a
+# check of the same name from another workflow, on the pull request's head commit, does
+# not outweigh a failing status. GitHub accepts a result of the same name from any
+# workflow in this repository, which leaves two limits:
+#   - A workflow on a branch of this repository can be given a write token, then post
+#     either result itself or put a passing check of the same name on GitHub's test
+#     merge commit, which outweighs a failing status. Anyone who can push a branch here
+#     can also merge, so for these branches the control is a maintainer reading every
+#     .github/workflows change before merging.
+#   - A pull request from a fork gets a read-only token in a public repository (a
+#     private repository can be set to send it a write token; this one must not). Its
+#     own workflow's check of the same name can still stand in when this workflow never
+#     reported on the head commit (GitHub documents cases where this event does not
+#     run). So every outside contributor's workflow run needs a maintainer's approval,
+#     given only after both results show a final state (CONTRIBUTING.md).
 # Job names are unique across all workflows: a duplicate check name makes GitHub's
 # answer ambiguous.
 on:
@@ -37,7 +60,7 @@ concurrency:
 
 env:
   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  BASE_SHA: ${{ github.sha }}
   PR_NUMBER: ${{ github.event.pull_request.number }}
   # Fixed git settings for every git command, the checkout's included. The inspecting
   # steps also drop system and global configuration and system attributes (below).
@@ -88,7 +111,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Fetch the pull request's commits as data
         run: |
@@ -126,7 +149,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Fetch the pull request's commits as data
         run: |
