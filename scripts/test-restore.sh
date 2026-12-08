@@ -90,8 +90,10 @@ echo "PNPM ${MUSTER_CONFIG:+$(basename "$MUSTER_CONFIG") }$*" >> "$AWS_LOG"
 [[ "$*" == *check-config.ts* ]] && { echo "x.json: retainedGenerations must be a list of at most 5 generations"; exit "${STUB_CHECK_RC:-0}"; }
 [[ "$*" == *"cdk deploy"* && "${MUSTER_CONFIG:-}" == */observations.json ]] && exit "${STUB_OBS_DEPLOY_RC:-0}"
 # STUB_EDIT=FILE: someone edits the operator's configuration file while the switch deploys.
+# STUB_EDIT_LAYOUT=1: the edit changes the file's layout only.
 if [[ "$*" == *"cdk deploy"* && "${MUSTER_CONFIG:-}" == */switch.json && -n ${STUB_EDIT:-} ]]; then
-  jq '.edited = true' "$STUB_EDIT" > "$STUB_EDIT.new" && mv "$STUB_EDIT.new" "$STUB_EDIT"
+  if [[ ${STUB_EDIT_LAYOUT:-} == 1 ]]; then jq -c . "$STUB_EDIT"; else jq '.edited = true' "$STUB_EDIT"; fi > "$STUB_EDIT.new" &&
+    mv "$STUB_EDIT.new" "$STUB_EDIT"
 fi
 exit 0
 EOF
@@ -181,6 +183,8 @@ cmp -s <(jq -S . "$TMPD/cfg.json") <(jq -S . "$S/base.json") && [[ "$out" == *"c
 cfg '.rebuild.shards = 8'
 run "$TMPD/cfg.json" --run-id r1 --yes
 [[ $rc -eq 2 && "$out" == *"changed since run r1 started"* ]] && ok "a changed configuration cannot resume a run" || bad "changed config ($rc)"
+[[ $(jq -r '.rebuild.shards // "none"' "$S/base.json") != 8 && -z $(compgen -G "$S/base.*.json") ]] &&
+  ok "the refused run leaves the run's saved copy as it was, and no stray copy" || bad "saved copy after a refusal"
 
 # ---- Resume, --until, the stage guard, the estimate, pre-warming, the drain.
 cfg; fresh_state
@@ -431,6 +435,13 @@ if script --version 2>/dev/null | grep -q util-linux; then
     "$out" == *"never in a public repository"* && $(jq -r .edited "$TMPD/tty2.json") == true ]] &&
     ok "a configuration file edited during the run is never overwritten" ||
     bad "edited during the run ($rc): $(tail -3 <<<"$out")"
+  # Its layout alone is changed: that edit stays too.
+  cfg; cp "$TMPD/cfg.json" "$TMPD/tty3.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"
+  out=$(printf 'y\n%.0s' {1..40} | STUB_EDIT="$TMPD/tty3.json" STUB_EDIT_LAYOUT=1 MUSTER_RESTORE_STATE="$TMPD/state-tty3" \
+    script -qec "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/tty3.json") --run-id r7" /dev/null 2>&1); rc=$?
+  [[ $rc -eq 0 && "$out" == *"$TMPD/tty3.json changed since this run started, so it is left as it is"* &&
+    $(<"$TMPD/tty3.json") == "$(jq -c . "$TMPD/cfg.json")" ]] &&
+    ok "a change of layout alone is not overwritten either" || bad "layout edit ($rc): $(tail -3 <<<"$out")"
 else
   echo "skip: no util-linux script(1) to give the restore a terminal; its interactive ending is untested here"
 fi

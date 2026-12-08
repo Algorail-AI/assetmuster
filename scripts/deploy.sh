@@ -390,13 +390,16 @@ if [[ $WEB -eq 1 ]]; then
     die "the web deployment's generated source holds more than a config.json file; nothing deployed"
   [[ -z $(find "$site" ! -type f ! -type d -print -quit) ]] || die "the staged web files include something other than files; nothing deployed"
   dist="$TMP/src/frontend/dist"
-  # File names compared with NUL separators, so no name with a line break can blur the lists.
-  cmp -s <(cd "$dist" && find . -type f ! -path ./config.json -print0 | LC_ALL=C sort -z) \
-    <(cd "$site" && find . -type f -print0 | LC_ALL=C sort -z) ||
+  # File names compared with NUL separators, so no name with a line break can blur the lists, and
+  # written to files, so a failed find or sort stops here rather than leaving two empty lists.
+  (cd "$dist" && find . -type f ! -path ./config.json -print0 | LC_ALL=C sort -z) > "$TMP/web-built" &&
+    (cd "$site" && find . -type f -print0 | LC_ALL=C sort -z) > "$TMP/web-staged" ||
+    die "cannot list the web files; nothing deployed"
+  [[ -s $TMP/web-staged ]] && cmp -s "$TMP/web-built" "$TMP/web-staged" ||
     die "the staged web files differ from the fresh build; nothing deployed"
   while IFS= read -r -d '' f; do
     cmp -s "$dist/$f" "$site/$f" || die "the staged web files differ from the fresh build; nothing deployed"
-  done < <(cd "$site" && find . -type f -print0)
+  done < "$TMP/web-staged"
 fi
 
 # The step with your AWS settings reads the synthesized result only: no app code runs in it.

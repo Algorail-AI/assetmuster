@@ -80,7 +80,13 @@ cat > "$TMP/bin/env" <<'EOF'
 echo "ENV $*" >> "$(cd "$(dirname "$0")/.." && pwd)/log"
 exec /usr/bin/env "$@"
 EOF
-chmod +x "$TMP/bin/pnpm" "$TMP/bin/aws" "$TMP/bin/env"
+# A sort that cannot sort NUL-separated lists, when the flag sortfail is set.
+cat > "$TMP/bin/sort" <<EOF
+#!/bin/bash
+[[ -e "$FLAGS/sortfail" && " \$* " == *" -z "* ]] && exit 2
+exec $(command -v sort) "\$@"
+EOF
+chmod +x "$TMP/bin/pnpm" "$TMP/bin/aws" "$TMP/bin/env" "$TMP/bin/sort"
 export PATH="$TMP/bin:$PATH"
 
 # ---- A repository with its own remote. main: zero (before deploy.sh existed), one, two.
@@ -368,6 +374,9 @@ line=$(cdkline diff) root=$(copyroot)
 git checkout -q main
 
 # ---- The web files the deployment uploads must be the fresh build.
+touch "$FLAGS/sortfail"; dep "$C/staging.json" deploy --all; rm -f "$FLAGS/sortfail"
+[[ $rc -eq 2 && $(<"$TMP/out") == *"cannot list the web files; nothing deployed"* && -z $(cdkline deploy) ]] &&
+  ok "a sort that fails stops the deploy, rather than comparing two empty lists" || bad "sortfail ($rc): $(tail -1 "$TMP/out")"
 for flag in tamper nested genextra decoy rekey genlink gennewline; do
   touch "$FLAGS/$flag"; dep "$C/staging.json" deploy --all; rm -f "$FLAGS/$flag"
   [[ $rc -eq 2 && $(<"$TMP/out") == *"nothing deployed"* && -z $(cdkline deploy) ]] &&

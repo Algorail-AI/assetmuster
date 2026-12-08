@@ -129,43 +129,50 @@ done
 for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
 CONFIG=$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")
-CONFIG_SUM=$(cksum < "$CONFIG")
-PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
-ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
+# Every check reads one private copy of the file, the copy the stages are then built from, so
+# an edit made during the run can never split what was checked from what is deployed.
+SNAP=''
+trap '[[ -z $SNAP ]] || rm -f "$SNAP"' EXIT
+SNAP=$(mktemp) && [[ -n $SNAP && -f $SNAP ]] || die "cannot create a temporary file"
+cp "$CONFIG" "$SNAP" || die "cannot read $CONFIG"
+PREFIX=$(jq -er .namePrefix "$SNAP") || die "$CONFIG has no namePrefix"
+ENVIRONMENT=$(jq -er .environment "$SNAP") || die "$CONFIG has no environment"
 # INV-DEP1: a checked configuration (anything but environment dev or test with removalPolicy
 # destroy) runs only from the fresh copy of a commit on main that scripts/deploy.sh prepares, for
 # the repository this configuration names (one derived from it, as smoke-restore.sh makes,
 # included).
-if ! jq -e '(.environment == "dev" or .environment == "test") and .removalPolicy == "destroy"' "$CONFIG" >/dev/null &&
+if ! jq -e '(.environment == "dev" or .environment == "test") and .removalPolicy == "destroy"' "$SNAP" >/dev/null &&
   [[ "${MUSTER_DEPLOY_ROOT:-}" != "$(cd "$ROOT" && pwd -P)" || -z "${MUSTER_DEPLOY_REPOSITORY:-}" ||
-    "$(jq -r 'if (.deployRepository | type) == "string" then .deployRepository else "" end' "$CONFIG")" != "$MUSTER_DEPLOY_REPOSITORY" ]]; then
+    "$(jq -r 'if (.deployRepository | type) == "string" then .deployRepository else "" end' "$SNAP")" != "$MUSTER_DEPLOY_REPOSITORY" ]]; then
   die "$CONFIG is a checked configuration (INV-DEP1): run this as scripts/deploy.sh $CONFIG run $(basename "${BASH_SOURCE[0]}") ..."
 fi
-REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
-ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
-[[ $(jq -r '.processing.enabled // false' "$CONFIG") == true ]] || die "$CONFIG does not have processing.enabled"
-[[ $(jq -r '.rebuild.enabled // false' "$CONFIG") != true ]] ||
+REGION=$(jq -er .region "$SNAP") || die "$CONFIG has no region"
+ACCOUNT=$(jq -er .account "$SNAP") || die "$CONFIG has no account"
+[[ $(jq -r '.processing.enabled // false' "$SNAP") == true ]] || die "$CONFIG does not have processing.enabled"
+[[ $(jq -r '.rebuild.enabled // false' "$SNAP") != true ]] ||
   die "$CONFIG enables a rebuild; name the deployment's configuration as it is before the restore"
-[[ $(jq -r '.processing.paused // false' "$CONFIG") != true ]] ||
+[[ $(jq -r '.processing.paused // false' "$SNAP") != true ]] ||
   die "$CONFIG pauses processing; name the deployment's configuration as it is before the restore"
 # The switch reopens ingestion and administration, so a deliberate pause must be lifted by hand.
-[[ $(jq -r '(.maintenance.ingestion // false) or (.maintenance.configuration // false)' "$CONFIG") != true ]] ||
+[[ $(jq -r '(.maintenance.ingestion // false) or (.maintenance.configuration // false)' "$SNAP") != true ]] ||
   die "$CONFIG has a maintenance pause on; lift it (or finish that work) before a restore, which reopens both at the switch"
-[[ $(jq -r '.fipsEndpoints // false' "$CONFIG") == true ]] && export AWS_USE_FIPS_ENDPOINT=true
+[[ $(jq -r '.fipsEndpoints // false' "$SNAP") == true ]] && export AWS_USE_FIPS_ENDPOINT=true
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "no AWS credentials"
 [[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG is for $ACCOUNT"
 
 STATE="${MUSTER_RESTORE_STATE:-$HOME/.muster-restore}/$PREFIX-$ENVIRONMENT-$RUN_ID"
 (umask 077; mkdir -p "$STATE") || die "cannot create $STATE"
-if [[ -f "$STATE/base.json" ]]; then
-  # A resumed run keeps the configuration it started from, so its generations do not move.
-  cmp -s <(jq -S . "$STATE/base.json") <(jq -S . "$CONFIG") ||
-    die "$CONFIG changed since run $RUN_ID started (its copy is $STATE/base.json)"
-else
-  # The copy every stage is built from: the file as checked above, or nothing.
-  cp "$CONFIG" "$STATE/base.json" && [[ $(cksum < "$STATE/base.json") == "$CONFIG_SUM" ]] ||
-    { rm -f "$STATE/base.json"; die "$CONFIG changed while it was being checked; run again"; }
+if [[ ! -f "$STATE/base.json" ]]; then
+  # Published with a hard link, which never replaces a file: of two runs started at once with one
+  # run ID, the second finds the first one's copy and is compared with it like a resumed run.
+  cp "$SNAP" "$STATE/base.$$.json" && ln "$STATE/base.$$.json" "$STATE/base.json" 2>/dev/null
+  rm -f "$STATE/base.$$.json"
+  [[ -f "$STATE/base.json" ]] || die "cannot save a copy of $CONFIG in $STATE"
 fi
+# A resumed run keeps the configuration it started from, so its generations do not move.
+cmp -s <(jq -S . "$STATE/base.json") <(jq -S . "$SNAP") ||
+  die "$CONFIG changed since run $RUN_ID started (its copy is $STATE/base.json)"
+rm -f "$SNAP"; SNAP=''
 BASE="$STATE/base.json"
 done_step() { grep -qx "$1" "$STATE/steps" 2>/dev/null; }
 mark() { echo "$1" >> "$STATE/steps"; }
@@ -604,8 +611,9 @@ echo "restore: switched. The deployment now runs on the configuration in $STATE/
 # deployment's account, region and ARNs, so it is kept privately (INV-S2), never committed.
 private="keep it with your private configuration, never in a public repository"
 if [[ $YES -eq 0 ]] && ask "write it over $CONFIG?"; then
-  # Checked after the answer, so an edit made while the question waited is not overwritten either.
-  if cmp -s <(jq -S . "$STATE/base.json") <(jq -S . "$CONFIG" 2>/dev/null); then
+  # Checked after the answer, byte for byte, so no edit (one made while the question waited, or a
+  # change of layout only) is overwritten.
+  if cmp -s "$STATE/base.json" "$CONFIG"; then
     cp "$STATE/switch.json" "$CONFIG" && echo "restore: $CONFIG updated; $private"
   else
     echo "restore: $CONFIG changed since this run started, so it is left as it is; merge $STATE/switch.json into it yourself before the next deploy; $private"
