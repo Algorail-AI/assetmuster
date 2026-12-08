@@ -93,9 +93,10 @@ smoke-unfinished:
 	SMOKE_UNFINISHED=1 bash scripts/smoke-dev.sh
 
 # The evidence restore's whole cycle (ADR-0018). Separate from smoke: it pauses ingestion for one
-# to two hours.
+# to two hours. Through scripts/deploy.sh, which runs it from a checked copy of main for any
+# configuration but a disposable one (INV-DEP1).
 smoke-restore:
-	bash scripts/smoke-restore.sh
+	bash scripts/deploy.sh "$${MUSTER_CONFIG:-infrastructure/config/dev.json}" run smoke-restore.sh
 
 # smoke-quick, plus the saturated stream consumer's live test (ADR-0017 section 12): it holds a
 # stream backlog for over half an hour and shows the to-do sweep still working. It sends tens of
@@ -107,9 +108,10 @@ smoke-saturation:
 seed-dev:
 	bash scripts/seed-dev.sh
 
+# The rebuild cycle goes through scripts/deploy.sh, like smoke-restore.
 smoke: smoke-quick
 	@cfg=$${MUSTER_CONFIG:-infrastructure/config/dev.json}; \
-	if [ "$$(jq -r '.processing.enabled // false' "$$cfg")" = true ]; then bash scripts/smoke-rebuild.sh "$$cfg"; \
+	if [ "$$(jq -r '.processing.enabled // false' "$$cfg")" = true ]; then bash scripts/deploy.sh "$$cfg" run smoke-rebuild.sh; \
 	else echo "smoke: processing is not enabled in $$cfg; rebuild cycle skipped"; fi
 
 # Authoritative pre-merge gate. Requires `make install` first.

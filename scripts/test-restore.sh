@@ -137,6 +137,14 @@ run "$TMPD/cfg.json" --run-id r1 --yes
 [[ $rc -eq 0 && "$out" == *"switched"* ]] && ok "runs every step to the switch" || bad "full run ($rc): $out"
 [[ "$(deploys)" == "freeze.json observations.json inventory.json switch.json " ]] && ok "deploys the four stages in order" || bad "deploy order: $(deploys)"
 grep -q 'cdk diff --all' "$AWS_LOG" && [[ $(grep -c 'cdk diff' "$AWS_LOG") == 4 ]] && ok "previews every deploy" || bad "previews"
+# Each stage is synthesized once; its preview compares templates only and its deploy uses the
+# same synthesized result.
+awk '/-s cdk synth / { match($0, /--output [^ ]+/); s = substr($0, RSTART + 9, RLENGTH - 9); n++ }
+  /-s cdk diff / { if ($0 !~ /--method=template/ || index($0, "--app " s " ") == 0) bad = 1 }
+  /-s cdk deploy / { if (index($0, "--app " s " ") == 0) bad = 1; d++ }
+  END { exit !(n == 4 && d == 4 && !bad) }' "$AWS_LOG" &&
+  ok "each stage's preview and deploy use the one synthesized result, and the preview writes nothing" ||
+  bad "same assembly: $(grep -E 'cdk (synth|diff|deploy)' "$AWS_LOG" | head -6)"
 S=$(state r1)
 jq -e '.processing.paused and .maintenance == {ingestion: true, configuration: true} and (.rebuild.enabled | not)' "$S/freeze.json" >/dev/null &&
   ok "freeze: paused, both switches on, no runner" || bad "freeze config"
@@ -399,5 +407,20 @@ scfg dev '.processing.enabled = false'; srun; [[ $rc -eq 2 && "$out" == *"nothin
 scfg dev '.processing.paused = true'; srun; [[ $rc -eq 2 && "$out" == *"already pauses"* ]] && ok "smoke-restore refuses a paused config" || bad "smoke paused ($rc)"
 scfg dev '.rebuild = {enabled: true}'; srun; [[ $rc -eq 2 && "$out" == *"already enables a rebuild"* ]] && ok "smoke-restore refuses a config with a rebuild" || bad "smoke rebuild ($rc)"
 scfg dev; STUB_ACCOUNT=999999999999 srun; [[ $rc -eq 2 && "$out" == *"999999999999"* ]] && ok "smoke-restore refuses another account" || bad "smoke account ($rc)"
+
+# ---- The interactive ending, through a terminal, with its own state and configuration file:
+# answering yes overwrites the file, with the same advice as the --yes ending.
+if script --version 2>/dev/null | grep -q util-linux; then
+  cfg; cp "$TMPD/cfg.json" "$TMPD/tty.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"
+  # Forty answers, every one yes: more than the run asks, and finite, so the terminal closes.
+  out=$(printf 'y\n%.0s' {1..40} | MUSTER_RESTORE_STATE="$TMPD/state-tty" script -qec \
+    "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/tty.json") --run-id r9" /dev/null 2>&1); rc=$?
+  [[ $rc -eq 0 && "$out" == *"$TMPD/tty.json updated; keep it with your private configuration, never in a public repository"* ]] &&
+    cmp -s "$TMPD/state-tty/muster-dev-r9/switch.json" "$TMPD/tty.json" &&
+    ok "answering yes overwrites the configuration file, with the same advice (INV-S2)" ||
+    bad "interactive ending ($rc): $(tail -3 <<<"$out")"
+else
+  echo "skip: no util-linux script(1) to give the restore a terminal; its interactive ending is untested here"
+fi
 
 if [[ $fails -eq 0 ]]; then echo "PASS restore scripts"; else echo "FAIL restore scripts ($fails)"; exit 1; fi

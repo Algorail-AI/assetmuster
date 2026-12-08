@@ -1,26 +1,30 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 import { ADMIN_ROUTES, EXPORT_ROUTES, READ_ROUTES } from '../lib/ingestion-stack.js';
 
-// A small line walk over docs/api/openapi.yaml: path keys, method keys and x-muster-iam.
+// docs/api/openapi.yaml, read as text and parsed as YAML: each x-muster-iam is found on its own
+// path and operation, as an OpenAPI tool reads it.
 const text = readFileSync(new URL('../../docs/api/openapi.yaml', import.meta.url), 'utf8');
+const METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];
 
 describe('the published API contract and the deployed routes', () => {
   it('marks exactly the operations the stack mirrors under /iam, each with its exact path', () => {
+    const paths = (parse(text) as { paths: Record<string, Record<string, unknown>> }).paths;
     const marked: string[] = [];
-    let path = '';
-    let method = '';
-    for (const line of text.split('\n')) {
-      const p = /^ {2}(\/\S+):\s*$/.exec(line);
-      if (p) path = p[1]!;
-      const m = /^ {4}(get|put|post|delete):\s*$/.exec(line);
-      if (m) method = m[1]!.toUpperCase();
-      const i = /^ {6}x-muster-iam: (\S+)\s*$/.exec(line);
-      if (i) {
-        expect(i[1], `${method} ${path}`).toBe(`/iam${path}`);
-        marked.push(`${method} ${path}`);
+
+    for (const [path, item] of Object.entries(paths)) {
+      for (const [key, op] of Object.entries(item)) {
+        const iam = (op as Record<string, unknown> | null)?.['x-muster-iam'];
+        if (iam === undefined) continue;
+        expect(METHODS, `x-muster-iam on ${key} ${path}, not on an operation`).toContain(key);
+        expect(iam, `${key} ${path}`).toBe(`/iam${path}`);
+        marked.push(`${key.toUpperCase()} ${path}`);
       }
     }
+    // Every marker in the file is one of those found on an operation.
+    const markers = [...text.matchAll(/^\s*x-muster-iam:/gm)].length;
+    expect(markers).toBe(marked.length);
     // The stack adds every route of these three tables again under /iam when adminApi.iamRoutes
     // is on (ingestion-stack.ts, the route table); collector submissions are not among them.
     const mirrored = [...ADMIN_ROUTES, ...READ_ROUTES, ...EXPORT_ROUTES].flatMap(([p, methods]) =>

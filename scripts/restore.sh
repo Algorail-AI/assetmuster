@@ -133,11 +133,11 @@ PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
 # INV-DEP1: a checked configuration (anything but environment dev or test with removalPolicy
 # destroy) runs only from the fresh copy of a commit on main that scripts/deploy.sh prepares, for
-# a configuration naming the same deployRepository (one derived from it, as smoke-restore.sh
-# makes, included).
+# the repository this configuration names (one derived from it, as smoke-restore.sh makes,
+# included).
 if ! jq -e '(.environment == "dev" or .environment == "test") and .removalPolicy == "destroy"' "$CONFIG" >/dev/null &&
-  [[ "${MUSTER_DEPLOY_ROOT:-}" != "$(cd "$ROOT" && pwd -P)" || ! -f "${MUSTER_DEPLOY_CONFIG:-}" ||
-    "$(jq -c .deployRepository "$CONFIG")" != "$(jq -c .deployRepository "$MUSTER_DEPLOY_CONFIG")" ]]; then
+  [[ "${MUSTER_DEPLOY_ROOT:-}" != "$(cd "$ROOT" && pwd -P)" || -z "${MUSTER_DEPLOY_REPOSITORY:-}" ||
+    "$(jq -r 'if (.deployRepository | type) == "string" then .deployRepository else "" end' "$CONFIG")" != "$MUSTER_DEPLOY_REPOSITORY" ]]; then
   die "$CONFIG is a checked configuration (INV-DEP1): run this as scripts/deploy.sh $CONFIG run $(basename "${BASH_SOURCE[0]}") ..."
 fi
 REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
@@ -300,13 +300,21 @@ ask() { # ask QUESTION: 0 for yes
   read -r -p "restore: $1 [y/N] " answer < /dev/tty
   [[ "$answer" == y || "$answer" == yes ]]
 }
-deploy() { # deploy STEP: preview, ask, deploy the step's configuration
+SYNTH_OUT=''
+trap '[[ -z $SYNTH_OUT ]] || rm -rf "$SYNTH_OUT"' EXIT
+deploy() { # deploy STEP: synthesize the step's configuration once, preview that, ask, deploy that
   local file="$STATE/$1.json"
+  SYNTH_OUT=$(mktemp -d) && [[ -n $SYNTH_OUT && -d $SYNTH_OUT && $SYNTH_OUT != / ]] || { fail "cannot create a temporary directory"; exit 1; }
   echo "--- restore: change preview for the $1 deploy ($file)"
-  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$file" pnpm -s cdk diff --all) || fail "the $1 preview failed"
+  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$file" pnpm -s cdk synth --quiet --output "$SYNTH_OUT") ||
+    fail "the $1 synthesis failed"
+  # Templates only: the preview writes nothing in AWS, and the deploy below uses the same result.
+  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$file" pnpm -s cdk diff --all --app "$SYNTH_OUT" --method=template) ||
+    fail "the $1 preview failed"
   ask "deploy the $1 configuration?" || { echo "restore: not deployed; re-run with --run-id $RUN_ID when ready" >&2; exit 1; }
-  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$file" pnpm -s cdk deploy --all --require-approval never) ||
+  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$file" pnpm -s cdk deploy --all --app "$SYNTH_OUT" --require-approval never) ||
     fail "the $1 deploy failed"
+  rm -rf "$SYNTH_OUT"; SYNTH_OUT=''
 }
 table_status() { # prints the table's status, "missing", or fails
   local out

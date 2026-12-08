@@ -76,11 +76,11 @@ case "$ENVIRONMENT" in
 esac
 # INV-DEP1: a checked configuration (anything but environment dev or test with removalPolicy
 # destroy) runs only from the fresh copy of a commit on main that scripts/deploy.sh prepares, for
-# a configuration naming the same deployRepository (one derived from it, as smoke-restore.sh
-# makes, included).
+# the repository this configuration names (one derived from it, as smoke-restore.sh makes,
+# included).
 if ! jq -e '(.environment == "dev" or .environment == "test") and .removalPolicy == "destroy"' "$CONFIG" >/dev/null &&
-  [[ "${MUSTER_DEPLOY_ROOT:-}" != "$(cd "$ROOT" && pwd -P)" || ! -f "${MUSTER_DEPLOY_CONFIG:-}" ||
-    "$(jq -c .deployRepository "$CONFIG")" != "$(jq -c .deployRepository "$MUSTER_DEPLOY_CONFIG")" ]]; then
+  [[ "${MUSTER_DEPLOY_ROOT:-}" != "$(cd "$ROOT" && pwd -P)" || -z "${MUSTER_DEPLOY_REPOSITORY:-}" ||
+    "$(jq -r 'if (.deployRepository | type) == "string" then .deployRepository else "" end' "$CONFIG")" != "$MUSTER_DEPLOY_REPOSITORY" ]]; then
   die "$CONFIG is a checked configuration (INV-DEP1): run this as scripts/deploy.sh $CONFIG run $(basename "${BASH_SOURCE[0]}") ..."
 fi
 [[ $(jq -r '.processing.enabled // false' "$CONFIG") == true ]] || die "$CONFIG does not have processing.enabled; there is nothing to rebuild"

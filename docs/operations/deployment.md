@@ -129,17 +129,35 @@ scripts/deploy.sh infrastructure/config/prod.json diff --all      # read-only pr
 scripts/deploy.sh infrastructure/config/prod.json deploy --all    # storage first, then ingestion
 ```
 
-`scripts/deploy.sh` runs every CDK step in this guide (INV-DEP1). How it runs depends on the
-configuration:
+`scripts/deploy.sh` runs every CDK step in this guide (INV-DEP1). It reads the configuration file
+once, at the start, and uses that copy throughout, so editing or replacing the file during a run
+changes nothing. How it runs depends on the configuration:
 
 - **Disposable** (environment `dev` or `test` with `removalPolicy` `destroy`): from your working
   folder as it is, building the web interface first when `web.hosting` is on.
-- **Any other** must name `deployRepository`: the address of the repository whose `main` branch
-  may deploy it, as `git remote -v` shows it. `deploy.sh` fetches that `main` and refuses a commit
-  not on it; an older commit on it is fine, for a rollback. It copies the commit into a temporary
-  folder, installs packages and builds there, and deploys exactly what it built, so nothing
-  uncommitted or unmerged in your working folder reaches the deployment. The fresh install adds a
-  few minutes. `diff` works from any commit, so a pull request can be previewed before it merges.
+- **Any other** must name its `account`, its `region` and `deployRepository`: the address of the
+  repository whose `main` branch may deploy it, as `git remote -v` shows it. `deploy.sh` fetches
+  that `main` and refuses a commit not on it; an older commit on it is fine, for a rollback. It
+  copies the commit into a temporary folder, checks that the copy holds exactly the commit's
+  files, installs packages and builds there, and deploys exactly what it built, so nothing
+  uncommitted or unmerged in your working folder reaches the deployment. The install, build and
+  synthesis run with an empty environment and a temporary home folder, so no Node, npm or CDK
+  setting of yours changes what is built; only the final AWS step sees your AWS settings. The
+  fresh install adds a few minutes.
+
+`diff` works from any commit, so a change can be previewed before it merges. It compares
+templates only (CDK's `--method=template`), so a preview writes nothing in AWS. Preview only
+commits from maintainers: a preview installs and runs the commit's own code on your machine, as
+you. A contribution from outside is checked first in CI or a container without credentials, as
+[CONTRIBUTING.md](../../CONTRIBUTING.md) describes under "For maintainers".
+
+To roll back to a commit from before `deploy.sh` existed, run today's `deploy.sh` and name the
+commit before the configuration: `scripts/deploy.sh --commit <commit> <config> deploy --all`. The
+commit must be on `main`, and it is copied and built the same way.
+
+Because the install uses a temporary home folder, it does not read an `.npmrc` in yours. A private
+package registry works if you set `npm_config_registry` (and, behind a proxy, `HTTPS_PROXY` and
+`NODE_EXTRA_CA_CERTS`); one that needs a password from `.npmrc` does not.
 
 Options reaching CDK are limited to stack names, `--all`, `--exclusively`, `--require-approval`,
 `--profile` and, for `destroy`, `--force`. Running CDK yourself skips these checks: they guard
@@ -147,7 +165,9 @@ against mistakes, and AWS permissions remain what limits who can deploy.
 
 Bootstrapping creates the staging bucket and roles CDK deploys through, in the account and region
 the configuration names. It is always checked, even for a disposable configuration, because it
-changes a setup stack the whole account and region share. `deploy` stops to ask before it creates
+changes a setup stack the whole account and region share. Like a deploy, it builds the web
+interface and synthesizes the app in a fresh copy first, because CDK runs the app even to
+bootstrap. `deploy` stops to ask before it creates
 IAM permissions; answer `y`, or add `--require-approval never` to an unattended deploy you have
 already previewed with `diff`. A first deploy takes about fifteen minutes, most of it the
 CloudFront distribution.
@@ -416,7 +436,10 @@ MUSTER_CONFIG=infrastructure/config/prod.json make smoke    # or name another de
 `make smoke` is `make smoke-quick` followed, when processing is on, by the rebuild cycle described
 under [Rebuilding the inventory](#rebuilding-the-inventory). That cycle pauses processing for
 about 30 minutes and deploys twice. In a deployment people rely on, run `make smoke-quick` after
-each deploy and the full `make smoke` only when a pause is acceptable.
+each deploy and the full `make smoke` only when a pause is acceptable. The rebuild cycle deploys, so
+`make smoke` runs it through `scripts/deploy.sh` (see [Deploy](#deploy)): for any configuration but
+a disposable one, the commit checked out must be on `main`, and the cycle runs from a fresh copy
+of it.
 
 It needs the same AWS credentials as the deploy, plus `curl` 7.75 or later, `jq`, and `pnpm`. Before it
 changes anything, it checks four things and stops if any fails:
@@ -1238,8 +1261,9 @@ deployed runner's (and, when resuming, the run's).
 a fresh generation with 4 shards (unless your configuration names `rebuild.shards`), compares,
 and deploys your configuration again, checking that the runner, its role and the target table are
 gone and the pipeline is running. It takes about 30 minutes and never edits your configuration
-file. `make smoke-quick` skips it. For a configuration other than a disposable one, run the cycle as
-`scripts/deploy.sh <config> run smoke-rebuild.sh` (see [Deploy](#deploy)).
+file. `make smoke-quick` skips it. `make smoke` runs the cycle as
+`scripts/deploy.sh <config> run smoke-rebuild.sh`, which for a configuration other than a
+disposable one runs it from a fresh copy of the checked-out commit, on `main` (see [Deploy](#deploy)).
 
 Under `removalPolicy: retain`, discarding a rebuild (by hand or by `make smoke`) removes the
 runner and its role, but leaves two things for you to delete: the target table and the runner's
@@ -1248,7 +1272,8 @@ its next cycle would create both again. Before anything else, `make smoke` check
 configuration's table generations (observations, control and inventory) and live tables are exactly
 the deployed storage stack's, and refuses if they differ. So an out-of-date configuration file can
 never make it redeploy without a live table, or point at the live table as a leftover. Run
-`scripts/smoke-rebuild.sh --preflight` to see those checks on their own; it changes nothing.
+`scripts/deploy.sh <config> run smoke-rebuild.sh --preflight` to see those checks on their own; it
+changes nothing.
 
 `make smoke` calls something a leftover only on proof that an earlier rebuild of this deployment
 made it. A rebuild's target table carries two tags, `muster:rebuild-target` (its generation, `gN`)
@@ -1570,7 +1595,7 @@ scripts/deploy.sh infrastructure/config/prod.json run restore.sh --run-id restor
 
 `deploy.sh` runs the script from a fresh copy of a commit on `main`, like a deploy (see
 [Deploy](#deploy)); the restore refuses to start any other way, except with a disposable
-configuration, where `scripts/restore.sh <config> --run-id …` also works.
+configuration, where `bash scripts/restore.sh <config> --run-id …` also works.
 
 The script builds every stage's configuration itself; you never edit one by hand. Before freezing
 anything it checks every stage's configuration with the deployment's own validator, and that the
@@ -1629,8 +1654,8 @@ paused throughout (so nothing lands in tables it discards), a comparison of the 
 observations and inventory with the live ones, the measured rate per shard, and then your
 configuration deployed again, checking the fresh tables, the scratch table and the runner are
 gone. It never makes the switch. It takes one to two hours and pauses dev's ingestion for that
-long, so it is separate from `make smoke`. Elsewhere, run it as
-`scripts/deploy.sh <config> run smoke-restore.sh` with `SMOKE_CONFIRM` set. It prints the runner's own working time by phase, the
+long, so it is separate from `make smoke`. It goes through `scripts/deploy.sh`, like the rebuild
+cycle, so elsewhere set `MUSTER_CONFIG` and `SMOKE_CONFIRM` and run it from a commit on `main`. It prints the runner's own working time by phase, the
 sum over the shards and the slowest one, apart from the waits between invocations, and each
 phase's requests by kind: how many, how long each took, and how many were in flight on average.
 The latest runs measured about 160 occurrences a second per shard in the evidence pass while

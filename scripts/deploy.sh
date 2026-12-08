@@ -1,30 +1,41 @@
 #!/usr/bin/env bash
 # Run a CDK step for a deployment configuration (INV-DEP1).
 #
-#   scripts/deploy.sh [--copy] CONFIG diff|deploy|destroy [STACK...] [OPTIONS]
-#   scripts/deploy.sh [--copy] CONFIG bootstrap [--profile NAME]
-#   scripts/deploy.sh CONFIG run restore.sh|smoke-rebuild.sh|smoke-restore.sh [ARGS...]
+#   scripts/deploy.sh [--copy] [--commit REF] CONFIG diff|deploy|destroy [STACK...] [OPTIONS]
+#   scripts/deploy.sh [--copy] [--commit REF] CONFIG bootstrap [--profile NAME]
+#   scripts/deploy.sh [--commit REF] CONFIG run restore.sh|smoke-rebuild.sh|smoke-restore.sh [ARGS...]
 #
-# --copy selects the evidence-copy app (bin/evidence-copy.ts) instead of the main one. OPTIONS are
-# --all, --exclusively (-e), --require-approval VALUE, --profile NAME and, for destroy, --force
-# (-f). Nothing else reaches CDK: no other app, saved build or context. bootstrap takes no target;
-# it bootstraps the account and region the configuration names (with --copy, the evidence copy's).
+# --copy selects the evidence-copy app (bin/evidence-copy.ts) instead of the main one, and needs
+# evidenceCopy.enabled. --commit deploys another commit than the one checked out (a rollback to a
+# commit older than this script, say). OPTIONS are --all, --exclusively (-e), --require-approval
+# VALUE, --profile NAME and, for destroy, --force (-f). Nothing else reaches CDK: no other app,
+# build, output or context. bootstrap takes no target: it bootstraps the account and region the
+# configuration names (with --copy, the evidence copy's). CDK reads the app even to bootstrap, so
+# bootstrap synthesizes the main app first, as deploy does. diff compares templates only, so it
+# changes nothing in AWS.
+#
+# The configuration file is read once, into a private copy that every check and step uses.
 #
 # A configuration is disposable when its environment is dev or test and its removalPolicy is
 # destroy. Its stacks are deployed from this working folder, as they are. Every other
-# configuration is checked, and so is every bootstrap, since that changes CDK's shared setup stack
-# in the account:
-#   - deployRepository in the configuration names the repository whose main branch may deploy;
-#     a git remote with that address must exist, and its main is fetched afresh;
-#   - the checked-out commit must be on that main (an older commit is fine: a rollback);
+# configuration is checked, and so is every bootstrap, since that changes a setup stack the whole
+# account and region share:
+#   - the configuration names its account and region, and deployRepository: the repository whose
+#     main branch may deploy it, spelled as a git remote here spells it;
+#   - that main is fetched afresh, and the commit must be on it (an older one is fine: a rollback);
 #   - the commit must hold no symbolic link or submodule;
-#   - the commit's own files are then copied into a temporary folder (git archive), packages are
-#     installed there afresh into a temporary store, the web interface is built there, the app is
-#     synthesized there, the staged web files must match that fresh build, and CDK deploys exactly
-#     that synthesized result. Nothing left in the working folder can reach the deployment.
-# diff on a checked configuration is a preview: it runs from any commit, in the same kind of copy,
-# which is removed afterwards. run prepares the copy, with every check, and runs the operator
-# script from it; given a checked configuration, those scripts refuse to start anywhere else.
+#   - the commit is copied into a temporary folder, and every file there is checked against the
+#     commit's own record of it; packages are installed there afresh, the web interface is built
+#     and the app synthesized there, the web files CDK staged must be exactly that build, and CDK
+#     deploys exactly that synthesized result;
+#   - installing, building and synthesizing see only PATH, a temporary home and proxy settings;
+#     CDK's AWS step also sees your AWS_* settings and your ~/.aws folder, and nothing else of
+#     yours: no Node, npm or CDK setting.
+# diff on a checked configuration is a preview of any commit, in the same kind of copy. It runs
+# that commit's code, so preview only commits you would run yourself (AGENTS.md: a branch from
+# outside the maintainers is data). run prepares the copy with every check and runs the operator
+# script from it, in the same clean environment; given a checked configuration, those scripts
+# refuse to start anywhere else.
 #
 # A guard against mistakes, not a security boundary: running CDK or CloudFormation by hand, or
 # acting in AWS directly, is outside it. AWS permissions are the boundary.
@@ -39,38 +50,61 @@ for tool in git jq pnpm tar; do command -v "$tool" >/dev/null || die "$tool is r
 
 APP_MAIN='npx tsx bin/muster.ts'
 APP_COPY='npx tsx bin/evidence-copy.ts'
-APP=$APP_MAIN COPY=0
-if [[ ${1:-} == --copy ]]; then APP=$APP_COPY COPY=1; shift; fi
+APP=$APP_MAIN COPY=0 PICK=''
+while [[ ${1:-} == --* ]]; do
+  case $1 in
+    --copy) APP=$APP_COPY COPY=1; shift ;;
+    --commit) [[ -n ${2:-} ]] || die "--commit takes a commit"; PICK=$2; shift 2 ;;
+    --commit=*) PICK=${1#*=}; [[ -n $PICK ]] || die "--commit takes a commit"; shift ;;
+    *) usage ;;
+  esac
+done
 [[ $# -ge 2 ]] || usage
-CONFIG=$1 COMMAND=$2; shift 2
-[[ -f $CONFIG ]] || die "no configuration file at $CONFIG"
-CONFIG="$(cd "$(dirname "$CONFIG")" && pwd -P)/$(basename "$CONFIG")"
-jq -e 'type == "object"' "$CONFIG" >/dev/null 2>&1 || die "$CONFIG is not a JSON object"
+ORIG_CONFIG=$1 COMMAND=$2; shift 2
+[[ -f $ORIG_CONFIG ]] || die "no configuration file at $ORIG_CONFIG"
+ORIG_CONFIG="$(cd "$(dirname "$ORIG_CONFIG")" && pwd -P)/$(basename "$ORIG_CONFIG")"
+
+TMP=$(mktemp -d) || die "cannot create a temporary directory"
+[[ -n $TMP && -d $TMP && $TMP != / ]] || die "no temporary directory"
+TMP=$(cd "$TMP" && pwd -P)
+MAIN_REF=''
+cleanup() {
+  [[ -z $MAIN_REF ]] || git -c core.hooksPath=/dev/null -C "$ROOT" update-ref -d "$MAIN_REF" 2>/dev/null || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+# The configuration as it is now: every check and step below reads these bytes, so editing or
+# replacing the file meanwhile changes nothing here.
+CONFIG="$TMP/config.json"
+cp -- "$ORIG_CONFIG" "$CONFIG" || die "cannot read $ORIG_CONFIG"
+jq -e 'type == "object"' "$CONFIG" >/dev/null 2>&1 || die "$ORIG_CONFIG is not a JSON object"
 
 # ---- What reaches CDK: a short list of options, checked one by one.
 CDK_ARGS=() SCRIPT='' SCRIPT_ARGS=()
+profile_ok() { [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] || die "--profile takes a profile name"; }
+approval_ok() { [[ $1 =~ ^(never|any-change|broadening)$ ]] || die "--require-approval takes never, any-change or broadening"; }
 case $COMMAND in
   diff | deploy | destroy)
     while [[ $# -gt 0 ]]; do
       case $1 in
         --all | --exclusively | -e) CDK_ARGS+=("$1") ;;
         --force | -f) [[ $COMMAND == destroy ]] || die "$1 is for destroy only"; CDK_ARGS+=("$1") ;;
-        --require-approval) [[ ${2:-} =~ ^(never|any-change|broadening)$ ]] || die "--require-approval takes never, any-change or broadening"
-          CDK_ARGS+=("$1" "$2"); shift ;;
-        --require-approval=*) [[ ${1#*=} =~ ^(never|any-change|broadening)$ ]] || die "--require-approval takes never, any-change or broadening"
-          CDK_ARGS+=("$1") ;;
-        --profile) [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] || die "--profile takes a profile name"; CDK_ARGS+=("$1" "$2"); shift ;;
-        --profile=*) [[ ${1#*=} =~ ^[A-Za-z0-9._-]+$ ]] || die "--profile takes a profile name"; CDK_ARGS+=("$1") ;;
+        --require-approval) approval_ok "${2:-}"; CDK_ARGS+=("$1" "$2"); shift ;;
+        --require-approval=*) approval_ok "${1#*=}"; CDK_ARGS+=("$1") ;;
+        --profile) profile_ok "${2:-}"; CDK_ARGS+=("$1" "$2"); shift ;;
+        --profile=*) profile_ok "${1#*=}"; CDK_ARGS+=("$1") ;;
         -*) die "$1 is not passed to CDK (allowed: --all, --exclusively, --require-approval, --profile, --force for destroy)" ;;
         *) [[ $1 =~ ^[A-Za-z0-9*][A-Za-z0-9*-]*$ ]] || die "not a stack name: $1"; CDK_ARGS+=("$1") ;;
       esac
       shift
-    done ;;
+    done
+    # A preview compares templates only: no change set, no upload, nothing written in AWS.
+    [[ $COMMAND == diff ]] && CDK_ARGS=(--method=template ${CDK_ARGS[@]+"${CDK_ARGS[@]}"}) ;;
   bootstrap)
     while [[ $# -gt 0 ]]; do
       case $1 in
-        --profile) [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] || die "--profile takes a profile name"; CDK_ARGS+=("$1" "$2"); shift ;;
-        --profile=*) [[ ${1#*=} =~ ^[A-Za-z0-9._-]+$ ]] || die "--profile takes a profile name"; CDK_ARGS+=("$1") ;;
+        --profile) profile_ok "${2:-}"; CDK_ARGS+=("$1" "$2"); shift ;;
+        --profile=*) profile_ok "${1#*=}"; CDK_ARGS+=("$1") ;;
         *) die "bootstrap takes no target or other option ($1): it bootstraps the account and region the configuration names" ;;
       esac
       shift
@@ -78,14 +112,15 @@ case $COMMAND in
   run)
     [[ $COPY -eq 0 ]] || die "--copy does not apply to run"
     SCRIPT=${1:-}; shift || true
-    # The script works on the configuration given here: restore.sh takes it as its argument, the
-    # smoke scripts read it from MUSTER_CONFIG.
+    # The script reads the configuration file itself, and checks it again: restore.sh takes it as
+    # its argument (and may update it at the end, when you say so), the smoke scripts read it from
+    # MUSTER_CONFIG.
     case $SCRIPT in
-      restore.sh) SCRIPT_ARGS=("$CONFIG" "$@") ;;
+      restore.sh) SCRIPT_ARGS=("$ORIG_CONFIG" "$@") ;;
       smoke-rebuild.sh) [[ $# -eq 0 || ($# -eq 1 && $1 == --preflight) ]] ||
-          die "smoke-rebuild.sh takes only --preflight here; its configuration is $CONFIG"
+          die "smoke-rebuild.sh takes only --preflight here; its configuration is $ORIG_CONFIG"
         SCRIPT_ARGS=("$@") ;;
-      smoke-restore.sh) [[ $# -eq 0 ]] || die "smoke-restore.sh takes no arguments here; its configuration is $CONFIG" ;;
+      smoke-restore.sh) [[ $# -eq 0 ]] || die "smoke-restore.sh takes no arguments here; its configuration is $ORIG_CONFIG" ;;
       *) die "run takes restore.sh, smoke-rebuild.sh or smoke-restore.sh" ;;
     esac ;;
   *) usage ;;
@@ -93,14 +128,18 @@ esac
 
 ENVIRONMENT=$(jq -r '.environment // ""' "$CONFIG")
 REMOVAL=$(jq -r '.removalPolicy // ""' "$CONFIG")
-HOSTING=$(jq -r 'if .web.hosting == true then "true" else "false" end' "$CONFIG")
 DISPOSABLE=0
 [[ ($ENVIRONMENT == dev || $ENVIRONMENT == test) && $REMOVAL == destroy ]] && DISPOSABLE=1
+# Bootstrap synthesizes the main app whatever the target: CDK only needs a finished result to read.
+[[ $COMMAND == bootstrap ]] && APP=$APP_MAIN
 WEB=0
-[[ $COPY -eq 0 && $HOSTING == true && $COMMAND != bootstrap ]] && WEB=1
+[[ $APP == "$APP_MAIN" && $(jq -r '.web.hosting == true' "$CONFIG") == true ]] && WEB=1
+if [[ $COPY -eq 1 ]]; then
+  [[ $(jq -r '.evidenceCopy.enabled == true' "$CONFIG") == true ]] || die "$ORIG_CONFIG does not enable evidenceCopy; --copy has nothing to work on"
+fi
 if [[ $COMMAND == bootstrap ]]; then
-  # The configuration's own account and region (with --copy, the evidence copy's). A bootstrap
-  # given an account and region does not run the app, so nothing is built or synthesized for it.
+  # The configuration's own account and region (with --copy, the evidence copy's, which default to
+  # the deployment's).
   if [[ $COPY -eq 1 ]]; then
     TARGET_ACCOUNT=$(jq -r '.evidenceCopy.account // .account // ""' "$CONFIG")
     TARGET_REGION=$(jq -r '.evidenceCopy.region // .region // ""' "$CONFIG")
@@ -108,110 +147,203 @@ if [[ $COMMAND == bootstrap ]]; then
     TARGET_ACCOUNT=$(jq -r '.account // ""' "$CONFIG") TARGET_REGION=$(jq -r '.region // ""' "$CONFIG")
   fi
   [[ $TARGET_ACCOUNT =~ ^[0-9]{12}$ && $TARGET_REGION =~ ^[a-z]{2}(-gov)?(-iso[a-z]?)?-[a-z]+-[0-9]$ ]] ||
-    die "$CONFIG names no account and region to bootstrap"
+    die "$ORIG_CONFIG names no account and region to bootstrap"
 fi
 
 # ---- A disposable configuration: this working folder, as it is.
 if [[ $DISPOSABLE -eq 1 && $COMMAND != bootstrap ]]; then
+  [[ -z $PICK ]] || die "--commit is for a checked configuration; a disposable one deploys this working folder"
   if [[ $COMMAND == run ]]; then
-    exec env MUSTER_CONFIG="$CONFIG" MUSTER_DEPLOY_CONFIG="$CONFIG" bash "$ROOT/scripts/$SCRIPT" "${SCRIPT_ARGS[@]}"
+    (env -u MUSTER_DEPLOY_ROOT -u MUSTER_DEPLOY_REPOSITORY MUSTER_CONFIG="$ORIG_CONFIG" \
+      bash "$ROOT/scripts/$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}) && rc=0 || rc=$?
+    exit "$rc"
   fi
   if [[ $WEB -eq 1 ]]; then
     pnpm --dir "$ROOT" --filter @muster/frontend -s build >&2 || die "cannot build the web interface"
   fi
-  cd "$ROOT/infrastructure"
-  exec env MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$COMMAND" --app "$APP" "${CDK_ARGS[@]}"
+  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$COMMAND" --app "$APP" \
+    ${CDK_ARGS[@]+"${CDK_ARGS[@]}"}) && rc=0 || rc=$?
+  exit "$rc"
 fi
 
 # ---- A checked configuration, or a bootstrap.
-# Git reads this checkout only: no setting in the environment may point it elsewhere.
+[[ $(jq -r '.account // ""' "$CONFIG") =~ ^[0-9]{12}$ && $(jq -r '.region // ""' "$CONFIG") =~ ^[a-z0-9-]+$ ]] ||
+  die "$ORIG_CONFIG must name its account and region: a checked configuration deploys only where it says"
+# Git reads this checkout only, with no hook, no replaced object and no graft: no setting in the
+# environment may point it elsewhere or change what a commit holds.
 while read -r var; do unset "$var"; done < <(compgen -e | grep '^GIT_' || true)
-export GIT_TERMINAL_PROMPT=0
-g() { git -C "$ROOT" "$@"; }
+export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
+g() { git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null -C "$ROOT" "$@"; }
 top=$(g rev-parse --show-toplevel 2>/dev/null) || die "$ROOT is not a git checkout: deploy from a clone of the repository"
 [[ "$(cd "$top" && pwd -P)" == "$ROOT" ]] || die "$ROOT is not the top of a git checkout"
-COMMIT=$(g rev-parse --verify --quiet 'HEAD^{commit}') || die "no commit is checked out"
+if [[ -n $PICK ]]; then
+  COMMIT=$(g rev-parse --verify --quiet "$PICK^{commit}") || die "no commit $PICK"
+else
+  COMMIT=$(g rev-parse --verify --quiet 'HEAD^{commit}') || die "no commit is checked out"
+fi
 [[ $(g rev-parse --is-shallow-repository) == false ]] ||
   die "this clone is shallow, so its history cannot be checked: run git fetch --unshallow"
+
+# canon ADDRESS: one spelling per repository address. Scheme and host are not case sensitive; the
+# port (a default one aside), the path and its case are kept. A user name or password is dropped,
+# and user@host:path is the ssh address it stands for.
+canon() {
+  local a=$1 scheme auth path host port
+  a=${a%/}; a=${a%.git}; a=${a%/}
+  if [[ $a =~ ^([A-Za-z][A-Za-z0-9+.-]*)://([^/]*)(.*)$ ]]; then
+    scheme=${BASH_REMATCH[1],,} auth=${BASH_REMATCH[2]##*@} path=${BASH_REMATCH[3]}
+    [[ $scheme == file ]] && { printf '%s' "$path"; return; }
+    host=${auth%%:*} port=''
+    [[ $auth == *:* ]] && port=${auth#*:}
+    [[ $scheme:$port == https:443 || $scheme:$port == ssh:22 || $scheme:$port == http:80 ]] && port=''
+    printf '%s://%s%s%s' "$scheme" "${host,,}" "${port:+:$port}" "$path"
+  elif [[ $a =~ ^([^@/:]+@)?([^/:]+):(.*)$ ]]; then
+    path=${BASH_REMATCH[3]}
+    [[ $path == /* ]] || path=/$path
+    printf 'ssh://%s%s' "${BASH_REMATCH[2],,}" "$path"
+  else
+    printf '%s' "$a"
+  fi
+}
+# redact ADDRESS: the address without any password, for messages.
+redact() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
 
 if [[ $COMMAND == diff ]]; then
   note "a preview of $COMMIT; a deploy of this configuration needs a commit on the designated main"
 else
-  # norm URL: host and path, lower case, without a scheme, user, port, trailing slash or .git.
-  norm() {
-    local u=${1,,}
-    u=${u%/}; u=${u%.git}; u=${u%/}
-    case $u in
-      *://*) u=${u#*://}; u=${u#*@}; local host=${u%%/*} path=${u#*/}; u="${host%%:*}/$path" ;;
-      *@*:*) u=${u#*@}; u="${u%%:*}/${u#*:}" ;;
-    esac
-    printf '%s' "$u"
-  }
   WANT=$(jq -r 'if (.deployRepository | type) == "string" then .deployRepository else "" end' "$CONFIG")
-  [[ -n $WANT ]] || die "$CONFIG has no deployRepository: name the repository whose main branch may deploy (see infrastructure/config/dev.example.json)"
+  [[ -n $WANT ]] || die "$ORIG_CONFIG has no deployRepository: name the repository whose main branch may deploy (see infrastructure/config/dev.example.json)"
+  # The forms the configuration's validator accepts; no remote helper (::) or relative path.
+  [[ $WANT =~ ^(https://|ssh://|file://|git@[^[:space:]:/]+:|/)[^[:space:]\"\\]+$ && $WANT != *::* ]] ||
+    die "deployRepository in $ORIG_CONFIG is not a git remote address (https://, ssh://, the git@ form or a local path)"
   REMOTE=''
   while read -r r; do
     [[ -n $r ]] || continue
-    if [[ $(norm "$(g remote get-url "$r")") == "$(norm "$WANT")" ]]; then REMOTE=$r; break; fi
+    if [[ $(canon "$(g remote get-url "$r")") == "$(canon "$WANT")" ]]; then REMOTE=$r; break; fi
   done < <(g remote)
-  [[ -n $REMOTE ]] || die "no git remote has the address $WANT (deployRepository); add one with git remote add"
-  note "checking against main of $REMOTE ($(g remote get-url "$REMOTE"))"
-  g fetch --quiet --no-tags "$REMOTE" "+refs/heads/main:refs/remotes/$REMOTE/main" ||
+  [[ -n $REMOTE ]] || die "no git remote has the address $(redact "$WANT") (deployRepository); add one with git remote add, spelled the same way"
+  note "checking against main of $REMOTE ($(redact "$(g remote get-url "$REMOTE")"))"
+  # Into a reference of this run's own, so nothing else fetching meanwhile can change what is checked.
+  MAIN_REF="refs/muster-deploy/$$-$RANDOM"
+  g fetch --quiet --no-tags --no-write-fetch-head "$REMOTE" "+refs/heads/main:$MAIN_REF" ||
     die "cannot fetch main from $REMOTE; nothing deployed"
-  g merge-base --is-ancestor "$COMMIT" "refs/remotes/$REMOTE/main" ||
+  MAIN=$(g rev-parse --verify --quiet "$MAIN_REF^{commit}") || die "no main fetched from $REMOTE"
+  g update-ref -d "$MAIN_REF" && MAIN_REF=''
+  g merge-base --is-ancestor "$COMMIT" "$MAIN" ||
     die "commit $COMMIT is not on main of $REMOTE: merge it first, or check out main"
 fi
-if [[ -n $(g ls-tree -r "$COMMIT" | awk '$1 == "120000" || $1 == "160000"') ]]; then
-  die "commit $COMMIT holds a symbolic link or submodule, which could point the build outside the repository"
+
+# The commit's files: regular files only, each with its mode and object.
+g ls-tree -r -z --full-tree "$COMMIT" > "$TMP/tree" || die "cannot read commit $COMMIT"
+EXPECT_PATHS=() EXPECT_MODES=() EXPECT_OIDS=()
+while IFS= read -r -d '' entry; do
+  meta=${entry%%$'\t'*} path=${entry#*$'\t'}
+  read -r mode type oid <<<"$meta"
+  [[ $type == blob && ($mode == 100644 || $mode == 100755) ]] ||
+    die "commit $COMMIT holds a symbolic link or submodule ($path), which could point the build outside the repository"
+  [[ $path != *$'\n'* ]] || die "commit $COMMIT holds a file name with a line break"
+  EXPECT_PATHS+=("$path") EXPECT_MODES+=("$mode") EXPECT_OIDS+=("$oid")
+done < "$TMP/tree"
+[[ ${#EXPECT_PATHS[@]} -gt 0 ]] || die "commit $COMMIT holds no files"
+if [[ -n $PICK ]]; then
+  note "deploying commit $COMMIT, not the one checked out"
+elif [[ -n $(g status --porcelain) ]]; then
+  note "uncommitted changes in $ROOT are left out: the copy holds commit $COMMIT only"
 fi
-[[ -z $(g status --porcelain) ]] || note "uncommitted changes in $ROOT are left out: the copy holds commit $COMMIT only"
 
-# ---- A fresh copy of the commit, built in a temporary folder.
-TMP=$(mktemp -d) || die "cannot create a temporary directory"
-[[ -n $TMP && -d $TMP && $TMP != / ]] || die "no temporary directory"
-TMP=$(cd "$TMP" && pwd -P)
-trap 'rm -rf "$TMP"' EXIT
-mkdir "$TMP/src" "$TMP/home" "$TMP/store"
-g archive --format=tar "$COMMIT" | tar -x -C "$TMP/src" || die "cannot copy commit $COMMIT"
-
-# Installs, builds and synthesis see only PATH, a temporary HOME and any proxy settings (with
-# the extra certificate authority a TLS-inspecting proxy needs).
-clean_env=(env -i PATH="$PATH" HOME="$TMP/home")
-for var in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy NODE_EXTRA_CA_CERTS; do
-  [[ -n ${!var:-} ]] && clean_env+=("$var=${!var}")
+# ---- A fresh copy of the commit, checked file by file, and built in a temporary folder.
+mkdir "$TMP/src" "$TMP/home" "$TMP/awshome" "$TMP/store"
+g archive --format=tar "$COMMIT" | env -u TAR_OPTIONS tar -x -f - -C "$TMP/src" ||
+  die "cannot copy commit $COMMIT"
+# No local archive rule or extraction setting may add, drop or change a file.
+[[ -z $(find "$TMP/src" ! -type f ! -type d -print -quit) ]] || die "the copy of $COMMIT holds something other than files"
+[[ $(find "$TMP/src" -type f | wc -l) -eq ${#EXPECT_PATHS[@]} ]] || die "the copy of $COMMIT does not hold exactly its files"
+for path in "${EXPECT_PATHS[@]}"; do printf '%s\n' "$TMP/src/$path"; done > "$TMP/paths"
+mapfile -t GOT_OIDS < <(g hash-object --no-filters --stdin-paths < "$TMP/paths") || die "cannot check the copy of $COMMIT"
+[[ ${#GOT_OIDS[@]} -eq ${#EXPECT_PATHS[@]} ]] || die "cannot check the copy of $COMMIT"
+for i in "${!EXPECT_PATHS[@]}"; do
+  f="$TMP/src/${EXPECT_PATHS[$i]}"
+  [[ ${GOT_OIDS[$i]} == "${EXPECT_OIDS[$i]}" ]] || die "the copy of ${EXPECT_PATHS[$i]} differs from commit $COMMIT"
+  if [[ ${EXPECT_MODES[$i]} == 100755 ]]; then [[ -x $f ]]; else [[ ! -x $f ]]; fi ||
+    die "the copy of ${EXPECT_PATHS[$i]} has the wrong mode"
 done
+
+# Installing, building and synthesizing see only PATH, a temporary home, any proxy settings (with
+# the extra certificate authority a TLS-inspecting proxy needs), a package registry setting (the
+# lockfile's checksums still decide what is installed) and corepack's cache of pnpm, so the pnpm
+# you have is used rather than fetched again. Steps that reach AWS also see AWS_* settings and,
+# through their own temporary home, your ~/.aws folder.
+base_env=(env -i PATH="$PATH" HOME="$TMP/home")
+for var in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy NODE_EXTRA_CA_CERTS \
+  npm_config_registry NPM_CONFIG_REGISTRY; do
+  [[ -n ${!var:-} ]] && base_env+=("$var=${!var}")
+done
+corepack_home=${COREPACK_HOME:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/node/corepack}
+[[ -d $corepack_home ]] && base_env+=(COREPACK_HOME="$corepack_home")
+aws_env=("${base_env[@]}" HOME="$TMP/awshome")
+while read -r var; do aws_env+=("$var=${!var}"); done < <(compgen -e | grep '^AWS_' || true)
+[[ -d ${HOME:-/nonexistent}/.aws ]] && ln -s "$HOME/.aws" "$TMP/awshome/.aws"
+
 note "installing packages afresh in $TMP/src"
-(cd "$TMP/src" && "${clean_env[@]}" pnpm install --frozen-lockfile --store-dir "$TMP/store" \
+(cd "$TMP/src" && "${base_env[@]}" pnpm install --frozen-lockfile --store-dir "$TMP/store" \
   --config.side-effects-cache=false >&2) || die "the package install failed; nothing deployed"
 if [[ $WEB -eq 1 ]]; then
-  (cd "$TMP/src" && "${clean_env[@]}" pnpm --filter @muster/frontend -s build >&2) ||
+  (cd "$TMP/src" && "${base_env[@]}" pnpm --filter @muster/frontend -s build >&2) ||
     die "cannot build the web interface; nothing deployed"
 fi
 
 if [[ $COMMAND == run ]]; then
+  # The operator script's own settings pass through; nothing else of yours reaches its CDK steps.
+  ops_env=("${aws_env[@]}" MUSTER_RESTORE_STATE="${MUSTER_RESTORE_STATE:-$HOME/.muster-restore}")
+  while read -r var; do ops_env+=("$var=${!var}"); done < <(compgen -e |
+    grep -E '^(MUSTER_|SMOKE_CONFIRM$|VERIFY_CONFIRM$|TERM$|LANG$|LC_[A-Z]+$|TZ$|TMPDIR$)' |
+    grep -v -E '^MUSTER_(CONFIG|DEPLOY_ROOT|DEPLOY_REPOSITORY|RESTORE_STATE)$' || true)
   note "running $SCRIPT from $TMP/src"
-  (cd "$TMP/src" && MUSTER_CONFIG="$CONFIG" MUSTER_DEPLOY_ROOT="$TMP/src" MUSTER_DEPLOY_CONFIG="$CONFIG" \
-    bash "$TMP/src/scripts/$SCRIPT" "${SCRIPT_ARGS[@]}") && rc=0 || rc=$?
+  (cd "$TMP/src" && "${ops_env[@]}" MUSTER_CONFIG="$ORIG_CONFIG" MUSTER_DEPLOY_ROOT="$TMP/src" \
+    MUSTER_DEPLOY_REPOSITORY="$WANT" bash "$TMP/src/scripts/$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}) && rc=0 || rc=$?
   exit "$rc"
 fi
 
-# The last step runs with your AWS settings, and reads the synthesized result only: no app code.
-cdk() { (cd "$TMP/src/infrastructure" && env -u NODE_OPTIONS MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$@"); }
-if [[ $COMMAND == bootstrap ]]; then
-  cdk bootstrap "${CDK_ARGS[@]}" "aws://$TARGET_ACCOUNT/$TARGET_REGION"
-  exit
-fi
-
-(cd "$TMP/src/infrastructure" && "${clean_env[@]}" MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk synth --quiet \
+(cd "$TMP/src/infrastructure" && "${base_env[@]}" MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk synth --quiet \
   --app "$APP" --output "$TMP/out" >&2) || die "synthesis failed; nothing deployed"
 
-# The web files CDK staged must be exactly the fresh build (the generated config.json aside).
+# The web files the deployment uploads, as its template names them, must be exactly the fresh
+# build; the deployment's other source must be its generated config.json alone.
 if [[ $WEB -eq 1 ]]; then
-  staged=()
-  for d in "$TMP/out"/asset.*/; do [[ -f $d/index.html ]] && staged+=("${d%/}"); done
-  [[ ${#staged[@]} -eq 1 ]] || die "expected one staged web asset, found ${#staged[@]}; nothing deployed"
-  diff -r -x config.json "$TMP/src/frontend/dist" "${staged[0]}" >/dev/null ||
+  OUT="$TMP/out"
+  mapfile -t tpls < <(grep -l '"Custom::CDKBucketDeployment"' "$OUT"/*.template.json || true)
+  [[ ${#tpls[@]} -eq 1 ]] || die "expected one web deployment in the synthesized templates, found ${#tpls[@]}; nothing deployed"
+  manifest=${tpls[0]%.template.json}.assets.json
+  # Read into a variable first: a failure inside <(...) would not reach the || below.
+  keys_text=$(jq -r '[.Resources[] | select(.Type == "Custom::CDKBucketDeployment")]
+    | if length == 1 then .[0].Properties.SourceObjectKeys else error("deployments") end
+    | if type == "array" and length == 2 and all(.[]; type == "string") then .[] else error("keys") end' "${tpls[0]}") ||
+    die "cannot read the web deployment's sources; nothing deployed"
+  mapfile -t keys <<<"$keys_text"
+  [[ ${#keys[@]} -eq 2 ]] || die "cannot read the web deployment's sources; nothing deployed"
+  site='' generated=''
+  for key in "${keys[@]}"; do
+    dir=$(jq -r --arg h "${key%.zip}" '.files[$h].source | select(.packaging == "zip") | .path // empty' "$manifest")
+    [[ $dir =~ ^asset\.[0-9a-f]+$ && -d $OUT/$dir ]] || die "the web deployment names an asset that was not staged; nothing deployed"
+    if [[ -f $OUT/$dir/index.html ]]; then site=$OUT/$dir; else generated=$OUT/$dir; fi
+  done
+  [[ -n $site && -n $generated ]] || die "the web deployment's sources are not the site and its config.json; nothing deployed"
+  [[ $(cd "$generated" && find . -mindepth 1) == ./config.json ]] ||
+    die "the web deployment's generated source holds more than config.json; nothing deployed"
+  [[ -z $(find "$site" ! -type f ! -type d -print -quit) ]] || die "the staged web files include something other than files; nothing deployed"
+  dist="$TMP/src/frontend/dist"
+  [[ "$(cd "$dist" && find . -type f ! -path ./config.json | LC_ALL=C sort)" == "$(cd "$site" && find . -type f | LC_ALL=C sort)" ]] ||
     die "the staged web files differ from the fresh build; nothing deployed"
+  while IFS= read -r f; do
+    cmp -s "$dist/$f" "$site/$f" || die "the staged web files differ from the fresh build; nothing deployed"
+  done < <(cd "$site" && find . -type f)
 fi
 
-cdk "$COMMAND" --app "$TMP/out" "${CDK_ARGS[@]}"
+# The step with your AWS settings reads the synthesized result only: no app code runs in it.
+cdk_aws() { (cd "$TMP/src/infrastructure" && "${aws_env[@]}" MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$@"); }
+if [[ $COMMAND == bootstrap ]]; then
+  cdk_aws bootstrap --app "$TMP/out" ${CDK_ARGS[@]+"${CDK_ARGS[@]}"} "aws://$TARGET_ACCOUNT/$TARGET_REGION" && rc=0 || rc=$?
+else
+  cdk_aws "$COMMAND" --app "$TMP/out" ${CDK_ARGS[@]+"${CDK_ARGS[@]}"} && rc=0 || rc=$?
+fi
+exit "$rc"

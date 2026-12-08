@@ -24,9 +24,9 @@ ADR-0008), not a contributor license agreement.
 
 ## Consequences
 
-Anyone may fork and deploy commercially. A redistributor includes a readable copy of the
-pertinent attribution notices in `NOTICE` in at least one of the places section 4(d) of the
-license names: a `NOTICE` text file distributed with the work; the source form or documentation,
+Anyone may fork and deploy commercially. Anyone who distributes a derivative work includes a
+readable copy of the pertinent attribution notices in `NOTICE` in at least one of the places
+section 4(d) of the license names: a `NOTICE` text file distributed with the work; the source form or documentation,
 if provided with the work; or a display the work generates, if and wherever such notices normally
 appear. `LICENSE` is the published license text, unchanged; the project's copyright line is in
 `NOTICE`.
@@ -45,8 +45,9 @@ dependency-review workflow (`.github/workflows/dependency-review.yml`):
   the dependency under that choice.
 - **Exceptions** are added for one package at one version, after a maintainer's review, with
   `allow-dependencies-licenses`, as a package URL with that version (`pkg:npm/example@1.2.3`).
-  The action itself exempts the package at every version, so `make ci` (`scripts/test-licence.sh`)
-  fails once the lockfile holds the package at any other version: a new version's license is
+  The action itself exempts the package at every version, so `make ci`
+  (`infrastructure/test/licence.test.ts`) fails once the lockfile holds the package at any other
+  version: a new version's license is
   reviewed before its exception moves.
 - **When it runs:** on pull requests, when the repository variable `GHAS_ENABLED` is `true`. It
   needs GitHub's dependency graph, which public repositories have. It checks the dependencies a

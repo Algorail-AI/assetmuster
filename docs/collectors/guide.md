@@ -74,9 +74,13 @@ batches rather than one request per asset.
 
 ## 4. Submit
 
-One observation, with the token passed the same way as the credentials, and the body in a file:
+One observation, with the token passed the same way as the credentials, and the body in a file.
+The `ApiUrl` output ends in a slash, so trim it once. Check the token again wherever you use it,
+since it came from a network reply:
 
 ```bash
+API_URL=${API_URL%/}
+safe "$TOKEN" || { echo 'unexpected token characters' >&2; exit 1; }
 builtin printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" |
   curl -sS --proto =https -K - -X POST "$API_URL/v1/observations" \
     -H 'Content-Type: application/json' -H "X-Request-Id: $(date +%s)-$$" \
@@ -86,6 +90,7 @@ builtin printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" |
 A batch (a JSON array, up to 500, all for one source):
 
 ```bash
+safe "$TOKEN" || { echo 'unexpected token characters' >&2; exit 1; }
 builtin printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" |
   curl -sS --proto =https -K - -X POST "$API_URL/v1/observations/batch" \
     -H 'Content-Type: application/json' \

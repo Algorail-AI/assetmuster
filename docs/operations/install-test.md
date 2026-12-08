@@ -17,7 +17,8 @@ output stays private: it carries account IDs, role ARNs and bucket names.
    - *Copy account:* a second account, for the evidence copy. It may be one that holds other
      things; record what exists in the copy's region first, so that only what the test adds is
      removed.
-2. **A fresh clone** of the commit under test, and a private log: each gap (where you were, what
+2. **A fresh clone** of the commit under test, which must be on `main`: a production
+   configuration deploys only from `main`, through `scripts/deploy.sh` (INV-DEP1). Keep a private log: each gap (where you were, what
    the documents said, what was needed), each step's start and end time, and each result.
 3. **Follow [deployment.md](deployment.md) in order:** Prerequisites, Configure (with
    `check-config`), the alarm topic, Deploy (two passes with web hosting), First-time setup, then
@@ -25,7 +26,8 @@ output stays private: it carries account IDs, role ARNs and bucket names.
    settings: `environment` `prod`, `removalPolicy` `retain`, `adminApi.testSignIn` off.
    Keep `adminApi.iamRoutes` on, because the setup steps and the smoke test use it.
 4. **The smoke test:** `make smoke` with `MUSTER_CONFIG` set to the configuration's full path,
-   `SMOKE_CONFIRM=prod` and `VERIFY_CONFIRM=prod`. Record what it skips in production.
+   `SMOKE_CONFIRM=prod` and `VERIFY_CONFIRM=prod`. Its rebuild cycle runs through
+   `scripts/deploy.sh`, from a fresh copy of the commit. Record what it skips in production.
 5. **The evidence-copy drill,** as "Evidence copy" in the guide says:
    - deploy the copy stack in the copy account, then the main app again;
    - run the backfill with `--verify` as the restore reader;
@@ -36,9 +38,11 @@ output stays private: it carries account IDs, role ARNs and bucket names.
 6. **One sign-in by a person.** Create the maintainer as "Managing people" describes, in
    `muster-administrator`. They sign in to the web interface once, enrol an authenticator, and
    open the inventory. The smoke test cannot sign a person in outside dev and test.
-7. **Fix and rerun.** Write the fixes on a branch while the install is still up, and rerun every
-   step a fix changes from the branch.
-8. **Remove** everything, following the branch's "Remove" section, and sweep both accounts. In the
+7. **Fix and rerun.** Write the fixes on a branch while the install is still up. From the branch,
+   `scripts/deploy.sh <config> diff` previews what a fix would change, without deploying. Once the
+   fix is merged, pull `main` and rerun every step it changes from there: the production
+   configuration refuses to deploy a branch.
+8. **Remove** everything from a commit on `main`, following its "Remove" section, and sweep both accounts. In the
    install account nothing of the test may remain but AWS-managed keys, the alarm key pending
    deletion, the Identity Center role, the account's own organization resources, and DynamoDB's
    system backups (AWS deletes them after 35 days). The copy account must match its record from

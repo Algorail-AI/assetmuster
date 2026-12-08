@@ -18,8 +18,7 @@ S3 evidence plus a recovered control table. ADR-0017 also wrote every input this
 version-2 occurrence object with its frozen hot window (section 1), every decision copied to S3
 (section 10), and the control table's point-in-time backups.
 
-A first design of this restore, inside ADR-0017, kept meeting new problems in review. They came
-down to four questions, which this record answers:
+The restore comes down to four questions, which this record answers:
 
 1. **Which S3 objects describe occurrences Muster really accepted?**
 2. **What must the restored tables hold**, so ingestion's duplicate check, the worker, the
@@ -287,7 +286,7 @@ at the rate first measured below it took about five days, and after the profile 
 runs with ingestion back on. A smaller deployment scales down in proportion. These were estimates;
 the implementing PR measured dev and reports the rate per shard.
 
-**Measured in R3b** (2026-10-20, `make smoke-restore` on dev's synthetic data set, 21,462
+**First measured** (2026-10-20, `make smoke-restore` on dev's synthetic data set, 21,462
 occurrences, 4 shards): the evidence pass ran at **about 20 occurrences a second per shard**
 (271 seconds), and the inventory stage took 519 seconds. That is roughly a twelfth of the rate the
 estimate above assumes (16 requests in flight at 30 ms each, about 240 occurrences a second per
@@ -319,7 +318,7 @@ phase's requests by kind, and the shards' working time:
 
 | Run | Change | Evidence pass, per shard while working | S3 read | Requests in flight |
 |---|---|---|---|---|
-| 1 | none (as R3b) | 75 occurrences a second | 70 ms | 14 of 16 |
+| 1 | none (as first measured) | 75 occurrences a second | 70 ms | 14 of 16 |
 | 2 | both archives of an occurrence read at once; registrations kept once found | 88 | 90 ms | 21 |
 | 3 | 32 items of work in flight per shard; runner memory 1 GB to 2 GB; connections for all of them | 162 | 88 ms | 38 |
 
@@ -398,7 +397,7 @@ ingestion, so it is separate from `make smoke`.
   deployment is not charged about $94 to save an hour (ADR-0019 section 4). Done on 2026-10-25:
   `restore.sh --prewarm` (section 11).
 
-### 11. As built (R3a, 2026-10-20)
+### 11. As built (2026-10-20)
 
 The restore engine follows sections 3 to 7 with these differences, each a routine consequence of
 the runner holding no grant on a live table in the observations stage:
@@ -448,7 +447,7 @@ the runner holding no grant on a live table in the observations stage:
   the copy writes nothing into a table that is not empty unless it holds this run's own started
   marker. Either way a live or retained control table is refused before any write.
 
-**As built in R3b** (`scripts/restore.sh`, `make smoke-restore`, `make seed-dev`):
+**As built: the operator script** (`scripts/restore.sh`, `make smoke-restore`, `make seed-dev`):
 - **One script drives the procedure.** It builds each stage's configuration from the
   deployment's own, so no operator edits one, shows each deploy's change preview and asks before
   it, and records each finished step so a re-run with the same run id resumes. A resumed run
@@ -527,7 +526,7 @@ the runner holding no grant on a live table in the observations stage:
 **Product decisions**, each accepted by the maintainer on 2026-10-19 as recommended:
 - ingestion stays paused until the hot items are back, so duplicates are refused throughout
   (resuming early and accepting duplicates was declined). This was accepted when the pause was
-  estimated at about 12 hours at the example scale; the rate measured in R3b put it nearer five
+  estimated at about 12 hours at the example scale; the first measured rate put it nearer five
   days, and the profile in section 8 brought it to about a day, so the decision is to be
   revisited before a deployment that size relies on this procedure;
 - decisions lost within the recovery point are decided again and may come out differently, and an
@@ -555,11 +554,7 @@ keys in code and checked on retry. The control copy runs with the operator's cre
 worker gains read access to occurrence objects. No role gains S3 writes. INV-D1 is unchanged: a
 restored item is a new item in a new table, carrying the archived evidence unchanged.
 
-**Delivery.** Four pull requests after this record is accepted, so each gets a full review and a
-dev deploy: generations, name references and the pause switches; the worker's archive path with
-the full checks, and the sharded runner; restore mode, its grants, the control copy and the
-acceptance test (R3a); `restore.sh`, `make smoke-restore` and the measured rate (R3b). All before
-any real data is loaded, as ADR-0017 requires.
+**Timing.** The restore exists before any real data is loaded, as ADR-0017 requires.
 
 **Out of scope:** cross-region recovery, recovery of the evidence bucket itself (its versioning
 and the evidence copy of ADR-0020 cover that: `scripts/evidence-copy-back.sh` refills the bucket,

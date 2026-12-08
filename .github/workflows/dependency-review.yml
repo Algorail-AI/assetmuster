@@ -29,6 +29,6 @@ jobs:
           # offered under a choice of licences passes when one choice is listed, and is
           # used under that choice. Another licence is allowed for one package at one
           # version, after review, with allow-dependencies-licenses (pkg:npm/name@1.2.3);
-          # scripts/test-licence.sh holds the lockfile to that version. ADR-0002 explains
+          # infrastructure/test/licence.test.ts holds the lockfile to that version. ADR-0002 explains
           # each entry.
           allow-licenses: MIT, Apache-2.0, ISC, BSD-2-Clause, BSD-3-Clause, 0BSD, BlueOak-1.0.0, MPL-2.0

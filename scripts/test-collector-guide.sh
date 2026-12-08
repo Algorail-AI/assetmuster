@@ -17,16 +17,18 @@ awk '/^## /{ s = ($2 == "2." || $2 == "4.") } s && /^```bash$/ { b = 1; next } b
   "$GUIDE" > "$TMP/examples.sh"
 [[ $(grep -c 'curl ' "$TMP/examples.sh") == 3 ]] || bad "expected three curl examples in sections 2 and 4"
 
-# The stand-in curl records its arguments, what it reads on standard input, and each --data file.
+# The stand-in curl records its arguments, each --data file and, only when asked with -K -, its
+# standard input, as curl itself reads it only then.
 mkdir -p "$TMP/bin" "$TMP/log" "$TMP/work"
 cat > "$TMP/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 n=$(( $(ls "$LOG" | grep -c '^argv\.') + 1 ))
 printf '%s\n' "$@" > "$LOG/argv.$n"
-cat > "$LOG/stdin.$n"
+: > "$LOG/stdin.$n"
 prev=
 for a in "$@"; do
   [[ $prev == --data && $a == @* ]] && cat "${a#@}" > "$LOG/body.$n"
+  [[ $prev == -K && $a == - ]] && cat > "$LOG/stdin.$n"
   prev=$a
 done
 case " $* " in
@@ -43,7 +45,7 @@ run() {
   rm -f "$TMP/log/"*
   (cd "$TMP/work" && env -i PATH="$TMP/bin:$PATH" HOME="$TMP" LOG="$TMP/log" TOKEN_REPLY="$TOKEN_REPLY" \
     bash -c 'CLIENT_ID=$1 CLIENT_SECRET=$2 TOKEN_URL=https://auth.example.com/oauth2/token
-      API_URL=https://api.example.com; . "$3"' bash "$1" "$2" "$TMP/examples.sh") > "$TMP/out" 2>&1
+      API_URL=https://api.example.com/; . "$3"' bash "$1" "$2" "$TMP/examples.sh") > "$TMP/out" 2>&1
 }
 
 ID='client_id+1'; SECRET='Sec_ret+9/x='; TOKEN='xxx.xxx-xxx_1.xxx'
@@ -60,8 +62,16 @@ for n in 2 3; do
 done
 cmp -s "$TMP/log/body.2" "$TMP/work/observation.json" && cmp -s "$TMP/log/body.3" "$TMP/work/observations.json" &&
   ok "both request bodies arrive from their files" || bad "request bodies"
-grep -qxF -- '--proto' "$TMP/log/argv.1" && grep -qxF -- '--proto' "$TMP/log/argv.2" && grep -qxF -- '--proto' "$TMP/log/argv.3" &&
+# pair N A B: request N has argument A followed at once by B.
+pair() { awk -v a="$2" -v b="$3" 'prev == a && $0 == b { f = 1 } { prev = $0 } END { exit !f }' "$TMP/log/argv.$1"; }
+pair 1 --proto =https && pair 2 --proto =https && pair 3 --proto =https &&
   ok "every request is HTTPS only" || bad "--proto =https missing"
+pair 1 -K - && pair 2 -K - && pair 3 -K - && ok "every request reads its secret with -K -" || bad "-K - missing"
+pair 2 -X POST && pair 3 -X POST && pair 2 --data @observation.json && pair 3 --data @observations.json &&
+  ok "both submissions POST their file" || bad "submission arguments"
+grep -qxF https://auth.example.com/oauth2/token "$TMP/log/argv.1" && grep -qxF https://api.example.com/v1/observations "$TMP/log/argv.2" &&
+  grep -qxF https://api.example.com/v1/observations/batch "$TMP/log/argv.3" &&
+  ok "each request goes to its exact address, with no doubled slash from ApiUrl" || bad "addresses: $(grep -h '^https' "$TMP/log/"argv.*)"
 
 # A value that could break out of curl's config line is refused before curl runs.
 TOKEN_REPLY="{\"access_token\":\"$TOKEN\"}" run "$ID" 'abc"def'; rc=$?
