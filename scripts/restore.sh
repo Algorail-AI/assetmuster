@@ -580,11 +580,13 @@ if ! done_step switched; then
   mark switched
 fi
 echo "restore: switched. The deployment now runs on the configuration in $STATE/switch.json."
-# Never under --yes: the operator's own file changes only on an answer.
+# Never under --yes: the operator's own file changes only on an answer. The file names the
+# deployment's account, region and ARNs, so it is kept privately (INV-S2), never committed.
+private="keep it with your private configuration, never in a public repository"
 if [[ $YES -eq 0 ]] && ask "write it over $CONFIG?"; then
-  cp "$STATE/switch.json" "$CONFIG" && echo "restore: $CONFIG updated; commit it"
+  cp "$STATE/switch.json" "$CONFIG" && echo "restore: $CONFIG updated; $private"
 else
-  echo "restore: copy $STATE/switch.json over $CONFIG yourself before the next deploy"
+  echo "restore: copy $STATE/switch.json over $CONFIG yourself before the next deploy; $private"
 fi
 if [[ -z "$CONTROL_SOURCE" && $(table_status "$SCRATCH") != missing ]] && ask "delete the scratch table $SCRATCH?"; then
   aws dynamodb delete-table --region "$REGION" --table-name "$SCRATCH" >/dev/null && echo "restore: $SCRATCH deleted" &&

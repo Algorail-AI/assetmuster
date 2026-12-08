@@ -162,6 +162,9 @@ grep -q "control-copy-cli.ts example-region-1 $S/observations.json muster-dev-co
 ! grep -q 'update-table' "$AWS_LOG" && [[ "$out" == *"no pre-warming"* ]] && ok "a small restore is not pre-warmed" || bad "warm small"
 cmp -s <(jq -S . "$TMPD/cfg.json") <(jq -S . "$S/base.json") && [[ "$out" == *"copy $S/switch.json over"* ]] &&
   ok "--yes never overwrites the configuration file, and says what to copy" || bad "config file"
+[[ "$out" == *"keep it with your private configuration, never in a public repository"* ]] &&
+  ! grep -q "commit it" "$HERE/restore.sh" &&
+  ok "the switched configuration is kept private, never committed (INV-S2)" || bad "switch file advice"
 
 cfg '.rebuild.shards = 8'
 run "$TMPD/cfg.json" --run-id r1 --yes

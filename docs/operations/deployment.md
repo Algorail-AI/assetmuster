@@ -229,7 +229,21 @@ holds collectors, and the collector pool never holds people.
   - `adminApi.iamRoutes`: keep the IAM-signed `/iam/v1/...` routes. Defaults to on. For a new
     production installation turn it off unless automation or recovery needs it: it bypasses
     MFA, groups, and threat protection, and any principal allowed `execute-api:Invoke` on those
-    routes is an administrator. Grant it on exact routes only.
+    routes is an administrator. The `/iam` copies cover administration, inventory reads, change
+    history, the review queue and CSV export (each operation's `x-muster-iam` in
+    `docs/api/openapi.yaml`), with the administrator's field clearance. Grant exact routes only,
+    one method and path each, never `/iam/*`. For automation that only uploads the schema:
+
+    ```json
+    {
+      "Effect": "Allow",
+      "Action": "execute-api:Invoke",
+      "Resource": "arn:<partition>:execute-api:<region>:<account>:<api-id>/$default/PUT/iam/v1/schema"
+    }
+    ```
+
+    That is still administrator authority over the schema. The wildcard deny under
+    [Read alarms](#read-alarms) stays the way to stop a caller on every `/iam` route.
   - `adminApi.testSignIn`: creates the client the smoke test signs in with. Allowed only for
     environment `dev` or `test` with `removalPolicy: destroy`.
 - **Cost.** Plus is $0.02 per monthly active person, with no free tier. Each smoke run signs in
@@ -1581,7 +1595,9 @@ the same `--run-id` resumes:
 7. **Switch.** The fresh inventory goes live and everything resumes, the decision-archive sweep
    included. The script leaves the
    switched configuration in its state folder and asks before writing it over your file (it never
-   does under `--yes`); commit it. Then it offers to delete the scratch table.
+   does under `--yes`). Keep the switched file with your private configuration, never in a public
+   repository: it names your account, region and ARNs (INV-S2). Then it offers to delete the scratch
+   table.
 
 Afterwards, check the inventory, then remove the original generations from `retainedGenerations`
 (under `removalPolicy: destroy` that deletes those tables). A stop works as in a repair rebuild:

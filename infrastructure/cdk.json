@@ -1,5 +1,6 @@
 {
   "app": "npx tsx bin/muster.ts",
+  "versionReporting": false,
   "watch": {
     "include": ["**"],
     "exclude": [
@@ -13,6 +14,7 @@
     ]
   },
   "context": {
+    "cli-telemetry": false,
     "@aws-cdk/core:checkSecretUsage": true,
     "@aws-cdk/aws-iam:minimizePolicies": true,
     "@aws-cdk/core:enablePartitionLiterals": false,

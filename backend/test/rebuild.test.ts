@@ -505,7 +505,7 @@ describe('repair rebuild: belief history (ADR-0017 sections 8 and 13)', () => {
     expect(cmp.history.runItems).toBe(9);
   });
 
-  it('Codex P2: never overwrites a target history item that holds something else', async () => {
+  it('never overwrites a target history item that holds something else', async () => {
     const { a1 } = await deployment();
     const asset = (decisionOf(a1) as { assetId: string }).assetId;
     const [first] = live(asset);

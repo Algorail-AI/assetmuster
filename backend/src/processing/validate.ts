@@ -282,7 +282,7 @@ export function validateStoredObservation(
   }
   // Ingestion's own identifier checks, again: pattern, normalized form and its shape, and the
   // exact namespace the type and this observation's values give. A source-scoped identifier can
-  // never speak for another source, and nothing read from S3 is taken on trust (1b-06).
+  // never speak for another source, and nothing read from S3 is taken on trust.
   const identifierProblem = storedIdentifierProblem(
     schema,
     expected.sourceId,

@@ -86,8 +86,8 @@ Each gap was fixed in the release's part-2 pull request.
   helper now strips.
 - **G7.** `make ci` failed twice on a busy machine: each infrastructure suite builds the app in a
   setup step whose time limit was 10 seconds. The limit is now a minute, as for the tests.
-- **G8.** The first deploy sent about 20 alarm emails, five of them ALARM, which surprised the
-  maintainer. The guide now says to expect them, and how long each heartbeat alarm took to clear.
+- **G8.** The first deploy sent about 20 alarm emails, five of them ALARM, and the guide did not
+  say to expect them. It now does, and says how long each heartbeat alarm took to clear.
 - **G9.** The restore reader is an Identity Center role. The IAM reference says a resource policy
   must name such a role by its account, with the role's ARN in a condition. The copy stack named
   it directly, which S3 accepted and honoured here, so nothing was broken. The stack now uses the
@@ -142,7 +142,7 @@ was deleted:
 - the alarm key, pending deletion for 7 days;
 - 5 DynamoDB system backups, which AWS keeps for 35 days at no charge;
 - the backfill's finished S3 Batch Operations job record, which S3 keeps for 90 days;
-- the account's organization role and AWS Config buckets, which were there before the test.
+- resources the account held before the test, which the test did not touch.
 
 The copy account's region matched its record from before the test: stacks, buckets, roles, log
 groups, tables, functions, topics and key aliases.

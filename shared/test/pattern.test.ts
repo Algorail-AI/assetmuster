@@ -108,7 +108,7 @@ describe('pattern engine', () => {
   });
 });
 
-describe('pattern engine (final review round two)', () => {
+describe('pattern engine: compile bounds and Unicode semantics', () => {
   it('bounds compilation work, not just emitted states', () => {
     const started = process.hrtime.bigint();
     expect(patternProblem('(((((()){100}){100}){100}){100}){100}')).toMatch(/too complex/);

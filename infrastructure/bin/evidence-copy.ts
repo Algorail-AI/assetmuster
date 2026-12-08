@@ -11,7 +11,8 @@ import { App } from 'aws-cdk-lib';
 import { buildEvidenceCopyApp } from '../lib/app.js';
 import { loadConfig } from '../lib/config.js';
 
-const app = new App();
+// No version reporting: stack templates carry no CDK metadata resource (README, "Nothing phones home").
+const app = new App({ analyticsReporting: false });
 const configPath =
   process.env.MUSTER_CONFIG ?? (app.node.tryGetContext('config') as string | undefined);
 if (!configPath) {

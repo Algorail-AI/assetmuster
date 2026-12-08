@@ -187,7 +187,7 @@ run "$COPYBACK" "$TMPD/dev.json" --yes --from-account 12345
 [[ $rc -eq 2 && "$out" == *"--from-account must be a 12-digit account id"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ok "copy-back refuses an owner that is not an account id" || bad "bad owner ($rc): $out"
 
-# A configuration value is data, never jq code (S6): a quote in it cannot reach jq's program.
+# A configuration value is data, never jq code: a quote in it cannot reach jq's program.
 cfg inject '.evidenceCopy.account = "\" + $ENV.HOME + \"" | .evidenceCopy.region = "\" + $ENV.HOME + \""'
 STUB_COPY=None STUB_COPY_REGION=None run "$COPYBACK" "$TMPD/inject.json" --yes
 [[ $rc -eq 2 && "$out" == *"--from-account must be a 12-digit account id"* && "$out" != *"$HOME"* ]] && ! grep -q PNPM "$AWS_LOG" &&

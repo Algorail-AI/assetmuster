@@ -46,6 +46,8 @@ After 1.0, the supported-version policy will be published here.
 ## Scope notes for deployers
 
 Muster runs entirely inside your AWS account. It has no external control plane and sends no
-telemetry. The deploying organization owns the identity provider, network placement, key
-management, log retention, and the authorization to operate. This repository documents the
+usage data to its authors or anyone else. The repository turns off the AWS CDK's usage and version
+reporting; deploying talks to AWS and fetches CDK's public list of notices. The deploying
+organization owns the identity provider, network placement, key management, log retention, and
+the authorization to operate. This repository documents the
 controls the software provides; it does not claim any compliance status on your behalf.

@@ -364,7 +364,7 @@ describe('validators', () => {
   });
 });
 
-describe('parked decision validation (1b-07)', () => {
+describe('parked decision validation', () => {
   const occId = { sourceId: 's', observationId: 'o', instance: '01JI0000000000000000000001' };
   const parked = (summary: Record<string, unknown>) => ({
     kind: 'parked',
@@ -415,7 +415,7 @@ describe('parked decision validation (1b-07)', () => {
   });
 });
 
-describe('round-2 validator closures (1b-06, 1b-07)', () => {
+describe('stored decision validation: snapshot scopes, source-scoped identifiers and parked summaries', () => {
   const compiled = compileSchema({
     ...schemaDoc,
     identifierTypes: [

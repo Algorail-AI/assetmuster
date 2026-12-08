@@ -191,7 +191,7 @@ describe('getChanges', () => {
     expect(second.changes.map((c: any) => c.mergeGen)).toEqual([3]);
   });
 
-  it('Codex P2: reads an entry again when a part is not yet visible, before paging past it', async () => {
+  it('reads an entry again when a part is not yet visible, before paging past it', async () => {
     const items: ChangeItem[] = [];
     for (const g of [3, 2, 1]) {
       const parts = g === 2 ? 2 : 1;

@@ -342,7 +342,7 @@ describe('read handler errors', () => {
   });
 });
 
-describe('DynamoReadStore hardening (1b-02, 1b-10, S3)', () => {
+describe('DynamoReadStore: strong schema reads, projected attributes and blocked envelopes', () => {
   const doc = (answer: (cmd: any, n: number) => unknown) => {
     const sent: any[] = [];
     return {

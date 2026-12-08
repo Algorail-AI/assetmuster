@@ -7,8 +7,8 @@
 
 ADR-0017 section 14 priced its example, 10,000 assets each reported **hourly** by three snapshot
 sources, at about $3,200 a month, and ADR-0018 section 8 priced a restore of that example at about
-$3,300. The maintainer chose AWS managed services to keep running cost low, and had not seen those
-figures put plainly. Hourly reporting was the example's choice, not a requirement: the
+$3,300. AWS managed services were chosen to keep running cost low, and those figures
+had not been stated plainly. Hourly reporting was the example's choice, not a requirement: the
 requirements' default freshness expectation is one qualifying update every 24 hours (requirements
 section 8.1).
 

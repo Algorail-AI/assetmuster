@@ -21,7 +21,7 @@
  * still running is cancelled. A batch cut off there goes back unread, and a request that read
  * nothing by then answers 503, to be tried again.
  *
- * Guards (search part 1's security review; ADR-0012): a filter or sort on a field above the
+ * Guards (ADR-0012): a filter or sort on a field above the
  * caller's clearance (service.ts `maskedFields`) is refused with 403, and every other problem with
  * 400, all before the index, a cursor or a record is read. Filter values
  * reach the index only in their indexed form, as expression values. The cursor holds positions,

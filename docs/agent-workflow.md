@@ -1,7 +1,7 @@
 # How work gets done
 
-This applies to humans and AI agents alike. It is written for a maintainer who is a Linux
-sysadmin and directs the work, and for agents that do most of the typing.
+This applies to humans and AI agents alike. It is written for maintainers who direct the
+work and may not be software developers, and for agents that do most of the typing.
 
 ## Batches, not slices
 
@@ -29,8 +29,7 @@ Exactly three points stop for a human decision on the happy path.
 
 ## Review
 
-Every pull request gets bounded review, so review cannot stall visible progress (agreed with the
-maintainer on 2026-10-17):
+Every pull request gets bounded review, so review cannot stall visible progress:
 
 - **Security review** by the `security-reviewer` agent for anything touching sign-in,
   permissions, or AWS resources.

@@ -3,7 +3,7 @@
  * schema's display fields, cursor paging, CSV export of the type, and search (search part 4 of 4):
  * up to four filters and a sort, kept in the page address so a search can be bookmarked and
  * shared. A search runs only when asked for, and a partial page continues only on a click: never
- * in a loop (search part 3's security review, S2). The column chooser comes later.
+ * in a loop, so a page cannot drive heavy reading on its own. The column chooser comes later.
  */
 import { useEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import { useApp, useFailure } from '../App.js';

@@ -56,8 +56,11 @@ conflicting, is the next part of the roadmap.
 - **Collectors live where the data is.** A shell script on a thirty-year-old Unix box, a cloud
   crawler, or a CSV import all speak the same documented HTTPS API. Muster never needs inbound
   access to your networks.
-- **Nothing phones home.** No external control plane, license server, or telemetry. Clone, inspect,
-  deploy, operate.
+- **Nothing phones home.** No external control plane, license server, or telemetry: Muster sends
+  no usage data to its authors or anyone else. Deploying uses the AWS CDK, with its usage and
+  version reporting turned off in this repository; it talks to AWS and fetches CDK's public list
+  of notices. Anything else a deployment sends is what you configure, such as an evidence copy in
+  another account. Clone, inspect, deploy, operate.
 - **Built for scrutiny.** Least-privilege IAM, encryption everywhere, audit logging, partition-aware
   infrastructure (commercial and GovCloud), and a development process that produces the evidence
   a security or supply-chain review will ask for.

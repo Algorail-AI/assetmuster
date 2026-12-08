@@ -18,8 +18,8 @@ S3 evidence plus a recovered control table. ADR-0017 also wrote every input this
 version-2 occurrence object with its frozen hot window (section 1), every decision copied to S3
 (section 10), and the control table's point-in-time backups.
 
-A first design of this restore lived inside ADR-0017 for six review rounds, and each round found
-new problems. They came down to four questions, which this record answers:
+A first design of this restore, inside ADR-0017, kept meeting new problems in review. They came
+down to four questions, which this record answers:
 
 1. **Which S3 objects describe occurrences Muster really accepted?**
 2. **What must the restored tables hold**, so ingestion's duplicate check, the worker, the
@@ -180,9 +180,9 @@ starts, every write is idempotent, a **stop** needs an operator and nothing is e
    source, in parallel. For each occurrence:
    - read and validate its object with the one stored-observation validator at its frozen schema
      revision and registry version, **including** the identifier checks deferred from PR 1b
-     (re-deriving field namespaces and re-running format patterns, Codex finding 1b-06): this is
-     evidence entering Muster with no decision to pin it. An object at the wrong key, or failing
-     validation, stops the restore;
+     (re-deriving field namespaces and re-running format patterns, review finding 1b-06 on #43):
+     this is evidence entering Muster with no decision to pin it. An object at the wrong key, or
+     failing validation, stops the restore;
    - read its decision at the deterministic key (`decisions/auto/…`); not-found means undecided.
      Validate a decision and check it against the occurrence by `evidenceDigest`; a mismatch stops
      the restore;
@@ -226,9 +226,9 @@ restore, an undecided occurrence can be in either state; in normal operation, a 
 longer than the hot window can too. So the worker gains the repair rebuild's archive path: when
 the hot item is missing or holds another instance, it reads the occurrence object at its
 deterministic key, with the 1 MiB read bound, strict decoding, the canonical-form and format
-checks, and the full validation of phase 2 (including the 1b-06 identifier checks). The worker's
-role gains `GetObject` on `observations/` and `ListBucket` on that prefix, so a missing object
-answers not-found rather than denied.
+checks, and the full validation of phase 2 (including the identifier checks of review finding
+1b-06 on #43). The worker's role gains `GetObject` on `observations/` and `ListBucket` on that
+prefix, so a missing object answers not-found rather than denied.
 
 ### 7. Roles
 
@@ -541,7 +541,7 @@ the runner holding no grant on a live table in the observations stage:
 - no stack imports another's table or stream through an export;
 - the worker reads archived occurrences when the hot item is gone or replaced;
 - stored observations read from S3 without a pinning decision get the full identifier checks
-  (closes Codex finding 1b-06);
+  (closes review finding 1b-06 on #43);
 - the repair rebuild and the restore run in parallel shards, and identity writes become
   compare-and-swap.
 
@@ -555,9 +555,8 @@ keys in code and checked on retry. The control copy runs with the operator's cre
 worker gains read access to occurrence objects. No role gains S3 writes. INV-D1 is unchanged: a
 restored item is a new item in a new table, carrying the archived evidence unchanged.
 
-**Delivery.** Four pull requests after this record is accepted (the maintainer chose three over
-one on 2026-10-19, so each gets a full review and a dev deploy, and split the third in two on
-2026-10-20): generations, name references and the pause switches; the worker's archive path with
+**Delivery.** Four pull requests after this record is accepted, so each gets a full review and a
+dev deploy: generations, name references and the pause switches; the worker's archive path with
 the full checks, and the sharded runner; restore mode, its grants, the control copy and the
 acceptance test (R3a); `restore.sh`, `make smoke-restore` and the measured rate (R3b). All before
 any real data is loaded, as ADR-0017 requires.
