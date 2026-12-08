@@ -8,9 +8,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run --coverage",
-    "synth": "cdk synth --quiet",
-    "diff": "cdk diff",
-    "deploy": "cdk deploy"
+    "synth": "cdk synth --quiet"
   },
   "dependencies": {
     "aws-cdk-lib": "^2.278.0",

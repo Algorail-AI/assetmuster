@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
  * The evidence copy bucket on its own, for a copy kept in another AWS account (ADR-0020). Deploy
- * it with that account's credentials, before the main deployment:
+ * it with that account's credentials, before the main deployment, from the top of the repository:
  *
- *   MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" deploy
+ *   scripts/deploy.sh --copy infrastructure/config/prod.json deploy
  *
  * A copy in the deployment's own account is part of the main app (bin/muster.ts) instead.
  */

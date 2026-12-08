@@ -68,6 +68,15 @@ if [[ "$ENVIRONMENT" != dev && "$ENVIRONMENT" != test && "${SMOKE_CONFIRM:-}" !=
   die "refusing to restore-test '$ENVIRONMENT'; set SMOKE_CONFIRM=$ENVIRONMENT if you mean it"
 fi
 [[ $(jq -r .removalPolicy "$CONFIG") == destroy ]] || die "$CONFIG keeps tables (removalPolicy retain); the fresh tables would stay behind"
+# INV-DEP1: a checked configuration (anything but environment dev or test with removalPolicy
+# destroy) runs only from the fresh copy of a commit on main that scripts/deploy.sh prepares, for
+# a configuration naming the same deployRepository (one derived from it, as smoke-restore.sh
+# makes, included).
+if ! jq -e '(.environment == "dev" or .environment == "test") and .removalPolicy == "destroy"' "$CONFIG" >/dev/null &&
+  [[ "${MUSTER_DEPLOY_ROOT:-}" != "$(cd "$ROOT" && pwd -P)" || ! -f "${MUSTER_DEPLOY_CONFIG:-}" ||
+    "$(jq -c .deployRepository "$CONFIG")" != "$(jq -c .deployRepository "$MUSTER_DEPLOY_CONFIG")" ]]; then
+  die "$CONFIG is a checked configuration (INV-DEP1): run this as scripts/deploy.sh $CONFIG run $(basename "${BASH_SOURCE[0]}") ..."
+fi
 [[ $(jq -r '.processing.enabled // false' "$CONFIG") == true ]] || die "$CONFIG does not have processing.enabled; there is nothing to restore"
 [[ $(jq -r '.processing.paused // false' "$CONFIG") != true ]] || die "$CONFIG already pauses processing; deploy it unpaused first"
 [[ $(jq -r '.rebuild.enabled // false' "$CONFIG") != true ]] || die "$CONFIG already enables a rebuild; finish or remove it first"
@@ -131,7 +140,7 @@ cleanup() {
       check "the original configuration is deployed again" failed "see the cdk output below"
       tail -40 "$TMP/deploy.log"
       echo "smoke-restore: INGESTION AND PROCESSING MAY STILL BE PAUSED. Finish by hand:" >&2
-      echo "  (cd infrastructure && MUSTER_CONFIG=$CONFIG pnpm -s cdk deploy --all)" >&2
+      echo "  scripts/deploy.sh $CONFIG deploy --all" >&2
       return 1
     fi
     echo "smoke-restore: the clean-up deploy failed (attempt $attempt); retrying once the stacks settle" >&2

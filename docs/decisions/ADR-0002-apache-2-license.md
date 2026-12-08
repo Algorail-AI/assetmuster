@@ -24,24 +24,30 @@ ADR-0008), not a contributor license agreement.
 
 ## Consequences
 
-Anyone may fork and deploy commercially. A redistributor carries the attribution notices in
-`NOTICE` in one of the places section 4(d) of the license allows: a `NOTICE` file distributed
-with the work, the source form or documentation, or a display the work generates. `LICENSE` is
-the published license text, unchanged; the project's copyright line is in `NOTICE`.
+Anyone may fork and deploy commercially. A redistributor includes a readable copy of the
+pertinent attribution notices in `NOTICE` in at least one of the places section 4(d) of the
+license names: a `NOTICE` text file distributed with the work; the source form or documentation,
+if provided with the work; or a display the work generates, if and wherever such notices normally
+appear. `LICENSE` is the published license text, unchanged; the project's copyright line is in
+`NOTICE`.
 
 Dependencies are accepted under a short list of reviewed licenses, enforced by the
 dependency-review workflow (`.github/workflows/dependency-review.yml`):
 
 - **The list:** `MIT`, `Apache-2.0`, `ISC`, `BSD-2-Clause`, `BSD-3-Clause`, `0BSD`,
-  `BlueOak-1.0.0` and `MPL-2.0`. MPL-2.0 is approved deliberately: it is file-level copyleft, so
-  using an unmodified MPL-2.0 package puts no obligation on Muster's own code, and changes to that
-  package's own files would have to be shared.
+  `BlueOak-1.0.0` and `MPL-2.0`. MPL-2.0 is approved deliberately. It is file-level copyleft, so
+  it puts no obligation on Muster's own code. Anyone who distributes that package's own files,
+  changed or not, keeps them under MPL-2.0 and makes their source available.
 - **Refused:** any other license, including every GPL, LGPL, AGPL and SSPL form, a license with
-  a `WITH` exception, and a listed license combined by `AND` with one that is not listed.
+  a `WITH` exception, a listed license combined by `AND` with one that is not listed, and a
+  license expression the action cannot read.
 - **A choice of licenses** (`MIT OR SSPL-1.0`) passes when one choice is listed. Muster then uses
   the dependency under that choice.
-- **Exceptions** are added per package, after a maintainer's review, with
-  `allow-dependencies-licenses`.
+- **Exceptions** are added for one package at one version, after a maintainer's review, with
+  `allow-dependencies-licenses`, as a package URL with that version (`pkg:npm/example@1.2.3`).
+  The action itself exempts the package at every version, so `make ci` (`scripts/test-licence.sh`)
+  fails once the lockfile holds the package at any other version: a new version's license is
+  reviewed before its exception moves.
 - **When it runs:** on pull requests, when the repository variable `GHAS_ENABLED` is `true`. It
   needs GitHub's dependency graph, which public repositories have. It checks the dependencies a
   pull request adds or changes, runtime and development alike, not the whole tree.

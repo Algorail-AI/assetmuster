@@ -32,6 +32,13 @@ export interface DeploymentConfig {
    * rules as collectorAuthDomainPrefix; the default is `<namePrefix>-<environment>-signin`.
    */
   peopleAuthDomainPrefix?: string;
+  /**
+   * The repository whose main branch may deploy this configuration, as its git remote address
+   * (https://, ssh://, git@ form, or a local path). Read by scripts/deploy.sh, which deploys a
+   * configuration other than a disposable dev or test one only from a commit on that main
+   * (INV-DEP1). The CDK app itself does not use it.
+   */
+  deployRepository?: string;
   /** The web interface's addresses (ADR-0016). Empty lists mean no browser can sign in or call the API. */
   web: {
     /** Origins allowed to call the API from a browser (CORS), such as https://muster.example.com. */
@@ -691,6 +698,16 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     checkDomainPrefix(r.collectorAuthDomainPrefix, 'collectorAuthDomainPrefix');
   if (r.peopleAuthDomainPrefix !== undefined)
     checkDomainPrefix(r.peopleAuthDomainPrefix, 'peopleAuthDomainPrefix');
+  if (
+    r.deployRepository !== undefined &&
+    (typeof r.deployRepository !== 'string' ||
+      r.deployRepository.length > 512 ||
+      !/^(https:\/\/|ssh:\/\/|file:\/\/|git@[^\s:/]+:|\/)[^\s"\\]+$/.test(r.deployRepository))
+  ) {
+    fail(
+      'deployRepository must be a git remote address (https://, ssh://, the git@ form or a local path)',
+    );
+  }
   const enc = (r.encryption ?? {}) as Record<string, unknown>;
   const ret = (r.retention ?? {}) as Record<string, unknown>;
   const bak = (r.backups ?? {}) as Record<string, unknown>;
@@ -878,6 +895,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     config.collectorAuthDomainPrefix = String(r.collectorAuthDomainPrefix);
   if (r.peopleAuthDomainPrefix !== undefined)
     config.peopleAuthDomainPrefix = String(r.peopleAuthDomainPrefix);
+  if (r.deployRepository !== undefined) config.deployRepository = r.deployRepository as string;
   const copy = evidenceCopy(r);
   if (copy !== undefined) config.evidenceCopy = copy;
   return config;

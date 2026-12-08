@@ -131,6 +131,15 @@ for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is requi
 CONFIG=$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")
 PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
+# INV-DEP1: a checked configuration (anything but environment dev or test with removalPolicy
+# destroy) runs only from the fresh copy of a commit on main that scripts/deploy.sh prepares, for
+# a configuration naming the same deployRepository (one derived from it, as smoke-restore.sh
+# makes, included).
+if ! jq -e '(.environment == "dev" or .environment == "test") and .removalPolicy == "destroy"' "$CONFIG" >/dev/null &&
+  [[ "${MUSTER_DEPLOY_ROOT:-}" != "$(cd "$ROOT" && pwd -P)" || ! -f "${MUSTER_DEPLOY_CONFIG:-}" ||
+    "$(jq -c .deployRepository "$CONFIG")" != "$(jq -c .deployRepository "$MUSTER_DEPLOY_CONFIG")" ]]; then
+  die "$CONFIG is a checked configuration (INV-DEP1): run this as scripts/deploy.sh $CONFIG run $(basename "${BASH_SOURCE[0]}") ..."
+fi
 REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
 ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
 [[ $(jq -r '.processing.enabled // false' "$CONFIG") == true ]] || die "$CONFIG does not have processing.enabled"

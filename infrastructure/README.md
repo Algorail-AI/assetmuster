@@ -14,8 +14,7 @@ The AWS CDK application that deploys Muster.
 ```bash
 cp config/dev.example.json config/dev.json   # edit: account, region (gitignored)
 MUSTER_CONFIG=config/dev.json pnpm synth
-MUSTER_CONFIG=config/dev.json pnpm cdk diff
 ```
 
-Deployment steps, including CDK bootstrap, will be documented in `docs/operations/deployment.md`
-once the first deployable stack is complete.
+Deploy, preview and bootstrap with `scripts/deploy.sh` from the top of the repository, as
+`docs/operations/deployment.md` describes (INV-DEP1).

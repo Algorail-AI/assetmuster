@@ -67,6 +67,33 @@ describe('deployment config', () => {
     );
   });
 
+  it('accepts deployRepository as a git remote address and refuses anything else (INV-DEP1)', () => {
+    for (const ok of [
+      'https://github.com/example-org/muster.git',
+      'ssh://git@git.example.com/example-org/muster.git',
+      'git@github.com:example-org/muster.git',
+      '/srv/git/muster.git',
+      'file:///srv/git/muster.git',
+    ]) {
+      expect(parseConfig({ ...valid, deployRepository: ok }).deployRepository).toBe(ok);
+    }
+    expect(parseConfig(valid).deployRepository).toBeUndefined();
+    for (const bad of [
+      '',
+      'github.com/example-org/muster',
+      'http://github.com/example-org/muster.git',
+      'https://github.com/example org/muster.git',
+      'https://github.com/example-org/muster.git\n',
+      '-uhttps://github.com/example-org/muster.git',
+      'ext::sh -c touch% /tmp/x',
+      'https://' + 'a'.repeat(512),
+      42,
+      ['https://github.com/example-org/muster.git'],
+    ]) {
+      expect(() => parseConfig({ ...valid, deployRepository: bad })).toThrow(/deployRepository/);
+    }
+  });
+
   it('rejects a malformed account id', () => {
     expect(() => parseConfig({ ...valid, account: '12345' })).toThrow(/account/);
   });
