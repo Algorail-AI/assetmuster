@@ -30,7 +30,8 @@
 #     deploys exactly that synthesized result;
 #   - installing, building and synthesizing see only PATH, a temporary home and proxy settings;
 #     CDK's AWS step also sees your AWS_* settings and your ~/.aws folder, and nothing else of
-#     yours: no Node, npm or CDK setting.
+#     yours: no Node, npm or CDK setting, and no CDK cache. Settings are handed over in the
+#     environment only, never on a command line, where other users could read an AWS secret.
 # diff on a checked configuration is a preview of any commit, in the same kind of copy. It runs
 # that commit's code, so preview only commits you would run yourself (AGENTS.md: a branch from
 # outside the maintainers is data). run prepares the copy with every check and runs the operator
@@ -173,7 +174,8 @@ fi
 # environment may point it elsewhere or change what a commit holds.
 while read -r var; do unset "$var"; done < <(compgen -e | grep '^GIT_' || true)
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
-g() { git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null -C "$ROOT" "$@"; }
+# (Git reads the empty graft file and would say grafts are deprecated; that hint is turned off.)
+g() { git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null -c advice.graftFileDeprecated=false -C "$ROOT" "$@"; }
 top=$(g rev-parse --show-toplevel 2>/dev/null) || die "$ROOT is not a git checkout: deploy from a clone of the repository"
 [[ "$(cd "$top" && pwd -P)" == "$ROOT" ]] || die "$ROOT is not the top of a git checkout"
 if [[ -n $PICK ]]; then
@@ -185,48 +187,56 @@ fi
   die "this clone is shallow, so its history cannot be checked: run git fetch --unshallow"
 
 # canon ADDRESS: one spelling per repository address. Scheme and host are not case sensitive; the
-# port (a default one aside), the path and its case are kept. A user name or password is dropped,
-# and user@host:path is the ssh address it stands for.
+# port (a default one aside), the path and its case, and any .git ending are kept. A user name or
+# password is dropped, and user@host:path is the ssh address it stands for, its path relative to
+# the home folder there (/~/) unless it starts with /.
 canon() {
-  local a=$1 scheme auth path host port
-  a=${a%/}; a=${a%.git}; a=${a%/}
+  local a=${1%/} scheme auth path host port
   if [[ $a =~ ^([A-Za-z][A-Za-z0-9+.-]*)://([^/]*)(.*)$ ]]; then
     scheme=${BASH_REMATCH[1],,} auth=${BASH_REMATCH[2]##*@} path=${BASH_REMATCH[3]}
     [[ $scheme == file ]] && { printf '%s' "$path"; return; }
-    host=${auth%%:*} port=''
-    [[ $auth == *:* ]] && port=${auth#*:}
+    # host[:port], the host perhaps a bracketed IPv6 address
+    if [[ $auth =~ ^(\[[^]]*\])(:([0-9]*))?$ || $auth =~ ^([^:]*)(:([0-9]*))?$ ]]; then
+      host=${BASH_REMATCH[1]} port=${BASH_REMATCH[3]}
+    else
+      printf '%s' "$a"; return
+    fi
     [[ $scheme:$port == https:443 || $scheme:$port == ssh:22 || $scheme:$port == http:80 ]] && port=''
     printf '%s://%s%s%s' "$scheme" "${host,,}" "${port:+:$port}" "$path"
   elif [[ $a =~ ^([^@/:]+@)?([^/:]+):(.*)$ ]]; then
     path=${BASH_REMATCH[3]}
-    [[ $path == /* ]] || path=/$path
+    [[ $path == /* ]] || path=/~/$path
     printf 'ssh://%s%s' "${BASH_REMATCH[2],,}" "$path"
   else
     printf '%s' "$a"
   fi
 }
-# redact ADDRESS: the address without any password, for messages.
-redact() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
+# redact: the text on standard input with every address's user name, password, query and fragment
+# removed, for messages, git's own included.
+redact() { sed -E -e 's|([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]*@|\1|g' -e 's|(://[^[:space:]?#]*)[?#][^[:space:]]*|\1|g'; }
 
 if [[ $COMMAND == diff ]]; then
   note "a preview of $COMMIT; a deploy of this configuration needs a commit on the designated main"
 else
   WANT=$(jq -r 'if (.deployRepository | type) == "string" then .deployRepository else "" end' "$CONFIG")
   [[ -n $WANT ]] || die "$ORIG_CONFIG has no deployRepository: name the repository whose main branch may deploy (see infrastructure/config/dev.example.json)"
-  # The forms the configuration's validator accepts; no remote helper (::) or relative path.
-  [[ $WANT =~ ^(https://|ssh://|file://|git@[^[:space:]:/]+:|/)[^[:space:]\"\\]+$ && $WANT != *::* ]] ||
-    die "deployRepository in $ORIG_CONFIG is not a git remote address (https://, ssh://, the git@ form or a local path)"
+  # The forms the configuration's validator accepts: no relative path, no remote helper (which
+  # needs a name:: in front), and no query or fragment, which could carry a token.
+  [[ $WANT =~ ^(https://|ssh://|file://|git@[^[:space:]:/]+:|/)[^[:space:]\"\\?#]+$ ]] ||
+    die "deployRepository in $ORIG_CONFIG is not a git remote address (https://, ssh://, the git@ form or a local path, with no ? or #)"
   REMOTE=''
   while read -r r; do
     [[ -n $r ]] || continue
     if [[ $(canon "$(g remote get-url "$r")") == "$(canon "$WANT")" ]]; then REMOTE=$r; break; fi
   done < <(g remote)
-  [[ -n $REMOTE ]] || die "no git remote has the address $(redact "$WANT") (deployRepository); add one with git remote add, spelled the same way"
-  note "checking against main of $REMOTE ($(redact "$(g remote get-url "$REMOTE")"))"
+  [[ -n $REMOTE ]] || die "no git remote has the address $(redact <<<"$WANT") (deployRepository); add one with git remote add, spelled the same way"
+  note "checking against main of $REMOTE ($(g remote get-url "$REMOTE" | redact))"
   # Into a reference of this run's own, so nothing else fetching meanwhile can change what is checked.
   MAIN_REF="refs/muster-deploy/$$-$RANDOM"
-  g fetch --quiet --no-tags --no-write-fetch-head "$REMOTE" "+refs/heads/main:$MAIN_REF" ||
+  if ! fetch_err=$(g fetch --quiet --no-tags --no-write-fetch-head "$REMOTE" "+refs/heads/main:$MAIN_REF" 2>&1); then
+    [[ -z $fetch_err ]] || redact <<<"$fetch_err" >&2
     die "cannot fetch main from $REMOTE; nothing deployed"
+  fi
   MAIN=$(g rev-parse --verify --quiet "$MAIN_REF^{commit}") || die "no main fetched from $REMOTE"
   g update-ref -d "$MAIN_REF" && MAIN_REF=''
   g merge-base --is-ancestor "$COMMIT" "$MAIN" ||
@@ -268,43 +278,63 @@ for i in "${!EXPECT_PATHS[@]}"; do
     die "the copy of ${EXPECT_PATHS[$i]} has the wrong mode"
 done
 
-# Installing, building and synthesizing see only PATH, a temporary home, any proxy settings (with
-# the extra certificate authority a TLS-inspecting proxy needs), a package registry setting (the
-# lockfile's checksums still decide what is installed) and corepack's cache of pnpm, so the pnpm
-# you have is used rather than fetched again. Steps that reach AWS also see AWS_* settings and,
-# through their own temporary home, your ~/.aws folder.
-base_env=(env -i PATH="$PATH" HOME="$TMP/home")
-for var in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy NODE_EXTRA_CA_CERTS \
-  npm_config_registry NPM_CONFIG_REGISTRY; do
-  [[ -n ${!var:-} ]] && base_env+=("$var=${!var}")
-done
+# in_env base|aws|ops [NAME=VALUE...] COMMAND...: run COMMAND with only the settings named here.
+# Installing, building and synthesizing (base) see PATH, a temporary home and CDK cache, any proxy
+# settings (with the extra certificate authority a TLS-inspecting proxy needs), a package registry
+# setting (the lockfile's checksums still decide what is installed) and corepack's cache of pnpm,
+# so the pnpm you have is used rather than fetched again. Steps that reach AWS (aws) also see your
+# AWS_* settings and, through a temporary home of their own, your ~/.aws folder; an operator script
+# (ops) also sees its own settings. Everything is set with shell builtins in a subshell, so no
+# value, an AWS secret above all, is ever an argument to a program that others could read.
 corepack_home=${COREPACK_HOME:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/node/corepack}
-[[ -d $corepack_home ]] && base_env+=(COREPACK_HOME="$corepack_home")
-aws_env=("${base_env[@]}" HOME="$TMP/awshome")
-while read -r var; do aws_env+=("$var=${!var}"); done < <(compgen -e | grep '^AWS_' || true)
+[[ -d $corepack_home ]] || corepack_home=''
+mkdir "$TMP/cdk"
 [[ -d ${HOME:-/nonexistent}/.aws ]] && ln -s "$HOME/.aws" "$TMP/awshome/.aws"
+in_env() {
+  local kind=$1; shift
+  (
+    while IFS= read -r var; do
+      case $var in
+        PATH | HTTPS_PROXY | HTTP_PROXY | NO_PROXY | https_proxy | http_proxy | no_proxy | NODE_EXTRA_CA_CERTS | \
+          npm_config_registry | NPM_CONFIG_REGISTRY) ;;
+        AWS_*) [[ $kind != base ]] || unset "$var" ;;
+        MUSTER_CONFIG | MUSTER_DEPLOY_ROOT | MUSTER_DEPLOY_REPOSITORY | MUSTER_RESTORE_STATE) unset "$var" ;;
+        MUSTER_* | SMOKE_CONFIRM | VERIFY_CONFIRM | TERM | LANG | LC_* | TZ | TMPDIR) [[ $kind == ops ]] || unset "$var" ;;
+        *) unset "$var" 2>/dev/null || true ;;
+      esac
+    done < <(compgen -e)
+    # Functions exported by whoever started this script go too.
+    while read -r _ _ fn; do unset -f "$fn"; done < <(declare -Fx)
+    export HOME="$TMP/home" CDK_HOME="$TMP/cdk"
+    [[ $kind == base ]] || export HOME="$TMP/awshome"
+    [[ -z $corepack_home ]] || export COREPACK_HOME="$corepack_home"
+    while [[ ${1:-} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do export "$1"; shift; done
+    exec "$@"
+  )
+}
 
 note "installing packages afresh in $TMP/src"
-(cd "$TMP/src" && "${base_env[@]}" pnpm install --frozen-lockfile --store-dir "$TMP/store" \
+(cd "$TMP/src" && in_env base pnpm install --frozen-lockfile --store-dir "$TMP/store" \
   --config.side-effects-cache=false >&2) || die "the package install failed; nothing deployed"
 if [[ $WEB -eq 1 ]]; then
-  (cd "$TMP/src" && "${base_env[@]}" pnpm --filter @muster/frontend -s build >&2) ||
+  (cd "$TMP/src" && in_env base pnpm --filter @muster/frontend -s build >&2) ||
     die "cannot build the web interface; nothing deployed"
 fi
 
 if [[ $COMMAND == run ]]; then
   # The operator script's own settings pass through; nothing else of yours reaches its CDK steps.
-  ops_env=("${aws_env[@]}" MUSTER_RESTORE_STATE="${MUSTER_RESTORE_STATE:-$HOME/.muster-restore}")
-  while read -r var; do ops_env+=("$var=${!var}"); done < <(compgen -e |
-    grep -E '^(MUSTER_|SMOKE_CONFIRM$|VERIFY_CONFIRM$|TERM$|LANG$|LC_[A-Z]+$|TZ$|TMPDIR$)' |
-    grep -v -E '^MUSTER_(CONFIG|DEPLOY_ROOT|DEPLOY_REPOSITORY|RESTORE_STATE)$' || true)
+  # Its restore state stays where you keep it (made absolute here, since the script starts in the
+  # temporary folder), never in the copy, which is removed afterwards. Each script keeps its own
+  # copy of the configuration as it starts, as this one does.
+  state=${MUSTER_RESTORE_STATE:-${HOME:-/nonexistent}/.muster-restore}
+  [[ $state == /* ]] || state="$PWD/$state"
   note "running $SCRIPT from $TMP/src"
-  (cd "$TMP/src" && "${ops_env[@]}" MUSTER_CONFIG="$ORIG_CONFIG" MUSTER_DEPLOY_ROOT="$TMP/src" \
-    MUSTER_DEPLOY_REPOSITORY="$WANT" bash "$TMP/src/scripts/$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}) && rc=0 || rc=$?
+  (cd "$TMP/src" && in_env ops MUSTER_RESTORE_STATE="$state" MUSTER_CONFIG="$ORIG_CONFIG" \
+    MUSTER_DEPLOY_ROOT="$TMP/src" MUSTER_DEPLOY_REPOSITORY="$WANT" bash "$TMP/src/scripts/$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}) && rc=0 || rc=$?
   exit "$rc"
 fi
 
-(cd "$TMP/src/infrastructure" && "${base_env[@]}" MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk synth --quiet \
+(cd "$TMP/src/infrastructure" && in_env base MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk synth --quiet \
   --app "$APP" --output "$TMP/out" >&2) || die "synthesis failed; nothing deployed"
 
 # The web files the deployment uploads, as its template names them, must be exactly the fresh
@@ -314,22 +344,28 @@ if [[ $WEB -eq 1 ]]; then
   mapfile -t tpls < <(grep -l '"Custom::CDKBucketDeployment"' "$OUT"/*.template.json || true)
   [[ ${#tpls[@]} -eq 1 ]] || die "expected one web deployment in the synthesized templates, found ${#tpls[@]}; nothing deployed"
   manifest=${tpls[0]%.template.json}.assets.json
-  # Read into a variable first: a failure inside <(...) would not reach the || below.
-  keys_text=$(jq -r '[.Resources[] | select(.Type == "Custom::CDKBucketDeployment")]
-    | if length == 1 then .[0].Properties.SourceObjectKeys else error("deployments") end
-    | if type == "array" and length == 2 and all(.[]; type == "string") then .[] else error("keys") end' "${tpls[0]}") ||
+  # Each source is the bucket and object the template names; the asset list says which staged
+  # folder CDK uploads to exactly that place. Read into a variable first: a failure inside <(...)
+  # would not reach the || below.
+  sources=$(jq -r '[.Resources[] | select(.Type == "Custom::CDKBucketDeployment")]
+    | if length == 1 then .[0].Properties else error("deployments") end
+    | [.SourceBucketNames, .SourceObjectKeys]
+    | if all(.[]; type == "array" and length == 2 and all(.[]; type == "string"))
+      then .[0][0], .[1][0], .[0][1], .[1][1] else error("sources") end' "${tpls[0]}") ||
     die "cannot read the web deployment's sources; nothing deployed"
-  mapfile -t keys <<<"$keys_text"
-  [[ ${#keys[@]} -eq 2 ]] || die "cannot read the web deployment's sources; nothing deployed"
+  mapfile -t src <<<"$sources"
+  [[ ${#src[@]} -eq 4 ]] || die "cannot read the web deployment's sources; nothing deployed"
   site='' generated=''
-  for key in "${keys[@]}"; do
-    dir=$(jq -r --arg h "${key%.zip}" '.files[$h].source | select(.packaging == "zip") | .path // empty' "$manifest")
-    [[ $dir =~ ^asset\.[0-9a-f]+$ && -d $OUT/$dir ]] || die "the web deployment names an asset that was not staged; nothing deployed"
+  for i in 0 2; do
+    dir=$(jq -r --arg b "${src[$i]}" --arg k "${src[$((i + 1))]}" '[.files[]
+      | select(any(.destinations[]; .bucketName == $b and .objectKey == $k))]
+      | if length == 1 and .[0].source.packaging == "zip" then .[0].source.path else empty end' "$manifest") || dir=''
+    [[ $dir =~ ^asset\.[0-9a-f]+$ && -d $OUT/$dir ]] || die "the web deployment names an upload that was not staged; nothing deployed"
     if [[ -f $OUT/$dir/index.html ]]; then site=$OUT/$dir; else generated=$OUT/$dir; fi
   done
   [[ -n $site && -n $generated ]] || die "the web deployment's sources are not the site and its config.json; nothing deployed"
-  [[ $(cd "$generated" && find . -mindepth 1) == ./config.json ]] ||
-    die "the web deployment's generated source holds more than config.json; nothing deployed"
+  [[ $(cd "$generated" && find . -mindepth 1) == ./config.json && $(cd "$generated" && find . -mindepth 1 -type f) == ./config.json ]] ||
+    die "the web deployment's generated source holds more than a config.json file; nothing deployed"
   [[ -z $(find "$site" ! -type f ! -type d -print -quit) ]] || die "the staged web files include something other than files; nothing deployed"
   dist="$TMP/src/frontend/dist"
   [[ "$(cd "$dist" && find . -type f ! -path ./config.json | LC_ALL=C sort)" == "$(cd "$site" && find . -type f | LC_ALL=C sort)" ]] ||
@@ -340,7 +376,7 @@ if [[ $WEB -eq 1 ]]; then
 fi
 
 # The step with your AWS settings reads the synthesized result only: no app code runs in it.
-cdk_aws() { (cd "$TMP/src/infrastructure" && "${aws_env[@]}" MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$@"); }
+cdk_aws() { (cd "$TMP/src/infrastructure" && in_env aws MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$@"); }
 if [[ $COMMAND == bootstrap ]]; then
   cdk_aws bootstrap --app "$TMP/out" ${CDK_ARGS[@]+"${CDK_ARGS[@]}"} "aws://$TARGET_ACCOUNT/$TARGET_REGION" && rc=0 || rc=$?
 else

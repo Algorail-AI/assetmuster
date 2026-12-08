@@ -600,7 +600,10 @@ echo "restore: switched. The deployment now runs on the configuration in $STATE/
 # Never under --yes: the operator's own file changes only on an answer. The file names the
 # deployment's account, region and ARNs, so it is kept privately (INV-S2), never committed.
 private="keep it with your private configuration, never in a public repository"
-if [[ $YES -eq 0 ]] && ask "write it over $CONFIG?"; then
+if [[ $YES -eq 0 ]] && ! cmp -s <(jq -S . "$STATE/base.json") <(jq -S . "$CONFIG" 2>/dev/null); then
+  # Someone changed the file during the run: their edit is not overwritten.
+  echo "restore: $CONFIG changed since this run started, so it is left as it is; merge $STATE/switch.json into it yourself before the next deploy; $private"
+elif [[ $YES -eq 0 ]] && ask "write it over $CONFIG?"; then
   cp "$STATE/switch.json" "$CONFIG" && echo "restore: $CONFIG updated; $private"
 else
   echo "restore: copy $STATE/switch.json over $CONFIG yourself before the next deploy; $private"

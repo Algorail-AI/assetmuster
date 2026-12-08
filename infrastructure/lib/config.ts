@@ -34,7 +34,7 @@ export interface DeploymentConfig {
   peopleAuthDomainPrefix?: string;
   /**
    * The repository whose main branch may deploy this configuration, as its git remote address
-   * (https://, ssh://, git@ form, or a local path). Read by scripts/deploy.sh, which deploys a
+   * (https://, ssh://, git@ form, or a local path; no ? or # part). Read by scripts/deploy.sh, which deploys a
    * configuration other than a disposable dev or test one only from a commit on that main
    * (INV-DEP1). The CDK app itself does not use it.
    */
@@ -702,10 +702,10 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     r.deployRepository !== undefined &&
     (typeof r.deployRepository !== 'string' ||
       r.deployRepository.length > 512 ||
-      !/^(https:\/\/|ssh:\/\/|file:\/\/|git@[^\s:/]+:|\/)[^\s"\\]+$/.test(r.deployRepository))
+      !/^(https:\/\/|ssh:\/\/|file:\/\/|git@[^\s:/]+:|\/)[^\s"\\?#]+$/.test(r.deployRepository))
   ) {
     fail(
-      'deployRepository must be a git remote address (https://, ssh://, the git@ form or a local path)',
+      'deployRepository must be a git remote address (https://, ssh://, the git@ form or a local path, with no ? or #)',
     );
   }
   const enc = (r.encryption ?? {}) as Record<string, unknown>;

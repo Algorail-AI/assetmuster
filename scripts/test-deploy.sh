@@ -23,13 +23,13 @@ LOG="$TMP/log" FLAGS="$TMP/flags"; mkdir -p "$TMP/bin" "$FLAGS"
 cat > "$TMP/bin/pnpm" <<'EOF'
 #!/usr/bin/env bash
 base="$(cd "$(dirname "$0")/.." && pwd)"; LOG="$base/log" FLAGS="$base/flags"
-echo "PNPM cwd=$PWD home=$HOME node=${NODE_OPTIONS:-} cdkvar=${CDK_TEST_VAR:-} aws=${AWS_PROFILE:-} corepack=${COREPACK_HOME:-} awslink=$(readlink "$HOME/.aws" 2>/dev/null) config=${MUSTER_CONFIG:-} :: $*" >> "$LOG"
+echo "PNPM cwd=$PWD home=$HOME node=${NODE_OPTIONS:-} cdkvar=${CDK_TEST_VAR:-} aws=${AWS_PROFILE:-} secret=${AWS_SECRET_ACCESS_KEY:+set} cdkhome=${CDK_HOME:-} fn=$(declare -F leakfn) corepack=${COREPACK_HOME:-} awslink=$(readlink "$HOME/.aws" 2>/dev/null) config=${MUSTER_CONFIG:-} :: $*" >> "$LOG"
 dir=$PWD
 [[ ${1:-} == --dir ]] && { dir=$2; shift 2; }
 case " $* " in
   *" install "*)
     has() { [[ -e $1 ]] && echo yes || echo no; }
-    echo "INSTALL root=$(cd .. && pwd) untracked=$(has untracked.txt) modules=$(has node_modules) dist=$(has frontend/dist) app=$(cat frontend/src/app.txt 2>/dev/null)" >> "$LOG"
+    echo "INSTALL root=$(cd .. && pwd) untracked=$(has untracked.txt) modules=$(has node_modules) dist=$(has frontend/dist) app=$(cat frontend/src/app.txt 2>/dev/null) cdkjson=$(cat infrastructure/cdk.json 2>/dev/null)" >> "$LOG"
     [[ -e $FLAGS/installfail ]] && exit 1
     mkdir -p node_modules ;;
   *" --filter @muster/frontend "*" build "*)
@@ -52,8 +52,13 @@ case " $* " in
       [[ -e $FLAGS/nested ]] && echo '{"nested":"stale"}' > "$out/asset.aaaa/assets/config.json"
       [[ -e $FLAGS/genextra ]] && echo extra > "$out/asset.bbbb/extra.json"
       if [[ -e $FLAGS/decoy ]]; then cp -r "$out/asset.aaaa" "$out/asset.cccc"; echo old > "$out/asset.aaaa/index.html"; fi
-      jq -n '{Resources: {Files: {Type: "Custom::CDKBucketDeployment", Properties: {SourceObjectKeys: ["aaaa.zip", "bbbb.zip"]}}}}' > "$out/muster-x-web.template.json"
-      jq -n '{files: {aaaa: {source: {path: "asset.aaaa", packaging: "zip"}}, bbbb: {source: {path: "asset.bbbb", packaging: "zip"}}}}' > "$out/muster-x-web.assets.json"
+      [[ -e $FLAGS/genlink ]] && rm "$out/asset.bbbb/config.json" && ln -s /etc/hostname "$out/asset.bbbb/config.json"
+      # rekey: the fresh build is staged, but uploaded under another name than the template reads.
+      key=aaaa.zip; [[ -e $FLAGS/rekey ]] && key=elsewhere.zip
+      jq -n '{Resources: {Files: {Type: "Custom::CDKBucketDeployment", Properties: {SourceBucketNames: ["assets-bucket", "assets-bucket"], SourceObjectKeys: ["aaaa.zip", "bbbb.zip"]}}}}' > "$out/muster-x-web.template.json"
+      jq -n --arg key "$key" '{files: {
+        aaaa: {source: {path: "asset.aaaa", packaging: "zip"}, destinations: {d: {bucketName: "assets-bucket", objectKey: $key}}},
+        bbbb: {source: {path: "asset.bbbb", packaging: "zip"}, destinations: {d: {bucketName: "assets-bucket", objectKey: "bbbb.zip"}}}}}' > "$out/muster-x-web.assets.json"
     fi
     echo '{}' > "$out/muster-x-storage.template.json" ;;
   *" exec cdk "*)
@@ -69,7 +74,12 @@ cat > "$TMP/bin/aws" <<'EOF'
 #!/usr/bin/env bash
 echo "AWS $*" >> "$(cd "$(dirname "$0")/.." && pwd)/log"; exit 1
 EOF
-chmod +x "$TMP/bin/pnpm" "$TMP/bin/aws"
+cat > "$TMP/bin/env" <<'EOF'
+#!/bin/bash
+echo "ENV $*" >> "$(cd "$(dirname "$0")/.." && pwd)/log"
+exec /usr/bin/env "$@"
+EOF
+chmod +x "$TMP/bin/pnpm" "$TMP/bin/aws" "$TMP/bin/env"
 export PATH="$TMP/bin:$PATH"
 
 # ---- A repository with its own remote. main: zero (before deploy.sh existed), one, two.
@@ -148,22 +158,31 @@ dep "$TMP/nogit" "$C/dev.json" diff
 # ---- A checked deploy: a fresh copy of the commit, built and synthesized there.
 echo polluted > frontend/src/app.txt; echo junk > untracked.txt
 mkdir -p frontend/dist node_modules && echo planted > frontend/dist/planted.html && echo stale > node_modules/.installed
-NODE_OPTIONS=--trace-warnings CDK_TEST_VAR=leak AWS_PROFILE=prof dep "$C/staging.json" deploy --all --require-approval never
+rm infrastructure/cdk.json
+leakfn() { :; }; export -f leakfn
+NODE_OPTIONS=--trace-warnings CDK_TEST_VAR=leak AWS_PROFILE=prof AWS_SECRET_ACCESS_KEY=TopSecretValue1 \
+  dep "$C/staging.json" deploy --all --require-approval never
+export -n -f leakfn; unset -f leakfn
 line=$(cdkline deploy) root=$(copyroot)
 [[ $rc -eq 0 && $line == *"--all --require-approval never || env=staging index=built from two"* ]] &&
-  grep -q '^INSTALL .* untracked=no modules=no dist=no app=two$' "$LOG" &&
+  grep -q '^INSTALL .* untracked=no modules=no dist=no app=two cdkjson={}$' "$LOG" &&
   ok "a checked deploy ships the fresh build of the commit, nothing from the working folder" ||
   bad "checked deploy ($rc): $line // $(grep INSTALL "$LOG") // $(tail -3 "$TMP/out")"
 [[ -n $root && $root != "$REPO"* && ! -e $root ]] && ok "the whole temporary folder is removed afterwards" || bad "temporary folder left: $root"
 order=$(grep -E '^PNPM' "$LOG" | sed -E -n 's/.*:: install .*/install/p; s/.*frontend -s build.*/build/p; s/.*exec cdk synth.*/synth/p; s/.*exec cdk deploy.*/deploy/p' | tr '\n' ' ')
 pre=$(grep -E ':: install |frontend -s build|exec cdk synth' "$LOG")
-[[ $order == "install build synth deploy " ]] && [[ $(grep -c 'node= cdkvar= aws= ' <<<"$pre") == 3 ]] &&
+[[ $order == "install build synth deploy " ]] && [[ $(grep -c 'node= cdkvar= aws= secret= ' <<<"$pre") == 3 ]] &&
+  [[ $(grep -c " cdkhome=$root/cdk fn= " <<<"$pre") == 3 ]] &&
   ! grep -q "home=$HOME " <<<"$pre" && [[ $(grep -c "corepack=$HOME/.cache/node/corepack " <<<"$pre") == 3 ]] &&
   ok "install, build and synthesis run in order, with no Node, CDK or AWS setting of the caller's" || bad "steps: $order // $pre"
 dline=$(grep -E ':: -s exec cdk deploy' "$LOG")
-[[ $dline == *"node= cdkvar= aws=prof "* && $dline == *"awslink=$HOME/.aws "* && $dline != *"home=$HOME "* ]] &&
-  ok "the AWS step sees AWS settings and ~/.aws, and no Node or CDK setting" || bad "AWS step env: $dline"
-grep -q "uncommitted changes" "$TMP/out" && ok "uncommitted changes are reported as left out" || bad "no note"
+[[ $dline == *"node= cdkvar= aws=prof secret=set cdkhome=$root/cdk fn= "* && $dline == *"awslink=$HOME/.aws "* && $dline != *"home=$HOME "* ]] &&
+  ok "the AWS step sees AWS settings and ~/.aws, and no Node or CDK setting, CDK cache or function of yours" || bad "AWS step env: $dline"
+! grep -q TopSecretValue1 "$LOG" && ok "no AWS secret appears on any command line" || bad "a secret reached a command line: $(grep -h TopSecretValue1 "$LOG" | cut -c1-120)"
+grep -q -x -F "PNPM cwd=$root/src home=$root/home node= cdkvar= aws= secret= cdkhome=$root/cdk fn= corepack=$HOME/.cache/node/corepack awslink= config= :: install --frozen-lockfile --store-dir $root/store --config.side-effects-cache=false" "$LOG" &&
+  ok "the install keeps to the lockfile, a store of its own and no build cache" || bad "install: $(grep ':: install' "$LOG")"
+grep -q "uncommitted changes" "$TMP/out" && ok "uncommitted changes, a deleted file among them, are left out" || bad "no note"
+! grep -q "^hint:" "$TMP/out" && ok "git adds no hints to the output" || bad "git hints: $(grep -m1 '^hint:' "$TMP/out")"
 norefs && ok "no fetched reference is left behind" || bad "refs left: $(git for-each-ref refs/muster-deploy)"
 git checkout -q -- . && rm -rf untracked.txt frontend/dist node_modules
 
@@ -233,12 +252,12 @@ cfg "$C/noaccount.json" 'del(.account)'
 dep "$C/noaccount.json" deploy --all; refused "a checked configuration without its account" "must name its account and region"
 cfg "$C/wrongrepo.json" '.deployRepository = "https://example.com/someone/else.git"'
 dep "$C/wrongrepo.json" deploy --all; refused "a deployRepository no remote has" "no git remote has the address"
-for look in "$REMOTE.extra" "${REMOTE^^}" "github.com/example-org/muster" "foo::$REMOTE"; do
+for look in "$REMOTE.extra" "${REMOTE^^}" "${REMOTE%.git}" "github.com/example-org/muster" "foo::$REMOTE"; do
   cfg "$C/look.json" ".deployRepository = \"$look\""
   dep "$C/look.json" deploy --all
   [[ $rc -eq 2 && $(calls) == 0 ]] && ok "refused: a deployRepository that only looks like the remote ($look)" || bad "look-alike $look accepted ($rc)"
 done
-for same in "file://$REMOTE" "$REMOTE/" "${REMOTE%.git}"; do
+for same in "file://$REMOTE" "$REMOTE/"; do
   cfg "$C/same.json" ".deployRepository = \"$same\""
   dep "$C/same.json" deploy --all
   [[ $rc -eq 0 ]] && ok "deployRepository $same names the same remote" || bad "same remote $same refused: $(tail -1 "$TMP/out")"
@@ -261,6 +280,24 @@ dep "$C/web.json" deploy --all
   $(<"$TMP/out") == *"cannot fetch main from web"* && $(<"$TMP/out") != *S3CRET* && $(calls) == 0 ]] &&
   ok "the matching remote's password is never printed, and a failed fetch deploys nothing" || bad "remote password ($rc): $(<"$TMP/out")"
 git remote remove web
+# The ssh short form's path is relative to the home folder there, unlike ssh://host/path.
+git remote add short "git@git.example.com:org/muster.git"
+for other in "ssh://git@git.example.com/org/muster.git" "git@git.example.com:/org/muster.git"; do
+  cfg "$C/short.json" ".deployRepository = \"$other\""
+  dep "$C/short.json" deploy --all; refused "another path than the short-form remote's ($other)" "no git remote has the address"
+done
+git remote remove short
+# A bracketed IPv6 address names its host like any other.
+git remote add v6 "https://[::1]:9/org/muster.git"
+cfg "$C/v6.json" '.deployRepository = "https://[::1]:9/org/muster.git"'
+dep "$C/v6.json" deploy --all
+[[ $rc -eq 2 && $(<"$TMP/out") == *"checking against main of v6"* && $(<"$TMP/out") == *"cannot fetch main from v6"* && $(calls) == 0 ]] &&
+  ok "an IPv6 address finds its remote" || bad "IPv6 ($rc): $(tail -2 "$TMP/out")"
+git remote remove v6
+cfg "$C/query.json" '.deployRepository = "https://git.example.com/org/muster.git?token=S3CRET"'
+dep "$C/query.json" deploy --all
+[[ $rc -eq 2 && $(<"$TMP/out") == *"with no ? or #"* && $(<"$TMP/out") != *S3CRET* && $(calls) == 0 ]] &&
+  ok "refused: a deployRepository with a query, and its value is never printed" || bad "query ($rc): $(<"$TMP/out")"
 
 git clone -q --depth 1 "file://$REMOTE" "$TMP/shallow"
 mkdir -p "$TMP/shallow/scripts" && cp -p "$HERE/deploy.sh" "$TMP/shallow/scripts/" && git -C "$TMP/shallow" remote set-url origin "$REMOTE"
@@ -311,7 +348,7 @@ line=$(cdkline diff) root=$(copyroot)
 git checkout -q main
 
 # ---- The web files the deployment uploads must be the fresh build.
-for flag in tamper nested genextra decoy; do
+for flag in tamper nested genextra decoy rekey genlink; do
   touch "$FLAGS/$flag"; dep "$C/staging.json" deploy --all; rm -f "$FLAGS/$flag"
   [[ $rc -eq 2 && $(<"$TMP/out") == *"nothing deployed"* && -z $(cdkline deploy) ]] &&
     ok "a staged web asset that is not the fresh build ($flag) stops the deploy" || bad "$flag ($rc): $(tail -1 "$TMP/out")"
@@ -322,6 +359,9 @@ NODE_OPTIONS=--trace-warnings SMOKE_CONFIRM=staging MUSTER_DEPLOY_ROOT=/x dep "$
 ran=$(grep '^RAN restore.sh' "$LOG") root=$(copyroot)
 [[ $rc -eq 0 && $ran == *" root=$root/src deployroot=$root/src repo=$REMOTE config=$C/staging.json state=$HOME/.muster-restore smoke=staging node= args=$C/staging.json --run-id r1" ]] &&
   ok "run executes restore.sh from the prepared copy, on the configuration given, in the clean environment" || bad "run ($rc): $ran"
+MUSTER_RESTORE_STATE=rel/state dep "$C/staging.json" run restore.sh --run-id r2
+[[ $rc -eq 0 && $(grep '^RAN restore.sh' "$LOG") == *" state=$REPO/rel/state "* ]] &&
+  ok "a relative restore state folder stays where it was named, outside the copy" || bad "relative state: $(grep '^RAN' "$LOG")"
 dep "$C/staging.json" run smoke-rebuild.sh --preflight
 ran=$(grep '^RAN smoke-rebuild.sh' "$LOG")
 [[ $rc -eq 0 && $ran == *"config=$C/staging.json "*"args=--preflight" ]] &&

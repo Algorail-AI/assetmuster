@@ -89,6 +89,10 @@ echo "PNPM ${MUSTER_CONFIG:+$(basename "$MUSTER_CONFIG") }$*" >> "$AWS_LOG"
 [[ "$*" == *control-copy-cli.ts* ]] && { echo '{"copied":3}'; exit "${STUB_COPY_RC:-0}"; }
 [[ "$*" == *check-config.ts* ]] && { echo "x.json: retainedGenerations must be a list of at most 5 generations"; exit "${STUB_CHECK_RC:-0}"; }
 [[ "$*" == *"cdk deploy"* && "${MUSTER_CONFIG:-}" == */observations.json ]] && exit "${STUB_OBS_DEPLOY_RC:-0}"
+# STUB_EDIT=FILE: someone edits the operator's configuration file while the switch deploys.
+if [[ "$*" == *"cdk deploy"* && "${MUSTER_CONFIG:-}" == */switch.json && -n ${STUB_EDIT:-} ]]; then
+  jq '.edited = true' "$STUB_EDIT" > "$STUB_EDIT.new" && mv "$STUB_EDIT.new" "$STUB_EDIT"
+fi
 exit 0
 EOF
 printf '#!/usr/bin/env bash\necho "SLEEP $*" >> "$AWS_LOG"\nexit 0\n' > "$TMPD/bin/sleep"
@@ -419,6 +423,14 @@ if script --version 2>/dev/null | grep -q util-linux; then
     cmp -s "$TMPD/state-tty/muster-dev-r9/switch.json" "$TMPD/tty.json" &&
     ok "answering yes overwrites the configuration file, with the same advice (INV-S2)" ||
     bad "interactive ending ($rc): $(tail -3 <<<"$out")"
+  # The file is edited during the run: the edit stays, and the advice says what to do.
+  cfg; cp "$TMPD/cfg.json" "$TMPD/tty2.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"
+  out=$(printf 'y\n%.0s' {1..40} | STUB_EDIT="$TMPD/tty2.json" MUSTER_RESTORE_STATE="$TMPD/state-tty2" script -qec \
+    "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/tty2.json") --run-id r8" /dev/null 2>&1); rc=$?
+  [[ $rc -eq 0 && "$out" == *"$TMPD/tty2.json changed since this run started, so it is left as it is"* &&
+    "$out" == *"never in a public repository"* && $(jq -r .edited "$TMPD/tty2.json") == true ]] &&
+    ok "a configuration file edited during the run is never overwritten" ||
+    bad "edited during the run ($rc): $(tail -3 <<<"$out")"
 else
   echo "skip: no util-linux script(1) to give the restore a terminal; its interactive ending is untested here"
 fi

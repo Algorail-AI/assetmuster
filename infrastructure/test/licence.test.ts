@@ -26,13 +26,23 @@ const ACTION = 'actions/dependency-review-action@';
 
 type Step = { uses?: unknown; with?: Record<string, unknown> };
 
-/** The dependency review action's `with` settings: exactly one step uses the action. */
-function reviewSettings(workflow: unknown): Record<string, unknown> {
+/**
+ * The one step that uses the dependency review action: its `uses`, and its inputs by name in lower
+ * case, since GitHub matches input names without regard to case. Two inputs whose names differ
+ * only in case are refused, since which one wins is not this test's to guess.
+ */
+function reviewStep(workflow: unknown): { uses: string; inputs: Record<string, unknown> } {
   const jobs = (workflow as { jobs?: Record<string, { steps?: Step[] }> } | null)?.jobs ?? {};
   const steps = Object.values(jobs).flatMap((job) => job.steps ?? []);
   const review = steps.filter((s) => typeof s.uses === 'string' && s.uses.startsWith(ACTION));
   if (review.length !== 1) throw new Error(`${review.length} steps use ${ACTION}, not one`);
-  return { uses: review[0]!.uses, ...(review[0]!.with ?? {}) };
+  const inputs: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(review[0]!.with ?? {})) {
+    const key = name.toLowerCase();
+    if (key in inputs) throw new Error(`the input ${key} is given twice`);
+    inputs[key] = value;
+  }
+  return { uses: review[0]!.uses as string, inputs };
 }
 
 /** A comma-separated action input, as the action splits it. */
@@ -96,7 +106,8 @@ describe('the license (ADR-0002)', () => {
 });
 
 describe("the dependency review's settings", () => {
-  const settings = reviewSettings(parse(read('.github/workflows/dependency-review.yml')));
+  const step = reviewStep(parse(read('.github/workflows/dependency-review.yml')));
+  const settings = step.inputs;
 
   it('allows exactly the approved licenses, each named in ADR-0002, with no deny list', () => {
     expect(list(settings['allow-licenses']).sort()).toEqual([...APPROVED].sort());
@@ -112,7 +123,7 @@ describe("the dependency review's settings", () => {
   });
 
   it('uses the action pinned to a full commit hash', () => {
-    expect(settings.uses).toMatch(/^actions\/dependency-review-action@[0-9a-f]{40}$/);
+    expect(step.uses).toMatch(/^actions\/dependency-review-action@[0-9a-f]{40}$/);
   });
 
   it('holds every license exception to the version in the lockfile', () => {
@@ -149,27 +160,51 @@ snapshots:
     ]);
   });
 
-  it('reads a quoted key, as GitHub does', () => {
-    const workflow = parse(`jobs:
+  const workflow = (inputs: string) =>
+    parse(`jobs:
   review:
     steps:
       - uses: actions/checkout@0000000000000000000000000000000000000000
-      - uses: ${ACTION}0000000000000000000000000000000000000000
+      - uses: ${ACTION}v5
         with:
-          "allow-dependencies-licenses": pkg:npm/example@1.2.2
-`);
-    expect(exceptionProblems(reviewSettings(workflow), lock)).toEqual([
-      "exception for example names version 1.2.2, but the lockfile has 1.2.3: review that version's license, then update the exception",
-    ]);
+${inputs}`);
+  const mismatch =
+    "exception for example names version 1.2.2, but the lockfile has 1.2.3: review that version's license, then update the exception";
+
+  it('reads a quoted input name, as GitHub does', () => {
+    const step = reviewStep(
+      workflow(`          "allow-dependencies-licenses": pkg:npm/example@1.2.2\n`),
+    );
+    expect(exceptionProblems(step.inputs, lock)).toEqual([mismatch]);
+  });
+
+  it('reads an input name in any case, as GitHub does, and refuses one given twice', () => {
+    const step = reviewStep(
+      workflow(`          Allow-Dependencies-Licenses: pkg:npm/example@1.2.2\n`),
+    );
+    expect(exceptionProblems(step.inputs, lock)).toEqual([mismatch]);
+    expect(() =>
+      reviewStep(
+        workflow(
+          `          allow-dependencies-licenses: pkg:npm/example@1.2.3\n          ALLOW-DEPENDENCIES-LICENSES: pkg:npm/example@1.2.2\n`,
+        ),
+      ),
+    ).toThrow('given twice');
+  });
+
+  it("checks the step's own uses, not an input of that name", () => {
+    const step = reviewStep(
+      workflow(`          uses: ${ACTION}0000000000000000000000000000000000000000\n`),
+    );
+    expect(step.uses).toBe(`${ACTION}v5`);
+    expect(step.uses).not.toMatch(/@[0-9a-f]{40}$/);
   });
 
   it('refuses a workflow with no review step, or two', () => {
-    const step = `      - uses: ${ACTION}0000000000000000000000000000000000000000\n`;
-    expect(() => reviewSettings(parse(`jobs:\n  a:\n    steps:\n      - run: true\n`))).toThrow(
+    const one = `      - uses: ${ACTION}0000000000000000000000000000000000000000\n`;
+    expect(() => reviewStep(parse(`jobs:\n  a:\n    steps:\n      - run: true\n`))).toThrow(
       '0 steps',
     );
-    expect(() => reviewSettings(parse(`jobs:\n  a:\n    steps:\n${step}${step}`))).toThrow(
-      '2 steps',
-    );
+    expect(() => reviewStep(parse(`jobs:\n  a:\n    steps:\n${one}${one}`))).toThrow('2 steps');
   });
 });

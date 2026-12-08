@@ -136,14 +136,17 @@ changes nothing. How it runs depends on the configuration:
 - **Disposable** (environment `dev` or `test` with `removalPolicy` `destroy`): from your working
   folder as it is, building the web interface first when `web.hosting` is on.
 - **Any other** must name its `account`, its `region` and `deployRepository`: the address of the
-  repository whose `main` branch may deploy it, as `git remote -v` shows it. `deploy.sh` fetches
+  repository whose `main` branch may deploy it, spelled as `git remote -v` shows it (a user name
+  or password may be left out; the short ssh form and the `ssh://` form are different addresses,
+  and no `?` or `#` part is accepted). `deploy.sh` fetches
   that `main` and refuses a commit not on it; an older commit on it is fine, for a rollback. It
   copies the commit into a temporary folder, checks that the copy holds exactly the commit's
   files, installs packages and builds there, and deploys exactly what it built, so nothing
   uncommitted or unmerged in your working folder reaches the deployment. The install, build and
-  synthesis run with an empty environment and a temporary home folder, so no Node, npm or CDK
-  setting of yours changes what is built; only the final AWS step sees your AWS settings. The
-  fresh install adds a few minutes.
+  synthesis run with an empty environment, a temporary home folder and a temporary CDK cache, so
+  no Node, npm or CDK setting of yours changes what is built; only the final AWS step sees your
+  AWS settings, which it is handed in its environment, never on a command line. The fresh install
+  adds a few minutes.
 
 `diff` works from any commit, so a change can be previewed before it merges. It compares
 templates only (CDK's `--method=template`), so a preview writes nothing in AWS. Preview only
@@ -1421,8 +1424,8 @@ account first.
    scripts/deploy.sh --copy infrastructure/config/prod.json bootstrap
    ```
 
-   `--copy` works on the copy's own small app instead of the main one, and bootstraps the copy's
-   account and region. `deploy.sh` never passes `--trust`. Trusting the deployment's account would give it administrator access to the copy account, and
+   With `bootstrap`, `--copy` changes only the target: the copy's account and region. As for any
+   bootstrap, the main app is built and synthesized first. `deploy.sh` never passes `--trust`. Trusting the deployment's account would give it administrator access to the copy account, and
    defeat the point of a second account.
 2. With the copy account's credentials:
    `scripts/deploy.sh --copy infrastructure/config/prod.json deploy`.

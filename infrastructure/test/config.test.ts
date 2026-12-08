@@ -74,6 +74,7 @@ describe('deployment config', () => {
       'git@github.com:example-org/muster.git',
       '/srv/git/muster.git',
       'file:///srv/git/muster.git',
+      'https://[2001:db8::1]:8443/example-org/muster.git',
     ]) {
       expect(parseConfig({ ...valid, deployRepository: ok }).deployRepository).toBe(ok);
     }
@@ -86,6 +87,8 @@ describe('deployment config', () => {
       'https://github.com/example-org/muster.git\n',
       '-uhttps://github.com/example-org/muster.git',
       'ext::sh -c touch% /tmp/x',
+      'https://git.example.com/example-org/muster.git?token=abc',
+      'https://git.example.com/example-org/muster.git#main',
       'https://' + 'a'.repeat(512),
       42,
       ['https://github.com/example-org/muster.git'],
