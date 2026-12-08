@@ -144,9 +144,12 @@ changes nothing. How it runs depends on the configuration:
   files, installs packages and builds there, and deploys exactly what it built, so nothing
   uncommitted or unmerged in your working folder reaches the deployment. The install, build and
   synthesis run with an empty environment, a temporary home folder and a temporary CDK cache, so
-  no Node, npm or CDK setting of yours changes what is built; only the final AWS step sees your
-  AWS settings, which it is handed in its environment, never on a command line. The fresh install
-  adds a few minutes.
+  no Node, npm or CDK setting of yours changes what is built. Only the steps that reach AWS see
+  your AWS settings, handed over in their environment, never on a command line: the final
+  deploy, and an operator script started with `deploy.sh <config> run` (a restore or a smoke
+  cycle). Such a script synthesizes its own stage configurations in the copy, and the check of
+  the staged web files is not repeated for those: the copy holds only its own fresh build. The
+  fresh install adds a few minutes.
 
 `diff` works from any commit, so a change can be previewed before it merges. It compares
 templates only (CDK's `--method=template`), so a preview writes nothing in AWS. Preview only

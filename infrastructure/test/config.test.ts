@@ -89,6 +89,7 @@ describe('deployment config', () => {
       'ext::sh -c touch% /tmp/x',
       'https://git.example.com/example-org/muster.git?token=abc',
       'https://git.example.com/example-org/muster.git#main',
+      'git@git.example.com?x:example-org/muster.git',
       'https://' + 'a'.repeat(512),
       42,
       ['https://github.com/example-org/muster.git'],

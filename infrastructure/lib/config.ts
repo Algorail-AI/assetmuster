@@ -702,6 +702,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
     r.deployRepository !== undefined &&
     (typeof r.deployRepository !== 'string' ||
       r.deployRepository.length > 512 ||
+      /[?#]/.test(r.deployRepository) ||
       !/^(https:\/\/|ssh:\/\/|file:\/\/|git@[^\s:/]+:|\/)[^\s"\\?#]+$/.test(r.deployRepository))
   ) {
     fail(

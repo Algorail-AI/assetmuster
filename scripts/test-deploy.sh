@@ -23,7 +23,7 @@ LOG="$TMP/log" FLAGS="$TMP/flags"; mkdir -p "$TMP/bin" "$FLAGS"
 cat > "$TMP/bin/pnpm" <<'EOF'
 #!/usr/bin/env bash
 base="$(cd "$(dirname "$0")/.." && pwd)"; LOG="$base/log" FLAGS="$base/flags"
-echo "PNPM cwd=$PWD home=$HOME node=${NODE_OPTIONS:-} cdkvar=${CDK_TEST_VAR:-} aws=${AWS_PROFILE:-} secret=${AWS_SECRET_ACCESS_KEY:+set} cdkhome=${CDK_HOME:-} fn=$(declare -F leakfn) corepack=${COREPACK_HOME:-} awslink=$(readlink "$HOME/.aws" 2>/dev/null) config=${MUSTER_CONFIG:-} :: $*" >> "$LOG"
+echo "PNPM cwd=$PWD home=$HOME node=${NODE_OPTIONS:-} cdkvar=${CDK_TEST_VAR:-} aws=${AWS_PROFILE:-} secret=${AWS_SECRET_ACCESS_KEY:+set} cdkhome=${CDK_HOME:-} fn=$(declare -F leakfn)$([[ -o noclobber ]] && echo ' noclobber') corepack=${COREPACK_HOME:-} awslink=$(readlink "$HOME/.aws" 2>/dev/null) config=${MUSTER_CONFIG:-} :: $*" >> "$LOG"
 dir=$PWD
 [[ ${1:-} == --dir ]] && { dir=$2; shift 2; }
 case " $* " in
@@ -53,6 +53,7 @@ case " $* " in
       [[ -e $FLAGS/genextra ]] && echo extra > "$out/asset.bbbb/extra.json"
       if [[ -e $FLAGS/decoy ]]; then cp -r "$out/asset.aaaa" "$out/asset.cccc"; echo old > "$out/asset.aaaa/index.html"; fi
       [[ -e $FLAGS/genlink ]] && rm "$out/asset.bbbb/config.json" && ln -s /etc/hostname "$out/asset.bbbb/config.json"
+      [[ -e $FLAGS/gennewline ]] && mv "$out/asset.bbbb/config.json" "$out/asset.bbbb/config.json"$'\n'
       # rekey: the fresh build is staged, but uploaded under another name than the template reads.
       key=aaaa.zip; [[ -e $FLAGS/rekey ]] && key=elsewhere.zip
       jq -n '{Resources: {Files: {Type: "Custom::CDKBucketDeployment", Properties: {SourceBucketNames: ["assets-bucket", "assets-bucket"], SourceObjectKeys: ["aaaa.zip", "bbbb.zip"]}}}}' > "$out/muster-x-web.template.json"
@@ -118,7 +119,7 @@ dep() {
   local dir=$REPO
   [[ -d ${1:-} ]] && { dir=$1; shift; }
   : > "$LOG"
-  (cd "$dir" && "$dir/scripts/deploy.sh" "$@") > "$TMP/out" 2>&1; rc=$?
+  (cd "$dir" && ${DEP_ENV:+env "$DEP_ENV"} "$dir/scripts/deploy.sh" "$@") > "$TMP/out" 2>&1; rc=$?
 }
 calls() { grep -c -E '^(PNPM|CDK|RAN|AWS)' "$LOG"; }
 cdkline() { grep "^CDK -s exec cdk $1 " "$LOG"; }
@@ -186,6 +187,12 @@ grep -q "uncommitted changes" "$TMP/out" && ok "uncommitted changes, a deleted f
 norefs && ok "no fetched reference is left behind" || bad "refs left: $(git for-each-ref refs/muster-deploy)"
 git checkout -q -- . && rm -rf untracked.txt frontend/dist node_modules
 
+# A caller's exported TMP, or exported shell options, change nothing.
+DEP_ENV=TMP=/nonexistent/elsewhere dep "$C/staging.json" deploy --all
+[[ $rc -eq 0 ]] && cdkline deploy >/dev/null && ok "an exported TMP of the caller's changes nothing" || bad "exported TMP ($rc): $(tail -2 "$TMP/out")"
+DEP_ENV=SHELLOPTS=braceexpand:hashall:interactive-comments:noclobber dep "$C/staging.json" deploy --all
+[[ $rc -eq 0 && -n $(grep '^PNPM' "$LOG") ]] && ! grep -q '^PNPM.* noclobber ' "$LOG" &&
+  ok "exported shell options do not reach the clean steps" || bad "SHELLOPTS ($rc): $(grep -c noclobber "$LOG")"
 touch "$FLAGS/synthfail"; dep "$C/staging.json" deploy --all; rm -f "$FLAGS/synthfail"; root=$(copyroot)
 [[ $rc -eq 2 && $(<"$TMP/out") == *"synthesis failed"* && -z $(cdkline deploy) && -n $root && ! -e $root ]] &&
   ok "a failed synthesis deploys nothing and still removes the temporary folder" || bad "synth failure ($rc): $root"
@@ -272,7 +279,7 @@ cfg "$C/at.json" '.deployRepository = "https://evil.example/@127.0.0.1:9/org/mus
 dep "$C/at.json" deploy --all; refused "a deployRepository with the host hidden in its path" "no git remote has the address"
 cfg "$C/secret.json" '.deployRepository = "https://user:S3CRET@example.com/org/other.git"'
 dep "$C/secret.json" deploy --all
-[[ $rc -eq 2 && $(<"$TMP/out") != *S3CRET* && $(<"$TMP/out") == *"https://example.com/org/other.git"* ]] &&
+[[ $rc -eq 2 && $(<"$TMP/out") != *S3CRET* && $(<"$TMP/out") == *"no git remote has the address in deployRepository"* ]] &&
   ok "a refusal never prints a password from deployRepository" || bad "password printed: $(<"$TMP/out")"
 cfg "$C/web.json" '.deployRepository = "https://127.0.0.1:9/org/muster.git"'
 dep "$C/web.json" deploy --all
@@ -287,6 +294,19 @@ for other in "ssh://git@git.example.com/org/muster.git" "git@git.example.com:/or
   dep "$C/short.json" deploy --all; refused "another path than the short-form remote's ($other)" "no git remote has the address"
 done
 git remote remove short
+# Over ssh the login says whose repository it is.
+git remote add login "alice@git.example.com:muster.git"
+cfg "$C/login.json" '.deployRepository = "ssh://bob@git.example.com/~/muster.git"'
+dep "$C/login.json" deploy --all; refused "another ssh login's repository of the same name" "no git remote has the address"
+git remote remove login
+# Two remotes with the address: which main decides would be unclear.
+git remote add twin "$REMOTE"
+dep "$C/staging.json" deploy --all; refused "two remotes with the address" "2 git remotes have the address"
+git remote remove twin
+cfg "$C/hostq.json" '.deployRepository = "git@git.example.com?S3CRET:org/muster.git"'
+dep "$C/hostq.json" deploy --all
+[[ $rc -eq 2 && $(<"$TMP/out") == *"with no ? or #"* && $(<"$TMP/out") != *S3CRET* && $(calls) == 0 ]] &&
+  ok "refused: a ? in the host of the short ssh form, never printed" || bad "host query ($rc): $(<"$TMP/out")"
 # A bracketed IPv6 address names its host like any other.
 git remote add v6 "https://[::1]:9/org/muster.git"
 cfg "$C/v6.json" '.deployRepository = "https://[::1]:9/org/muster.git"'
@@ -348,7 +368,7 @@ line=$(cdkline diff) root=$(copyroot)
 git checkout -q main
 
 # ---- The web files the deployment uploads must be the fresh build.
-for flag in tamper nested genextra decoy rekey genlink; do
+for flag in tamper nested genextra decoy rekey genlink gennewline; do
   touch "$FLAGS/$flag"; dep "$C/staging.json" deploy --all; rm -f "$FLAGS/$flag"
   [[ $rc -eq 2 && $(<"$TMP/out") == *"nothing deployed"* && -z $(cdkline deploy) ]] &&
     ok "a staged web asset that is not the fresh build ($flag) stops the deploy" || bad "$flag ($rc): $(tail -1 "$TMP/out")"

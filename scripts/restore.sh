@@ -129,6 +129,7 @@ done
 for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
 CONFIG=$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")
+CONFIG_SUM=$(cksum < "$CONFIG")
 PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
 # INV-DEP1: a checked configuration (anything but environment dev or test with removalPolicy
@@ -161,7 +162,9 @@ if [[ -f "$STATE/base.json" ]]; then
   cmp -s <(jq -S . "$STATE/base.json") <(jq -S . "$CONFIG") ||
     die "$CONFIG changed since run $RUN_ID started (its copy is $STATE/base.json)"
 else
-  cp "$CONFIG" "$STATE/base.json"
+  # The copy every stage is built from: the file as checked above, or nothing.
+  cp "$CONFIG" "$STATE/base.json" && [[ $(cksum < "$STATE/base.json") == "$CONFIG_SUM" ]] ||
+    { rm -f "$STATE/base.json"; die "$CONFIG changed while it was being checked; run again"; }
 fi
 BASE="$STATE/base.json"
 done_step() { grep -qx "$1" "$STATE/steps" 2>/dev/null; }
@@ -600,11 +603,13 @@ echo "restore: switched. The deployment now runs on the configuration in $STATE/
 # Never under --yes: the operator's own file changes only on an answer. The file names the
 # deployment's account, region and ARNs, so it is kept privately (INV-S2), never committed.
 private="keep it with your private configuration, never in a public repository"
-if [[ $YES -eq 0 ]] && ! cmp -s <(jq -S . "$STATE/base.json") <(jq -S . "$CONFIG" 2>/dev/null); then
-  # Someone changed the file during the run: their edit is not overwritten.
-  echo "restore: $CONFIG changed since this run started, so it is left as it is; merge $STATE/switch.json into it yourself before the next deploy; $private"
-elif [[ $YES -eq 0 ]] && ask "write it over $CONFIG?"; then
-  cp "$STATE/switch.json" "$CONFIG" && echo "restore: $CONFIG updated; $private"
+if [[ $YES -eq 0 ]] && ask "write it over $CONFIG?"; then
+  # Checked after the answer, so an edit made while the question waited is not overwritten either.
+  if cmp -s <(jq -S . "$STATE/base.json") <(jq -S . "$CONFIG" 2>/dev/null); then
+    cp "$STATE/switch.json" "$CONFIG" && echo "restore: $CONFIG updated; $private"
+  else
+    echo "restore: $CONFIG changed since this run started, so it is left as it is; merge $STATE/switch.json into it yourself before the next deploy; $private"
+  fi
 else
   echo "restore: copy $STATE/switch.json over $CONFIG yourself before the next deploy; $private"
 fi

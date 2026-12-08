@@ -155,6 +155,7 @@ fi
 if [[ $DISPOSABLE -eq 1 && $COMMAND != bootstrap ]]; then
   [[ -z $PICK ]] || die "--commit is for a checked configuration; a disposable one deploys this working folder"
   if [[ $COMMAND == run ]]; then
+    cmp -s "$ORIG_CONFIG" "$CONFIG" || die "$ORIG_CONFIG changed since this run read it; nothing run"
     (env -u MUSTER_DEPLOY_ROOT -u MUSTER_DEPLOY_REPOSITORY MUSTER_CONFIG="$ORIG_CONFIG" \
       bash "$ROOT/scripts/$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}) && rc=0 || rc=$?
     exit "$rc"
@@ -187,14 +188,19 @@ fi
   die "this clone is shallow, so its history cannot be checked: run git fetch --unshallow"
 
 # canon ADDRESS: one spelling per repository address. Scheme and host are not case sensitive; the
-# port (a default one aside), the path and its case, and any .git ending are kept. A user name or
-# password is dropped, and user@host:path is the ssh address it stands for, its path relative to
-# the home folder there (/~/) unless it starts with /.
+# port (a default one aside), the path and its case, and any .git ending are kept. Over ssh the
+# login is kept too, since it says whose repository a path names; elsewhere a user name is only a
+# credential, and is dropped with any password. user@host:path is the ssh address it stands for,
+# its path relative to the home folder there (/~/) unless it starts with /.
 canon() {
-  local a=${1%/} scheme auth path host port
+  local a=${1%/} scheme auth user='' path host port
   if [[ $a =~ ^([A-Za-z][A-Za-z0-9+.-]*)://([^/]*)(.*)$ ]]; then
-    scheme=${BASH_REMATCH[1],,} auth=${BASH_REMATCH[2]##*@} path=${BASH_REMATCH[3]}
+    scheme=${BASH_REMATCH[1],,} auth=${BASH_REMATCH[2]} path=${BASH_REMATCH[3]}
     [[ $scheme == file ]] && { printf '%s' "$path"; return; }
+    if [[ $auth == *@* ]]; then
+      [[ $scheme == ssh ]] && { user=${auth%@*}; user=${user%%:*}@; }
+      auth=${auth##*@}
+    fi
     # host[:port], the host perhaps a bracketed IPv6 address
     if [[ $auth =~ ^(\[[^]]*\])(:([0-9]*))?$ || $auth =~ ^([^:]*)(:([0-9]*))?$ ]]; then
       host=${BASH_REMATCH[1]} port=${BASH_REMATCH[3]}
@@ -202,11 +208,11 @@ canon() {
       printf '%s' "$a"; return
     fi
     [[ $scheme:$port == https:443 || $scheme:$port == ssh:22 || $scheme:$port == http:80 ]] && port=''
-    printf '%s://%s%s%s' "$scheme" "${host,,}" "${port:+:$port}" "$path"
+    printf '%s://%s%s%s%s' "$scheme" "$user" "${host,,}" "${port:+:$port}" "$path"
   elif [[ $a =~ ^([^@/:]+@)?([^/:]+):(.*)$ ]]; then
     path=${BASH_REMATCH[3]}
     [[ $path == /* ]] || path=/~/$path
-    printf 'ssh://%s%s' "${BASH_REMATCH[2],,}" "$path"
+    printf 'ssh://%s%s%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2],,}" "$path"
   else
     printf '%s' "$a"
   fi
@@ -222,14 +228,17 @@ else
   [[ -n $WANT ]] || die "$ORIG_CONFIG has no deployRepository: name the repository whose main branch may deploy (see infrastructure/config/dev.example.json)"
   # The forms the configuration's validator accepts: no relative path, no remote helper (which
   # needs a name:: in front), and no query or fragment, which could carry a token.
-  [[ $WANT =~ ^(https://|ssh://|file://|git@[^[:space:]:/]+:|/)[^[:space:]\"\\?#]+$ ]] ||
+  [[ $WANT =~ ^(https://|ssh://|file://|git@[^[:space:]:/]+:|/)[^[:space:]\"\\?#]+$ && $WANT != *[?#]* ]] ||
     die "deployRepository in $ORIG_CONFIG is not a git remote address (https://, ssh://, the git@ form or a local path, with no ? or #)"
-  REMOTE=''
+  REMOTE='' matches=0
   while read -r r; do
     [[ -n $r ]] || continue
-    if [[ $(canon "$(g remote get-url "$r")") == "$(canon "$WANT")" ]]; then REMOTE=$r; break; fi
+    if [[ $(canon "$(g remote get-url "$r")") == "$(canon "$WANT")" ]]; then
+      matches=$((matches + 1)); [[ -n $REMOTE ]] || REMOTE=$r
+    fi
   done < <(g remote)
-  [[ -n $REMOTE ]] || die "no git remote has the address $(redact <<<"$WANT") (deployRepository); add one with git remote add, spelled the same way"
+  [[ -n $REMOTE ]] || die "no git remote has the address in deployRepository; add one with git remote add, spelled as the configuration spells it"
+  [[ $matches -eq 1 ]] || die "$matches git remotes have the address in deployRepository; keep one, so that which main decides is clear"
   note "checking against main of $REMOTE ($(g remote get-url "$REMOTE" | redact))"
   # Into a reference of this run's own, so nothing else fetching meanwhile can change what is checked.
   MAIN_REF="refs/muster-deploy/$$-$RANDOM"
@@ -291,24 +300,33 @@ corepack_home=${COREPACK_HOME:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/n
 mkdir "$TMP/cdk"
 [[ -d ${HOME:-/nonexistent}/.aws ]] && ln -s "$HOME/.aws" "$TMP/awshome/.aws"
 in_env() {
-  local kind=$1; shift
   (
-    while IFS= read -r var; do
-      case $var in
+    # What this needs travels in the positional parameters, which clearing settings cannot touch
+    # (a variable could be one the caller exported, and be cleared with the rest): the kind, the
+    # temporary folder and corepack's cache, then the rest.
+    set -- "$1" "$TMP" "$corepack_home" "${@:2}"
+    export -n __ie_var __ie_fn __ie_drop 2>/dev/null || true
+    __ie_drop=()
+    # A readonly setting (SHELLOPTS or BASHOPTS, say) cannot be unset; env drops it, by name only.
+    __ie_unset() { unset "$__ie_var" 2>/dev/null || __ie_drop+=(-u "$__ie_var"); }
+    while IFS= read -r __ie_var; do
+      case $__ie_var in
         PATH | HTTPS_PROXY | HTTP_PROXY | NO_PROXY | https_proxy | http_proxy | no_proxy | NODE_EXTRA_CA_CERTS | \
           npm_config_registry | NPM_CONFIG_REGISTRY) ;;
-        AWS_*) [[ $kind != base ]] || unset "$var" ;;
-        MUSTER_CONFIG | MUSTER_DEPLOY_ROOT | MUSTER_DEPLOY_REPOSITORY | MUSTER_RESTORE_STATE) unset "$var" ;;
-        MUSTER_* | SMOKE_CONFIRM | VERIFY_CONFIRM | TERM | LANG | LC_* | TZ | TMPDIR) [[ $kind == ops ]] || unset "$var" ;;
-        *) unset "$var" 2>/dev/null || true ;;
+        AWS_*) [[ $1 != base ]] || __ie_unset ;;
+        MUSTER_CONFIG | MUSTER_DEPLOY_ROOT | MUSTER_DEPLOY_REPOSITORY | MUSTER_RESTORE_STATE) __ie_unset ;;
+        MUSTER_* | SMOKE_CONFIRM | VERIFY_CONFIRM | TERM | LANG | LC_* | TZ | TMPDIR) [[ $1 == ops ]] || __ie_unset ;;
+        *) __ie_unset ;;
       esac
     done < <(compgen -e)
     # Functions exported by whoever started this script go too.
-    while read -r _ _ fn; do unset -f "$fn"; done < <(declare -Fx)
-    export HOME="$TMP/home" CDK_HOME="$TMP/cdk"
-    [[ $kind == base ]] || export HOME="$TMP/awshome"
-    [[ -z $corepack_home ]] || export COREPACK_HOME="$corepack_home"
+    while read -r _ _ __ie_fn; do unset -f "$__ie_fn"; done < <(declare -Fx)
+    export HOME="$2/home" CDK_HOME="$2/cdk"
+    [[ $1 == base ]] || export HOME="$2/awshome"
+    [[ -z $3 ]] || export COREPACK_HOME="$3"
+    shift 3
     while [[ ${1:-} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do export "$1"; shift; done
+    [[ ${#__ie_drop[@]} -eq 0 ]] || exec env "${__ie_drop[@]}" "$@"
     exec "$@"
   )
 }
@@ -328,6 +346,9 @@ if [[ $COMMAND == run ]]; then
   # copy of the configuration as it starts, as this one does.
   state=${MUSTER_RESTORE_STATE:-${HOME:-/nonexistent}/.muster-restore}
   [[ $state == /* ]] || state="$PWD/$state"
+  # The script reads the file itself (restore.sh may write the switched configuration back to it),
+  # so it must still be what this run read and checked; the script then keeps its own copy.
+  cmp -s "$ORIG_CONFIG" "$CONFIG" || die "$ORIG_CONFIG changed since this run read it; nothing run"
   note "running $SCRIPT from $TMP/src"
   (cd "$TMP/src" && in_env ops MUSTER_RESTORE_STATE="$state" MUSTER_CONFIG="$ORIG_CONFIG" \
     MUSTER_DEPLOY_ROOT="$TMP/src" MUSTER_DEPLOY_REPOSITORY="$WANT" bash "$TMP/src/scripts/$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}) && rc=0 || rc=$?
@@ -364,15 +385,18 @@ if [[ $WEB -eq 1 ]]; then
     if [[ -f $OUT/$dir/index.html ]]; then site=$OUT/$dir; else generated=$OUT/$dir; fi
   done
   [[ -n $site && -n $generated ]] || die "the web deployment's sources are not the site and its config.json; nothing deployed"
-  [[ $(cd "$generated" && find . -mindepth 1) == ./config.json && $(cd "$generated" && find . -mindepth 1 -type f) == ./config.json ]] ||
+  [[ -f $generated/config.json && ! -L $generated/config.json &&
+    $(find "$generated" -mindepth 1 -print0 | tr -cd '\0' | wc -c) -eq 1 ]] ||
     die "the web deployment's generated source holds more than a config.json file; nothing deployed"
   [[ -z $(find "$site" ! -type f ! -type d -print -quit) ]] || die "the staged web files include something other than files; nothing deployed"
   dist="$TMP/src/frontend/dist"
-  [[ "$(cd "$dist" && find . -type f ! -path ./config.json | LC_ALL=C sort)" == "$(cd "$site" && find . -type f | LC_ALL=C sort)" ]] ||
+  # File names compared with NUL separators, so no name with a line break can blur the lists.
+  cmp -s <(cd "$dist" && find . -type f ! -path ./config.json -print0 | LC_ALL=C sort -z) \
+    <(cd "$site" && find . -type f -print0 | LC_ALL=C sort -z) ||
     die "the staged web files differ from the fresh build; nothing deployed"
-  while IFS= read -r f; do
+  while IFS= read -r -d '' f; do
     cmp -s "$dist/$f" "$site/$f" || die "the staged web files differ from the fresh build; nothing deployed"
-  done < <(cd "$site" && find . -type f)
+  done < <(cd "$site" && find . -type f -print0)
 fi
 
 # The step with your AWS settings reads the synthesized result only: no app code runs in it.
