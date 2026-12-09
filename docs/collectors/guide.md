@@ -15,12 +15,27 @@ a root-only file, never in a script or a repository.
 ## 2. Get a token
 
 Exchange the credentials for a short-lived access token (fifteen minutes) using the OAuth
-client credentials grant. The token URL and the scope are stack outputs the administrator gives you.
+client credentials grant. The administrator gives you three stack outputs of your deployment:
+`TokenUrl`, `ApiUrl` and the scope. Set both addresses before sending any credentials. The
+addresses in the API description (`docs/api/openapi.yaml`) are placeholders under `example.com`:
+give a client generated from it your own `TokenUrl` as well as your `ApiUrl`, since changing its
+server address does not change its token address.
+
+Credentials never go on a command line, where any local user can read them in the process list.
+These examples are bash, and call its built-in `printf` explicitly: what it prints reaches `curl`
+on its standard input (`-K -` reads options from there) and never appears as an argument. Keep the
+values in shell variables that are not exported, and do not trace the script (`set -x`). Each
+value is checked first, so it cannot break out of its line.
 
 ```bash
-TOKEN=$(curl -sS -u "$CLIENT_ID:$CLIENT_SECRET" \
-  -d 'grant_type=client_credentials&scope=muster-ingest/observations:write' \
-  "$TOKEN_URL" | jq -r .access_token)
+# A value with any other character could break out of curl's config line.
+safe() { [[ $1 =~ ^[A-Za-z0-9._~+/=-]+$ ]]; }
+safe "$CLIENT_ID" && safe "$CLIENT_SECRET" || { echo 'unexpected credential characters' >&2; exit 1; }
+TOKEN=$(builtin printf 'user = "%s:%s"\n' "$CLIENT_ID" "$CLIENT_SECRET" |
+  curl -sS --fail --proto =https -K - \
+    -d 'grant_type=client_credentials&scope=muster-ingest/observations:write' \
+    "$TOKEN_URL" | jq -r '.access_token // empty')
+safe "$TOKEN" || { echo 'no token' >&2; exit 1; }
 ```
 
 Cache the token and refresh it when it expires; do not request a new one per observation.
@@ -59,21 +74,27 @@ batches rather than one request per asset.
 
 ## 4. Submit
 
-One observation:
+One observation, with the token passed the same way as the credentials, and the body in a file.
+The `ApiUrl` output ends in a slash, so trim it once. Check the token again wherever you use it,
+since it came from a network reply:
 
 ```bash
-curl -sS -X POST "$API_URL/v1/observations" \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -H "X-Request-Id: $(date +%s)-$$" \
-  --data @observation.json
+API_URL=${API_URL%/}
+safe "$TOKEN" || { echo 'unexpected token characters' >&2; exit 1; }
+builtin printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" |
+  curl -sS --proto =https -K - -X POST "$API_URL/v1/observations" \
+    -H 'Content-Type: application/json' -H "X-Request-Id: $(date +%s)-$$" \
+    --data @observation.json
 ```
 
 A batch (a JSON array, up to 500, all for one source):
 
 ```bash
-curl -sS -X POST "$API_URL/v1/observations/batch" \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  --data @observations.json
+safe "$TOKEN" || { echo 'unexpected token characters' >&2; exit 1; }
+builtin printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" |
+  curl -sS --proto =https -K - -X POST "$API_URL/v1/observations/batch" \
+    -H 'Content-Type: application/json' \
+    --data @observations.json
 ```
 
 ## 5. Read the response

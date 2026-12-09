@@ -427,7 +427,7 @@ describe('searchAssets', () => {
   });
 
   it('always reads its first batch, so a slow index never stops a search making progress', async () => {
-    // Codex's case: the asset is fetched, then the query for assets with no value uses up the
+    // The asset is fetched, then the query for assets with no value uses up the
     // budget. The asset must still come back.
     const slowly = (store: SearchStore, ms: number, cap: number) => {
       let now = 0;
@@ -480,7 +480,7 @@ describe('searchAssets', () => {
   });
 
   it('reads and retries nothing past its hard stop, and answers 503 if it read nothing', async () => {
-    // Codex's case: two six-second index queries, then record reads that DynamoDB keeps
+    // Two six-second index queries, then record reads that DynamoDB keeps
     // answering in part, three seconds an attempt.
     const time = testTime();
     const attemptsAt: number[] = [];

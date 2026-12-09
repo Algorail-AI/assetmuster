@@ -250,7 +250,7 @@ describe('the change log: splitting and truncation', () => {
     expect(estimateItemBytes(items[0]!)).toBeLessThanOrEqual(MAX_CHANGE_PART_BYTES);
   });
 
-  it('Codex P1: stays within budget when valid artifacts carry very long media types', () => {
+  it('stays within budget when valid artifacts carry very long media types', () => {
     // A media type has no length limit, so 50 artifacts can fill most of a 380 KB record.
     const arts = (c: string) =>
       Array.from({ length: 50 }, (_, i) => ({

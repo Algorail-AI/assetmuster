@@ -1136,9 +1136,8 @@ GET|/v1/review/$ABSENT_REVIEW||$reviewers|404
 ROWS
 }
 
-# read_alarms_ok PREFIX-ENV ENVIRONMENT FUNCTION TABLE ALARMS-JSON: the three read alarms (search
-# part 3's finding S2) exist and watch this read function, this environment's gateway refusals,
-# and this inventory table. An alarm left on a retired table generation would never fire.
+# read_alarms_ok PREFIX-ENV ENVIRONMENT FUNCTION TABLE ALARMS-JSON: the three read alarms exist
+# and watch this read function, this environment's gateway refusals, and this inventory table. An alarm left on a retired table generation would never fire.
 read_alarms_ok() {
   local p=$1 env=$2 fn=$3 table=$4 file=$5
   [[ -n "$env" && -n "$fn" && "$fn" != None && -n "$table" && "$table" != None ]] || return 1

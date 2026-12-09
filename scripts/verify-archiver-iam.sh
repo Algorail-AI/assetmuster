@@ -774,7 +774,7 @@ resolver_probes() { # resolver_probes WHO TAG
   probe "$who: a transaction asking for the old item" denied \
     transact "$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}}]' \
       "$TABLE" "$(item "DECAUTO#$RUN#probe" "$INSTANCE")")"
-  # A failed condition check must not hand back the item it checked (1b-09).
+  # A failed condition check must not hand back the item it checked.
   probe "$who: a condition check asking for the old item" denied \
     transact "$(printf '[{"ConditionCheck":{"TableName":"%s","Key":%s,"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}}]' \
       "$TABLE" "$WORKER_DEC_KEY")"

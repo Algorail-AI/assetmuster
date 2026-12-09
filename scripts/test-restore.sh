@@ -89,6 +89,12 @@ echo "PNPM ${MUSTER_CONFIG:+$(basename "$MUSTER_CONFIG") }$*" >> "$AWS_LOG"
 [[ "$*" == *control-copy-cli.ts* ]] && { echo '{"copied":3}'; exit "${STUB_COPY_RC:-0}"; }
 [[ "$*" == *check-config.ts* ]] && { echo "x.json: retainedGenerations must be a list of at most 5 generations"; exit "${STUB_CHECK_RC:-0}"; }
 [[ "$*" == *"cdk deploy"* && "${MUSTER_CONFIG:-}" == */observations.json ]] && exit "${STUB_OBS_DEPLOY_RC:-0}"
+# STUB_EDIT=FILE: someone edits the operator's configuration file while the switch deploys.
+# STUB_EDIT_LAYOUT=1: the edit changes the file's layout only.
+if [[ "$*" == *"cdk deploy"* && "${MUSTER_CONFIG:-}" == */switch.json && -n ${STUB_EDIT:-} ]]; then
+  if [[ ${STUB_EDIT_LAYOUT:-} == 1 ]]; then jq -c . "$STUB_EDIT"; else jq '.edited = true' "$STUB_EDIT"; fi > "$STUB_EDIT.new" &&
+    mv "$STUB_EDIT.new" "$STUB_EDIT"
+fi
 exit 0
 EOF
 printf '#!/usr/bin/env bash\necho "SLEEP $*" >> "$AWS_LOG"\nexit 0\n' > "$TMPD/bin/sleep"
@@ -137,6 +143,14 @@ run "$TMPD/cfg.json" --run-id r1 --yes
 [[ $rc -eq 0 && "$out" == *"switched"* ]] && ok "runs every step to the switch" || bad "full run ($rc): $out"
 [[ "$(deploys)" == "freeze.json observations.json inventory.json switch.json " ]] && ok "deploys the four stages in order" || bad "deploy order: $(deploys)"
 grep -q 'cdk diff --all' "$AWS_LOG" && [[ $(grep -c 'cdk diff' "$AWS_LOG") == 4 ]] && ok "previews every deploy" || bad "previews"
+# Each stage is synthesized once; its preview compares templates only and its deploy uses the
+# same synthesized result.
+awk '/-s cdk synth / { match($0, /--output [^ ]+/); s = substr($0, RSTART + 9, RLENGTH - 9); n++ }
+  /-s cdk diff / { if ($0 !~ /--method=template/ || index($0, "--app " s " ") == 0) bad = 1 }
+  /-s cdk deploy / { if (index($0, "--app " s " ") == 0) bad = 1; d++ }
+  END { exit !(n == 4 && d == 4 && !bad) }' "$AWS_LOG" &&
+  ok "each stage's preview and deploy use the one synthesized result, and the preview writes nothing" ||
+  bad "same assembly: $(grep -E 'cdk (synth|diff|deploy)' "$AWS_LOG" | head -6)"
 S=$(state r1)
 jq -e '.processing.paused and .maintenance == {ingestion: true, configuration: true} and (.rebuild.enabled | not)' "$S/freeze.json" >/dev/null &&
   ok "freeze: paused, both switches on, no runner" || bad "freeze config"
@@ -162,10 +176,15 @@ grep -q "control-copy-cli.ts example-region-1 $S/observations.json muster-dev-co
 ! grep -q 'update-table' "$AWS_LOG" && [[ "$out" == *"no pre-warming"* ]] && ok "a small restore is not pre-warmed" || bad "warm small"
 cmp -s <(jq -S . "$TMPD/cfg.json") <(jq -S . "$S/base.json") && [[ "$out" == *"copy $S/switch.json over"* ]] &&
   ok "--yes never overwrites the configuration file, and says what to copy" || bad "config file"
+[[ "$out" == *"keep it with your private configuration, never in a public repository"* ]] &&
+  ! grep -q "commit it" "$HERE/restore.sh" &&
+  ok "the switched configuration is kept private, never committed (INV-S2)" || bad "switch file advice"
 
 cfg '.rebuild.shards = 8'
 run "$TMPD/cfg.json" --run-id r1 --yes
 [[ $rc -eq 2 && "$out" == *"changed since run r1 started"* ]] && ok "a changed configuration cannot resume a run" || bad "changed config ($rc)"
+[[ $(jq -r '.rebuild.shards // "none"' "$S/base.json") != 8 && -z $(compgen -G "$S/base.*.json") ]] &&
+  ok "the refused run leaves the run's saved copy as it was, and no stray copy" || bad "saved copy after a refusal"
 
 # ---- Resume, --until, the stage guard, the estimate, pre-warming, the drain.
 cfg; fresh_state
@@ -396,5 +415,35 @@ scfg dev '.processing.enabled = false'; srun; [[ $rc -eq 2 && "$out" == *"nothin
 scfg dev '.processing.paused = true'; srun; [[ $rc -eq 2 && "$out" == *"already pauses"* ]] && ok "smoke-restore refuses a paused config" || bad "smoke paused ($rc)"
 scfg dev '.rebuild = {enabled: true}'; srun; [[ $rc -eq 2 && "$out" == *"already enables a rebuild"* ]] && ok "smoke-restore refuses a config with a rebuild" || bad "smoke rebuild ($rc)"
 scfg dev; STUB_ACCOUNT=999999999999 srun; [[ $rc -eq 2 && "$out" == *"999999999999"* ]] && ok "smoke-restore refuses another account" || bad "smoke account ($rc)"
+
+# ---- The interactive ending, through a terminal, with its own state and configuration file:
+# answering yes overwrites the file, with the same advice as the --yes ending.
+if script --version 2>/dev/null | grep -q util-linux; then
+  cfg; cp "$TMPD/cfg.json" "$TMPD/tty.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"
+  # Forty answers, every one yes: more than the run asks, and finite, so the terminal closes.
+  out=$(printf 'y\n%.0s' {1..40} | MUSTER_RESTORE_STATE="$TMPD/state-tty" script -qec \
+    "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/tty.json") --run-id r9" /dev/null 2>&1); rc=$?
+  [[ $rc -eq 0 && "$out" == *"$TMPD/tty.json updated; keep it with your private configuration, never in a public repository"* ]] &&
+    cmp -s "$TMPD/state-tty/muster-dev-r9/switch.json" "$TMPD/tty.json" &&
+    ok "answering yes overwrites the configuration file, with the same advice (INV-S2)" ||
+    bad "interactive ending ($rc): $(tail -3 <<<"$out")"
+  # The file is edited during the run: the edit stays, and the advice says what to do.
+  cfg; cp "$TMPD/cfg.json" "$TMPD/tty2.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"
+  out=$(printf 'y\n%.0s' {1..40} | STUB_EDIT="$TMPD/tty2.json" MUSTER_RESTORE_STATE="$TMPD/state-tty2" script -qec \
+    "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/tty2.json") --run-id r8" /dev/null 2>&1); rc=$?
+  [[ $rc -eq 0 && "$out" == *"$TMPD/tty2.json changed since this run started, so it is left as it is"* &&
+    "$out" == *"never in a public repository"* && $(jq -r .edited "$TMPD/tty2.json") == true ]] &&
+    ok "a configuration file edited during the run is never overwritten" ||
+    bad "edited during the run ($rc): $(tail -3 <<<"$out")"
+  # Its layout alone is changed: that edit stays too.
+  cfg; cp "$TMPD/cfg.json" "$TMPD/tty3.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"
+  out=$(printf 'y\n%.0s' {1..40} | STUB_EDIT="$TMPD/tty3.json" STUB_EDIT_LAYOUT=1 MUSTER_RESTORE_STATE="$TMPD/state-tty3" \
+    script -qec "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/tty3.json") --run-id r7" /dev/null 2>&1); rc=$?
+  [[ $rc -eq 0 && "$out" == *"$TMPD/tty3.json changed since this run started, so it is left as it is"* &&
+    $(<"$TMPD/tty3.json") == "$(jq -c . "$TMPD/cfg.json")" ]] &&
+    ok "a change of layout alone is not overwritten either" || bad "layout edit ($rc): $(tail -3 <<<"$out")"
+else
+  echo "skip: no util-linux script(1) to give the restore a terminal; its interactive ending is untested here"
+fi
 
 if [[ $fails -eq 0 ]]; then echo "PASS restore scripts"; else echo "FAIL restore scripts ($fails)"; exit 1; fi

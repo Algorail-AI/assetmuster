@@ -754,8 +754,8 @@ describe('projection failures are loud', () => {
   });
 });
 
-describe('review regressions (Codex round 1, security review)', () => {
-  it('1b-01: a fold that loses a race to another fold never drops a field origin', async () => {
+describe('processing: races, probe limits, orphaned reviews and stored-value checks', () => {
+  it('a fold that loses a race to another fold never drops a field origin', async () => {
     const a = ingest(observe('cmdb', { attributes: { deviceName: 'one', hypervisor: 'hv-a' } }));
     await processTodo(deps, a);
     const assetId = (decisionOf(a) as { assetId: string }).assetId;
@@ -782,7 +782,7 @@ describe('review regressions (Codex round 1, security review)', () => {
     for (const reg of Object.values(view.values)) expect(view.origins[reg.i]).toBeDefined();
   });
 
-  it('1b-03/S1: a match never loops on a weak value whose probe was cut at 25 holders', async () => {
+  it('a match never loops on a weak value whose probe was cut at 25 holders', async () => {
     // 26 older assets share a MAC that no applicable rule consults (no fqdn on the observation).
     const mac = observe('cmdb', { identifiers: { 'vm-id': 'vm-mac', mac: '02:00:5e:00:00:01' } });
     const macId = mac.identifiers.find((i) => i.type === 'mac')!;
@@ -812,7 +812,7 @@ describe('review regressions (Codex round 1, security review)', () => {
     expect(deps.metrics).toMatchObject({ Failures: 1 });
   });
 
-  it('1b-05: an orphaned review stops the very first attempt, before anything commits', async () => {
+  it('an orphaned review stops the very first attempt, before anything commits', async () => {
     const occ = ingest(observe('cmdb'));
     const receivedAt = String(store.observations.get(`cmdb|${occ.observationId}`)!.receivedAt);
     const review = reviewKey({ ...occ, receivedAt });
@@ -822,7 +822,7 @@ describe('review regressions (Codex round 1, security review)', () => {
     expect(deps.metrics).toMatchObject({ Corruption: 1 });
   });
 
-  it('1b-06: a stored value of the wrong type, or a field the source may not report, is refused', async () => {
+  it('a stored value of the wrong type, or a field the source may not report, is refused', async () => {
     const occ = ingest(observe('cmdb'));
     const item = store.observations.get(`cmdb|${occ.observationId}`)!;
     (item.observation as { attributes: Record<string, unknown> }).attributes.cpuCount = 'lots';
@@ -834,7 +834,7 @@ describe('review regressions (Codex round 1, security review)', () => {
     expect(deps.metrics).toMatchObject({ ValidationFailures: 2 });
   });
 
-  it('1b-06: a stored identifier that ingestion would not have produced is refused, hot or archived', async () => {
+  it('a stored identifier that ingestion would not have produced is refused, hot or archived', async () => {
     type Ident = { type: string; value: string; normalized: string; namespace: string };
     const tampers: [string, Record<string, unknown>, (ids: Ident[]) => void][] = [
       // A field-derived namespace that the observation's own hypervisor does not give.
@@ -891,7 +891,7 @@ describe('review regressions (Codex round 1, security review)', () => {
     expect(deps.metrics).toMatchObject({ ValidationFailures: 2 * tampers.length });
   });
 
-  it('1b-07/S5: a recovered decision with an unknown revision or a wrong evidence digest is never used', async () => {
+  it('a recovered decision with an unknown revision or a wrong evidence digest is never used', async () => {
     const occ = ingest(observe('cmdb'));
     store.loseNextResponse = true;
     await processTodo(deps, occ);
@@ -905,7 +905,7 @@ describe('review regressions (Codex round 1, security review)', () => {
     expect(store.decisionObjects.size).toBe(0);
   });
 
-  it('1b-04: a patch carrying an empty artifact list clears the list; omitting it does not', async () => {
+  it('a patch carrying an empty artifact list clears the list; omitting it does not', async () => {
     const art = [{ sha256: 'a'.repeat(64), mediaType: 'text/plain', bytes: 1 }];
     const a = ingest(observe('cmdb', { observationMode: 'patch', artifacts: art }));
     await processTodo(deps, a);

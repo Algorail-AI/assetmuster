@@ -1,8 +1,10 @@
 name: dependency-review
 
-# Blocks pull requests that introduce dependencies with high-severity known
-# vulnerabilities or disallowed licenses. Needs the dependency graph (on by
-# default for public repositories).
+# Blocks pull requests that add or change a dependency with a high-severity known
+# vulnerability, or under a licence not on the list below (ADR-0002). Runs only when
+# the repository variable GHAS_ENABLED is true, and needs GitHub's dependency graph
+# (on by default for public repositories). It checks the dependencies a pull request
+# changes, not the whole tree.
 on:
   pull_request:
     branches: [main]
@@ -19,4 +21,14 @@ jobs:
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
-          deny-licenses: GPL-2.0, GPL-3.0, AGPL-3.0, LGPL-3.0, SSPL-1.0
+          # Development tools too, as `pnpm audit` in `make ci` already checks them.
+          fail-on-scopes: runtime, development, unknown
+          # An allow list, not a deny list: anything not reviewed is refused, a refused
+          # licence combined with another by AND included, and an entry the action cannot
+          # read refuses every dependency instead of turning the check off. A dependency
+          # offered under a choice of licences passes when one choice is listed, and is
+          # used under that choice. Another licence is allowed for one package at one
+          # version, after review, with allow-dependencies-licenses (pkg:npm/name@1.2.3);
+          # infrastructure/test/licence.test.ts holds the lockfile to that version. ADR-0002 explains
+          # each entry.
+          allow-licenses: MIT, Apache-2.0, ISC, BSD-2-Clause, BSD-3-Clause, 0BSD, BlueOak-1.0.0, MPL-2.0

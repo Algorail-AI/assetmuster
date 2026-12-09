@@ -208,7 +208,7 @@ describe('validateObservation', () => {
   });
 });
 
-describe('validateObservation (review round)', () => {
+describe('validateObservation: scopes, namespaces, normalization and limits', () => {
   it('explicit scope entries must be permitted for the source', () => {
     const r = v(
       schema,
@@ -469,7 +469,7 @@ describe('validateObservation (review round)', () => {
   });
 });
 
-describe('validateObservation (review round two)', () => {
+describe('validateObservation: namespace order, stored forms and nesting', () => {
   const mini = (identifierTypes: unknown[], fields: unknown[] = []) =>
     compileSchema({
       schemaVersion: '1.0',
@@ -645,7 +645,7 @@ describe('validateObservation (review round two)', () => {
   });
 });
 
-describe('validateObservation (round three)', () => {
+describe('validateObservation: timestamps and calendar dates', () => {
   it('rejects timestamps whose UTC year leaves four digits', () => {
     expect(
       v(schema, cmdb, base({ observedAt: '9999-12-31T23:59:59-01:00' })).problems[0]?.path,
@@ -682,7 +682,7 @@ describe('validateObservation (round three)', () => {
   });
 });
 
-describe('validateObservation (final review round)', () => {
+describe('validateObservation: unstorable numbers, object shapes and key encoding', () => {
   it('refuses numbers JSON or DynamoDB cannot hold exactly, at any depth', () => {
     const cloud = { ...cmdb, sourceId: 'example-cloud-crawler' };
     const obs = (tags: unknown) =>
@@ -751,7 +751,7 @@ describe('validateObservation (final review round)', () => {
   });
 });
 
-describe('validateObservation (final review round two)', () => {
+describe('validateObservation: identifier key length', () => {
   it('rejects identifiers whose fully encoded key would exceed the DynamoDB limit', () => {
     const s = compileSchema({
       schemaVersion: '1.0',
@@ -785,7 +785,7 @@ describe('validateObservation (final review round two)', () => {
   });
 });
 
-describe('storedIdentifierProblem (ADR-0018, Codex 1b-06)', () => {
+describe('storedIdentifierProblem (ADR-0018 section 5)', () => {
   it('accepts every identifier ingestion produced, including an identifier namespaced by another', () => {
     for (const name of [
       'valid/virtual-system-snapshot.json',

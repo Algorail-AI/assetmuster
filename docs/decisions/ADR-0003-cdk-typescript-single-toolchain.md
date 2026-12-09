@@ -7,8 +7,9 @@
 
 The requirements prefer CDK with TypeScript but leave the door open. The implementation brief
 rules out SST as a deployment requirement: CDK is what AWS-native organizations, including
-federal ones, can inspect, approve, and run without another abstraction layer. The maintainer is
-a sysadmin, not a developer, so fewer languages and build systems is a direct maintainability win.
+federal ones, can inspect, approve, and run without another abstraction layer. Fewer
+languages and build systems also make the project easier to maintain and audit, especially for
+operators who are not developers.
 
 ## Decision
 

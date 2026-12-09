@@ -123,21 +123,60 @@ What moves the bill:
 ## Deploy
 
 ```bash
-make ci                                                        # everything must be green first
-make web                                                       # only with web.hosting on
-cd infrastructure
-MUSTER_CONFIG=config/prod.json pnpm -s cdk bootstrap aws://ACCOUNT/REGION   # once per account and region
-MUSTER_CONFIG=config/prod.json pnpm -s cdk diff                # read-only preview
-MUSTER_CONFIG=config/prod.json pnpm -s cdk deploy --all        # storage first, then ingestion
-cd ..
+make ci                                                           # everything must be green first
+scripts/deploy.sh infrastructure/config/prod.json bootstrap       # once per account and region
+scripts/deploy.sh infrastructure/config/prod.json diff --all      # read-only preview
+scripts/deploy.sh infrastructure/config/prod.json deploy --all    # storage first, then ingestion
 ```
 
-Bootstrapping creates the staging bucket and roles CDK deploys through. It comes after
-`make web` because CDK reads the whole app first, even to bootstrap, and with `web.hosting` on
-the app needs the built interface. `cdk deploy` stops to ask before it creates IAM permissions;
-answer `y`, or add `--require-approval never` to an unattended deploy you have already previewed
-with `cdk diff`. A first deploy takes about fifteen minutes, most of it the CloudFront
-distribution.
+`scripts/deploy.sh` runs every CDK step in this guide (INV-DEP1). It reads the configuration file
+once, at the start, and uses that copy throughout, so editing or replacing the file during a run
+changes nothing. How it runs depends on the configuration:
+
+- **Disposable** (environment `dev` or `test` with `removalPolicy` `destroy`): from your working
+  folder as it is, building the web interface first when `web.hosting` is on.
+- **Any other** must name its `account`, its `region` and `deployRepository`: the address of the
+  repository whose `main` branch may deploy it, spelled as `git remote -v` shows it (a user name
+  or password may be left out; the short ssh form and the `ssh://` form are different addresses,
+  and no `?` or `#` part is accepted). `deploy.sh` fetches
+  that `main` and refuses a commit not on it; an older commit on it is fine, for a rollback. It
+  copies the commit into a temporary folder, checks that the copy holds exactly the commit's
+  files, installs packages and builds there, and deploys exactly what it built, so nothing
+  uncommitted or unmerged in your working folder reaches the deployment. The install, build and
+  synthesis run with an empty environment, a temporary home folder and a temporary CDK cache, so
+  no Node, npm or CDK setting of yours changes what is built. Only the steps that reach AWS see
+  your AWS settings, handed over in their environment, never on a command line: the final
+  deploy, and an operator script started with `deploy.sh <config> run` (a restore or a smoke
+  cycle). Such a script synthesizes its own stage configurations in the copy, and the check of
+  the staged web files is not repeated for those: the copy holds only its own fresh build. The
+  fresh install adds a few minutes.
+
+`diff` works from any commit, so a change can be previewed before it merges. It compares
+templates only (CDK's `--method=template`), so a preview writes nothing in AWS. Preview only
+commits from maintainers: a preview installs and runs the commit's own code on your machine, as
+you. A contribution from outside is checked first in CI or a container without credentials, as
+[CONTRIBUTING.md](../../CONTRIBUTING.md) describes under "For maintainers".
+
+To roll back to a commit from before `deploy.sh` existed, run today's `deploy.sh` and name the
+commit before the configuration: `scripts/deploy.sh --commit <commit> <config> deploy --all`. The
+commit must be on `main`, and it is copied and built the same way.
+
+Because the install uses a temporary home folder, it does not read an `.npmrc` in yours. A private
+package registry works if you set `npm_config_registry` (and, behind a proxy, `HTTPS_PROXY` and
+`NODE_EXTRA_CA_CERTS`); one that needs a password from `.npmrc` does not.
+
+Options reaching CDK are limited to stack names, `--all`, `--exclusively`, `--require-approval`,
+`--profile` and, for `destroy`, `--force`. Running CDK yourself skips these checks: they guard
+against mistakes, and AWS permissions remain what limits who can deploy.
+
+Bootstrapping creates the staging bucket and roles CDK deploys through, in the account and region
+the configuration names. It is always checked, even for a disposable configuration, because it
+changes a setup stack the whole account and region share. Like a deploy, it builds the web
+interface and synthesizes the app in a fresh copy first, because CDK runs the app even to
+bootstrap. `deploy` stops to ask before it creates
+IAM permissions; answer `y`, or add `--require-approval never` to an unattended deploy you have
+already previewed with `diff`. A first deploy takes about fifteen minutes, most of it the
+CloudFront distribution.
 
 Stacks: `<prefix>-<env>-storage` (tables, evidence bucket), `<prefix>-<env>-ingestion`
 (collector and people user pools, API, functions), `<prefix>-<env>-archive`, with
@@ -229,7 +268,21 @@ holds collectors, and the collector pool never holds people.
   - `adminApi.iamRoutes`: keep the IAM-signed `/iam/v1/...` routes. Defaults to on. For a new
     production installation turn it off unless automation or recovery needs it: it bypasses
     MFA, groups, and threat protection, and any principal allowed `execute-api:Invoke` on those
-    routes is an administrator. Grant it on exact routes only.
+    routes is an administrator. The `/iam` copies cover administration, inventory reads, change
+    history, the review queue and CSV export (each operation's `x-muster-iam` in
+    `docs/api/openapi.yaml`), with the administrator's field clearance. Grant exact routes only,
+    one method and path each, never `/iam/*`. For automation that only uploads the schema:
+
+    ```json
+    {
+      "Effect": "Allow",
+      "Action": "execute-api:Invoke",
+      "Resource": "arn:<partition>:execute-api:<region>:<account>:<api-id>/$default/PUT/iam/v1/schema"
+    }
+    ```
+
+    That is still administrator authority over the schema. The wildcard deny under
+    [Read alarms](#read-alarms) stays the way to stop a caller on every `/iam` route.
   - `adminApi.testSignIn`: creates the client the smoke test signs in with. Allowed only for
     environment `dev` or `test` with `removalPolicy: destroy`.
 - **Cost.** Plus is $0.02 per monthly active person, with no free tier. Each smoke run signs in
@@ -389,7 +442,10 @@ MUSTER_CONFIG=infrastructure/config/prod.json make smoke    # or name another de
 `make smoke` is `make smoke-quick` followed, when processing is on, by the rebuild cycle described
 under [Rebuilding the inventory](#rebuilding-the-inventory). That cycle pauses processing for
 about 30 minutes and deploys twice. In a deployment people rely on, run `make smoke-quick` after
-each deploy and the full `make smoke` only when a pause is acceptable.
+each deploy and the full `make smoke` only when a pause is acceptable. The rebuild cycle deploys, so
+`make smoke` runs it through `scripts/deploy.sh` (see [Deploy](#deploy)): for any configuration but
+a disposable one, the commit checked out must be on `main`, and the cycle runs from a fresh copy
+of it.
 
 It needs the same AWS credentials as the deploy, plus `curl` 7.75 or later, `jq`, and `pnpm`. Before it
 changes anything, it checks four things and stops if any fails:
@@ -510,10 +566,10 @@ environment.
    `environment` to `test`, `namePrefix` to a prefix nothing else in the account uses,
    `removalPolicy` to `destroy`, `adminApi` to `{"iamRoutes": true, "testSignIn": true}`, and
    `processing` to `{"enabled": true}`. Leave out `web`, `alarms` and `evidenceCopy`.
-2. Deploy it: `MUSTER_CONFIG=config/sat.json pnpm -s cdk deploy --all`. Then activate the example
+2. Deploy it: `scripts/deploy.sh infrastructure/config/sat.json deploy --all`. Then activate the example
    schema, as in [First-time setup after deploy](#first-time-setup-after-deploy).
 3. Run `MUSTER_CONFIG=infrastructure/config/sat.json make smoke-saturation`.
-4. [Remove](#remove) it: `MUSTER_CONFIG=config/sat.json pnpm -s cdk destroy --all`. With
+4. [Remove](#remove) it: `scripts/deploy.sh infrastructure/config/sat.json destroy --all`. With
    `removalPolicy` `destroy` it removes everything: the stacks, tables, buckets (emptied first,
    which takes a few minutes after a run), user pools, functions, alarms and the function log
    groups `/muster/test/...`.
@@ -779,7 +835,7 @@ for that reason. From ADR-0017 on, every change ships a real upgrade path.
 
 The processing pipeline (ADR-0017) turns observations into assets. It is off by default. To
 switch it on, in any environment, set `"processing": {"enabled": true}` in the deployment
-configuration and deploy as usual (`pnpm -s cdk deploy --all`). It was allowed only in `dev`
+configuration and deploy as usual (`scripts/deploy.sh <config> deploy --all`). It was allowed only in `dev`
 until its safety nets (the three sweeps, the change log, the evidence copy and field clearance)
 were built. For a deployment that will hold real data, set up
 [alarm notifications](#alarm-notifications) as well, so the alarms below reach a person.
@@ -935,7 +991,7 @@ pause ends.
 
 **Turning it off.** Setting `processing.enabled` to false stops deploying the processing stack,
 but CDK does not delete a stack that is already deployed. Delete it explicitly:
-`MUSTER_CONFIG=config/dev.json pnpm -s cdk destroy <prefix>-<env>-processing`.
+`scripts/deploy.sh <config> destroy <prefix>-<env>-processing`.
 
 ## Read alarms
 
@@ -1121,13 +1177,13 @@ moment. So remove the two stacks that hold them, which keep no data, and deploy 
    queue is empty (stack output `ArchiverDeadLetterQueueUrl`;
    `aws sqs get-queue-attributes --attribute-names ApproximateNumberOfMessages`). Its messages
    only point at observations the sweep confirms anyway, but look at any before they go.
-2. `pnpm -s cdk destroy <prefix>-<env>-processing <prefix>-<env>-archive`
+2. `scripts/deploy.sh <config> destroy <prefix>-<env>-processing <prefix>-<env>-archive`
 3. Only with `removalPolicy: retain`: the destroy keeps the two functions' log groups, and a log
    group name can exist only once, so the redeploy would fail on them. Export what you want to
    keep (`aws logs create-export-task`), then delete `/muster/<env>/archiver` and
    `/muster/<env>/processworker` (`aws logs delete-log-group --log-group-name ...`). With
    `destroy` they are already gone.
-4. `pnpm -s cdk deploy --all`
+4. `scripts/deploy.sh <config> deploy --all`
 
 The storage stack keeps the old exports while generation 1 exists, so the ingestion stack moves
 off them in place. The new stream connections start from the oldest record the stream still
@@ -1211,7 +1267,9 @@ deployed runner's (and, when resuming, the run's).
 a fresh generation with 4 shards (unless your configuration names `rebuild.shards`), compares,
 and deploys your configuration again, checking that the runner, its role and the target table are
 gone and the pipeline is running. It takes about 30 minutes and never edits your configuration
-file. `make smoke-quick` skips it.
+file. `make smoke-quick` skips it. `make smoke` runs the cycle as
+`scripts/deploy.sh <config> run smoke-rebuild.sh`, which for a configuration other than a
+disposable one runs it from a fresh copy of the checked-out commit, on `main` (see [Deploy](#deploy)).
 
 Under `removalPolicy: retain`, discarding a rebuild (by hand or by `make smoke`) removes the
 runner and its role, but leaves two things for you to delete: the target table and the runner's
@@ -1220,7 +1278,8 @@ its next cycle would create both again. Before anything else, `make smoke` check
 configuration's table generations (observations, control and inventory) and live tables are exactly
 the deployed storage stack's, and refuses if they differ. So an out-of-date configuration file can
 never make it redeploy without a live table, or point at the live table as a leftover. Run
-`scripts/smoke-rebuild.sh --preflight` to see those checks on their own; it changes nothing.
+`scripts/deploy.sh <config> run smoke-rebuild.sh --preflight` to see those checks on their own; it
+changes nothing.
 
 `make smoke` calls something a leftover only on proof that an earlier rebuild of this deployment
 made it. A rebuild's target table carries two tags, `muster:rebuild-target` (its generation, `gN`)
@@ -1280,8 +1339,8 @@ Identifier guards (housekeeping counters) are not copied; the worker treats a mi
 **Upgrading a deployment from before this version.** The ingestion and processing stacks used to
 read the inventory table's name through a CloudFormation export; they now use its name directly,
 so a switch can never be blocked by an export still in use. Deploy those two stacks first, then
-everything: `pnpm -s cdk deploy <prefix>-<env>-ingestion <prefix>-<env>-processing --exclusively`,
-then `pnpm -s cdk deploy --all`.
+everything: `scripts/deploy.sh <config> deploy <prefix>-<env>-ingestion <prefix>-<env>-processing --exclusively`,
+then `scripts/deploy.sh <config> deploy --all`.
 
 ## Evidence copy
 
@@ -1347,14 +1406,14 @@ assets after one year, growing every year.
 
 ### Setting it up
 
-Run the `cdk` commands below from `infrastructure/`, as in [Deploy](#deploy), and the backfill
-from the top of the repository.
+Run the commands below from the top of the repository, as in [Deploy](#deploy).
 
 **A copy in this account** (any region). The copy is part of the main deployment:
 
 1. If the copy's region differs from the deployment's, bootstrap it for CDK once:
-   `MUSTER_CONFIG=config/prod.json pnpm -s cdk bootstrap aws://ACCOUNT/COPY-REGION`.
-2. Deploy as usual: `cdk deploy --all` creates the copy stack, `<prefix>-<env>-evidence-copy`,
+   `scripts/deploy.sh --copy infrastructure/config/prod.json bootstrap` (with `--copy`, it
+   bootstraps the copy's region).
+2. Deploy as usual: `scripts/deploy.sh <config> deploy --all` creates the copy stack, `<prefix>-<env>-evidence-copy`,
    before the storage stack.
 
 **A copy in another account.** It is deployed on its own, with that account's credentials, so
@@ -1365,14 +1424,14 @@ account first.
    `--trust`:
 
    ```bash
-   MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" bootstrap aws://COPY-ACCOUNT/COPY-REGION
+   scripts/deploy.sh --copy infrastructure/config/prod.json bootstrap
    ```
 
-   `-a "npx tsx bin/evidence-copy.ts"` runs the copy's own small app instead of the main one.
-   Trusting the deployment's account would give it administrator access to the copy account, and
+   With `bootstrap`, `--copy` changes only the target: the copy's account and region. As for any
+   bootstrap, the main app is built and synthesized first. `deploy.sh` never passes `--trust`. Trusting the deployment's account would give it administrator access to the copy account, and
    defeat the point of a second account.
 2. With the copy account's credentials:
-   `MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" deploy`.
+   `scripts/deploy.sh --copy infrastructure/config/prod.json deploy`.
    It takes under a minute. The copy bucket's policy lets only the deployment's replication role
    (`<prefix>-<env>-evidence-copy`) write copies, and nothing delete them.
 3. With the deployment's credentials, deploy as usual. The main app never touches the copy
@@ -1537,8 +1596,12 @@ Run it with your deployment configuration as it is now (processing on, no rebuil
 pause; lift a pause first, since the restore reopens ingestion and administration at the switch):
 
 ```bash
-scripts/restore.sh infrastructure/config/dev.json --run-id restore-2026-10-20
+scripts/deploy.sh infrastructure/config/prod.json run restore.sh --run-id restore-2026-10-20
 ```
+
+`deploy.sh` runs the script from a fresh copy of a commit on `main`, like a deploy (see
+[Deploy](#deploy)); the restore refuses to start any other way, except with a disposable
+configuration, where `bash scripts/restore.sh <config> --run-id …` also works.
 
 The script builds every stage's configuration itself; you never edit one by hand. Before freezing
 anything it checks every stage's configuration with the deployment's own validator, and that the
@@ -1581,7 +1644,9 @@ the same `--run-id` resumes:
 7. **Switch.** The fresh inventory goes live and everything resumes, the decision-archive sweep
    included. The script leaves the
    switched configuration in its state folder and asks before writing it over your file (it never
-   does under `--yes`); commit it. Then it offers to delete the scratch table.
+   does under `--yes`). Keep the switched file with your private configuration, never in a public
+   repository: it names your account, region and ARNs (INV-S2). Then it offers to delete the scratch
+   table.
 
 Afterwards, check the inventory, then remove the original generations from `retainedGenerations`
 (under `removalPolicy: destroy` that deletes those tables). A stop works as in a repair rebuild:
@@ -1595,7 +1660,8 @@ paused throughout (so nothing lands in tables it discards), a comparison of the 
 observations and inventory with the live ones, the measured rate per shard, and then your
 configuration deployed again, checking the fresh tables, the scratch table and the runner are
 gone. It never makes the switch. It takes one to two hours and pauses dev's ingestion for that
-long, so it is separate from `make smoke`. It prints the runner's own working time by phase, the
+long, so it is separate from `make smoke`. It goes through `scripts/deploy.sh`, like the rebuild
+cycle, so elsewhere set `MUSTER_CONFIG` and `SMOKE_CONFIRM` and run it from a commit on `main`. It prints the runner's own working time by phase, the
 sum over the shards and the slowest one, apart from the waits between invocations, and each
 phase's requests by kind: how many, how long each took, and how many were in flight on average.
 The latest runs measured about 160 occurrences a second per shard in the evidence pass while
@@ -1626,9 +1692,7 @@ and empties and removes the buckets, the evidence copy among them (nothing in a 
 deployment is ever locked):
 
 ```bash
-cd infrastructure
-MUSTER_CONFIG=config/prod.json pnpm -s cdk destroy --all     # asks first; --force does not
-cd ..
+scripts/deploy.sh infrastructure/config/prod.json destroy --all   # asks first; --force does not
 ```
 
 It took seven minutes in the 2026 install test.
@@ -1661,9 +1725,7 @@ done > "$RECORD"
 cat "$RECORD"
 
 # 2. Delete the stacks.
-cd infrastructure
-MUSTER_CONFIG=config/prod.json pnpm -s cdk destroy --all
-cd ..
+scripts/deploy.sh "$CONFIG" destroy --all
 
 # 3. Delete what the record names. Each line printed says what was deleted.
 delete_table() {
@@ -1721,8 +1783,8 @@ its record with `--region COPY-REGION --stack-name "$P-evidence-copy"` (`>> "$RE
 
 **A copy in another account** is removed from that account, with that account's credentials.
 Under `retain` its stack leaves the copy bucket and its access-log bucket, so record them first,
-the same way, with `--region COPY-REGION --stack-name "$P-evidence-copy"`. Then, from
-`infrastructure/`, run `MUSTER_CONFIG=config/prod.json pnpm -s cdk -a "npx tsx bin/evidence-copy.ts" destroy`,
+the same way, with `--region COPY-REGION --stack-name "$P-evidence-copy"`. Then run
+`scripts/deploy.sh --copy infrastructure/config/prod.json destroy`,
 and delete the two recorded buckets with `delete_bucket`. A locked copy cannot be emptied until
 its lock runs out.
 

@@ -191,7 +191,7 @@ function namespaceFor(
  * Re-run ingestion's identifier checks on a stored observation, against its frozen schema
  * revision: each value matches its type's pattern, normalizes to the stored normalized form,
  * has that form's shape, and carries exactly the namespace its type and the observation's other
- * values give (ADR-0018 section 5; Codex finding 1b-06). An observation read back from S3 has
+ * values give (ADR-0018 section 5). An observation read back from S3 has
  * no decision pinning it, so nothing it says is taken on trust. Returns the first problem.
  */
 export function storedIdentifierProblem(

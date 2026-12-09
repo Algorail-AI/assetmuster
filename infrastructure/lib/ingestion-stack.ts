@@ -710,7 +710,7 @@ export class IngestionStack extends Stack {
         'Threat protection is enabled with the PLUS feature plan; the rule predates the featurePlan property.',
     });
 
-    // ----- Alarms (search part 3's finding S2): read requests refused, and heavy reading.
+    // ----- Alarms: read requests refused, and heavy reading.
     // A caller fast enough to hit a read route's gateway allowance (10 a second, burst 20, shared
     // by everyone) is refused before the read function runs, so its throttles stay at 0: count
     // those refusals from the access log. Published only when one happens.

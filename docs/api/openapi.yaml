@@ -7,16 +7,21 @@ info:
     Observation routes are called by collectors with an OAuth client-credentials token.
     Administration routes (/v1/sources, /v1/collectors, /v1/schema) take a people-pool access
     token and check the caller's role against a fixed permission table (ADR-0016); each operation
-    lists its roles in x-muster-roles, and anyone else gets 403. When the deployment enables
-    adminApi.iamRoutes, every administration operation is also served at the same path prefixed
-    with /iam (for example PUT /iam/v1/schema), authorized by AWS IAM (SigV4) instead, and an IAM
-    caller is an administrator there. A people token is refused on /iam routes, and IAM signing is
-    refused on /v1 administration routes.
+    lists its roles in x-muster-roles, and anyone else gets 403. Inventory reads, change history,
+    the review queue and CSV export take the same token. When the deployment enables
+    adminApi.iamRoutes, every operation with a people token (administration, inventory reads,
+    change history, the review queue and CSV export) is also served at the path in its
+    x-muster-iam (the same path prefixed with /iam, for example PUT /iam/v1/schema), authorized by
+    AWS IAM (SigV4) instead. An IAM caller is an administrator there, including the
+    administrator's field clearance on reads and export, so grant execute-api:Invoke on exactly the
+    routes a role needs. A people token is refused on /iam routes, and IAM signing is refused on
+    the /v1 routes. Collector submissions have no /iam copy. The server and token addresses in
+    this document are placeholders under example.com: use your deployment's ApiUrl and TokenUrl
+    stack outputs.
 servers:
-  - url: https://{apiId}.execute-api.{region}.amazonaws.com
-    variables:
-      apiId: { default: example }
-      region: { default: us-east-1 }
+  - url: https://api.example.com
+    description: >-
+      Placeholder. Use your deployment's ApiUrl stack output.
 security: []
 x-muster-admin-errors: >-
   Every administration operation can also answer 401 (no valid token or signature for this
@@ -26,10 +31,13 @@ components:
   securitySchemes:
     collectorToken:
       type: oauth2
-      description: Cognito client-credentials grant; scope muster-ingest/observations:write.
+      description: >-
+        Cognito client-credentials grant; scope muster-ingest/observations:write. The tokenUrl
+        below is a placeholder: replace it with your deployment's TokenUrl stack output before
+        generating or configuring a client. Changing the server address does not change it.
       flows:
         clientCredentials:
-          tokenUrl: https://example.auth.us-east-1.amazoncognito.com/oauth2/token
+          tokenUrl: https://auth.example.com/oauth2/token
           scopes:
             muster-ingest/observations:write: Submit observations for registered sources
     peopleToken:
@@ -46,7 +54,10 @@ components:
       name: Authorization
       description: >-
         AWS Signature Version 4 with credentials allowed to invoke this API. Accepted only on the
-        /iam/v1 copies of the administration routes, when the deployment enables them.
+        /iam/v1 copies (each operation's x-muster-iam), when the deployment enables
+        adminApi.iamRoutes: administration, inventory reads, change history, the review queue and
+        CSV export. The caller is an administrator there, with the administrator's field
+        clearance.
   schemas:
     Problem:
       type: object
@@ -197,6 +208,7 @@ paths:
       summary: List sources
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, operator, auditor]
+      x-muster-iam: /iam/v1/sources
       responses:
         '200': { description: Sources }
   /v1/sources/{sourceId}:
@@ -206,6 +218,7 @@ paths:
       summary: Get a source
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, operator, auditor]
+      x-muster-iam: /iam/v1/sources/{sourceId}
       responses:
         '200': { description: Source }
         '404': { description: Not found }
@@ -213,6 +226,7 @@ paths:
       summary: Create or update a source (bumps the source registry version)
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator]
+      x-muster-iam: /iam/v1/sources/{sourceId}
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/SourceInput' } } }
@@ -230,12 +244,14 @@ paths:
       summary: List collectors (never includes secrets)
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, operator, auditor]
+      x-muster-iam: /iam/v1/collectors
       responses:
         '200': { description: Collectors }
     post:
       summary: Register a collector and issue its credentials (secret returned once)
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator]
+      x-muster-iam: /iam/v1/collectors
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/CollectorInput' } } }
@@ -253,6 +269,7 @@ paths:
       description: Takes effect for new requests within the gateway's five-minute authorizer cache.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator]
+      x-muster-iam: /iam/v1/collectors/{collectorId}
       requestBody:
         required: true
         content:
@@ -284,6 +301,7 @@ paths:
         five-minute authorizer cache.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator]
+      x-muster-iam: /iam/v1/collectors/{collectorId}
       responses:
         '204': { description: Revoked }
         '404': { description: Not found }
@@ -317,6 +335,7 @@ paths:
         within about an hour, after the re-merge pass.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, operator, auditor, reader]
+      x-muster-iam: /iam/v1/assets
       parameters:
         - { in: query, name: type, required: true, schema: { type: string } }
         - in: query
@@ -386,6 +405,7 @@ paths:
         later.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, operator, auditor, reader]
+      x-muster-iam: /iam/v1/assets.csv
       parameters:
         - { in: query, name: type, required: true, schema: { type: string } }
         - in: query
@@ -431,6 +451,7 @@ paths:
         `{"masked": true}`: no value and no provenance.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, operator, auditor, reader]
+      x-muster-iam: /iam/v1/assets/{assetId}
       responses:
         '200': { description: Asset }
         '404': { description: Unknown asset id, or no active schema }
@@ -454,6 +475,7 @@ paths:
         An asset with no history yet answers an empty list.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, operator, auditor, reader]
+      x-muster-iam: /iam/v1/assets/{assetId}/changes
       parameters:
         - { in: query, name: cursor, required: false, schema: { type: string } }
         - {
@@ -480,6 +502,7 @@ paths:
         can come back empty with a `nextCursor` to continue from.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, auditor]
+      x-muster-iam: /iam/v1/review
       parameters:
         - { in: query, name: cursor, required: false, schema: { type: string } }
         - {
@@ -506,6 +529,7 @@ paths:
         field's value.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, auditor]
+      x-muster-iam: /iam/v1/review/{itemId}
       responses:
         '200': { description: 'Item, report or reportUnavailable, and candidates' }
         '404': { description: Unknown or malformed item id, or no active schema }
@@ -522,6 +546,7 @@ paths:
         out. The stored document is unchanged.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, operator, auditor, reader]
+      x-muster-iam: /iam/v1/schema
       responses:
         '200': { description: "Active schema with version, and the caller's clearance" }
         '404': { description: No active schema }
@@ -529,6 +554,7 @@ paths:
       summary: Validate and activate a new schema version
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator]
+      x-muster-iam: /iam/v1/schema
       requestBody:
         required: true
         content:

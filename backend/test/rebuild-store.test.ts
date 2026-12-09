@@ -679,7 +679,7 @@ describe('compareInventories', () => {
     expect(r([at(4), ...copied, rebuilt(4), { ...rebuilt(1), pk: 'CHANGE#B' }])).toEqual([
       'a rebuild entry for B, which has no head',
     ]);
-    // Codex review: a run entry missing a part, or of two runs, does not pass.
+    // A run entry missing a part, or of two runs, does not pass.
     expect(r([at(4), ...copied, two[0]!])).toEqual([
       "asset A's rebuild entry is missing a part or mixes runs",
     ]);

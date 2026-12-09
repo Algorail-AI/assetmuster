@@ -60,6 +60,7 @@ check() { # check NAME ok|failed [DETAIL]
 CONFIG=$(realpath "${1:-${MUSTER_CONFIG:-$ROOT/infrastructure/config/dev.json}}" 2>/dev/null) || die "no deployment configuration"
 for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
+CONFIG_SUM=$(cksum < "$CONFIG")
 PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
 REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
@@ -68,6 +69,15 @@ if [[ "$ENVIRONMENT" != dev && "$ENVIRONMENT" != test && "${SMOKE_CONFIRM:-}" !=
   die "refusing to restore-test '$ENVIRONMENT'; set SMOKE_CONFIRM=$ENVIRONMENT if you mean it"
 fi
 [[ $(jq -r .removalPolicy "$CONFIG") == destroy ]] || die "$CONFIG keeps tables (removalPolicy retain); the fresh tables would stay behind"
+# INV-DEP1: a checked configuration (anything but environment dev or test with removalPolicy
+# destroy) runs only from the fresh copy of a commit on main that scripts/deploy.sh prepares, for
+# the repository this configuration names (one derived from it, as smoke-restore.sh makes,
+# included).
+if ! jq -e '(.environment == "dev" or .environment == "test") and .removalPolicy == "destroy"' "$CONFIG" >/dev/null &&
+  [[ "${MUSTER_DEPLOY_ROOT:-}" != "$(cd "$ROOT" && pwd -P)" || -z "${MUSTER_DEPLOY_REPOSITORY:-}" ||
+    "$(jq -r 'if (.deployRepository | type) == "string" then .deployRepository else "" end' "$CONFIG")" != "$MUSTER_DEPLOY_REPOSITORY" ]]; then
+  die "$CONFIG is a checked configuration (INV-DEP1): run this as scripts/deploy.sh $CONFIG run $(basename "${BASH_SOURCE[0]}") ..."
+fi
 [[ $(jq -r '.processing.enabled // false' "$CONFIG") == true ]] || die "$CONFIG does not have processing.enabled; there is nothing to restore"
 [[ $(jq -r '.processing.paused // false' "$CONFIG") != true ]] || die "$CONFIG already pauses processing; deploy it unpaused first"
 [[ $(jq -r '.rebuild.enabled // false' "$CONFIG") != true ]] || die "$CONFIG already enables a rebuild; finish or remove it first"
@@ -85,6 +95,13 @@ LIVE_INV="$PREFIX-$ENVIRONMENT-inventory-g$(gen inventory)"; NEW_INV="$PREFIX-$E
 RUN_ID="smoke-restore-$(date -u +%Y%m%d%H%M%S)"
 SCRATCH="$PREFIX-$ENVIRONMENT-control-pitr-$RUN_ID"
 TMP=$(mktemp -d) || { echo "smoke-restore: cannot create a temporary directory" >&2; exit 1; }
+# The configuration as checked above, kept for the rest of the run: editing the file meanwhile
+# changes nothing here, the final deploy of it included.
+CONFIG_FILE=$CONFIG
+if ! cp "$CONFIG" "$TMP/config.json" || [[ $(cksum < "$TMP/config.json") != "$CONFIG_SUM" ]]; then
+  rm -rf "$TMP"; die "$CONFIG_FILE changed while it was being checked; run again"
+fi
+CONFIG="$TMP/config.json"
 export MUSTER_RESTORE_STATE="$TMP/state"
 # Four shards: enough to prove the parallel runner, light on a small deployment.
 jq '.rebuild = ((.rebuild // {}) + {shards: (.rebuild.shards // 4)})' "$CONFIG" > "$TMP/base.json" ||
@@ -120,7 +137,7 @@ table() { aws dynamodb describe-table --region "$REGION" --table-name "$1" --que
 
 cleanup() {
   local attempt state reserved worker
-  echo "--- clean up: deploy $CONFIG again"
+  echo "--- clean up: deploy $CONFIG_FILE again"
   for attempt in 1 2 3; do
     settle || echo "smoke-restore: the stacks are still busy after 30 minutes" >&2
     if (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s cdk deploy --all --require-approval never) > "$TMP/deploy.log" 2>&1; then
@@ -131,7 +148,7 @@ cleanup() {
       check "the original configuration is deployed again" failed "see the cdk output below"
       tail -40 "$TMP/deploy.log"
       echo "smoke-restore: INGESTION AND PROCESSING MAY STILL BE PAUSED. Finish by hand:" >&2
-      echo "  (cd infrastructure && MUSTER_CONFIG=$CONFIG pnpm -s cdk deploy --all)" >&2
+      echo "  scripts/deploy.sh $CONFIG_FILE deploy --all" >&2
       return 1
     fi
     echo "smoke-restore: the clean-up deploy failed (attempt $attempt); retrying once the stacks settle" >&2

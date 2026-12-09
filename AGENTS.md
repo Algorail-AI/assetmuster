@@ -71,7 +71,7 @@ Decisions that must not be casually reversed: `docs/decisions/`. Rules with enfo
 
 ## Style
 
-- Plain English in PR summaries and docs; the maintainer is a Linux sysadmin, not a software
-  developer. Explain a development term once, briefly, then use it.
+- Plain English in PR summaries and docs, for a reader who runs Linux systems and AWS accounts
+  but does not write software. Explain a development term once, briefly, then use it.
 - Make a recommendation when asking a question. One question at a time. No multiple-choice
   prompts.

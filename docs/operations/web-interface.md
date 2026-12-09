@@ -50,9 +50,7 @@ first time takes two passes:
 
 1. Build and deploy:
    ```bash
-   make web                                                   # builds frontend/dist
-   cd infrastructure
-   MUSTER_CONFIG=config/dev.json pnpm -s cdk deploy --all
+   scripts/deploy.sh infrastructure/config/dev.json deploy --all   # builds the interface first
    ```
    The web stack prints `WebUrl`, such as `https://d1234abcd.cloudfront.net`.
 2. Add that address to the configuration and deploy again:
@@ -69,7 +67,7 @@ first time takes two passes:
 
 `make smoke` checks both halves. The last two web checks fail until step 2 is done.
 
-After that, one `cdk deploy --all` (after `make web`) updates everything. The address stays the
+After that, one `scripts/deploy.sh <config> deploy --all` builds and updates everything. The address stays the
 same unless the web stack is deleted.
 
 ### Cost

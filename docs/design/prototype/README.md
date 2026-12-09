@@ -7,12 +7,10 @@ which phase owns it is [`../web-ui.md`](../web-ui.md). Read that first; it is th
 governs.
 
 These files are **reference material, not shippable source**. Nothing here is built, imported or
-compiled. `make ci` does not touch them, and `.prettierignore` keeps them byte-identical to the
-canvas they came from.
-
-The live, clickable version is a private Claude design canvas (version 12, 2026-10-02), in the
-maintainer's account. The files here are the openly readable copy, and they are what to work
-from.
+compiled. `make ci` does not touch them, and `.prettierignore` keeps the formatter from rewriting
+them. They are the reference copy, and they are what to work from. One change since they were
+drawn: the collector example in `CollectorSecret.dc.html` passes secrets the way the
+[collector guide](../../collectors/guide.md) does, never as command arguments.
 
 ## Reading an artboard file
 

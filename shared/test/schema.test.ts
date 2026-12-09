@@ -175,7 +175,7 @@ describe('schema compile', () => {
   });
 });
 
-describe('schema compile (review round: patterns, defaults, namespaces)', () => {
+describe('schema compile: patterns, defaults, namespaces and names', () => {
   it('refuses unsupported pattern syntax and accepts everything else', () => {
     for (const pattern of ['^(\\d+)\\1$', '(?=a)b', '\\bx\\b']) {
       const problems = validateSchema(
@@ -309,7 +309,7 @@ describe('schema compile (review round: patterns, defaults, namespaces)', () => 
   });
 });
 
-describe('schema compile (review round two)', () => {
+describe('schema compile: pattern time bounds, index limits and allowed values', () => {
   it('validates values against catastrophic patterns in bounded time', () => {
     const schema = compileSchema(
       minimal({
@@ -389,7 +389,7 @@ describe('schema compile (review round two)', () => {
   });
 });
 
-describe('schema compile (final review round)', () => {
+describe('schema compile: merge strategy, namespace fields, freshness and defaults', () => {
   it('checks the effective merge strategy, including the document default', () => {
     const problems = validateSchema(
       minimal({
@@ -439,7 +439,7 @@ describe('schema compile (final review round)', () => {
   });
 });
 
-describe('schema compile (final review round two)', () => {
+describe('schema compile: reserved names', () => {
   it('reserves prototype-shaped names', () => {
     for (const name of ['constructor', 'prototype', 'toString']) {
       expect(
