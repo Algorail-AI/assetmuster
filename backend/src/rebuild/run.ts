@@ -283,6 +283,8 @@ const HOLDER_ATTEMPTS = 20;
 /** The unit holding the decision archive listing, whose count proves every decision was found. */
 const DECISION_LISTING = 'decisions/auto/';
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** A UTC arrival time, in the form the review queue reads (read/review.ts). */
+const RECEIVED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
 
 /**
  * Ends the run for an operator. Its message is logged and saved on the run, so it is fixed text
@@ -1396,7 +1398,8 @@ const reviews: Runner = async (deps, run, s) => {
 function reviewRef(item: ReviewItem): string {
   const receivedAt = (item.occurrence as { receivedAt?: unknown } | null | undefined)?.receivedAt;
   try {
-    if (typeof receivedAt === 'string') {
+    // A real arrival time only: a copied row can carry the same made-up text in both places.
+    if (typeof receivedAt === 'string' && RECEIVED_AT.test(receivedAt)) {
       const expected = reviewKey({ ...occurrenceOf(item.occurrence), receivedAt });
       if (expected.pk === item.pk && expected.sk === item.sk) return `review ${expected.reviewId}`;
     }

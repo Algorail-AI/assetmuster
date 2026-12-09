@@ -518,6 +518,41 @@ describe('the file and the response', () => {
     }
   });
 
+  it('starts the final compression only inside the work budget, even for a type with no assets', async () => {
+    let t = 0;
+    let finished = false;
+    const { store } = fakeStore(0);
+    const r = await exportAssets(
+      store,
+      { type: 'server' },
+      {
+        ...OPTS,
+        gzip: true,
+        clock: () => t,
+        sink: (deadline) => {
+          const s = compressedSink(deadline);
+          return {
+            ...s,
+            // The header is written after the listing's check; the budget runs out here.
+            write: (text: string) => {
+              s.write(text);
+              t = 20_001;
+            },
+            finish: async () => {
+              finished = true;
+              const body = await s.finish();
+              t = EXPORT_HARD_STOP_MS;
+              return body;
+            },
+          };
+        },
+      },
+    );
+    expect(r.statusCode).toBe(413);
+    expect(r).toMatchObject({ audit: { reason: 'too-slow' } });
+    expect(finished).toBe(false);
+  });
+
   it('answers 503 when the schema cannot be used, and keeps a timed-out schema read a storage timeout', async () => {
     const base = fakeStore(3).store;
     const unusable = {

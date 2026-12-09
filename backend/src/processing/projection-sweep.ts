@@ -21,7 +21,7 @@ import type { Logger } from '../logging.js';
 import type { ItemKey, SweepCheckpointStore } from '../store/types.js';
 import type { ShardReport } from '../sweep.js';
 import type { HardStop } from './hard-stop.js';
-import { assetIdOfHeadKey, PROJECT_PENDING_SHARDS } from './keys.js';
+import { assetIdOfHeadKey, assetLogFields, PROJECT_PENDING_SHARDS } from './keys.js';
 import { count, ProcessingMetric, type ProcessingMetricsWriter } from './metrics.js';
 import type { ProcessingStore } from './ports.js';
 import type { ProjectPendingIndex } from './project-pending-index.js';
@@ -105,7 +105,7 @@ export async function runProjectionSweep(
             });
             return 'malformed';
           }
-          const alog = log.child({ assetId });
+          const alog = log.child(assetLogFields(assetId, key));
           try {
             const pending = await deps.store.projectionPending(assetId);
             if (pending !== 'pending') {

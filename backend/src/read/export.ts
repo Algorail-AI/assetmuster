@@ -649,8 +649,11 @@ async function exportWithin(
     if (flushed) return flushed;
     if (bytes > MAX_BODY_BYTES) return tooLarge();
   }
-  // The final compression counts too, before the size: a reply after the budget could miss the
-  // function's timeout.
+  // The final compression starts only inside the budget (an export with no rows reaches it
+  // without a window's check), and counts too, before the size: a reply after the budget could
+  // miss the function's timeout.
+  const beforeFinish = overtime();
+  if (beforeFinish) return beforeFinish;
   const body = await sink.finish();
   const after = overtime();
   if (after) return after;

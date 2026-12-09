@@ -368,6 +368,23 @@ describe('repair rebuild: acceptance', () => {
     expect(JSON.stringify(s)).not.toContain('CANARY');
   });
 
+  it('names a review by reference when its arrival time is not a real time, even if its key agrees', async () => {
+    const occ = {
+      sourceId: 'cmdb',
+      observationId: 'obs-9',
+      instance: '01JKNST0000000000000000009',
+      receivedAt: '2026-10-invalid',
+    };
+    const copied = reviewKey(occ);
+    store.reviews.set(`${copied.pk}|${copied.sk}`, { status: 'open', occurrence: occ });
+    const s = await rebuild();
+    expect(s.done).toBe(true);
+    expect(s.reports.map((r) => r.detail)).toEqual([
+      expect.stringContaining(`(${keyRef({ pk: copied.pk, sk: copied.sk })})`),
+    ]);
+    expect(JSON.stringify(s)).not.toContain(copied.reviewId);
+  });
+
   it('checks the month before schema revision 1 was activated, and nothing older', async () => {
     // Ingestion stamps receivedAt before it reads the schema, so a request in flight across the
     // first activation (2026-09-01) carries August.

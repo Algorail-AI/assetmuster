@@ -30,6 +30,7 @@ import {
   DECISION_ARCHIVE_SHARDS,
   decisionOccurrenceOfKey,
   occurrenceIdentity,
+  occurrenceLogFields,
   shardOf,
   type OccurrenceId,
 } from './keys.js';
@@ -141,8 +142,9 @@ export async function runDecisionArchiveSweep(
             });
             return 'malformed';
           }
-          const outcome = await archiveOne(deps, archive, log.child({ ...occ }), occ);
-          log.info('decision handled', { ...occ, outcome });
+          const fields = occurrenceLogFields(occ, key);
+          const outcome = await archiveOne(deps, archive, log.child(fields), occ);
+          log.info('decision handled', { ...fields, outcome });
           return outcome;
         };
       },

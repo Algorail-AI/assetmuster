@@ -178,6 +178,19 @@ describe('the decision-archive sweep (ADR-0017 sections 10 and 12)', () => {
     expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
   });
 
+  it("names a decision's parts in its log lines only when each has ingest's form", async () => {
+    const key = processingKeys.decision({
+      sourceId: 'cmdb',
+      observationId: 'obs-1',
+      instance: 'CANARY-not-a-ulid',
+    });
+    index.extra.push({ shard: 'D00', key, receivedAt: '2026-10-17T11:00:00.000Z' });
+    await runDecisionArchiveSweep(deps({ shards: ['D00'] }));
+    expect(rec.lines.length).toBeGreaterThan(0);
+    expect(rec.lines.some((l) => l.fields.key === keyRef(key))).toBe(true);
+    expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
+  });
+
   it('stops for an operator on an invalid decision, or one filed under the wrong shard', async () => {
     const invalid = await uncopied(10 * MIN);
     (item(invalid).decision as Record<string, unknown>).surprise = true;

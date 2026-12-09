@@ -146,7 +146,7 @@ describe('the projection sweep (ADR-0017 section 12)', () => {
     expect(await processTodo(decideDeps(), occ)).toBe('done'); // merged by the stream
     const merged = assetOf(occ);
     const old = '2026-10-17T11:00:00.000Z';
-    const ghost = processingKeys.head('01GHOSTASSET0000000000000');
+    const ghost = processingKeys.head('01GHXSTASSET00000000000000');
     index.extra.push({ shard: qShard(merged), key: processingKeys.head(merged), receivedAt: old });
     // A restore copied a checkpoint whose retry list names an asset the fresh table never had.
     checkpoints.saved.set('Q00', { lastRunAt: old, retry: [ghost] });
@@ -155,7 +155,7 @@ describe('the projection sweep (ADR-0017 section 12)', () => {
     expect(r.outcomes).toEqual({ done: 2 });
     expect(head(merged).mergeGen).toBe(mergeGen);
     expect(results(merged)).toEqual(['clear']);
-    expect(results('01GHOSTASSET0000000000000')).toEqual(['absent']);
+    expect(results('01GHXSTASSET00000000000000')).toEqual(['absent']);
     expect(checkpoints.saved.get('Q00')?.retry).toBeUndefined();
   });
 
@@ -238,6 +238,14 @@ describe('the projection sweep (ADR-0017 section 12)', () => {
     expect(emitted[0]!.Corruption).toBe(1);
     const line = rec.lines.find((l) => l.msg.includes('is not an asset head'));
     expect(line?.fields).toMatchObject({ key: keyRef(key) });
+    expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
+  });
+
+  it("names a head's asset in its log lines only when the id is a ULID", async () => {
+    const key = processingKeys.head('CANARYhost7Qd');
+    index.extra.push({ shard: 'Q00', key, receivedAt: '2026-10-17T11:00:00.000Z' });
+    await runProjectionSweep(deps({ shards: ['Q00'] }));
+    expect(rec.lines.some((l) => l.fields.key === keyRef(key))).toBe(true);
     expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
   });
 });
