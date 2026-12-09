@@ -393,6 +393,28 @@ describe('DynamoControlStore reads the current control items', () => {
     expect(await store.putSchema(schemaDoc(), '2026-12-09T00:00:00.000Z')).toBe(5);
   });
 
+  it('refuses an activation over a damaged pointer and writes nothing; a first activation still works', async () => {
+    const active = keyOf(controlKeys.schemaActive());
+    // A pointer that is not a positive whole number: "2" would become version "21".
+    for (const version of ['2', [2], 0, 1.5, -1, Number.MAX_SAFE_INTEGER]) {
+      const views = twoViews(
+        new Map([[active, { ...controlKeys.schemaActive(), version }]]),
+        new Map(),
+      );
+      const store = new DynamoControlStore(views.doc, 'control', async () => {});
+      await expect(
+        store.putSchema(schemaDoc(), '2026-12-09T00:00:00.000Z'),
+        JSON.stringify(version),
+      ).rejects.toBeInstanceOf(SchemaUnavailable);
+      expect(views.writes, JSON.stringify(version)).toHaveLength(0);
+    }
+    // No pointer at all: no schema was ever activated, and this one is version 1.
+    const first = twoViews(new Map(), new Map());
+    const store = new DynamoControlStore(first.doc, 'control', async () => {});
+    expect(await store.putSchema(schemaDoc(), '2026-12-09T00:00:00.000Z')).toBe(1);
+    expect(first.writes).toHaveLength(1);
+  });
+
   it('reads every control item strongly', async () => {
     const items = new Map<string, Record<string, unknown>>([
       ...schemaItems(1, schemaDoc()),
@@ -640,6 +662,27 @@ describe('a pointer whose revision cannot be used answers 503 everywhere, never 
     // Only an absent pointer means no active schema.
     const none = new DynamoControlStore(twoViews(new Map(), new Map()).doc, 'control');
     expect(await none.getActiveSchema()).toBeUndefined();
+  });
+
+  it('refuses a schema activation over a damaged pointer with 503 and writes nothing', async () => {
+    const items = new Map<string, Record<string, unknown>>(schemaItems(1, schemaDoc()));
+    items.set(keyOf(controlKeys.schemaActive()), { ...controlKeys.schemaActive(), version: '2' });
+    const { doc, writes } = twoViews(items, new Map());
+    const handler = createAdminHandler({
+      control: new DynamoControlStore(doc, 'control', async () => {}),
+      identity: new FakeIdentity(),
+      access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
+      now: () => new Date(),
+      log: silentLog,
+    });
+    const r = (await handler(adminEvent('PUT /v1/schema', '/v1/schema', schemaDoc()))) as {
+      statusCode: number;
+      body: string;
+    };
+    expect(r.statusCode).toBe(503);
+    expect(JSON.parse(r.body)).toMatchObject({ requestId: 'gw-3' });
+    expect(writes).toHaveLength(0);
   });
 
   it('refuses a source write with 503 and writes nothing, rather than skip its schema check', async () => {

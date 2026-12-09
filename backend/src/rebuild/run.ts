@@ -73,7 +73,15 @@ import {
 import { byteCompare, mergeRaws } from '../processing/resolve.js';
 import { parseCanonical, validateDecision, ValidationFailure } from '../processing/validate.js';
 import { applyOccurrence, emptyView } from '../processing/views.js';
-import type { Cursor, LedgerEntry, RebuildStore, RestoreItem, RestoreStore } from './ports.js';
+import type {
+  Cursor,
+  LedgerEntry,
+  RebuildStore,
+  RestoreItem,
+  RestoreStore,
+  ReviewItem,
+  TypeListingEntry,
+} from './ports.js';
 import { addCalls, timed, type CallTimes } from './timing.js';
 
 export const PHASES = [
@@ -1380,12 +1388,22 @@ const reviews: Runner = async (deps, run, s) => {
 };
 
 /**
- * A review listed from the table: its id when its key has the form ingestion gives it (`R` and
- * 32 hex digits of a hash, which carries nothing of the occurrence), otherwise a reference.
+ * A review listed from the table: its id (`R` and 32 hex digits of a hash, which carries nothing
+ * of the occurrence) only when its whole key is the one its own occurrence and arrival time give
+ * it, so a damaged row that merely ends in another review's id is never reported as that review;
+ * otherwise a reference to its key.
  */
-function reviewRef(item: { pk: string; sk: string }): string {
-  const id = /#(R[0-9a-f]{32})$/.exec(item.sk)?.[1];
-  return id ? `review ${id}` : keyRef(item);
+function reviewRef(item: ReviewItem): string {
+  const receivedAt = (item.occurrence as { receivedAt?: unknown } | null | undefined)?.receivedAt;
+  try {
+    if (typeof receivedAt === 'string') {
+      const expected = reviewKey({ ...occurrenceOf(item.occurrence), receivedAt });
+      if (expected.pk === item.pk && expected.sk === item.sk) return `review ${expected.reviewId}`;
+    }
+  } catch {
+    // It names no occurrence: a reference.
+  }
+  return keyRef(item);
 }
 
 const reviewsEnd: PhaseEnd = (run, shards) => {
@@ -1487,6 +1505,17 @@ interface AssetPosition {
 }
 
 /**
+ * The asset id a type listing entry holds, checked before anything uses or saves it: a ULID,
+ * filed under the key that names it. A damaged entry stops the run, named only by reference.
+ */
+function listedAssetId(entry: TypeListingEntry): string {
+  const { assetId } = entry;
+  if (typeof assetId !== 'string' || !isUlid(assetId) || entry.sk !== `ASSET#${assetId}`)
+    throw new StopRun(`a type listing entry (${keyRef(entry)}) does not name a valid asset id`);
+  return assetId;
+}
+
+/**
  * Run `each` over this shard's assets of the target (by the hash of the asset id), type by type,
  * from the checkpoint. `each` returns false to stop for the budget, with its own progress saved in
  * `s.cursor.asset`; the asset is then resumed first next time.
@@ -1504,12 +1533,13 @@ async function overAssets(
   while (pos.typeIndex < run.assetTypes.length) {
     const assetType = run.assetTypes[pos.typeIndex]!;
     const page = await deps.store.listTypeAssets(assetType, pos.page);
-    const ids = page.assetIds;
-    for (let i = pos.doneInPage; i < ids.length; i++) {
-      if (ownerOf(ids[i]!, run.shards) !== s.shard) continue;
+    const entries = page.entries;
+    for (let i = pos.doneInPage; i < entries.length; i++) {
+      const assetId = listedAssetId(entries[i]!);
+      if (ownerOf(assetId, run.shards) !== s.shard) continue;
       s.cursor = { ...s.cursor, pos: { ...pos, doneInPage: i } };
       if (!budgetLeft(deps)) return false;
-      if (!(await each(ids[i]!, assetType))) return false;
+      if (!(await each(assetId, assetType))) return false;
       delete s.cursor!.asset;
     }
     if (page.cursor) {

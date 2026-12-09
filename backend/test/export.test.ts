@@ -411,6 +411,80 @@ describe('the file and the response', () => {
     }
   });
 
+  it('checks the time after the schema read before its outcome: no schema at 24 seconds is 503, never 404', async () => {
+    for (const [at, status, reason] of [
+      [0, 404, 'no-schema'],
+      [21_000, 413, 'too-slow'],
+      [EXPORT_HARD_STOP_MS, 503, 'hard-stop'],
+    ] as const) {
+      let t = 0;
+      const none = {
+        ...fakeStore(3).store,
+        getActiveSchema: async () => {
+          t = at;
+          return undefined;
+        },
+      };
+      const r = await exportAssets(none, { type: 'server' }, { ...OPTS, clock: () => t });
+      expect(r.statusCode, `${at}`).toBe(status);
+      expect(r, `${at}`).toMatchObject({ audit: { reason } });
+    }
+  });
+
+  it('checks the time after a listing page before counting it: a late page is 503 or 413 by the clock, never too many rows', async () => {
+    for (const [at, status, reason] of [
+      [0, 413, 'too-many-rows'],
+      [21_000, 413, 'too-slow'],
+      [EXPORT_HARD_STOP_MS, 503, 'hard-stop'],
+    ] as const) {
+      let t = 0;
+      const big = fakeStore(EXPORT_MAX_ROWS + 1);
+      const listType = big.store.listType.bind(big.store);
+      // One page that holds every asset, and finishes at `at`.
+      big.store.listType = async (type, startAfter, _limit, deadline) => {
+        t = at;
+        return listType(type, startAfter, EXPORT_MAX_ROWS + 1, deadline);
+      };
+      const r = await exportAssets(big.store, { type: 'server' }, { ...OPTS, clock: () => t });
+      expect(r.statusCode, `${at}`).toBe(status);
+      expect(r, `${at}`).toMatchObject({ audit: { reason } });
+      expect(big.reads, `${at}`).toHaveLength(0);
+    }
+  });
+
+  it('checks the time after a flush before the size: a late flush of a file too large is 503 or 413 by the clock', async () => {
+    for (const [at, status, reason] of [
+      [0, 413, 'too-large'],
+      [21_000, 413, 'too-slow'],
+      [EXPORT_HARD_STOP_MS, 503, 'hard-stop'],
+    ] as const) {
+      let t = 0;
+      const { store } = fakeStore(50);
+      const r = await exportAssets(
+        store,
+        { type: 'server' },
+        {
+          ...OPTS,
+          gzip: true,
+          clock: () => t,
+          sink: (deadline) => {
+            const s = compressedSink(deadline);
+            return {
+              ...s,
+              settle: async () => {
+                await s.settle();
+                t = at;
+                return MAX_BODY_BYTES + 1;
+              },
+            };
+          },
+        },
+      );
+      expect(r.statusCode, `${at}`).toBe(status);
+      expect(r, `${at}`).toMatchObject({ audit: { reason } });
+    }
+  });
+
   it('checks both limits after the final compression: finished at 21 seconds is 413, at 24 seconds 503, never a file', async () => {
     for (const [at, status, reason] of [
       [21_000, 413, 'too-slow'],
@@ -756,6 +830,56 @@ describe('export route', () => {
     ]);
     expect(audit[1]).toMatchObject({ status: 500, reason: 'error', errorCategory: 'other' });
     expect(JSON.stringify(logged)).not.toContain(CANARY);
+  });
+
+  it('records a failed export, not a sent one, when building the response fails', async () => {
+    const CANARY = 'CANARY-response-said-2Hv';
+    const { log, lines: logged } = recordingLog();
+    let built = 0;
+    const handler = createHandler({
+      store: fakeStore(3).store,
+      access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
+      log,
+      respond: () => {
+        built++;
+        throw Object.assign(new Error(`failed on ${CANARY}`), { name: CANARY });
+      },
+    });
+    const r = (await handler(
+      event('muster-reader', { type: 'server' }),
+    )) as APIGatewayProxyStructuredResultV2;
+    expect(built).toBe(1);
+    expect(r.statusCode).toBe(500);
+    expect(JSON.parse(r.body!)).toMatchObject({ requestId: 'gw-1' });
+    const audit = audits(logged);
+    expect(audit.map((a) => a.action)).toEqual([
+      'inventory.export.started',
+      'inventory.export.finished',
+    ]);
+    expect(audit[1]).toMatchObject({ status: 500, reason: 'error', errorCategory: 'other' });
+    expect(JSON.stringify(logged)).not.toContain(CANARY);
+    // With the response built, the file is recorded as sent once, after it was built.
+    const ok = recordingLog();
+    const working = createHandler({
+      store: fakeStore(3).store,
+      access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
+      log: ok.log,
+      respond: (file, requestId) => {
+        ok.lines.push({ message: 'built', fields: {} });
+        return csvResponse(file, requestId);
+      },
+    });
+    const sent = (await working(
+      event('muster-reader', { type: 'server' }),
+    )) as APIGatewayProxyStructuredResultV2;
+    expect(sent.statusCode).toBe(200);
+    expect(
+      ok.lines
+        .filter((l) => l.message === 'audit' || l.message === 'built')
+        .map((l) => (l.message === 'audit' ? l.fields.action : l.message)),
+    ).toEqual(['inventory.export.started', 'built', 'inventory.export.finished']);
   });
 
   it('still answers 413 when the work budget is spent, with a finished audit line', async () => {

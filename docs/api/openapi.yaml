@@ -607,4 +607,5 @@ paths:
             description: Schema would exceed 300 KB as a DynamoDB item (measured by its rules,
             not JSON size),
           }
-        '503': { description: Configuration is paused for maintenance; retry after Retry-After }
+        '503': { description: 'Configuration is paused for maintenance (retry after Retry-After), or
+              the stored active-schema pointer is damaged; nothing is written' }

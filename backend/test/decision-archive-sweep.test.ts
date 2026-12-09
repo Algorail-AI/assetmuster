@@ -1,7 +1,7 @@
 import { canonicalJson } from '@muster/shared';
 import type { DynamoDBRecord } from 'aws-lambda';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { observationKeys } from '../src/keys.js';
+import { keyRef, observationKeys } from '../src/keys.js';
 import {
   DEFAULT_DECISION_ARCHIVE_BUDGET,
   runDecisionArchiveSweep,
@@ -166,15 +166,16 @@ describe('the decision-archive sweep (ADR-0017 sections 10 and 12)', () => {
     expect(emitted[1]!.ArchiveMismatches).toBe(1);
   });
 
-  it('counts a key that is not a decision as corruption and skips it', async () => {
-    index.extra.push({
-      shard: 'D00',
-      key: observationKeys.todo('cmdb', 'x', 'y'),
-      receivedAt: '2026-10-17T11:00:00.000Z',
-    });
+  it('counts a key that is not a decision as corruption and skips it, naming it only by reference', async () => {
+    const key = observationKeys.todo('cmdb-CANARY-src', 'CANARY-obs-7Qd', 'y');
+    index.extra.push({ shard: 'D00', key, receivedAt: '2026-10-17T11:00:00.000Z' });
     const r = await runDecisionArchiveSweep(deps({ shards: ['D00'] }));
     expect(r.outcomes).toEqual({ malformed: 1 });
     expect(emitted[0]!.Corruption).toBe(1);
+    const line = rec.lines.find((l) => l.msg.includes('is not a decision'));
+    expect(line?.fields).toMatchObject({ key: keyRef(key) });
+    // The key holds source and observation ids: neither part reaches the log.
+    expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
   });
 
   it('stops for an operator on an invalid decision, or one filed under the wrong shard', async () => {

@@ -12,7 +12,12 @@ import type { NormalizedObservation } from '@muster/shared';
 import { newRecordId, newRecordIdAfter } from '../ids.js';
 import { todoShard } from '../archive/shard.js';
 import { controlKeys, observationKeys } from '../keys.js';
-import { activeRevision, SchemaRevisionCache } from './schema-revisions.js';
+import {
+  activeRevision,
+  isSchemaVersion,
+  SchemaRevisionCache,
+  SchemaUnavailable,
+} from './schema-revisions.js';
 import {
   CollectorExistsError,
   ConcurrentUpdateError,
@@ -368,8 +373,17 @@ export class DynamoControlStore implements ControlStore {
     // Version item and ACTIVE pointer in one transaction, guarded on the pointer's current
     // value, so a concurrent or interrupted activation can neither skip nor wedge a version.
     for (let attempt = 0; attempt < POINTER_WRITE_ATTEMPTS; attempt++) {
-      const active = await this.get<{ version: number }>(controlKeys.schemaActive());
-      const version = (active?.version ?? 0) + 1;
+      const active = await this.get<{ version: unknown }>(controlKeys.schemaActive());
+      // No pointer: the first activation. A pointer that is not a positive whole number, as the
+      // readers require (schema-revisions.ts), would make a version none of them accepts ("2"
+      // becomes "21"): the activation is refused with 503 and nothing is written.
+      let current = 0;
+      if (active) {
+        if (!isSchemaVersion(active.version)) throw new SchemaUnavailable();
+        current = active.version;
+      }
+      const version = current + 1;
+      if (!isSchemaVersion(version)) throw new SchemaUnavailable();
       try {
         await this.doc.send(
           new TransactWriteCommand({
@@ -388,7 +402,7 @@ export class DynamoControlStore implements ControlStore {
                   ...(active
                     ? {
                         ConditionExpression: 'version = :v',
-                        ExpressionAttributeValues: { ':v': active.version },
+                        ExpressionAttributeValues: { ':v': current },
                       }
                     : { ConditionExpression: 'attribute_not_exists(pk)' }),
                 },

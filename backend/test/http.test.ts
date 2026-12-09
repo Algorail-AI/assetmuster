@@ -1,4 +1,5 @@
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DEFAULT_CLEARANCE, parseConfigText } from '@muster/shared';
 import { describe, expect, it } from 'vitest';
@@ -111,9 +112,33 @@ describe('http helpers', () => {
   });
 
   it("refers to a key by the start of its SHA-256, as the operations guide's command computes it", () => {
-    // printf '%s' 'SRC#cmdb / OBS#obs-1' | sha256sum | cut -c1-16
-    expect(keyRef({ pk: 'SRC#cmdb', sk: 'OBS#obs-1' })).toBe('ref 50e11d30c69c919f');
-    expect(keyRef('observations/2026-09-09/s/o/i.json')).toMatch(/^ref [0-9a-f]{16}$/);
+    // printf '%s' '["SRC#cmdb","OBS#obs-1"]' | sha256sum | cut -c1-16
+    expect(keyRef({ pk: 'SRC#cmdb', sk: 'OBS#obs-1' })).toBe('ref 63cb4f41f5c50223');
+    // The guide's own command, hashed as the shell would: the text between the quotes, as is.
+    const guide = readFileSync(
+      new URL('../../docs/operations/deployment.md', import.meta.url),
+      'utf8',
+    );
+    const command = /`printf '%s' '([^']+)' \| sha256sum \| cut -c1-16`/.exec(guide);
+    expect(command, 'the command in docs/operations/deployment.md').not.toBeNull();
+    const [pk, sk] = JSON.parse(command![1]!) as [string, string];
+    expect(keyRef({ pk, sk })).toBe(
+      `ref ${createHash('sha256').update(command![1]!, 'utf8').digest('hex').slice(0, 16)}`,
+    );
+    expect(keyRef({ pk, sk })).toBe('ref 63cb4f41f5c50223');
+    // An object key is hashed as its own text.
+    expect(keyRef('observations/2026-09-09/s/o/i.json')).toBe(
+      `ref ${createHash('sha256').update('observations/2026-09-09/s/o/i.json').digest('hex').slice(0, 16)}`,
+    );
+  });
+
+  it('gives two different table keys different references, even when their parts hold the separator', () => {
+    // Joined with " / ", both pairs read "a / b / c".
+    const one = keyRef({ pk: 'a / b', sk: 'c' });
+    const two = keyRef({ pk: 'a', sk: 'b / c' });
+    expect(one).toMatch(/^ref [0-9a-f]{16}$/);
+    expect(two).toMatch(/^ref [0-9a-f]{16}$/);
+    expect(one).not.toBe(two);
   });
 
   it('redacts secrets in logs at any depth', () => {

@@ -20,6 +20,7 @@
  *   the `D` shards (section 13), except during an evidence restore, when the deployment stops it.
  */
 import { failureFields } from '../error-log.js';
+import { keyRef } from '../keys.js';
 import type { Logger } from '../logging.js';
 import type { ItemKey, PendingPage, SweepCheckpointStore } from '../store/types.js';
 import type { ShardIndex, ShardReport } from '../sweep.js';
@@ -134,9 +135,9 @@ export async function runDecisionArchiveSweep(
           const occ = decisionOccurrenceOfKey(key.pk, key.sk);
           if (!occ) {
             count(tally, ProcessingMetric.corruption);
+            // Named by reference only: a key holds source and observation ids.
             log.error('an entry in a decision shard is not a decision; skipped', {
-              pk: key.pk,
-              sk: key.sk,
+              key: keyRef(key),
             });
             return 'malformed';
           }

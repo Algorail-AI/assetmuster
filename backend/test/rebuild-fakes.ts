@@ -331,7 +331,11 @@ export class FakeRebuildStore implements RebuildStore {
     );
     const p = page(all, 2, cursor);
     return {
-      assetIds: p.items.map((i) => String(i.assetId)),
+      entries: p.items.map((i) => ({
+        pk: i.pk,
+        sk: i.sk,
+        ...(i.assetId !== undefined ? { assetId: i.assetId } : {}),
+      })),
       ...(p.cursor ? { cursor: p.cursor } : {}),
     };
   }

@@ -20,11 +20,13 @@
  * destroyed and every pending wait on it settles at once, so nothing runs on after the response.
  * Three outcomes are distinct: the work budget spent is 413 (narrow the export); a storage call
  * that timed out before the hard stop is 503 `storage-timeout`; the hard stop is 503
- * `hard-stop`. Both 503s mean "try again". After every step (a storage call, a row, the final
- * compression) the hard stop is checked first and the work budget second, so an export that
- * reaches 24 seconds is a 503 however it got there. A failure is classified by when the first
- * one happened, not when the calls cancelled after it settled. A schema that cannot be used is
- * a 503 of its own, `schema-unavailable`, unless its read timed out.
+ * `hard-stop`. Both 503s mean "try again". After every step (the schema read, each listing page,
+ * each window of record reads, each row, each flush, the final compression) the hard stop is
+ * checked first and the work budget second, before anything the step found decides the outcome:
+ * an export that reaches 24 seconds is a 503 however it got there, and a step that ends past the
+ * budget is a 413 for time, never a 404 or a 413 for size. A failure is classified by when the
+ * first one happened, not when the calls cancelled after it settled. A schema that cannot be used
+ * is a 503 of its own, `schema-unavailable`, unless its read timed out.
  *
  * Every refusal carries what its audit line may record: a reason code, the asset type only if
  * the schema defines it, the requested column names the schema defines, and how many others
@@ -410,6 +412,9 @@ async function listAll(
     const over = overtime();
     if (over) return over;
     const page = await timed(store.listType(assetType, startAfter, LIST_PAGE, deadline));
+    // A page that ended past either limit is not counted: the clock decides, not the rows.
+    const late = overtime();
+    if (late) return late;
     ids.push(...page.assetIds);
     if (ids.length > EXPORT_MAX_ROWS)
       return bad(
@@ -568,12 +573,16 @@ async function exportWithin(
       throw err;
     });
   const schema = await timed(store.getActiveSchema(deadline));
+  if (schema) run.schema = schema;
+  // A schema read that ended past either limit decides the outcome before what it found does:
+  // no schema at the hard stop is a 503, never a 404.
+  const afterSchema = overtime();
+  if (afterSchema) return afterSchema;
   if (!schema)
     return {
       refused: { statusCode: 404, body: { error: 'no active schema' } },
       reason: 'no-schema',
     };
-  run.schema = schema;
   const refused = typeProblem(schema, query.type);
   if (refused) return { refused, reason: query.type ? 'type-unknown' : 'type-missing' };
   const assetType = query.type!;
@@ -610,6 +619,8 @@ async function exportWithin(
       chunks.map((c) => () => timed(store.getCurrent(c, deadline))),
       run.stop,
     );
+    const read = overtime();
+    if (read) return read;
     const records = new Map(found.flatMap((m) => [...m]));
     for (const assetId of slice) {
       // A record can be large, so rendering checks the time row by row.
@@ -631,14 +642,16 @@ async function exportWithin(
         );
       sink.write(line(cells));
     }
-    // Checked after every window, so a file too large to send stops before it fills the memory.
-    if ((await sink.settle()) > MAX_BODY_BYTES) return tooLarge();
+    // Checked after every window, so a file too large to send stops before it fills the memory;
+    // a flush that ended past either limit is decided by the clock first.
+    const bytes = await sink.settle();
+    const flushed = overtime();
+    if (flushed) return flushed;
+    if (bytes > MAX_BODY_BYTES) return tooLarge();
   }
-  // The last window's reads count too: a reply after the budget could miss the function's timeout.
-  const before = overtime();
-  if (before) return before;
+  // The final compression counts too, before the size: a reply after the budget could miss the
+  // function's timeout.
   const body = await sink.finish();
-  // So does the final compression.
   const after = overtime();
   if (after) return after;
   if (body.length > MAX_BODY_BYTES) return tooLarge();

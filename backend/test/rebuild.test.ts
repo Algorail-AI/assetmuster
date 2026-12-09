@@ -14,7 +14,7 @@ import {
   type NormalizedObservation,
 } from '@muster/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { evidenceKeys } from '../src/keys.js';
+import { evidenceKeys, keyRef } from '../src/keys.js';
 import { occurrenceArchiveBody } from '../src/occurrence.js';
 import { processTodo, type DecideDeps } from '../src/processing/decide.js';
 import { decisionObjectKey, processingKeys, reviewKey } from '../src/processing/keys.js';
@@ -340,6 +340,32 @@ describe('repair rebuild: acceptance', () => {
       }),
     ]);
     expect(rb.target.size).toBe(0);
+  });
+
+  it('names an orphaned review by its id only when its whole key is the one its occurrence gives it', async () => {
+    const occ = {
+      sourceId: 'cmdb',
+      observationId: 'CANARY-obs-3Wp',
+      instance: '01JINST0000000000000000000',
+      receivedAt: '2026-10-02T00:00:00.000Z',
+    };
+    const real = reviewKey(occ);
+    store.reviews.set(`${real.pk}|${real.sk}`, { status: 'open', occurrence: occ });
+    // Damaged rows that end in the real review's id: another timestamp, and another month.
+    const otherTime = { pk: real.pk, sk: `2026-10-05T00:00:00.000Z#${real.reviewId}` };
+    const otherMonth = { pk: 'REVIEW#2026-09', sk: real.sk };
+    for (const key of [otherTime, otherMonth])
+      store.reviews.set(`${key.pk}|${key.sk}`, { status: 'open', occurrence: occ });
+    const s = await rebuild();
+    expect(s.done).toBe(true);
+    // September is walked first.
+    expect(s.reports.map((r) => r.detail)).toEqual([
+      expect.stringContaining(`(${keyRef(otherMonth)})`),
+      expect.stringContaining(`(review ${real.reviewId})`),
+      expect.stringContaining(`(${keyRef(otherTime)})`),
+    ]);
+    expect(s.reports.filter((r) => r.detail.includes(real.reviewId))).toHaveLength(1);
+    expect(JSON.stringify(s)).not.toContain('CANARY');
   });
 
   it('checks the month before schema revision 1 was activated, and nothing older', async () => {
@@ -1082,6 +1108,55 @@ describe('repair rebuild: conditions that stop the run', () => {
     const s = await rebuild();
     expect(s.stopped?.reason).toMatch(/has no decision assigning it there/);
     expect(occ.instance).toBeTruthy();
+  });
+
+  it('a type listing entry that does not name a valid asset id, before it is used or saved', async () => {
+    const CANARY = 'CANARY-asset-5Rk';
+    const VALID = '01JASSET999999999999999999';
+    for (const [n, entry] of [
+      { sk: `ASSET#${CANARY}`, assetId: CANARY },
+      { sk: `ASSET#${CANARY}`, assetId: 7 },
+      { sk: `ASSET#${CANARY}` },
+      // A valid id, filed under a key that names another one.
+      { sk: `ASSET#${CANARY}`, assetId: VALID },
+    ].entries()) {
+      store = new FakeProcessingStore();
+      compiled = store.addSchema(1, SCHEMA);
+      store.pointers = { schemaRevision: '1', registryVersion: REGISTRY };
+      for (const s of ['cmdb', 'hv', 'scan']) store.registrations.set(s, source(s));
+      rb = new FakeRebuildStore(store);
+      deps.store = store;
+      await oneAsset();
+      const damaged = { pk: 'TYPE#virtual-system', ...entry };
+      const at = `${damaged.pk}\u0000${damaged.sk}`;
+      const realList = rb.listTypeAssets.bind(rb);
+      rb.listTypeAssets = async (t, c) => {
+        rb.target.set(at, structuredClone(damaged));
+        return realList(t, c);
+      };
+      const lines: string[] = [];
+      const s = await rebuild(
+        1_000_000,
+        'run-1',
+        1,
+        undefined,
+        undefined,
+        createLogger({ service: 'rebuild' }, (l) => lines.push(l)),
+      );
+      expect(s.stopped, `${n}`).toMatchObject({
+        phase: 'views',
+        reason: `a type listing entry (${keyRef(damaged)}) does not name a valid asset id`,
+      });
+      // Named by reference only: not in the summary, the saved run or the log.
+      expect(JSON.stringify(s), `${n}`).not.toContain(CANARY);
+      expect(JSON.stringify(rb.runs.get('run-1')), `${n}`).not.toContain(CANARY);
+      expect(lines.join('\n'), `${n}`).not.toContain(CANARY);
+      // Nothing was written under it.
+      expect(
+        [...rb.target.keys()].filter((key) => key.includes(CANARY) && key !== at),
+        `${n}`,
+      ).toEqual([]);
+    }
   });
 
   it('an oversized archive object', async () => {

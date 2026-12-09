@@ -36,6 +36,16 @@ export interface ReviewItem {
   occurrence?: unknown;
 }
 
+/**
+ * One entry of a `TYPE#<assetType>` partition, as stored: its key and the asset id it holds,
+ * which the run checks before it uses or saves it.
+ */
+export interface TypeListingEntry {
+  pk: string;
+  sk: string;
+  assetId?: unknown;
+}
+
 /** One ledger entry of the target table, in sort-key order. */
 export interface LedgerEntry {
   sk: string;
@@ -184,11 +194,11 @@ export interface RebuildStore {
   getAllViews(assetId: string): Promise<SourceView[]>;
   /** Write the head's identity and generations: `assignGen = foldedGen`, views folded. */
   putHead(head: RebuildHead): Promise<void>;
-  /** One page of a `TYPE#<assetType>` partition: asset ids in key order. */
+  /** One page of a `TYPE#<assetType>` partition: its entries in key order, unchecked. */
   listTypeAssets(
     assetType: string,
     cursor?: Cursor,
-  ): Promise<{ assetIds: string[]; cursor?: Cursor }>;
+  ): Promise<{ entries: TypeListingEntry[]; cursor?: Cursor }>;
   /**
    * Publish, conditional on the head not yet carrying `rebuiltBy` and the pointers unchanged:
    * `conflict` when a condition failed, `contended` when only a concurrent transaction on the same

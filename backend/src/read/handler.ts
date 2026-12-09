@@ -395,6 +395,8 @@ export interface ReadHandlerDeps {
   now?: () => Date;
   /** Milliseconds, for the export's time budget; tests set it. */
   clock?: () => number;
+  /** Builds a finished export's gateway response (csvResponse by default); tests replace it. */
+  respond?: typeof csvResponse;
 }
 
 export function createHandler(deps: ReadHandlerDeps) {
@@ -415,6 +417,7 @@ export function createHandler(deps: ReadHandlerDeps) {
         const q = event.queryStringParameters ?? {};
         const audit = exportAudit(log, access.principal, ceiling);
         let exported: ExportResult;
+        let sent: APIGatewayProxyResultV2 | undefined;
         try {
           exported = await exportAssets(
             deps.store,
@@ -431,19 +434,18 @@ export function createHandler(deps: ReadHandlerDeps) {
               ...(deps.clock ? { clock: deps.clock } : {}),
             },
           );
+          // A file's gateway response is built inside this guard, so a failure building it is
+          // recorded as a failed export, and the file is recorded as sent only once it is built.
+          if ('filename' in exported)
+            sent = toResult((deps.respond ?? csvResponse)(exported, requestId));
         } catch (err) {
           audit.failed(err);
           return toResult(
             problem(500, requestId, 'internal error; quote the request id when reporting it'),
           );
         }
-        if ('filename' in exported) {
-          // The response is ready before the export is recorded as sent.
-          const response = toResult(csvResponse(exported, requestId));
-          audit.finished(exported);
-          return response;
-        }
         audit.finished(exported);
+        if (sent) return sent;
         // The audit stays in the log; the caller gets the answer.
         result = { statusCode: exported.statusCode, body: exported.body };
       } else if (access.route === 'GET /v1/assets') {

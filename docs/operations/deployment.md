@@ -1253,12 +1253,16 @@ deployed runner's (and, when resuming, the run's).
    - **Stop reasons and reports name storage keys by reference.** A key holds source and
      observation ids, and an identifier claim's key holds the identifier's value and namespace,
      so the run never logs or saves one. It names the key as `ref ` and 16 hex digits instead:
-     the start of the SHA-256 of the key's text, an S3 key as it is and a table key as
-     `<pk> / <sk>`. To check whether a key you suspect is the one meant, compute its reference
-     and compare: `printf '%s' 'SRC#cmdb / OBS#obs-1' | sha256sum | cut -c1-16`. A review is
-     named by its review id, asset ids as they are, and a stored value or identifier never: a
-     piece of evidence that fails its checks is named by its field or identifier type and the
-     check it failed.
+     the start of the SHA-256 of the key's text. An S3 key is hashed as it is. A table key is
+     hashed as a JSON array of its two parts, `["<pk>","<sk>"]` with no spaces, so two different
+     keys never share a text. To check whether a key you suspect is the one meant, compute its
+     reference and compare: `printf '%s' '["SRC#cmdb","OBS#obs-1"]' | sha256sum | cut -c1-16`.
+     (A part that holds `"` or `\` needs a `\` before it, as in any JSON string.) A review is
+     named by its review id when its key is exactly the one its occurrence gives it, and
+     otherwise by reference. An asset id is named as it is once it has been checked to be one
+     (a type listing entry that does not hold one is named by reference). A stored value or
+     identifier is never named: a piece of evidence that fails its checks is named by its field
+     or identifier type and the check it failed.
      `unchecked-reviews` appears only on a run that had passed its review check before you
      upgraded to a version that also checks the month before the first schema activation; start
      a new run if you want that month checked.

@@ -398,7 +398,15 @@ describe('DynamoRebuildStore', () => {
       if (cmd.constructor.name === 'QueryCommand') {
         const pk = cmd.input.ExpressionAttributeValues[':pk'];
         if (String(pk).startsWith('TYPE#'))
-          return { Items: [{ assetId: 'A' }], LastEvaluatedKey: { k: 1 } };
+          return {
+            Items: [
+              { pk: 'TYPE#vs', sk: 'ASSET#A', assetId: 'A' },
+              // Passed on as stored, for the run to check.
+              { pk: 'TYPE#vs', sk: 'ASSET#B', assetId: 7 },
+              { pk: 'TYPE#vs', sk: 'ASSET#C' },
+            ],
+            LastEvaluatedKey: { k: 1 },
+          };
         return {
           Items: [
             { sk: 'LEDGER#1', gen: 1, occurrence: { sourceId: 's' } },
@@ -434,7 +442,11 @@ describe('DynamoRebuildStore', () => {
       cursor: { k: 2 },
     });
     expect(await store.listTypeAssets('vs', { k: 0 })).toEqual({
-      assetIds: ['A'],
+      entries: [
+        { pk: 'TYPE#vs', sk: 'ASSET#A', assetId: 'A' },
+        { pk: 'TYPE#vs', sk: 'ASSET#B', assetId: 7 },
+        { pk: 'TYPE#vs', sk: 'ASSET#C' },
+      ],
       cursor: { k: 1 },
     });
     expect(await store.getHead('A')).toEqual({
@@ -451,7 +463,7 @@ describe('DynamoRebuildStore', () => {
     expect(await empty.store.getHolder({ pk: 'x', sk: 'y' })).toBeUndefined();
     expect(await empty.store.getHead('A')).toBeUndefined();
     expect(await empty.store.queryLedger('A')).toEqual({ entries: [] });
-    expect(await empty.store.listTypeAssets('vs')).toEqual({ assetIds: [] });
+    expect(await empty.store.listTypeAssets('vs')).toEqual({ entries: [] });
     expect(await stub(() => ({ Item: { sources: 'odd' } })).store.getHead('A')).toMatchObject({
       sources: [],
       assignGen: 0,
