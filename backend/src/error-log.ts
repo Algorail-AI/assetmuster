@@ -1,6 +1,7 @@
 /**
- * What the API functions' catch-all handlers log about a failed request. An error's text can
- * quote the request, a stored value, or a library's view of either, so a failure is logged as:
+ * What the API functions' catch-all handlers log about a failed request, and the pipeline's
+ * workers, sweeps and archiver about a failed work item. An error's text can quote the request,
+ * a stored value, or a library's view of either, so a failure is logged as:
  *
  * - a category from a fixed list, chosen by the error's class;
  * - AWS's HTTP status and request ID, when the error came from an AWS call;

@@ -200,20 +200,46 @@ export function storedIdentifierProblem(
   attributes: Record<string, unknown>,
   identifiers: readonly NormalizedIdentifier[],
 ): string | undefined {
+  return storedIdentifierFault(schema, sourceId, attributes, identifiers)?.message;
+}
+
+/** Which of ingestion's identifier checks a stored identifier failed. */
+export type StoredIdentifierRule = 'type' | 'pattern' | 'normalized' | 'format' | 'namespace';
+
+/**
+ * storedIdentifierProblem, with the failure's parts apart: the identifier's type as stored, the
+ * check it failed, and the message. A caller that must not repeat stored values (a log line, a
+ * saved stop reason) uses the rule and a type name it has found in the schema, not the message,
+ * which can quote the normalized value.
+ */
+export function storedIdentifierFault(
+  schema: CompiledSchema,
+  sourceId: string,
+  attributes: Record<string, unknown>,
+  identifiers: readonly NormalizedIdentifier[],
+): { type: string; rule: StoredIdentifierRule; message: string } | undefined {
   const byType = new Map(identifiers.map((i) => [i.type, i]));
   for (const id of identifiers) {
+    const fault = (rule: StoredIdentifierRule, message: string) => ({
+      type: id.type,
+      rule,
+      message,
+    });
     const type = schema.identifierTypes.get(id.type);
-    if (!type) return `identifier type ${id.type} is not in its schema revision`;
+    if (!type) return fault('type', `identifier type ${id.type} is not in its schema revision`);
     if (type.pattern && !matcherFor(type.pattern).test(id.value))
-      return `identifier ${id.type} does not match the pattern of its type`;
+      return fault('pattern', `identifier ${id.type} does not match the pattern of its type`);
     if (normalize(type.normalization, id.value) !== id.normalized)
-      return `identifier ${id.type} is not stored as its value normalized`;
+      return fault('normalized', `identifier ${id.type} is not stored as its value normalized`);
     const format = formatProblemAfterNormalization(type.normalization, id.normalized);
-    if (format) return `identifier ${id.type}: ${format}`;
+    if (format) return fault('format', `identifier ${id.type}: ${format}`);
     const { namespace, problem } = namespaceFor(type, schema, sourceId, byType, attributes);
-    if (problem) return problem;
+    if (problem) return fault('namespace', problem);
     if (namespace !== id.namespace)
-      return `identifier ${id.type} has a namespace its type and observation do not give`;
+      return fault(
+        'namespace',
+        `identifier ${id.type} has a namespace its type and observation do not give`,
+      );
   }
   return undefined;
 }

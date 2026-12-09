@@ -16,11 +16,12 @@ import {
   LIMITS,
   MAX_KEY_BYTES,
   MAX_NAMESPACE_BYTES,
-  storedIdentifierProblem,
+  storedIdentifierFault,
   valueProblem,
   type CompiledSchema,
   type NormalizedIdentifier,
   type NormalizedObservation,
+  type StoredIdentifierRule,
 } from '@muster/shared';
 import { isUlid } from '../ids.js';
 import type { OccurrenceId } from './keys.js';
@@ -189,6 +190,15 @@ function validateParked(value: unknown): void {
     fail('parked decision truncation is malformed');
 }
 
+/** A fixed reason for each of ingestion's identifier checks, naming only the identifier type. */
+const IDENTIFIER_FAULTS: Record<StoredIdentifierRule, (type: string) => string> = {
+  type: () => 'stored identifier type is not in its schema revision',
+  pattern: (t) => `identifier ${t} does not match the pattern of its type`,
+  normalized: (t) => `identifier ${t} is not stored as its value normalized`,
+  format: (t) => `identifier ${t} fails its type's checks`,
+  namespace: (t) => `identifier ${t} has a namespace its type and observation do not give`,
+};
+
 /** What the stored-observation validator needs of the source's registration at its frozen version. */
 export interface FrozenRegistration {
   enabled: boolean;
@@ -240,10 +250,9 @@ export function validateStoredObservation(
       fail('stored observation has an attribute that is not a field in its schema revision');
     if (!schema.fieldApplies(field!, assetType))
       fail(`attribute ${name} is not a field of ${assetType} in its schema revision`);
-    if (value !== null) {
-      const problem = valueProblem(field!, value);
-      if (problem) fail(`attribute ${name}: ${problem}`);
-    }
+    // The field's own message can repeat the value and list the values it allows.
+    if (value !== null && valueProblem(field!, value))
+      fail(`attribute ${name} holds a value its field does not allow`);
   }
   for (const name of obs.scope as string[]) {
     const field = schema.fields.get(name);
@@ -282,7 +291,7 @@ export function validateStoredObservation(
   for (const i of ids as unknown[]) {
     if (!isObject(i)) fail('stored identifier is not an object');
     const id = i as Record<string, unknown>;
-    const type = schema.identifierTypes.get(String(id.type));
+    const type = typeof id.type === 'string' ? schema.identifierTypes.get(id.type) : undefined;
     if (!type) fail('stored identifier type is not in its schema revision');
     if (id.strength !== type!.strength)
       fail(`identifier ${String(id.type)} has the wrong strength`);
@@ -312,13 +321,15 @@ export function validateStoredObservation(
   // Ingestion's own identifier checks, again: pattern, normalized form and its shape, and the
   // exact namespace the type and this observation's values give. A source-scoped identifier can
   // never speak for another source, and nothing read from S3 is taken on trust.
-  const identifierProblem = storedIdentifierProblem(
+  // The check's own message can quote the normalized value, so only the type, found in the
+  // schema above, and which check failed are passed on.
+  const fault = storedIdentifierFault(
     schema,
     expected.sourceId,
     obs.attributes as Record<string, unknown>,
     ids as NormalizedIdentifier[],
   );
-  if (identifierProblem) fail(identifierProblem);
+  if (fault) fail(IDENTIFIER_FAULTS[fault.rule](fault.type));
   return {
     sourceId: expected.sourceId,
     observationId: expected.observationId,

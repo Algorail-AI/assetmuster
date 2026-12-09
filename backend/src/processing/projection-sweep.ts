@@ -15,6 +15,7 @@
  *   compare-and-swap on the head.
  * - Paused with the pipeline, like the to-do sweep and the re-merge pass.
  */
+import { failureFields } from '../error-log.js';
 import type { Logger } from '../logging.js';
 import type { ItemKey, SweepCheckpointStore } from '../store/types.js';
 import type { ShardReport } from '../sweep.js';
@@ -135,18 +136,17 @@ export async function runProjectionSweep(
               // counted here.
               if (err instanceof ValidationFailure)
                 count(tally, ProcessingMetric.validationFailures);
+              // These three carry fixed text and asset ids only.
               alog.error('projection stopped for an operator', {
                 outcome: 'stopped',
                 error: err.message,
-                errorName: err.name,
               });
               return 'stopped';
             }
             count(tally, ProcessingMetric.failures);
             alog.error('projection failed; will retry', {
               outcome: 'retry',
-              error: (err as Error).message,
-              errorName: (err as Error).name,
+              ...failureFields(err),
             });
             return 'retry';
           }

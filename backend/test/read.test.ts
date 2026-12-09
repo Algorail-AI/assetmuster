@@ -7,7 +7,8 @@ import type { ReviewStore } from '../src/read/review.js';
 import { BOUNDED_REQUESTS } from '../src/store/bounded-requests.js';
 import type { ChangeStore } from '../src/read/changes.js';
 import type { SearchStore } from '../src/read/search.js';
-import { getAsset, listAssets } from '../src/read/service.js';
+import { getAsset, listAssets, ReadDeadline, type Deadline } from '../src/read/service.js';
+import { SchemaUnavailable } from '../src/store/schema-revisions.js';
 import { silentLog } from './fakes.js';
 
 const schema = compileSchema({
@@ -376,7 +377,9 @@ describe('DynamoReadStore: strong schema reads, projected attributes and blocked
       fields: [],
     };
     const d = doc((cmd) =>
-      cmd.input.Key.sk === 'ACTIVE' ? { Item: { version: 2 } } : { Item: { document: schemaDoc } },
+      cmd.input.Key.sk === 'ACTIVE'
+        ? { Item: { version: 2 } }
+        : { Item: { version: 2, document: schemaDoc } },
     );
     const store = new DynamoReadStore(d.client as never, TABLES);
     expect((await store.getActiveSchema())!.assetTypes.has('s')).toBe(true);
@@ -417,5 +420,121 @@ describe('DynamoReadStore: strong schema reads, projected attributes and blocked
       artifacts: [],
       attributes: {},
     });
+  });
+});
+
+describe('a schema that cannot be used answers 503 on every read route', () => {
+  const schemaDocument = {
+    schemaVersion: '1.0',
+    assetTypes: [{ name: 'server', label: 'Server' }],
+    identifierTypes: [{ name: 'k', label: 'k', strength: 'strong', namespace: { kind: 'global' } }],
+    fields: [{ name: 'hostname', label: 'Hostname', type: 'string', searchable: true }],
+  };
+  /** A control table holding `pointer` at ACTIVE and `revision` at version 2, read strongly. */
+  const control = (pointer: unknown, revision: Record<string, unknown> | undefined) => {
+    const sent: any[] = [];
+    const client = {
+      async send(cmd: any) {
+        sent.push(cmd);
+        if (cmd.input.Key?.sk === 'ACTIVE')
+          return pointer === undefined ? {} : { Item: { version: pointer } };
+        return { Item: revision };
+      },
+    };
+    return { sent, store: new DynamoReadStore(client as never, TABLES) };
+  };
+  const revisions = (sent: any[]) => sent.filter((c) => c.input.Key?.sk !== 'ACTIVE').length;
+
+  it('the store says the schema is unavailable for a pointer whose revision cannot be used, and caches nothing', async () => {
+    const cases: [string, unknown, Record<string, unknown> | undefined][] = [
+      ['missing revision', 2, undefined],
+      ['mislabelled revision', 2, { version: 1, document: schemaDocument }],
+      ['revision that does not compile', 2, { version: 2, document: { schemaVersion: 'x' } }],
+      ['pointer as text', '2', { version: 2, document: schemaDocument }],
+      ['pointer in a list', [2], { version: 2, document: schemaDocument }],
+    ];
+    for (const [label, pointer, revision] of cases) {
+      const { sent, store } = control(pointer, revision);
+      await expect(store.getActiveSchema(), label).rejects.toBeInstanceOf(SchemaUnavailable);
+      await expect(store.getActiveSchema(), label).rejects.toBeInstanceOf(SchemaUnavailable);
+      // Read again on the next request, never cached.
+      expect(revisions(sent), label).toBe(typeof pointer === 'number' ? 2 : 0);
+    }
+    // A revision read that fails is retried on the next request.
+    let fail = true;
+    const client = {
+      async send(cmd: any) {
+        if (cmd.input.Key?.sk === 'ACTIVE') return { Item: { version: 2 } };
+        if (fail) {
+          fail = false;
+          throw Object.assign(new Error('throttled'), { name: 'ThrottlingException' });
+        }
+        return { Item: { version: 2, document: schemaDocument } };
+      },
+    };
+    const flaky = new DynamoReadStore(client as never, TABLES);
+    await expect(flaky.getActiveSchema()).rejects.toBeInstanceOf(SchemaUnavailable);
+    expect((await flaky.getActiveSchema())!.assetTypes.has('server')).toBe(true);
+    // Only an absent pointer is no schema at all.
+    expect(await control(undefined, undefined).store.getActiveSchema()).toBeUndefined();
+  });
+
+  it('a request deadline that passes during the schema read is still the deadline', async () => {
+    const stop = new AbortController();
+    stop.abort();
+    const { store } = control(2, { version: 2, document: schemaDocument });
+    await expect(
+      store.getActiveSchema({ expired: () => true, signal: stop.signal }),
+    ).rejects.toBeInstanceOf(ReadDeadline);
+  });
+
+  it('answers 503 with the request id on the list, search, asset, history, review and export routes', async () => {
+    const issuer = 'https://issuer.example.com/pool';
+    const claims = {
+      iss: issuer,
+      token_use: 'access',
+      client_id: 'web',
+      sub: 'u1',
+      'cognito:groups': ['muster-administrator'],
+    };
+    const { store: unusable } = control(2, undefined);
+    const store = {
+      ...fakeStore(3),
+      getActiveSchema: (deadline?: Deadline) => unusable.getActiveSchema(deadline),
+    };
+    const handler = createHandler({
+      store,
+      access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
+      log: silentLog,
+    });
+    const routes: [string, Partial<APIGatewayProxyEventV2>][] = [
+      ['GET /v1/assets', { queryStringParameters: { type: 'server' } }],
+      [
+        'GET /v1/assets',
+        {
+          queryStringParameters: { type: 'server' },
+          rawQueryString: 'type=server&where=hostname:equals:h1',
+        },
+      ],
+      ['GET /v1/assets/{assetId}', { pathParameters: { assetId: id(1) } }],
+      ['GET /v1/assets/{assetId}/changes', { pathParameters: { assetId: id(1) } }],
+      [
+        'GET /v1/review/{itemId}',
+        { pathParameters: { itemId: `2026-10-25T08:00:00.000Z~R${'0'.repeat(32)}` } },
+      ],
+      ['GET /v1/assets.csv', { queryStringParameters: { type: 'server' } }],
+    ];
+    for (const [routeKey, extra] of routes) {
+      const r = (await handler({
+        routeKey,
+        rawPath: '/v1/assets',
+        headers: {},
+        requestContext: { requestId: 'gw-9', authorizer: { jwt: { claims } } },
+        ...extra,
+      } as unknown as APIGatewayProxyEventV2)) as { statusCode: number; body: string };
+      expect(r.statusCode, routeKey).toBe(503);
+      expect(JSON.parse(r.body), routeKey).toMatchObject({ requestId: 'gw-9' });
+    }
   });
 });

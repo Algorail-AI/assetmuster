@@ -1,6 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import {
   canonicalJson,
+  normalize,
   parseConfigText,
   validateObservation,
   type CompiledSchema,
@@ -1480,5 +1481,97 @@ describe('the re-merge pass (ADR-0017 section 7)', () => {
       [],
     ])
       expect(parseCheckpoint(bad)).toBeUndefined();
+  });
+});
+
+describe('stored evidence that fails its frozen rules is named by field and type only', () => {
+  const recorded = () => {
+    const lines: string[] = [];
+    deps = { ...deps, log: createLogger({ service: 'processing' }, (l) => lines.push(l)) };
+    return lines;
+  };
+  const stored = (occ: { observationId: string }) =>
+    store.observations.get(`cmdb|${occ.observationId}`)!.observation as unknown as {
+      attributes: Record<string, unknown>;
+      identifiers: Record<string, unknown>[];
+      sourceRegistryVersion: unknown;
+    };
+
+  it("a known field holding a value its definition refuses, and an identifier that fails ingestion's checks", async () => {
+    const lines = recorded();
+    // A confidential value in a pick-list field: the field's own message would repeat the value
+    // and list the allowed ones.
+    const VALUE = 'CANARY-stored-value-4Jq';
+    const valued = ingest(observe('cmdb'));
+    stored(valued).attributes.environment = VALUE;
+    expect(await processTodo(deps, valued)).toBe('stopped');
+    // A hostname stored as its value normalized, but not a hostname: the check's own message
+    // would repeat the normalized form.
+    const IDENT = 'canary_ident_8zr!';
+    const named = ingest(
+      observe('cmdb', { identifiers: { 'vm-id': 'vm-0001', hostname: 'web-01' } }),
+    );
+    const host = stored(named).identifiers.find((i) => i.type === 'hostname')!;
+    host.value = IDENT;
+    host.normalized = normalize('hostname', IDENT);
+    expect(await processTodo(deps, named)).toBe('stopped');
+    expect(deps.metrics).toMatchObject({ ValidationFailures: 2 });
+    const text = lines.join('\n');
+    expect(text).toMatch(/attribute environment holds a value its field does not allow/);
+    expect(text).toMatch(/identifier hostname fails its type's checks/);
+    for (const secret of [VALUE, 'canary_ident', 'staging', 'production'])
+      expect(text).not.toContain(secret);
+  });
+
+  it('a stored source registry version that is not one is refused before any registry read', async () => {
+    const lines = recorded();
+    let registryReads = 0;
+    const getRegistration = store.getRegistration.bind(store);
+    store.getRegistration = async (...a) => {
+      registryReads++;
+      return getRegistration(...a);
+    };
+    const CANARY = 'CANARY-registry-6Ls';
+    for (const bad of [['01J00000000000000000000000'], 1, { v: CANARY }, CANARY, null]) {
+      const occ = ingest(observe('cmdb'));
+      stored(occ).sourceRegistryVersion = bad;
+      expect(await processTodo(deps, occ), JSON.stringify(bad)).toBe('stopped');
+    }
+    expect(registryReads).toBe(0);
+    expect(lines).toHaveLength(5);
+    for (const l of lines) expect(l).toMatch(/invalid source registry version/);
+    expect(lines.join('\n')).not.toContain(CANARY);
+  });
+
+  it('a failure that is not a validation failure is logged by its category, never its text', async () => {
+    const lines = recorded();
+    const CANARY = 'CANARY-storage-text-1Qe';
+    store.getObservationItem = async () => {
+      throw Object.assign(new Error(`failed on ${CANARY}`), { name: CANARY });
+    };
+    const occ = ingest(observe('cmdb'));
+    expect(await processTodo(deps, occ)).toBe('retry');
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({ errorCategory: 'other' });
+    expect(lines.join('\n')).not.toContain(CANARY);
+  });
+});
+
+describe('no processing, sweep or archive log line carries an error text', () => {
+  it("logs a failure's category, never its message, name or stack", () => {
+    // Operator CLIs print to the operator's own terminal and are not logs.
+    const root = new URL('../src/', import.meta.url);
+    const files = readdirSync(root, { recursive: true, encoding: 'utf8' }).filter(
+      (f) =>
+        /^(processing|archive|rebuild)\/|^sweep\.ts$/.test(f) &&
+        f.endsWith('.ts') &&
+        !f.endsWith('-cli.ts'),
+    );
+    expect(files.length).toBeGreaterThan(20);
+    const offenders = files.filter((f) =>
+      /\(err as Error\)\.(message|name|stack)|errorName:/.test(
+        readFileSync(new URL(f, root), 'utf8'),
+      ),
+    );
+    expect(offenders).toEqual([]);
   });
 });

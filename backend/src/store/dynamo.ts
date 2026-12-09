@@ -8,11 +8,11 @@ import {
   QueryCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
-import { compileSchema, type NormalizedObservation } from '@muster/shared';
+import type { NormalizedObservation } from '@muster/shared';
 import { newRecordId, newRecordIdAfter } from '../ids.js';
 import { todoShard } from '../archive/shard.js';
 import { controlKeys, observationKeys } from '../keys.js';
-import { SchemaRevisionCache, SchemaUnavailable } from './schema-revisions.js';
+import { activeRevision, SchemaRevisionCache } from './schema-revisions.js';
 import {
   CollectorExistsError,
   ConcurrentUpdateError,
@@ -356,37 +356,12 @@ export class DynamoControlStore implements ControlStore {
 
   /**
    * The pointer, read on every call; the revision it names, from this instance's cache when it
-   * is there. A read or compile that fails is not cached and throws SchemaUnavailable (503).
+   * is there (schema-revisions.ts). Undefined only when no pointer exists; a pointer whose
+   * revision cannot be read, is missing, is not that version, or does not compile throws
+   * SchemaUnavailable (503), and nothing is cached.
    */
   async getActiveSchema(): Promise<ActiveSchema | undefined> {
-    let active: { version?: unknown } | undefined;
-    try {
-      active = await this.get<{ version?: unknown }>(controlKeys.schemaActive());
-    } catch (err) {
-      throw new SchemaUnavailable({ cause: err });
-    }
-    if (!active) return undefined;
-    const version = Number(active.version);
-    if (!Number.isSafeInteger(version) || version < 1) throw new SchemaUnavailable();
-    const cached = this.schemas.get(version);
-    if (cached) return cached;
-    let entry: ActiveSchema;
-    try {
-      const v = await this.get<{ version: number; activatedAt: string; document: unknown }>(
-        controlKeys.schemaVersion(version),
-      );
-      if (!v) return undefined;
-      entry = {
-        version: v.version,
-        activatedAt: v.activatedAt,
-        document: v.document,
-        compiled: compileSchema(v.document),
-      };
-    } catch (err) {
-      throw new SchemaUnavailable({ cause: err });
-    }
-    this.schemas.set(entry);
-    return entry;
+    return activeRevision(this.schemas, (key) => this.get<Record<string, unknown>>(key));
   }
 
   async putSchema(document: unknown, activatedAt: string): Promise<number> {

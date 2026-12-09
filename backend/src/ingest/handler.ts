@@ -7,6 +7,7 @@ import {
   clientRequestIdFrom,
   json,
   maintenance,
+  type HttpResponse,
   parseJsonBody,
   problem,
   requestIdFrom,
@@ -16,7 +17,7 @@ import { failureFields, logFailure } from '../error-log.js';
 import { createLogger, type Logger } from '../logging.js';
 import { documentClient, DynamoControlStore, DynamoObservationStore } from '../store/dynamo.js';
 import { S3EvidenceStore } from '../store/evidence.js';
-import { SchemaUnavailable } from '../store/schema-revisions.js';
+import { SCHEMA_UNAVAILABLE_MESSAGE, SchemaUnavailable } from '../store/schema-revisions.js';
 import type { ControlStore } from '../store/types.js';
 import { ingest, type IngestDeps } from './service.js';
 
@@ -66,33 +67,47 @@ export interface HandlerDeps extends Omit<IngestDeps, 'log'> {
   log?: Logger;
 }
 
+/**
+ * The response, with the caller's X-Request-Id (when it matched its pattern) after Muster's own
+ * request id, so a collector can match every answer to its own records.
+ */
+function withClientRequestId(res: HttpResponse, clientRequestId: string | undefined) {
+  if (!clientRequestId) return res;
+  const { requestId, ...rest } = JSON.parse(res.body) as Record<string, unknown>;
+  return { ...res, body: JSON.stringify({ requestId, clientRequestId, ...rest }) };
+}
+
 export function createHandler(deps: HandlerDeps) {
   const baseLog = deps.log ?? createLogger({ service: 'ingest' });
   return async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
     const requestId = requestIdFrom(event);
-    const log = baseLog.child({ requestId });
+    const clientRequestId = clientRequestIdFrom(event);
+    // Every line of the request carries both ids, and every request has at least one line: the
+    // service logs its outcome, and a refusal made here is logged here.
+    const log = baseLog.child({ requestId, ...(clientRequestId ? { clientRequestId } : {}) });
+    const answer = (res: HttpResponse) => toResult(withClientRequestId(res, clientRequestId));
+    const refuse = (res: HttpResponse) => {
+      log.info('request refused', { status: res.statusCode });
+      return answer(res);
+    };
     // Nothing is read or written while paused, so a restore sees no new evidence.
-    if (deps.paused) return toResult(maintenance(requestId, 'ingestion'));
+    if (deps.paused) return refuse(maintenance(requestId, 'ingestion'));
     try {
       const clientId = clientIdFrom(event);
-      if (!clientId) return toResult(problem(401, requestId, 'missing client identity'));
+      if (!clientId) return refuse(problem(401, requestId, 'missing client identity'));
       if (!scopesFrom(event).includes(deps.requiredScope))
-        return toResult(problem(403, requestId, `token lacks scope ${deps.requiredScope}`));
+        return refuse(problem(403, requestId, `token lacks scope ${deps.requiredScope}`));
       const collector = await deps.control.getCollectorByClientId(clientId);
       if (!collector)
-        return toResult(problem(403, requestId, 'no collector is registered for this client'));
+        return refuse(problem(403, requestId, 'no collector is registered for this client'));
 
       const batch = event.rawPath.endsWith('/batch');
       const parsed = parseJsonBody(event, MAX_BODY_BYTES);
-      if (parsed.problem)
-        return toResult(
-          problem(parsed.problem.includes('limit') ? 413 : 400, requestId, parsed.problem),
-        );
+      if (!parsed.ok) return refuse(problem(parsed.status, requestId, parsed.message));
       const rawBody = event.isBase64Encoded
         ? Buffer.from(event.body ?? '', 'base64')
         : Buffer.from(event.body ?? '', 'utf8');
 
-      const clientRequestId = clientRequestIdFrom(event);
       const result = await ingest(
         { ...deps, log },
         {
@@ -104,17 +119,15 @@ export function createHandler(deps: HandlerDeps) {
           batch,
         },
       );
-      return toResult(json(result.statusCode, result.body, requestId));
+      return answer(json(result.statusCode, result.body, requestId));
     } catch (err) {
       if (err instanceof SchemaUnavailable) {
         log.warn('active schema unavailable', failureFields(err.cause));
-        return toResult(
-          problem(503, requestId, 'the active schema could not be read; retry shortly'),
-        );
+        return answer(problem(503, requestId, SCHEMA_UNAVAILABLE_MESSAGE));
       }
       // A category and AWS's identifiers only: an error's text can quote the request.
       logFailure(log, 'ingest failed', err);
-      return toResult(
+      return answer(
         problem(500, requestId, 'internal error; quote the request id when reporting it'),
       );
     }

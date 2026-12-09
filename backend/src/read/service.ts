@@ -168,7 +168,8 @@ export function typeProblem(
     return {
       statusCode: 400,
       body: {
-        error: `unknown asset type '${assetType}'`,
+        // The type is the caller's text until the schema has it: the reply does not repeat it.
+        error: 'unknown asset type',
         problems: [{ path: 'type', message: 'not an asset type in the active schema' }],
       },
     };

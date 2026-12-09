@@ -12,12 +12,7 @@ import {
   type DynamoDBDocumentClient,
 } from '@aws-sdk/lib-dynamodb';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import {
-  compileSchema,
-  encodeKeyComponent,
-  type ClearanceMap,
-  type Sensitivity,
-} from '@muster/shared';
+import { encodeKeyComponent, type ClearanceMap, type Sensitivity } from '@muster/shared';
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { checkAccess, type AccessConfig, type Principal } from '../admin/access.js';
 import { clearanceOf, loadClearance } from '../clearance.js';
@@ -25,10 +20,15 @@ import { loadConfig } from '../config.js';
 import { json, problem, requestIdFrom, toResult } from '../http.js';
 import { failureFields, logFailure } from '../error-log.js';
 import { createLogger, type Logger } from '../logging.js';
-import { controlKeys, observationKeys } from '../keys.js';
+import { observationKeys } from '../keys.js';
 import { BOUNDED_REQUESTS } from '../store/bounded-requests.js';
 import { documentClient } from '../store/dynamo.js';
-import { SchemaRevisionCache } from '../store/schema-revisions.js';
+import {
+  activeRevision,
+  SCHEMA_UNAVAILABLE_MESSAGE,
+  SchemaRevisionCache,
+  SchemaUnavailable,
+} from '../store/schema-revisions.js';
 import {
   getReview,
   listReviews,
@@ -130,6 +130,25 @@ function cancelled(deadline: Deadline | undefined) {
   };
 }
 
+/**
+ * A pause between retries that ends at once, with ReadDeadline, when `signal` fires, so a
+ * cancelled request does not sleep on after its answer.
+ */
+export function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new ReadDeadline());
+    const stop = () => {
+      clearTimeout(timer);
+      reject(new ReadDeadline());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', stop);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', stop, { once: true });
+  });
+}
+
 /** The placeholder `projection` gives an attribute. */
 function nameOf(attributes: readonly string[], attribute: string): string {
   const i = attributes.indexOf(attribute);
@@ -153,8 +172,7 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
   constructor(
     private readonly doc: DynamoDBDocumentClient,
     tables: ReadTables,
-    private readonly sleep: (ms: number) => Promise<void> = (ms) =>
-      new Promise((r) => setTimeout(r, ms)),
+    private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void> = pause,
   ) {
     this.inventory = tables.inventory;
     this.control = tables.control;
@@ -272,7 +290,9 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
         if (attempt > 0) {
           if (attempt > 5) throw new Error('current records could not all be read; retry');
           if (deadline?.expired()) throw new ReadDeadline();
-          await this.sleep(50 * 2 ** attempt);
+          // Cut short when the deadline's signal fires: at the hard stop, or when a sibling read
+          // of the same export failed and the rest were cancelled.
+          await this.sleep(50 * 2 ** attempt, deadline?.signal);
         }
         if (deadline?.expired()) throw new ReadDeadline();
         const r = await this.doc
@@ -300,34 +320,24 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
   /**
    * Strongly consistent, so a sensitivity raised a moment ago is already applied to masking. The
    * pointer is read every time; the revision it names comes from this instance's cache once it
-   * has been read and compiled. With a deadline, as getCurrent.
+   * has been read, found to be that version, and compiled (store/schema-revisions.ts). Undefined
+   * only when no pointer exists; otherwise a revision that cannot be used throws
+   * SchemaUnavailable (503), with a failed read as its cause. With a deadline, as getCurrent:
+   * the deadline's own ReadDeadline is thrown as it is.
    */
   async getActiveSchema(deadline?: Deadline) {
     const read = async (key: { pk: string; sk: string }) => {
       if (deadline?.expired()) throw new ReadDeadline();
-      return this.doc
+      const r = await this.doc
         .send(
           new GetCommand({ TableName: this.control, Key: key, ConsistentRead: true }),
           cancelledBy(deadline),
         )
         .catch(cancelled(deadline));
+      return r.Item as Record<string, unknown> | undefined;
     };
-    const active = await read(controlKeys.schemaActive());
-    const version = Number(active.Item?.version);
-    if (!Number.isSafeInteger(version) || version < 1) return undefined;
-    const cached = this.schemas.get(version);
-    if (cached) return cached.compiled;
-    const item = await read(controlKeys.schemaVersion(version));
-    if (!item.Item) return undefined;
-    const document: unknown = item.Item.document;
-    const compiled = compileSchema(document);
-    this.schemas.set({
-      version,
-      activatedAt: String(item.Item.activatedAt ?? ''),
-      document,
-      compiled,
-    });
-    return compiled;
+    const active = await activeRevision(this.schemas, read, (err) => err instanceof ReadDeadline);
+    return active?.compiled;
   }
 
   async listOpenReviews(startAfter: IndexPosition | undefined, limit: number) {
@@ -427,8 +437,13 @@ export function createHandler(deps: ReadHandlerDeps) {
             problem(500, requestId, 'internal error; quote the request id when reporting it'),
           );
         }
+        if ('filename' in exported) {
+          // The response is ready before the export is recorded as sent.
+          const response = toResult(csvResponse(exported, requestId));
+          audit.finished(exported);
+          return response;
+        }
         audit.finished(exported);
-        if ('filename' in exported) return toResult(csvResponse(exported, requestId));
         // The audit stays in the log; the caller gets the answer.
         result = { statusCode: exported.statusCode, body: exported.body };
       } else if (access.route === 'GET /v1/assets') {
@@ -479,6 +494,10 @@ export function createHandler(deps: ReadHandlerDeps) {
           : result.body;
       return toResult(json(result.statusCode, body, requestId));
     } catch (err) {
+      if (err instanceof SchemaUnavailable) {
+        log.warn('active schema unavailable', failureFields(err.cause));
+        return toResult(problem(503, requestId, SCHEMA_UNAVAILABLE_MESSAGE));
+      }
       // A category and AWS's identifiers only: an error's text can quote the request or a value.
       logFailure(log, 'read request failed', err);
       return toResult(

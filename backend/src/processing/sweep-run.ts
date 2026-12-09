@@ -14,6 +14,7 @@
  *   Item failures do not withhold it: they have their own alarm.
  * - Metrics are written once, at the end, so the heartbeat's timestamp is the run's completion.
  */
+import { failureFields } from '../error-log.js';
 import type { Logger } from '../logging.js';
 import type { ItemKey, SweepCheckpointStore } from '../store/types.js';
 import { sweepShards, type ShardIndex, type ShardReport, type SweepBudget } from '../sweep.js';
@@ -122,14 +123,14 @@ export async function runProcessingSweep<O extends string>(
   } catch (err) {
     // The rotation's read or write failed.
     rotationFailed = true;
-    log.error(`${spec.label} rotation failed`, { error: (err as Error).message });
+    log.error(`${spec.label} rotation failed`, failureFields(err));
   }
 
   let ageSeconds: number | undefined;
   try {
     ageSeconds = await spec.ageSeconds();
   } catch (err) {
-    log.error(spec.ageFailedMessage, { error: (err as Error).message });
+    log.error(spec.ageFailedMessage, failureFields(err));
   }
 
   const outcomes: ProcessingSweepReport<O>['outcomes'] = {};

@@ -1250,6 +1250,15 @@ deployed runner's (and, when resuming, the run's).
      run. Fix the cause and start a new run into a fresh generation.
    - A **report** does not stop the run: a review whose decision is missing or not parked, a
      parked decision without its review, a to-do that already has a decision. Look at each.
+   - **Stop reasons and reports name storage keys by reference.** A key holds source and
+     observation ids, and an identifier claim's key holds the identifier's value and namespace,
+     so the run never logs or saves one. It names the key as `ref ` and 16 hex digits instead:
+     the start of the SHA-256 of the key's text, an S3 key as it is and a table key as
+     `<pk> / <sk>`. To check whether a key you suspect is the one meant, compute its reference
+     and compare: `printf '%s' 'SRC#cmdb / OBS#obs-1' | sha256sum | cut -c1-16`. A review is
+     named by its review id, asset ids as they are, and a stored value or identifier never: a
+     piece of evidence that fails its checks is named by its field or identifier type and the
+     check it failed.
      `unchecked-reviews` appears only on a run that had passed its review check before you
      upgraded to a version that also checks the month before the first schema activation; start
      a new run if you want that month checked.

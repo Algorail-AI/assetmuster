@@ -429,10 +429,11 @@ next_obs() {
   echo "$code"
 }
 
-# ingest_latency N: the median time, in seconds, of N resubmissions of $TMP/obs.json (each a
-# duplicate, so nothing new is stored), as this machine sees it; or why it could not be measured.
-# Every request reads the collector, its sources and the schema pointer strongly, and has its
-# token checked, so this is what a collector waits.
+# ingest_latency N: the median time, in seconds, of N resubmissions of $TMP/obs.json, as this
+# machine sees it; or why it could not be measured. Each is a duplicate, so no new occurrence or
+# processing work is made, but each request is still stored: its raw evidence object and its
+# batch receipt are written as for any other. Every request reads the collector, its sources and
+# the schema pointer strongly, and has its token checked, so this is what a collector waits.
 ingest_latency() {
   local i out times=()
   for ((i = 0; i < $1; i++)); do
@@ -1771,13 +1772,20 @@ else
   echo "skip evidence copy: evidenceCopy is not enabled in $CONFIG"
 fi
 
+# The waits above (the evidence copy's up to 15 minutes) can outlast the collector token's
+# 15-minute life, so the duplicate check and the timing use a fresh one.
+TOKEN=$(token_for "$CLIENT_ID" "$CLIENT_SECRET")
+[[ -n "$TOKEN" ]]
+expect $? "a fresh collector token for the duplicate check and the timing"
 check "same observation again is a duplicate (202)" 202 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
 jq -e '.duplicate == 1 and .accepted == 0' "$TMP/body" >/dev/null
 expect $? "response reports duplicate"
 LATENCY=$(ingest_latency 5)
 if [[ "$LATENCY" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   check "ingest latency measured" ok ok
-  echo "     ingest latency: median ${LATENCY}s of 5 duplicate submissions, seen from this machine"
+  # One fixed line, so the runs against two deployments (before and after a change) can be
+  # compared: grep both logs for it. Both runs must be from the same machine.
+  echo "     ingest-latency-median-seconds=$LATENCY samples=5 (duplicate submissions, seen from this machine)"
 else
   check "ingest latency measured" ok "$LATENCY"
 fi

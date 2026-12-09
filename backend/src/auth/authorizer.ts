@@ -88,34 +88,29 @@ export function createAuthorizer(
   requiredScope: string,
   log: Logger = createLogger({ service: 'authorizer' }),
 ) {
-  const deny = (): APIGatewaySimpleAuthorizerWithContextResult<AuthorizerContext> => ({
-    isAuthorized: false,
-    context: { clientId: '', scope: '' },
-  });
   return async (
     event: APIGatewayRequestAuthorizerEventV2,
   ): Promise<APIGatewaySimpleAuthorizerWithContextResult<AuthorizerContext>> => {
+    /** Every denial is logged the same way: a reason from the fixed list and the request id. */
+    const deny = (
+      reason: RejectionReason,
+    ): APIGatewaySimpleAuthorizerWithContextResult<AuthorizerContext> => {
+      log.warn('token rejected', { reason, requestId: event.requestContext?.requestId });
+      return { isAuthorized: false, context: { clientId: '', scope: '' } };
+    };
     const header = event.headers?.authorization ?? event.headers?.Authorization ?? '';
     const m = /^Bearer\s+([A-Za-z0-9._~+/=-]+)$/.exec(header);
-    if (!m) return deny();
+    // No header, another scheme, or a token with characters no token has.
+    if (!m) return deny('malformed');
     try {
       const claims = await verifier.verify(m[1]!);
       const clientId = claims.client_id ?? claims.sub;
       const scopes = (claims.scope ?? '').split(' ').filter(Boolean);
-      if (!clientId || !scopes.includes(requiredScope)) {
-        log.warn('token rejected', {
-          reason: !clientId ? 'no client id' : 'missing scope',
-          requestId: event.requestContext?.requestId,
-        });
-        return deny();
-      }
+      // A verified token without a client or without the ingest scope fails a claim check.
+      if (!clientId || !scopes.includes(requiredScope)) return deny('invalid-claim');
       return { isAuthorized: true, context: { clientId, scope: scopes.join(' ') } };
     } catch (err) {
-      log.warn('token rejected', {
-        reason: rejectionReason(err),
-        requestId: event.requestContext?.requestId,
-      });
-      return deny();
+      return deny(rejectionReason(err));
     }
   };
 }

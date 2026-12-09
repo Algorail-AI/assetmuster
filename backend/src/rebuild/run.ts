@@ -46,7 +46,8 @@ import { canonicalJson } from '@muster/shared';
 import type { Logger } from '../logging.js';
 import { todoShard } from '../archive/shard.js';
 import { indexItems } from '../field-index.js';
-import { evidenceKeys, observationKeys } from '../keys.js';
+import { isUlid } from '../ids.js';
+import { evidenceKeys, keyRef, observationKeys } from '../keys.js';
 import { estimateItemBytes } from '../store/item-size.js';
 import { evidenceDigestOf } from '../processing/decide.js';
 import { measured } from '../processing/store.js';
@@ -278,6 +279,8 @@ const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /**
  * Ends the run for an operator. Its message is logged and saved on the run, so it is fixed text
  * and checked names: never a parser's message or anything else read from damaged stored text.
+ * A storage key is named only by its opaque reference (`keyRef`): keys hold source and
+ * observation ids, identifier values and their namespaces.
  */
 export class StopRun extends Error {}
 
@@ -686,7 +689,7 @@ const config: Runner = async (deps, run, s) => {
     );
   const pointers = await deps.store.getPointers();
   if (!pointers) throw new StopRun('the active schema or source registry pointer is missing');
-  if (!(await deps.store.getSchemaRevision(pointers.schemaRevision)))
+  if (!(await activeSchema(deps, pointers.schemaRevision)))
     throw new StopRun(`the active schema revision ${pointers.schemaRevision} is missing`);
   const first = await deps.store.schemaActivatedAt(1);
   if (!first) throw new StopRun('schema revision 1 is missing, so reviews cannot be bounded');
@@ -697,6 +700,17 @@ const config: Runner = async (deps, run, s) => {
   s.config = { ...pointers, reviewsFrom: first.slice(0, 7) };
   return true;
 };
+
+/** The active schema revision, compiled; one that cannot be used stops the run. */
+async function activeSchema(deps: RebuildDeps, revision: string) {
+  try {
+    return await deps.store.getSchemaRevision(revision);
+  } catch (err) {
+    if (err instanceof ValidationFailure)
+      throw new StopRun(`the active schema revision ${revision} is unusable: ${err.message}`);
+    throw err;
+  }
+}
 
 const configEnd: PhaseEnd = (run, shards) => {
   const c = shards[0]!.config!;
@@ -728,7 +742,7 @@ const tableDecisions: Runner = async (deps, run, s) => {
         bump(s, 'todos');
         const key = { pk: `DECAUTO#${item.pk.slice('TODO#'.length)}`, sk: item.sk };
         if (await deps.store.decisionItemExists(key))
-          report(s, 'todo-with-decision', `${item.pk} / ${item.sk}`);
+          report(s, 'todo-with-decision', `a to-do (${keyRef(item)}) already has a decision`);
       }
     });
     cursor = page.cursor;
@@ -751,24 +765,25 @@ function occurrenceOf(payload: unknown): OccurrenceId {
 }
 
 async function verifyTableDecision(deps: RebuildDeps, pk: string, sk: string, payload: unknown) {
+  const named = `a table decision (${keyRef({ pk, sk })})`;
   let occ: OccurrenceId;
   try {
     occ = occurrenceOf(payload);
     validateDecision(payload, occ);
   } catch (err) {
-    throw new StopRun(`table decision ${pk} / ${sk} is invalid: ${fixedReason(err)}`);
+    throw new StopRun(`${named} is invalid: ${fixedReason(err)}`);
   }
   const key = processingKeys.decision(occ);
-  if (key.pk !== pk || key.sk !== sk)
-    throw new StopRun(`table decision ${pk} / ${sk} names a different occurrence`);
+  if (key.pk !== pk || key.sk !== sk) throw new StopRun(`${named} names a different occurrence`);
   const archived = await deps.store.readObject(decisionObjectKey(occ));
   if (archived.kind === 'missing')
-    throw new StopRun(
-      `table decision ${pk} / ${sk} has no archive copy; its archive never finished`,
-    );
+    throw new StopRun(`${named} has no archive copy; its archive never finished`);
   if (archived.kind !== 'found' || archived.body !== canonicalJson(payload))
-    throw new StopRun(`table decision ${pk} / ${sk} differs from its archive copy`);
+    throw new StopRun(`${named} differs from its archive copy`);
 }
+
+/** A decision archive, named by reference only. */
+const decisionArchive = (key: string) => `a decision archive (${keyRef(key)})`;
 
 // ----- Phase 2b and 6: every archived decision is valid and matches its evidence
 
@@ -778,7 +793,7 @@ async function verifiedDecision(
   key: string,
 ): Promise<{ decision: Decision; occurrence: Occurrence }> {
   const r = await deps.store.readObject(key);
-  if (r.kind !== 'found') throw new StopRun(`decision archive ${key} is ${r.kind}`);
+  if (r.kind !== 'found') throw new StopRun(`${decisionArchive(key)} is ${r.kind}`);
   return verify(deps, key, r.body);
 }
 
@@ -795,10 +810,10 @@ function parseDecision(
     occ = occurrenceOf(parsed);
     decision = validateDecision(parsed, occ);
   } catch (err) {
-    throw new StopRun(`decision archive ${key} is invalid: ${fixedReason(err)}`);
+    throw new StopRun(`${decisionArchive(key)} is invalid: ${fixedReason(err)}`);
   }
   if (decisionObjectKey(occ) !== key)
-    throw new StopRun(`decision archive ${key} holds the decision of another occurrence`);
+    throw new StopRun(`${decisionArchive(key)} holds the decision of another occurrence`);
   return { decision, occ, parsed };
 }
 
@@ -813,11 +828,13 @@ async function verify(
     occurrence = await loadOccurrence(deps.store, occ, decision.receivedAt);
   } catch (err) {
     if (err instanceof ValidationFailure)
-      throw new StopRun(`the evidence of ${key} is unusable: ${err.message}`);
+      throw new StopRun(`the evidence of ${decisionArchive(key)} is unusable: ${err.message}`);
     throw err;
   }
   if (evidenceDigestOf(occurrence) !== decision.evidenceDigest)
-    throw new StopRun(`the evidence of ${key} does not match its decision's digest`);
+    throw new StopRun(
+      `the evidence of ${decisionArchive(key)} does not match its decision's digest`,
+    );
   return { decision, occurrence };
 }
 
@@ -873,7 +890,10 @@ async function overOccurrences(
           const page = await deps.store.listUnitKeys(u, after, KEYS_PER_PAGE);
           await inParallel(page.keys, IN_FLIGHT, async (objectKey) => {
             const key = decisionKeyOfOccurrenceObject(objectKey);
-            if (!key) throw new StopRun(`${objectKey} is not an occurrence archive key`);
+            if (!key)
+              throw new StopRun(
+                `an object listed with the occurrence archives (${keyRef(objectKey)}) is not at an occurrence archive key`,
+              );
             await each(objectKey, key);
           });
           if (page.keys.length) after = page.keys.at(-1);
@@ -902,8 +922,13 @@ function checkNamed(key: string, decision: Decision, objectKey: string) {
     decision.instance,
   );
   if (named !== objectKey)
-    throw new StopRun(`decision archive ${key} names ${named}, not ${objectKey}`);
+    throw new StopRun(
+      `${decisionArchive(key)} names the occurrence archive ${keyRef(named)}, not ${keyRef(objectKey)} where it was found`,
+    );
 }
+
+/** An occurrence archive, named by reference only. */
+const occurrenceArchive = (key: string) => `an occurrence archive (${keyRef(key)})`;
 
 /**
  * Run `each` over the decided occurrences of this shard's units, each decision verified against
@@ -927,7 +952,7 @@ async function overDecidedOccurrences(
         if (counting) bump(s, 'undecided');
         return;
       }
-      if (r.kind !== 'found') throw new StopRun(`decision archive ${key} is ${r.kind}`);
+      if (r.kind !== 'found') throw new StopRun(`${decisionArchive(key)} is ${r.kind}`);
       const { decision, occurrence } = await verify(deps, key, r.body);
       checkNamed(key, decision, objectKey);
       await each(key, decision, occurrence);
@@ -948,9 +973,14 @@ const archiveDecisions: Runner = async (deps, run, s) =>
       if (!s.maxRegistryVersion || byteCompare(version, s.maxRegistryVersion) > 0)
         s.maxRegistryVersion = version;
       if (decision.kind === 'parked') {
-        const { pk, sk } = reviewKey(decision);
+        // The review id is a hash of the occurrence, so it carries nothing of it.
+        const { pk, sk, reviewId } = reviewKey(decision);
         if (!(await deps.store.reviewExists({ pk, sk })))
-          report(s, 'missing-review', `${key}: no review at ${pk} / ${sk}`);
+          report(
+            s,
+            'missing-review',
+            `${decisionArchive(key)} is parked, but review ${reviewId} is absent`,
+          );
       }
     },
     true,
@@ -1002,7 +1032,7 @@ async function restorePut(
   if ((await put()) === 'written') return;
   const there = await read();
   if (!there || canonicalJson(there) !== canonicalJson(item))
-    throw new StopRun(`${item.pk} / ${item.sk} already holds different content`);
+    throw new StopRun(`an item (${keyRef(item)}) already holds different content`);
   bump(s, 'alreadyWritten');
 }
 
@@ -1042,7 +1072,7 @@ const evidence: Runner = async (deps, run, s) => {
         await decisionRead;
         if (err instanceof ValidationFailure)
           throw new StopRun(
-            `occurrence archive ${objectKey} is unusable: ${err.message}. If it names a schema revision or registry version the control copy lacks, choose a later recovery point`,
+            `${occurrenceArchive(objectKey)} is unusable: ${err.message}. If it names a schema revision or registry version the control copy lacks, choose a later recovery point`,
           );
         throw err;
       }
@@ -1050,19 +1080,21 @@ const evidence: Runner = async (deps, run, s) => {
       const decided = await decisionRead;
       if (byteCompare(occurrence.receivedAt.slice(0, 23), run.cutoff.slice(0, 23)) > 0)
         throw new StopRun(
-          `occurrence archive ${objectKey} was received after the restore began; ingestion was not paused`,
+          `${occurrenceArchive(objectKey)} was received after the restore began; ingestion was not paused`,
         );
       if ('error' in decided) throw decided.error;
       const r = decided.object;
       if (r.kind !== 'found' && r.kind !== 'missing')
-        throw new StopRun(`decision archive ${decisionKey} is ${r.kind}`);
+        throw new StopRun(`${decisionArchive(decisionKey)} is ${r.kind}`);
       let decision: Decision | undefined;
       let archived: unknown;
       if (r.kind === 'found') {
         ({ decision, parsed: archived } = parseDecision(decisionKey, r.body));
         checkNamed(decisionKey, decision, objectKey);
         if (evidenceDigestOf(occurrence) !== decision.evidenceDigest)
-          throw new StopRun(`the evidence of ${decisionKey} does not match its decision's digest`);
+          throw new StopRun(
+            `the evidence of ${decisionArchive(decisionKey)} does not match its decision's digest`,
+          );
       }
       bump(s, 'occurrences');
       const version = String(occurrence.observation.sourceRegistryVersion);
@@ -1199,7 +1231,7 @@ const verifyRestore: Runner = async (deps, run, s) => {
         if (restored) await checkRestoredTodo(deps, item.pk, item.sk, item.receivedAt as string);
         const key = { pk: `DECAUTO#${item.pk.slice('TODO#'.length)}`, sk: item.sk };
         if (await deps.store.decisionItemExists(key))
-          throw new StopRun(`${item.pk} / ${item.sk} is a to-do whose occurrence has a decision`);
+          throw new StopRun(`a to-do (${keyRef(item)}) has an occurrence with a decision`);
       }
     });
     cursor = page.cursor;
@@ -1218,8 +1250,9 @@ const decodeComponent = (v: string) => v.replace(/%2[35]/g, (m) => (m === '%23' 
  * whose to-do keys are distinct, this makes the to-dos exactly the undecided occurrences.
  */
 async function checkRestoredTodo(deps: RebuildDeps, pk: string, sk: string, receivedAt: string) {
+  const todo = `a to-do (${keyRef({ pk, sk })})`;
   const parts = pk.slice('TODO#'.length).split('#');
-  if (parts.length !== 2) throw new StopRun(`${pk} / ${sk} is not a to-do key`);
+  if (parts.length !== 2) throw new StopRun(`${todo} is not at a to-do key`);
   const occ = {
     sourceId: decodeComponent(parts[0]!),
     observationId: decodeComponent(parts[1]!),
@@ -1227,12 +1260,12 @@ async function checkRestoredTodo(deps: RebuildDeps, pk: string, sk: string, rece
   };
   const decision = await deps.store.readObject(decisionObjectKey(occ));
   if (decision.kind !== 'missing')
-    throw new StopRun(`${pk} / ${sk} is a to-do whose decision archive is ${decision.kind}`);
+    throw new StopRun(`${todo} has a decision archive that is ${decision.kind}`);
   const key = evidenceKeys.occurrence(occ.sourceId, receivedAt, occ.observationId, occ.instance);
   const evidence = await deps.store.readObject(key);
   if (evidence.kind !== 'found')
     throw new StopRun(
-      `${pk} / ${sk} is a to-do whose occurrence archive ${key} is ${evidence.kind}`,
+      `${todo} has an occurrence archive (${keyRef(key)}) that is ${evidence.kind}`,
     );
   // The archive's own receivedAt, not only its day, is the to-do's: a to-do moved back past the
   // cutoff cannot stand in for a restored one.
@@ -1244,7 +1277,7 @@ async function checkRestoredTodo(deps: RebuildDeps, pk: string, sk: string, rece
   }
   if (archived !== receivedAt)
     throw new StopRun(
-      `${pk} / ${sk} is a to-do whose receivedAt differs from its occurrence archive`,
+      `${todo} was not restored: its receivedAt differs from its occurrence archive`,
     );
 }
 
@@ -1313,10 +1346,11 @@ const reviews: Runner = async (deps, run, s) => {
       if (item.status !== 'open') continue;
       bump(s, 'openReviews');
       let occ: OccurrenceId;
+      const review = `an open review in REVIEW#${months[i]} (${reviewRef(item)})`;
       try {
         occ = occurrenceOf(item.occurrence);
       } catch {
-        report(s, 'orphaned-review', `${item.pk} / ${item.sk}: names no occurrence`);
+        report(s, 'orphaned-review', `${review} names no occurrence`);
         continue;
       }
       const r = await deps.store.readObject(decisionObjectKey(occ));
@@ -1332,7 +1366,7 @@ const reviews: Runner = async (deps, run, s) => {
         report(
           s,
           'orphaned-review',
-          `${item.pk} / ${item.sk}: its occurrence's decision is ${r.kind === 'found' ? 'not parked' : 'absent'}`,
+          `${review}: its occurrence's decision is ${r.kind === 'found' ? 'not parked' : 'absent'}`,
         );
     }
     cursor = page.cursor;
@@ -1344,6 +1378,15 @@ const reviews: Runner = async (deps, run, s) => {
   s.reviewsCheckedFrom = months[months.length - 1];
   return true;
 };
+
+/**
+ * A review listed from the table: its id when its key has the form ingestion gives it (`R` and
+ * 32 hex digits of a hash, which carries nothing of the occurrence), otherwise a reference.
+ */
+function reviewRef(item: { pk: string; sk: string }): string {
+  const id = /#(R[0-9a-f]{32})$/.exec(item.sk)?.[1];
+  return id ? `review ${id}` : keyRef(item);
+}
 
 const reviewsEnd: PhaseEnd = (run, shards) => {
   run.reviewsCheckedFrom = shards[0]!.reviewsCheckedFrom;
@@ -1377,7 +1420,9 @@ async function mergeHolder(
   for (let attempt = 0; attempt < HOLDER_ATTEMPTS; attempt++) {
     const held = await deps.store.getHolder(key);
     if (claim && held && held.assetId !== assetId)
-      throw new StopRun(`${key.pk} is claimed by ${held.assetId} and by ${assetId}`);
+      throw new StopRun(
+        `an identifier claim (${keyRef(key)}) is held by ${isUlid(held.assetId) ? held.assetId : 'another asset'} and claimed by ${assetId}`,
+      );
     const merged = mergeRaws(held, raw, MAX_RAW_SPELLINGS);
     if (held && !merged.changed) return;
     const next: HolderRecord = {
@@ -1388,7 +1433,7 @@ async function mergeHolder(
     };
     if ((await deps.store.putHolder(key, next, held)) === 'ok') return;
   }
-  throw new Error(`${key.pk} / ${key.sk} kept changing; retry the invocation`);
+  throw new Error(`an identifier holder (${keyRef(key)}) kept changing; retry the invocation`);
 }
 
 /**
@@ -1546,7 +1591,9 @@ function foldEntry(
   { decision, occurrence }: { decision: Decision; occurrence: Occurrence },
 ) {
   if (decision.kind !== 'assigned' || decision.assetId !== assetId)
-    throw new StopRun(`ledger entry ${entry.sk} of ${assetId} has no decision assigning it there`);
+    throw new StopRun(
+      `a ledger entry (${keyRef({ pk: `ASSET#${assetId}`, sk: entry.sk })}) of ${assetId} has no decision assigning it there`,
+    );
   const o = entry.occurrence;
   let view = byView.get(o.sourceId);
   if (!view) {
@@ -1582,14 +1629,14 @@ const history: Runner = async (deps, run, s) =>
       for (const item of page.items) {
         const gen = item.mergeGen;
         if (item.pk !== `CHANGE#${assetId}` || !Number.isSafeInteger(gen) || (gen as number) < 1)
-          throw new StopRun(`change-log item ${item.pk} / ${item.sk} of ${assetId} is malformed`);
+          throw new StopRun(`a change-log item (${keyRef(item)}) of ${assetId} is malformed`);
         // History is never overwritten: a taken key must already hold exactly this item (a
         // resumed page copying it again), or the run stops.
         if ((await store.putChange(item)) === 'exists') {
           const there = await store.getChange(item);
           if (!there || canonicalJson(there) !== canonicalJson(item))
             throw new StopRun(
-              `change-log item ${item.pk} / ${item.sk} already holds something else in the target`,
+              `a change-log item (${keyRef(item)}) already holds something else in the target`,
             );
         }
         top = Math.max(top, gen as number);
@@ -1617,7 +1664,7 @@ const history: Runner = async (deps, run, s) =>
  */
 const publish: Runner = async (deps, run, s) => {
   const { store } = deps;
-  const schema = await store.getSchemaRevision(run.schemaRevision!);
+  const schema = await activeSchema(deps, run.schemaRevision!);
   if (!schema) throw new StopRun(`the active schema revision ${run.schemaRevision} is missing`);
   const pointers = { schemaRevision: run.schemaRevision!, registryVersion: run.registryVersion! };
   const targetKey = targetKeyOf(pointers.schemaRevision, pointers.registryVersion);

@@ -8,12 +8,17 @@ import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { ulid } from 'ulid';
 import { describe, expect, it } from 'vitest';
 import { createHandler as createAdminHandler } from '../src/admin/handler.js';
-import { getSchema, putSource, schemaForCaller } from '../src/admin/service.js';
+import { getSchema, putSource } from '../src/admin/service.js';
 import { createHandler as createIngestHandler } from '../src/ingest/handler.js';
 import { controlKeys } from '../src/keys.js';
 import { DynamoControlStore } from '../src/store/dynamo.js';
-import { SchemaUnavailable, SCHEMA_CACHE_VERSIONS } from '../src/store/schema-revisions.js';
 import {
+  SchemaRevisionCache,
+  SchemaUnavailable,
+  SCHEMA_CACHE_VERSIONS,
+} from '../src/store/schema-revisions.js';
+import {
+  type ActiveSchema,
   CollectorExistsError,
   ConcurrentUpdateError,
   type CollectorRecord,
@@ -231,8 +236,10 @@ function twoViews(
   onGet: (key: string) => void = () => undefined,
 ) {
   const gets: { key: string; consistent: boolean }[] = [];
+  const writes: TransactWriteCommand[] = [];
   const doc = {
     async send(cmd: GetCommand | TransactWriteCommand) {
+      if (!(cmd instanceof GetCommand)) writes.push(cmd);
       if (cmd instanceof GetCommand) {
         const key = keyOf(cmd.input.Key as { pk: string; sk: string });
         const consistent = cmd.input.ConsistentRead === true;
@@ -258,7 +265,7 @@ function twoViews(
       return {};
     },
   };
-  return { doc: doc as unknown as DynamoDBDocumentClient, gets };
+  return { doc: doc as unknown as DynamoDBDocumentClient, gets, writes };
 }
 
 /** A schema document that leaves out every setting it can, defaults included. */
@@ -469,26 +476,260 @@ describe('DynamoControlStore caches schema revisions by version', () => {
     expect(reads(gets, revision(2))).toBe(2);
   });
 
-  it('answers GET /v1/schema the same cold and warm, for each clearance, from the document as written', async () => {
-    const document = schemaDoc();
-    const compiled = compileSchema(document);
-    const bodies = async (order: ('internal' | 'restricted')[]) => {
+  it('answers GET /v1/schema the same cold and warm, in either caller order, filtered for each caller', async () => {
+    // owner is restricted: its default and allowed values are for restricted callers only. The
+    // document leaves out every setting it can, so a compiled form would differ from it.
+    const document = schemaDoc('restricted');
+    type Body = { document: { fields: Record<string, unknown>[] } };
+    const bodies = async (order: ('internal' | 'restricted')[], warm: boolean) => {
       const items = new Map<string, Record<string, unknown>>(schemaItems(1, document));
       const control = new DynamoControlStore(twoViews(items, new Map()).doc, 'control');
+      // A warm instance has the revision cached before either caller asks.
+      if (warm) await control.getActiveSchema();
       const deps = { control, identity: new FakeIdentity(), log: silentLog, now: () => new Date() };
-      const out: Record<string, unknown> = {};
-      for (const c of order) out[c] = (await getSchema(deps, c)).body;
+      const out: Record<string, Body> = {};
+      for (const c of order) out[c] = (await getSchema(deps, c)).body as Body;
       return out;
     };
-    const a = await bodies(['internal', 'restricted']);
-    const b = await bodies(['restricted', 'internal']);
-    expect(a).toEqual(b);
-    for (const c of ['internal', 'restricted'] as const)
-      expect((a[c] as { document: unknown }).document).toEqual(
-        schemaForCaller(document, compiled, c),
+    const runs = [
+      await bodies(['internal', 'restricted'], false),
+      await bodies(['internal', 'restricted'], true),
+      await bodies(['restricted', 'internal'], true),
+      await bodies(['restricted', 'internal'], false),
+    ];
+    for (const r of runs) {
+      const field = (c: string, name: string) => r[c]!.document.fields.find((f) => f.name === name);
+      // The restricted caller sees the protected default and allowed values, as written.
+      expect(field('restricted', 'owner')).toEqual({
+        name: 'owner',
+        label: 'Owner',
+        type: 'enum',
+        allowedValues: ['ops', 'dev'],
+        default: 'ops',
+        sensitivity: 'restricted',
+      });
+      expect(r.restricted!.document).toEqual(document);
+      // The internal caller learns the field exists, never its settings.
+      expect(field('internal', 'owner')).toBeDefined();
+      expect(field('internal', 'owner')).not.toHaveProperty('default');
+      expect(field('internal', 'owner')).not.toHaveProperty('allowedValues');
+      expect(JSON.stringify(r.internal)).not.toContain('"ops"');
+      expect(JSON.stringify(r.internal)).not.toContain('"dev"');
+      // A field both may read is shown alike, with nothing the compiler fills in.
+      for (const c of ['internal', 'restricted'])
+        expect(field(c, 'hostname')).toEqual({
+          name: 'hostname',
+          label: 'Hostname',
+          type: 'string',
+        });
+    }
+    for (const r of runs.slice(1)) expect(r).toEqual(runs[0]);
+  });
+});
+
+describe('DynamoControlStore uses only the revision the pointer names', () => {
+  const pointer = keyOf(controlKeys.schemaActive());
+  const revision = (v: number) => keyOf(controlKeys.schemaVersion(v));
+  const reads = (gets: { key: string }[], key: string) => gets.filter((g) => g.key === key).length;
+
+  it('refuses a stored revision that is not the version its pointer names, caches nothing, and serves the right one once the pointer moves', async () => {
+    // Revision 1 restricts owner. The item at version 2 was overwritten out of band with an older,
+    // unrestricted document that calls itself version 1.
+    const items = new Map<string, Record<string, unknown>>([
+      ...schemaItems(1, schemaDoc('restricted')),
+      [pointer, { ...controlKeys.schemaActive(), version: 2 }],
+      [
+        revision(2),
+        {
+          ...controlKeys.schemaVersion(2),
+          version: 1,
+          activatedAt: '2026-12-02T00:00:00.000Z',
+          document: schemaDoc(),
+        },
+      ],
+    ]);
+    const { doc, gets } = twoViews(items, new Map());
+    const store = new DynamoControlStore(doc, 'control');
+    await expect(store.getActiveSchema()).rejects.toBeInstanceOf(SchemaUnavailable);
+    await expect(store.getActiveSchema()).rejects.toBeInstanceOf(SchemaUnavailable);
+    // Never cached: each request read it again.
+    expect(reads(gets, revision(2))).toBe(2);
+    // The pointer moves on to a sound revision.
+    for (const [k, v] of schemaItems(3, schemaDoc('restricted'))) items.set(k, v);
+    expect((await store.getActiveSchema())!.version).toBe(3);
+    // And back to 1 (a restore): revision 1 as stored, restricted, not the mislabelled copy.
+    items.set(pointer, { ...controlKeys.schemaActive(), version: 1 });
+    const one = (await store.getActiveSchema())!;
+    expect(one.version).toBe(1);
+    expect(one.compiled.fields.get('owner')!.sensitivity).toBe('restricted');
+  });
+
+  it('refuses a pointer that is not a positive whole number, without converting it, and reads no revision', async () => {
+    for (const bad of ['2', [2], 2.5, 0, -1, true, null, 2 ** 53, { n: 2 }, undefined]) {
+      const items = new Map<string, Record<string, unknown>>(schemaItems(2, schemaDoc()));
+      items.set(pointer, { ...controlKeys.schemaActive(), version: bad });
+      const { doc, gets } = twoViews(items, new Map());
+      const store = new DynamoControlStore(doc, 'control');
+      await expect(store.getActiveSchema(), String(bad)).rejects.toBeInstanceOf(SchemaUnavailable);
+      expect(reads(gets, revision(2)), String(bad)).toBe(0);
+    }
+  });
+
+  it('keeps the cache bounded, and its trim ends, whatever version it is handed', () => {
+    const cache = new SchemaRevisionCache();
+    const compiled = compileSchema(schemaDoc());
+    const entry = (version: unknown) =>
+      ({ version, activatedAt: '', document: {}, compiled }) as ActiveSchema;
+    for (const bad of [undefined, '3', Number.NaN, 0, 1.5, Infinity])
+      cache.set(bad as number, entry(bad));
+    expect(cache.size).toBe(0);
+    for (let v = 1; v <= SCHEMA_CACHE_VERSIONS + 3; v++) cache.set(v, entry(v));
+    expect(cache.size).toBe(SCHEMA_CACHE_VERSIONS);
+    expect(cache.get(3)).toBeUndefined();
+    expect(cache.get(4)?.version).toBe(4);
+    // An entry that is not the version it is filed under is not kept.
+    cache.set(20, entry(19));
+    expect(cache.get(20)).toBeUndefined();
+    expect(cache.size).toBe(SCHEMA_CACHE_VERSIONS);
+  });
+});
+
+describe('a pointer whose revision cannot be used answers 503 everywhere, never "no schema"', () => {
+  const issuer = 'https://issuer.example.com/pool';
+  const adminClaims = {
+    iss: issuer,
+    token_use: 'access',
+    client_id: 'web',
+    sub: 'u1',
+    'cognito:groups': ['muster-administrator'],
+  };
+  const adminEvent = (routeKey: string, rawPath: string, body?: unknown) =>
+    ({
+      routeKey,
+      rawPath,
+      headers: { 'content-type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body), isBase64Encoded: false } : {}),
+      requestContext: { requestId: 'gw-3', authorizer: { jwt: { claims: adminClaims } } },
+    }) as unknown as APIGatewayProxyEventV2;
+  /** The pointer names version 2; its item is missing, mislabelled, or does not compile. */
+  const broken = (how: 'missing' | 'mislabelled' | 'uncompilable') => {
+    const items = new Map<string, Record<string, unknown>>(schemaItems(1, schemaDoc()));
+    items.set(keyOf(controlKeys.schemaActive()), { ...controlKeys.schemaActive(), version: 2 });
+    if (how !== 'missing')
+      items.set(keyOf(controlKeys.schemaVersion(2)), {
+        ...controlKeys.schemaVersion(2),
+        version: how === 'mislabelled' ? 1 : 2,
+        activatedAt: '2026-12-02T00:00:00.000Z',
+        document: how === 'mislabelled' ? schemaDoc() : { schemaVersion: 'not a schema' },
+      });
+    return { items, ...twoViews(items, new Map()) };
+  };
+
+  it('the control store says the schema is unavailable, and reads the revision again next time', async () => {
+    for (const how of ['missing', 'mislabelled', 'uncompilable'] as const) {
+      const { doc, gets } = broken(how);
+      const store = new DynamoControlStore(doc, 'control');
+      await expect(store.getActiveSchema(), how).rejects.toBeInstanceOf(SchemaUnavailable);
+      await expect(store.getActiveSchema(), how).rejects.toBeInstanceOf(SchemaUnavailable);
+      const revision2 = keyOf(controlKeys.schemaVersion(2));
+      expect(
+        gets.filter((g) => g.key === revision2),
+        how,
+      ).toHaveLength(2);
+    }
+    // Only an absent pointer means no active schema.
+    const none = new DynamoControlStore(twoViews(new Map(), new Map()).doc, 'control');
+    expect(await none.getActiveSchema()).toBeUndefined();
+  });
+
+  it('refuses a source write with 503 and writes nothing, rather than skip its schema check', async () => {
+    for (const how of ['missing', 'mislabelled', 'uncompilable'] as const) {
+      const { doc, writes } = broken(how);
+      const handler = createAdminHandler({
+        control: new DynamoControlStore(doc, 'control'),
+        identity: new FakeIdentity(),
+        access: { issuer, clientIds: ['web'] },
+        clearance: DEFAULT_CLEARANCE,
+        now: () => new Date(),
+        log: silentLog,
+      });
+      const r = (await handler(
+        adminEvent('PUT /v1/sources/{sourceId}', '/v1/sources/s9', {
+          displayName: 's',
+          defaultObservationMode: 'snapshot',
+          allowedAssetTypes: ['no-such-type'],
+        }),
+      )) as { statusCode: number; body: string };
+      expect(r.statusCode, how).toBe(503);
+      expect(JSON.parse(r.body), how).toMatchObject({ requestId: 'gw-3' });
+      expect(writes, how).toHaveLength(0);
+    }
+  });
+
+  it('answers a collector with 503 for a schema that cannot be read, not "no active schema"', async () => {
+    for (const how of ['missing', 'mislabelled', 'uncompilable'] as const) {
+      const { items, doc } = broken(how);
+      items.set(keyOf(controlKeys.client('client-1')), {
+        ...controlKeys.client('client-1'),
+        collectorId: 'c1',
+      });
+      items.set(keyOf(controlKeys.collector('c1')), {
+        ...controlKeys.collector('c1'),
+        record: collector,
+      });
+      items.set(keyOf(controlKeys.source('s1')), { ...controlKeys.source('s1'), record: source });
+      const evidence = new FakeEvidenceStore();
+      const handler = createIngestHandler({
+        control: new DynamoControlStore(doc, 'control'),
+        observations: new FakeObservationStore(),
+        evidence,
+        maxBatchSize: 10,
+        observationHotDays: 400,
+        now: () => new Date('2026-12-09T12:00:00Z'),
+        requiredScope: 'muster-ingest/observations:write',
+        log: silentLog,
+      });
+      const r = (await handler({
+        routeKey: 'POST /v1/observations',
+        rawPath: '/v1/observations',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sourceId: 's1' }),
+        isBase64Encoded: false,
+        requestContext: {
+          requestId: 'gw-4',
+          authorizer: {
+            lambda: { clientId: 'client-1', scope: 'muster-ingest/observations:write' },
+          },
+        },
+      } as unknown as APIGatewayProxyEventV2)) as { statusCode: number; body: string };
+      expect(r.statusCode, how).toBe(503);
+      expect(JSON.parse(r.body).error, how).toBe(
+        'the active schema could not be read; retry shortly',
       );
-    // Nothing the compiler fills in (defaults) appears: the stored document, as written.
-    expect((a.restricted as { document: unknown }).document).toEqual(document);
+      expect(evidence.raw, how).toHaveLength(0);
+    }
+  });
+
+  it('answers GET /v1/schema with 503, and 404 only when no schema was ever activated', async () => {
+    const handlerOver = (control: DynamoControlStore) =>
+      createAdminHandler({
+        control,
+        identity: new FakeIdentity(),
+        access: { issuer, clientIds: ['web'] },
+        clearance: DEFAULT_CLEARANCE,
+        now: () => new Date(),
+        log: silentLog,
+      });
+    for (const how of ['missing', 'mislabelled', 'uncompilable'] as const) {
+      const r = (await handlerOver(new DynamoControlStore(broken(how).doc, 'control'))(
+        adminEvent('GET /v1/schema', '/v1/schema'),
+      )) as { statusCode: number };
+      expect(r.statusCode, how).toBe(503);
+    }
+    const none = (await handlerOver(
+      new DynamoControlStore(twoViews(new Map(), new Map()).doc, 'control'),
+    )(adminEvent('GET /v1/schema', '/v1/schema'))) as { statusCode: number };
+    expect(none.statusCode).toBe(404);
   });
 });
 

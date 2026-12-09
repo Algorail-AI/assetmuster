@@ -27,6 +27,16 @@ x-muster-admin-errors: >-
   Every administration operation can also answer 401 (no valid token or signature for this
   route) and 403 (a valid caller whose roles do not permit the operation, an ID token, or a
   token for another app client).
+x-muster-schema-errors: >-
+  Every operation that reads the active schema (submissions, administration, inventory reads,
+  the review queue and CSV export) tells "none" from "unreadable". No schema activated yet is
+  404 on reads and 503 "no active inventory schema" on submissions. A schema pointer that names
+  a revision that cannot be read or used (a storage failure, or a revision missing, mislabelled
+  or failing to compile) is 503 with the fixed message "the active schema could not be read;
+  retry shortly", never 404 and never 500, and nothing is written: a source change needs its
+  schema check first. A name a request gives that the schema does not define (an asset type, an
+  export column, a search field) is refused on its parameter with a fixed message that does not
+  repeat it.
 components:
   securitySchemes:
     collectorToken:
@@ -69,6 +79,11 @@ components:
       type: object
       properties:
         requestId: { type: string }
+        clientRequestId:
+          {
+            type: string,
+            description: "Submissions only: the caller's X-Request-Id, if one was sent that matches its pattern.",
+          }
         error: { type: string }
         problems: { type: array, items: { $ref: '#/components/schemas/Problem' } }
       required: [requestId, error]
@@ -90,7 +105,11 @@ components:
             type: string,
             description: Platform-generated; keys the raw evidence object and the batch receipt.,
           }
-        clientRequestId: { type: string, description: The caller's X-Request-Id, if one was sent. }
+        clientRequestId:
+          {
+            type: string,
+            description: "The caller's X-Request-Id, if one was sent that matches its pattern.",
+          }
         receivedAt: { type: string, format: date-time }
         sourceId: { type: string }
         accepted: { type: integer }
@@ -167,7 +186,7 @@ paths:
         '413': { description: Body too large }
         '503':
           {
-            description: 'No active schema, or ingestion is paused for maintenance (Retry-After gives the seconds to wait)',
+            description: 'No active schema, the active schema could not be read (retry shortly; nothing was stored), or ingestion is paused for maintenance (Retry-After gives the seconds to wait)',
           }
   /v1/observations/batch:
     post:
@@ -201,7 +220,7 @@ paths:
         '413': { description: Too many observations or body too large }
         '503':
           {
-            description: 'No active schema, or ingestion is paused for maintenance (Retry-After gives the seconds to wait)',
+            description: 'No active schema, the active schema could not be read (retry shortly; nothing was stored), or ingestion is paused for maintenance (Retry-After gives the seconds to wait)',
           }
   /v1/sources:
     get:
@@ -386,7 +405,8 @@ paths:
         '503':
           description: >-
             A search that could read no records within 20 seconds of starting, because the
-            inventory was answering too slowly; try again
+            inventory was answering too slowly, or an active schema that could not be read; try
+            again
   /v1/assets.csv:
     get:
       summary: Export every asset of one type as CSV (requirements 11.1, Phase 1)
@@ -452,9 +472,12 @@ paths:
             More than 25,000 assets, a file too large to send, or more than 20 seconds of work
         '503':
           description: >-
-            The inventory did not answer in time (`reason: storage-timeout`), or the export
-            reached its 24-second deadline (`reason: hard-stop`); nothing is wrong with the
-            request, so try again. Without a request id, the gateway's own limit (above).
+            The inventory did not answer in time (`reason: storage-timeout`), the export reached
+            its 24-second deadline (`reason: hard-stop`), or the active schema could not be read
+            (`reason: schema-unavailable`); nothing is wrong with the request, so try again. The
+            response carries the request id that connects it to its audit lines. Without a
+            request id, the gateway's own limit (above). The 24-second deadline is checked before
+            the 20-second work limit, so an export past both is a 503, not a 413.
   /v1/assets/{assetId}:
     parameters:
       - { in: path, name: assetId, required: true, schema: { type: string } }

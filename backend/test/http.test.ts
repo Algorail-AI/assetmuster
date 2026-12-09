@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { createHandler as createAdminHandler } from '../src/admin/handler.js';
 import { clientRequestIdFrom, parseJsonBody, requestIdFrom } from '../src/http.js';
 import { createHandler as createIngestHandler } from '../src/ingest/handler.js';
-import { controlKeys, evidenceKeys, observationKeys } from '../src/keys.js';
+import { controlKeys, evidenceKeys, keyRef, observationKeys } from '../src/keys.js';
 import { createLogger } from '../src/logging.js';
 import {
   FakeControlStore,
@@ -60,19 +60,37 @@ describe('http helpers', () => {
     expect(clientRequestIdFrom(event())).toBeUndefined();
   });
 
-  it('parses JSON bodies with a byte cap and content-type check', () => {
-    expect(parseJsonBody(event({ body: '{"a":1}' }), 100).value).toEqual({ a: 1 });
-    expect(parseJsonBody(event({ body: 'x'.repeat(200) }), 100).problem).toMatch(/limit/);
-    expect(parseJsonBody(event({ body: '{' }), 100).problem).toMatch(/not valid JSON/);
+  it('parses JSON bodies with a byte cap and content-type check, refusing with a status and a fixed message', () => {
+    const CANARY = 'CANARY-limit-in-the-body-2Gh';
+    expect(parseJsonBody(event({ body: '{"a":1}' }), 100)).toEqual({ ok: true, value: { a: 1 } });
+    expect(parseJsonBody(event({ body: 'x'.repeat(200) }), 100)).toEqual({
+      ok: false,
+      status: 413,
+      message: 'request body is larger than 100 bytes',
+    });
+    // The parser's own message quotes the body; the reply does not.
+    expect(parseJsonBody(event({ body: `{"note": limit-${CANARY}}` }), 100)).toEqual({
+      ok: false,
+      status: 400,
+      message: 'body is not valid JSON',
+    });
     expect(
-      parseJsonBody(event({ body: '{}', headers: { 'content-type': 'text/plain' } }), 100).problem,
-    ).toMatch(/content-type/);
+      parseJsonBody(
+        event({ body: '{}', headers: { 'content-type': `text/plain; limit=${CANARY}` } }),
+        100,
+      ),
+    ).toEqual({ ok: false, status: 400, message: 'content-type must be application/json' });
+    expect(parseJsonBody(event({ body: undefined }), 100)).toEqual({
+      ok: false,
+      status: 400,
+      message: 'request body is required',
+    });
     expect(
       parseJsonBody(
         event({ body: Buffer.from('{"b":2}').toString('base64'), isBase64Encoded: true }),
         100,
-      ).value,
-    ).toEqual({ b: 2 });
+      ),
+    ).toEqual({ ok: true, value: { b: 2 } });
   });
 
   it('builds percent-encoded keys', () => {
@@ -90,6 +108,12 @@ describe('http helpers', () => {
       pk: 'TODO#src%231#o%252',
       sk: '01J0',
     });
+  });
+
+  it("refers to a key by the start of its SHA-256, as the operations guide's command computes it", () => {
+    // printf '%s' 'SRC#cmdb / OBS#obs-1' | sha256sum | cut -c1-16
+    expect(keyRef({ pk: 'SRC#cmdb', sk: 'OBS#obs-1' })).toBe('ref 50e11d30c69c919f');
+    expect(keyRef('observations/2026-09-09/s/o/i.json')).toMatch(/^ref [0-9a-f]{16}$/);
   });
 
   it('redacts secrets in logs at any depth', () => {
@@ -184,6 +208,39 @@ describe('ingest handler', () => {
     )) as { statusCode: number; body: string };
     expect(bad.statusCode).toBe(400);
     expect(JSON.parse(bad.body).requestId).toBe('gw-req-1');
+  });
+
+  it('chooses 400 or 413 from what the parser found, never from its text, and repeats no body text', async () => {
+    const { control, handler } = build();
+    await control.createCollector({
+      collectorId: 'c',
+      displayName: 'c',
+      sourceIds: ['s'],
+      clientId: 'c1',
+      registryVersion: 'r',
+      enabled: true,
+      createdAt: 'x',
+      updatedAt: 'x',
+    });
+    const CANARY = 'CANARY-limit-in-the-body-6Tp';
+    const send = async (over: EventOptions) =>
+      (await handler(event({ claims: { client_id: 'c1' }, scopes: [SCOPE], ...over }))) as {
+        statusCode: number;
+        body: string;
+      };
+    // Malformed JSON, and a content type, that both contain the word "limit".
+    const malformed = await send({ body: `{"over the limit": ${CANARY}}` });
+    expect(malformed.statusCode).toBe(400);
+    expect(malformed.body).not.toContain(CANARY);
+    const typed = await send({
+      body: '{}',
+      headers: { 'content-type': `text/plain; limit=${CANARY}` },
+    });
+    expect(typed.statusCode).toBe(400);
+    expect(typed.body).not.toContain(CANARY);
+    // Genuinely too large.
+    const big = await send({ body: JSON.stringify({ pad: 'x'.repeat(6 * 1024 * 1024) }) });
+    expect(big.statusCode).toBe(413);
   });
 });
 

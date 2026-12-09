@@ -101,4 +101,32 @@ describe('authorizer', () => {
     // Something thrown that is not an Error at all.
     expect(rejectionReason(CANARY)).toBe('other');
   });
+
+  it('logs every other denial with a reason from the same list and the request id, and nothing the caller sent', async () => {
+    const CANARY = 'CANARY-header-text-4Kv';
+    const cases: [ReturnType<typeof event>, { verify: () => Promise<object> }, string][] = [
+      [event(), good, 'malformed'],
+      [event(`Basic ${CANARY}`), good, 'malformed'],
+      [event(`Bearer with ${CANARY}`), good, 'malformed'],
+      [event('Bearer abc'), { verify: async () => ({ scope: SCOPE }) }, 'invalid-claim'],
+      [
+        event('Bearer abc'),
+        { verify: async () => ({ client_id: 'c1', scope: `other/${CANARY}` }) },
+        'invalid-claim',
+      ],
+    ];
+    for (const [e, verifier, reason] of cases) {
+      const lines: string[] = [];
+      const log = createLogger({ service: 'authorizer' }, (l) => lines.push(l));
+      const r = await createAuthorizer(verifier, SCOPE, log)(e);
+      expect(r.isAuthorized, reason).toBe(false);
+      expect(lines, reason).toHaveLength(1);
+      expect(JSON.parse(lines[0]!), reason).toMatchObject({
+        message: 'token rejected',
+        reason,
+        requestId: 'r1',
+      });
+      expect(lines[0], reason).not.toContain(CANARY);
+    }
+  });
 });

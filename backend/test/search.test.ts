@@ -714,6 +714,30 @@ describe('searchAssets refusals, before the index is read', () => {
     }
   });
 
+  it('refuses an unknown field or type on its parameter with a fixed message that does not repeat it', async () => {
+    const CANARY = 'CANARY-field-typed-by-mistake-5Wd';
+    const cases: [Partial<SearchQuery>, string, string][] = [
+      [{ where: [`${CANARY}:equals:x`] }, 'where[0]', 'not a field of server'],
+      [
+        { where: ['hostname:equals:web', `${CANARY}:startsWith:x`] },
+        'where[1]',
+        'not a field of server',
+      ],
+      [{ sort: CANARY }, 'sort', 'not a field of server'],
+      [
+        { type: `boat-${CANARY}`, sort: 'hostname' },
+        'type',
+        'not an asset type in the active schema',
+      ],
+    ];
+    for (const [q, path, message] of cases) {
+      const r = await refused(q);
+      expect(r.statusCode, path).toBe(400);
+      expect(JSON.stringify(r.body), path).not.toContain(CANARY);
+      expect((r.body as { problems: unknown[] }).problems, path).toEqual([{ path, message }]);
+    }
+  });
+
   it('refuses everything else that is wrong with 400', async () => {
     const cases: Partial<SearchQuery>[] = [
       { where: ['nosuch:equals:x'] },

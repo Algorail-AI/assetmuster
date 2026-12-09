@@ -77,10 +77,13 @@ export function ExportPanel({
       setSaved(file.filename);
     } catch (err) {
       // Exports starting too fast (429), or two already running: the gateway answers 503, or 500
-      // without Muster's request id when the export function itself is at capacity.
+      // when the export function itself is at capacity, never with Muster's request id. A 503
+      // that carries one is Muster's own answer (storage slow, out of time, schema unreadable):
+      // its message and request id are shown as they are.
       const busy =
         err instanceof ApiError &&
-        (err.status === 429 || err.status === 503 || (err.status === 500 && !err.requestId));
+        !err.requestId &&
+        (err.status === 429 || err.status === 503 || err.status === 500);
       setError(
         busy
           ? new ApiError(

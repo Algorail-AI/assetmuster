@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs';
 import {
   canonicalJson,
+  normalize,
   parseConfigText,
   validateObservation,
   type CompiledSchema,
@@ -18,6 +19,7 @@ import { occurrenceArchiveBody } from '../src/occurrence.js';
 import { processTodo, type DecideDeps } from '../src/processing/decide.js';
 import { decisionObjectKey, processingKeys, reviewKey } from '../src/processing/keys.js';
 import type { Decision } from '../src/processing/model.js';
+import { ValidationFailure } from '../src/processing/validate.js';
 import { targetKeyOf } from '../src/processing/merge.js';
 import { compareInventories } from '../src/rebuild/compare.js';
 import {
@@ -1141,6 +1143,105 @@ describe('repair rebuild: conditions that stop the run', () => {
     expect(lines.join('\n')).not.toContain(CANARY);
   });
 
+  it('saves and logs evidence that fails its frozen rules by field and identifier type only, never a value', async () => {
+    const VALUE = 'CANARY-stored-value-6Tb';
+    const IDENT = 'canary_ident_2vx!';
+    const lines: string[] = [];
+    const log = createLogger({ service: 'rebuild' }, (l) => lines.push(l));
+    const { occ, d } = await oneAsset();
+    const archive = evidenceKeys.occurrence(
+      occ.sourceId,
+      d.receivedAt,
+      occ.observationId,
+      occ.instance,
+    );
+    const evidence = rb.objects.get(archive)!;
+    // Only the archive is read: the hot item is gone.
+    store.observations.delete(`${occ.sourceId}|${occ.observationId}`);
+    type Stored = {
+      attributes: Record<string, unknown>;
+      identifiers: Record<string, unknown>[];
+    };
+    const damaged = (change: (o: Stored) => void) => {
+      const body = JSON.parse(evidence) as { observation: Stored };
+      change(body.observation);
+      return canonicalJson(body);
+    };
+    rb.objects.set(
+      archive,
+      damaged((o) => {
+        o.attributes.environment = VALUE;
+      }),
+    );
+    const valued = await rebuild(1_000_000, 'v', 1, undefined, undefined, log);
+    expect(valued.stopped?.reason).toMatch(
+      /unusable: attribute environment holds a value its field does not allow$/,
+    );
+    rb.objects.set(
+      archive,
+      damaged((o) => {
+        const host = o.identifiers.find((i) => i.type === 'hostname')!;
+        host.value = IDENT;
+        host.normalized = normalize('hostname', IDENT);
+      }),
+    );
+    const named = await rebuild(1_000_000, 'w', 1, undefined, undefined, log);
+    expect(named.stopped?.reason).toMatch(/unusable: identifier hostname fails its type's checks$/);
+    // Not in the status, the saved run, or the log.
+    const everything = JSON.stringify([valued, named, [...rb.runs.values()], lines]);
+    for (const secret of [VALUE, 'canary_ident', 'staging', 'production'])
+      expect(everything).not.toContain(secret);
+  });
+
+  it('names a claimed identifier and a key that is not an occurrence archive key only by an opaque reference', async () => {
+    const lines: string[] = [];
+    const log = createLogger({ service: 'rebuild' }, (l) => lines.push(l));
+    const IDENT = 'vm-marker-ident-3x';
+    const NAMESPACE = 'hv-marker-ns-4y';
+    // Two decisions claiming one strong identifier, as in the test above, with markers in the
+    // identifier's value and in the attribute that namespaces it.
+    const marked = {
+      identifiers: { 'vm-id': IDENT },
+      attributes: { deviceName: 'w', hypervisor: NAMESPACE, cpuCount: 2 },
+    };
+    const first = await process(observe('cmdb', marked));
+    const other = await process(
+      observe('cmdb', { ...marked, identifiers: { 'vm-id': 'vm-0002' } }),
+    );
+    const d1 = decisionOf(first) as Decision & { assetId: string };
+    const forged = { ...d1, assetId: (decisionOf(other) as { assetId: string }).assetId };
+    store.decisions.get(`${first.sourceId}|${first.observationId}|${first.instance}`)!.decision =
+      forged;
+    store.decisionObjects.set(decisionObjectKey(first), canonicalJson(forged));
+    await process(observe('hv', marked));
+    const claimed = await rebuild(1_000_000, 'c', 1, undefined, undefined, log);
+    expect(claimed.stopped).toMatchObject({ phase: 'identity' });
+    expect(claimed.stopped?.reason).toMatch(
+      /^an identifier claim \(ref [0-9a-f]{16}\) is held by 01JASSET\d+ and claimed by 01JASSET\d+$/,
+    );
+    // An object listed among the occurrence archives at a key that is not one.
+    const KEY = 'MARKER-archive-key-5z';
+    rb.objects.set(`observations/2026-10-17/cmdb/${KEY}.json`, '{}');
+    const listed = await rebuild(1_000_000, 'k', 1, undefined, undefined, log);
+    expect(listed.stopped?.reason).toMatch(
+      /^an object listed with the occurrence archives \(ref [0-9a-f]{16}\) is not at an occurrence archive key$/,
+    );
+    const everything = JSON.stringify([claimed, listed, [...rb.runs.values()], lines]);
+    for (const secret of [IDENT, NAMESPACE, KEY]) expect(everything).not.toContain(secret);
+  });
+
+  it('stops for an operator, with a fixed reason, when a frozen schema revision cannot be used', async () => {
+    await oneAsset();
+    rb.getSchemaRevision = async (revision: string) => {
+      throw new ValidationFailure(`schema revision ${revision} does not compile`);
+    };
+    const s = await rebuild();
+    expect(s.stopped).toMatchObject({
+      phase: 'config',
+      reason: 'the active schema revision 1 is unusable: schema revision 1 does not compile',
+    });
+  });
+
   it('a decision archive that is not canonical, unreadable, or holds another occurrence', async () => {
     const { key } = await oneAsset();
     // Only the archive listing is affected: remove the table copy so phase 2a passes.
@@ -1177,7 +1278,7 @@ describe('repair rebuild: conditions that stop the run', () => {
     const s = await rebuild();
     expect(s.stopped).toMatchObject({
       phase: 'identity',
-      reason: expect.stringContaining('is claimed by'),
+      reason: expect.stringContaining('and claimed by'),
     });
   });
 

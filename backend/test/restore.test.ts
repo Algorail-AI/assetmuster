@@ -10,6 +10,7 @@ import type { AttributeValue } from '@aws-sdk/client-dynamodb';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import {
   canonicalJson,
+  normalize,
   parseConfigText,
   validateObservation,
   type CompiledSchema,
@@ -845,6 +846,56 @@ describe('evidence restore: stops', () => {
     await stopsWith(rs, /1 decision archives are listed but 0 were found/, 2);
   });
 
+  it('saves and logs an occurrence object that fails its frozen rules by field, identifier type and reference only', async () => {
+    const VALUE = 'CANARY-stored-value-8Ru';
+    const IDENT = 'canary_ident_5mw!';
+    const lines: string[] = [];
+    const log = createLogger({ service: 'rebuild' }, (l) => lines.push(l));
+    const obs = observe('cmdb', { identifiers: { 'vm-id': 'vm-0001', hostname: 'web-01' } });
+    const occ = ingest(obs);
+    const key = evidenceKeys.occurrence(
+      occ.sourceId,
+      obs.receivedAt,
+      occ.observationId,
+      occ.instance,
+    );
+    const archived = (observation: NormalizedObservation) =>
+      occurrenceArchiveBody({
+        observation,
+        instance: occ.instance,
+        receivedAt: obs.receivedAt,
+        hotUntil: 1_900_000_000,
+      });
+    const summaries: unknown[] = [];
+    for (const [observation, reason] of [
+      [
+        { ...obs, attributes: { ...obs.attributes, environment: VALUE } },
+        /^an occurrence archive \(ref [0-9a-f]{16}\) is unusable: attribute environment holds a value its field does not allow\./,
+      ],
+      [
+        {
+          ...obs,
+          identifiers: obs.identifiers.map((i) =>
+            i.type === 'hostname'
+              ? { ...i, value: IDENT, normalized: normalize('hostname', IDENT) }
+              : i,
+          ),
+        },
+        /^an occurrence archive \(ref [0-9a-f]{16}\) is unusable: identifier hostname fails its type's checks\./,
+      ],
+    ] as const) {
+      store.objects.set(key, archived(observation as NormalizedObservation));
+      const { rs } = freshTables();
+      await copy(rs, controlSnapshot(store));
+      const s = await restore(rs, { log });
+      expect(s.stopped?.reason).toMatch(reason);
+      summaries.push(s, [...rs.runs.values()]);
+    }
+    const everything = JSON.stringify([summaries, lines]);
+    for (const secret of [VALUE, 'canary_ident', 'staging', occ.observationId])
+      expect(everything).not.toContain(secret);
+  });
+
   it('stops when a key already holds different content, and when two occurrences claim one hot slot', async () => {
     const obs = observe('cmdb');
     const occ = await process(obs);
@@ -858,7 +909,9 @@ describe('evidence restore: stops', () => {
       { pk: `SRC#cmdb`, sk: `OBS#${occ.observationId}`, other: true },
       occ,
     );
-    await stopsWith(t.rs, /SRC#cmdb \/ OBS#obs-1 already holds different content/);
+    // Named by reference only: the key holds the source and observation ids.
+    await stopsWith(t.rs, /^an item \(ref [0-9a-f]{16}\) already holds different content$/);
+    expect(JSON.stringify([...t.rs.runs.values()])).not.toContain(`OBS#${occ.observationId}`);
 
     // The same key reused while the earlier occurrence was still hot: impossible in operation.
     ingest({ ...obs, receivedAt: '2026-10-17T11:58:00.000000000Z' });
@@ -909,7 +962,10 @@ describe('evidence restore: stops', () => {
         );
       },
     });
-    expect(s.stopped?.reason).toMatch(/TODO#cmdb#planted .* occurrence archive .* is missing/);
+    expect(s.stopped?.reason).toMatch(
+      /^a to-do \(ref [0-9a-f]{16}\) has an occurrence archive \(ref [0-9a-f]{16}\) that is missing$/,
+    );
+    expect(s.stopped?.reason).not.toContain('planted');
   });
 
   it('refuses a to-do moved back past the cutoff in place of a restored one', async () => {

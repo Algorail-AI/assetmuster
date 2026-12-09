@@ -5,6 +5,7 @@ import {
   identifierKey,
   MAX_KEY_BYTES,
   MAX_OBSERVATION_BYTES,
+  storedIdentifierFault,
   storedIdentifierProblem,
   validateObservation,
   type IngestionContext,
@@ -861,5 +862,37 @@ describe('storedIdentifierProblem (ADR-0018 section 5)', () => {
       }),
     ).toMatch(/ipv4: 'x' is not an IPv4 or IPv6 address/);
     expect(check((ids) => (at(ids, 'vm-id').type = 'nope'))).toMatch(/nope is not in its schema/);
+  });
+
+  it('gives the same failure apart: the stored type, the check it failed, and the message', () => {
+    const r = v(schema, cmdb, load('valid/virtual-system-snapshot.json'));
+    const o = r.observation!;
+    const fault = (edit: (ids: typeof o.identifiers) => void, attrs = o.attributes) => {
+      const ids = structuredClone(o.identifiers);
+      edit(ids);
+      const f = storedIdentifierFault(schema, o.sourceId, attrs, ids);
+      expect(f?.message).toBe(storedIdentifierProblem(schema, o.sourceId, attrs, ids));
+      return f && { type: f.type, rule: f.rule };
+    };
+    const at = (ids: typeof o.identifiers, type: string) => ids.find((i) => i.type === type)!;
+    expect(fault(() => {})).toBeUndefined();
+    expect(fault((ids) => (at(ids, 'vm-id').type = 'nope'))).toEqual({
+      type: 'nope',
+      rule: 'type',
+    });
+    expect(fault((ids) => (at(ids, 'fqdn').normalized = 'other.example.com'))).toEqual({
+      type: 'fqdn',
+      rule: 'normalized',
+    });
+    expect(
+      fault((ids) => {
+        at(ids, 'ipv4').value = 'x';
+        at(ids, 'ipv4').normalized = 'x';
+      }),
+    ).toEqual({ type: 'ipv4', rule: 'format' });
+    expect(fault(() => {}, { ...o.attributes, hypervisor: 'moved' })).toEqual({
+      type: 'vm-id',
+      rule: 'namespace',
+    });
   });
 });

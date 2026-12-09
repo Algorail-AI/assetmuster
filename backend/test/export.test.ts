@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { compileSchema, DEFAULT_CLEARANCE } from '@muster/shared';
 import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from 'aws-lambda';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acceptsGzip,
   compressedSink,
@@ -16,7 +16,8 @@ import {
   exportAssets,
   MAX_BODY_BYTES,
 } from '../src/read/export.js';
-import { createHandler } from '../src/read/handler.js';
+import { createHandler, DynamoReadStore } from '../src/read/handler.js';
+import { SchemaUnavailable } from '../src/store/schema-revisions.js';
 import type { ReviewStore } from '../src/read/review.js';
 import type { ChangeStore } from '../src/read/changes.js';
 import type { SearchStore } from '../src/read/search.js';
@@ -368,11 +369,11 @@ describe('the file and the response', () => {
   it('checks the time budget while listing and after the last read, not only between windows', async () => {
     let t = 0;
     const clock = () => t;
-    // Listing: three pages, the second starts after the budget.
+    // Listing: three pages, the third would start after the budget (and before the hard stop).
     const listing = fakeStore(2_500);
     const listType = listing.store.listType.bind(listing.store);
     listing.store.listType = async (...a) => {
-      t += EXPORT_TIME_BUDGET_MS * 0.6;
+      t += EXPORT_TIME_BUDGET_MS * 0.55;
       return listType(...a);
     };
     const r1 = await exportAssets(listing.store, { type: 'server' }, { ...OPTS, clock });
@@ -383,12 +384,91 @@ describe('the file and the response', () => {
     const last = fakeStore(50);
     const getCurrent = last.store.getCurrent.bind(last.store);
     last.store.getCurrent = async (ids) => {
-      t = EXPORT_TIME_BUDGET_MS + 10_000;
+      t = EXPORT_TIME_BUDGET_MS + 1_000;
       return getCurrent(ids);
     };
     const r2 = await exportAssets(last.store, { type: 'server' }, { ...OPTS, clock });
     expect(r2.statusCode).toBe(413);
     expect((r2.body as { error: string }).error).toMatch(/did not finish in time/);
+  });
+
+  it('checks the hard stop before the work budget after a read: 413 at 21 seconds, 503 at 24 and after', async () => {
+    for (const [at, status, reason] of [
+      [21_000, 413, 'too-slow'],
+      [EXPORT_HARD_STOP_MS, 503, 'hard-stop'],
+      [30_000, 503, 'hard-stop'],
+    ] as const) {
+      let t = 0;
+      const last = fakeStore(50);
+      const getCurrent = last.store.getCurrent.bind(last.store);
+      last.store.getCurrent = async (ids) => {
+        t = at;
+        return getCurrent(ids);
+      };
+      const r = await exportAssets(last.store, { type: 'server' }, { ...OPTS, clock: () => t });
+      expect(r.statusCode, `${at}`).toBe(status);
+      expect(r, `${at}`).toMatchObject({ audit: { reason } });
+    }
+  });
+
+  it('checks both limits after the final compression: finished at 21 seconds is 413, at 24 seconds 503, never a file', async () => {
+    for (const [at, status, reason] of [
+      [21_000, 413, 'too-slow'],
+      [EXPORT_HARD_STOP_MS, 503, 'hard-stop'],
+    ] as const) {
+      let t = 0;
+      const { store } = fakeStore(50);
+      const r = await exportAssets(
+        store,
+        { type: 'server' },
+        {
+          ...OPTS,
+          gzip: true,
+          clock: () => t,
+          // The compression itself is what takes the time.
+          sink: (deadline) => {
+            const s = compressedSink(deadline);
+            return {
+              ...s,
+              finish: async () => {
+                const body = await s.finish();
+                t = at;
+                return body;
+              },
+            };
+          },
+        },
+      );
+      expect(r.statusCode, `${at}`).toBe(status);
+      expect(r, `${at}`).toMatchObject({ audit: { reason } });
+    }
+  });
+
+  it('answers 503 when the schema cannot be used, and keeps a timed-out schema read a storage timeout', async () => {
+    const base = fakeStore(3).store;
+    const unusable = {
+      ...base,
+      getActiveSchema: async (): Promise<never> => {
+        throw new SchemaUnavailable();
+      },
+    };
+    const r = await exportAssets(unusable, { type: 'server' }, OPTS);
+    expect(r.statusCode).toBe(503);
+    expect(r).toMatchObject({
+      body: { reason: 'schema-unavailable' },
+      audit: { reason: 'schema-unavailable' },
+    });
+    const timedOut = {
+      ...base,
+      getActiveSchema: async (): Promise<never> => {
+        throw new SchemaUnavailable({
+          cause: Object.assign(new Error('socket timed out'), { name: 'TimeoutError' }),
+        });
+      },
+    };
+    const t = await exportAssets(timedOut, { type: 'server' }, OPTS);
+    expect(t.statusCode).toBe(503);
+    expect(t).toMatchObject({ audit: { reason: 'storage-timeout' } });
   });
 
   it('gives up with 413 once the time budget is spent', async () => {
@@ -563,6 +643,11 @@ describe('export route', () => {
       event('muster-reader', { type: `server-${CANARY}`, columns: `hostname,${CANARY}` }),
     )) as APIGatewayProxyStructuredResultV2;
     expect(unknownType.statusCode).toBe(400);
+    // Nor the response: an unknown name is refused on its parameter with a fixed message.
+    expect(unknownType.body).not.toContain(CANARY);
+    expect(JSON.parse(unknownType.body!).problems).toEqual([
+      { path: 'type', message: 'not an asset type in the active schema' },
+    ]);
     const first = audits(logged).at(-1)!;
     expect(first).toMatchObject({
       action: 'inventory.export.finished',
@@ -576,6 +661,10 @@ describe('export route', () => {
       event('muster-reader', { type: 'server', columns: `hostname,${CANARY},owner,${CANARY}` }),
     )) as APIGatewayProxyStructuredResultV2;
     expect(unknownColumn.statusCode).toBe(400);
+    expect(unknownColumn.body).not.toContain(CANARY);
+    expect(JSON.parse(unknownColumn.body!).problems).toEqual([
+      { path: 'columns', message: 'not a field of server' },
+    ]);
     expect(audits(logged).at(-1)).toMatchObject({
       status: 400,
       reason: 'column-unknown',
@@ -722,5 +811,111 @@ describe('the compressed file at the hard stop', () => {
     const flushing = sink.settle();
     sink.discard();
     await expect(flushing).rejects.toThrow();
+  });
+});
+
+describe('record reads cut short by the hard stop or a failed sibling', () => {
+  const schemaDocument = {
+    schemaVersion: '1.0',
+    assetTypes: [{ name: 'server', label: 'Server' }],
+    identifierTypes: [{ name: 'k', label: 'k', strength: 'strong', namespace: { kind: 'global' } }],
+    fields: [{ name: 'hostname', label: 'Hostname', type: 'string', includeInDefaultExport: true }],
+  };
+  const ids = Array.from({ length: 75 }, (_, i) => id(i + 1));
+  type Keys = { pk: string; sk: string }[];
+  const later = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /** A call the SDK would cancel: it settles only when its signal fires. */
+  const untilAborted = (signal: AbortSignal | undefined) =>
+    new Promise<never>((_, reject) => {
+      const abort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      if (signal?.aborted) return abort();
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+  /**
+   * The real read store over a fake table of 75 servers, read in three batches of 25: each batch's
+   * reads answer as `batch(n, signal, keys)` says.
+   */
+  function table(
+    batch: (n: number, signal: AbortSignal | undefined, keys: Keys) => Promise<unknown>,
+  ) {
+    const client = {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- an SDK command's input
+      async send(cmd: any, options?: { abortSignal?: AbortSignal }) {
+        const input = cmd.input;
+        if (input.Key?.sk === 'ACTIVE') return { Item: { version: 1 } };
+        if (input.Key) return { Item: { version: 1, document: schemaDocument } };
+        if (input.KeyConditionExpression) return { Items: ids.map((assetId) => ({ assetId })) };
+        const keys = input.RequestItems.inv.Keys as Keys;
+        return batch(
+          Math.floor(ids.indexOf(keys[0]!.pk.slice(6)) / 25),
+          options?.abortSignal,
+          keys,
+        );
+      },
+    };
+    return new DynamoReadStore(client as never, {
+      inventory: 'inv',
+      control: 'ctl',
+      observations: 'obs',
+    });
+  }
+  const found = (keys: Keys) => ({
+    Responses: {
+      inv: keys.map((k) => ({ assetId: k.pk.slice(6), assetType: 'server', attributes: {} })),
+    },
+  });
+  const unprocessed = (keys: Keys) => ({ UnprocessedKeys: { inv: { Keys: keys } } });
+  /** Run the export and report whether it has settled after `ms` of test time. */
+  async function settledAfter(store: DynamoReadStore, ms: number) {
+    let settled = false;
+    const result = exportAssets(store, { type: 'server' }, OPTS).finally(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(ms);
+    // Let the cancelled calls' rejections run through.
+    await vi.advanceTimersByTimeAsync(10);
+    const was = settled;
+    await vi.runAllTimersAsync();
+    return { settled: was, result: await result };
+  }
+  beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] }));
+  afterEach(() => vi.useRealTimers());
+
+  it('at the hard stop, cancels a pending read and a sibling waiting to retry at once', async () => {
+    let retries = 0;
+    const store = table(async (n, signal, keys) => {
+      if (n === 0) return untilAborted(signal);
+      if (n === 1) {
+        // Unprocessed keys: the store backs off and retries, and is in its fourth pause (23.7 to
+        // 24.5 seconds) at the hard stop.
+        if (retries++ === 0) await later(23_000);
+        if (signal?.aborted) return untilAborted(signal);
+        return unprocessed(keys);
+      }
+      return found(keys);
+    });
+    const { settled, result } = await settledAfter(store, EXPORT_HARD_STOP_MS);
+    expect(settled).toBe(true);
+    expect(result.statusCode).toBe(503);
+    expect(result).toMatchObject({ audit: { reason: 'hard-stop' } });
+  });
+
+  it('on a sibling storage timeout, cancels the others at once and answers storage-timeout by when it happened', async () => {
+    let retries = 0;
+    const store = table(async (n, signal, keys) => {
+      if (n === 0) return untilAborted(signal);
+      if (n === 1) {
+        // In a 1.6-second pause from 23.0 seconds, past the hard stop.
+        if (retries++ === 0) await later(21_500);
+        if (signal?.aborted) return untilAborted(signal);
+        return unprocessed(keys);
+      }
+      await later(23_100);
+      throw Object.assign(new Error('socket timed out'), { name: 'TimeoutError' });
+    });
+    const { settled, result } = await settledAfter(store, 23_100);
+    expect(settled).toBe(true);
+    expect(result.statusCode).toBe(503);
+    expect(result).toMatchObject({ audit: { reason: 'storage-timeout' } });
   });
 });

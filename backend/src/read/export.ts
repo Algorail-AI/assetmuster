@@ -20,7 +20,11 @@
  * destroyed and every pending wait on it settles at once, so nothing runs on after the response.
  * Three outcomes are distinct: the work budget spent is 413 (narrow the export); a storage call
  * that timed out before the hard stop is 503 `storage-timeout`; the hard stop is 503
- * `hard-stop`. Both 503s mean "try again".
+ * `hard-stop`. Both 503s mean "try again". After every step (a storage call, a row, the final
+ * compression) the hard stop is checked first and the work budget second, so an export that
+ * reaches 24 seconds is a 503 however it got there. A failure is classified by when the first
+ * one happened, not when the calls cancelled after it settled. A schema that cannot be used is
+ * a 503 of its own, `schema-unavailable`, unless its read timed out.
  *
  * Every refusal carries what its audit line may record: a reason code, the asset type only if
  * the schema defines it, the requested column names the schema defines, and how many others
@@ -30,6 +34,7 @@ import { constants, createGzip } from 'node:zlib';
 import type { CompiledSchema, FieldDefinition, Sensitivity } from '@muster/shared';
 import { failureCategory } from '../error-log.js';
 import type { HttpResponse } from '../http.js';
+import { SCHEMA_UNAVAILABLE_MESSAGE, SchemaUnavailable } from '../store/schema-revisions.js';
 import {
   maskedFields,
   ReadDeadline,
@@ -195,7 +200,8 @@ export type ExportReason =
   | 'too-large'
   | 'too-slow'
   | 'storage-timeout'
-  | 'hard-stop';
+  | 'hard-stop'
+  | 'schema-unavailable';
 
 /**
  * What a refused or unfinished export's audit line may record: names the schema defines, and a
@@ -374,12 +380,9 @@ function chooseColumns(
   const seen = new Set<string>();
   for (const name of names) {
     // Checked before anything else, so the reply never says more about a field than its name.
+    // The name is the caller's text: the reply names only the asset type, which the schema has.
     if (!applicable.has(name))
-      return bad(
-        'columns',
-        `'${name.slice(0, 64)}' is not a field of ${assetType}`,
-        'column-unknown',
-      );
+      return bad('columns', `not a field of ${assetType}`, 'column-unknown');
     if (isMasked(name)) return bad('columns', `you may not export '${name}'`, 'column-masked', 403);
     if (!schema.fields.get(name)!.exportable)
       return bad(
@@ -397,14 +400,16 @@ function chooseColumns(
 async function listAll(
   store: ReadStore,
   assetType: string,
-  late: () => boolean,
+  overtime: () => Refused | undefined,
   deadline: Deadline,
+  timed: <T>(call: Promise<T>) => Promise<T>,
 ): Promise<string[] | Refused> {
   const ids: string[] = [];
   let startAfter: string | undefined;
   for (;;) {
-    if (late()) return tooSlow();
-    const page = await store.listType(assetType, startAfter, LIST_PAGE, deadline);
+    const over = overtime();
+    if (over) return over;
+    const page = await timed(store.listType(assetType, startAfter, LIST_PAGE, deadline));
     ids.push(...page.assetIds);
     if (ids.length > EXPORT_MAX_ROWS)
       return bad(
@@ -433,19 +438,21 @@ const tooSlow = () =>
     413,
   );
 
-/** A 503: storage or the export itself ran out of time. Nothing is wrong with the request. */
-function unavailable(reason: 'storage-timeout' | 'hard-stop'): ReadResult {
-  return {
-    statusCode: 503,
-    body: {
-      error:
-        reason === 'storage-timeout'
-          ? 'the inventory did not answer in time; try again'
-          : 'the export ran out of time; try again',
-      reason,
-    },
-  };
+/** Why an export answers 503: nothing is wrong with the request, so try again. */
+type Unavailable = 'storage-timeout' | 'hard-stop' | 'schema-unavailable';
+
+const UNAVAILABLE: Record<Unavailable, string> = {
+  'storage-timeout': 'the inventory did not answer in time; try again',
+  'hard-stop': 'the export ran out of time; try again',
+  'schema-unavailable': SCHEMA_UNAVAILABLE_MESSAGE,
+};
+
+function unavailable(reason: Unavailable): ReadResult {
+  return { statusCode: 503, body: { error: UNAVAILABLE[reason], reason } };
 }
+
+/** The hard stop as a refusal, for a step that finished after it. */
+const hardStop = (): Refused => ({ refused: unavailable('hard-stop'), reason: 'hard-stop' });
 
 /** Every call settles before the window goes on; the first failure, if any, stops the rest. */
 async function allOrFirstFailure<T>(calls: (() => Promise<T>)[], stop: () => void): Promise<T[]> {
@@ -472,6 +479,8 @@ export interface ExportOptions {
   clearance: Sensitivity;
   /** Milliseconds, for the work budget and the hard stop; tests set it. */
   clock?: () => number;
+  /** The compressed file's sink; tests set it to time the compression. */
+  sink?: (deadline: Deadline) => Sink;
 }
 
 /**
@@ -498,16 +507,7 @@ export async function exportAssets(
     if (!isRefused(result)) return result;
     return { ...result.refused, audit: auditOf(result.reason, query, run.schema) };
   } catch (err) {
-    // The hard stop, in any call or step; or a storage call that timed out on its own, which
-    // counts as the hard stop once that has passed. Anything else is thrown: a 500.
-    const reason =
-      err instanceof ReadDeadline
-        ? 'hard-stop'
-        : failureCategory(err) === 'timeout'
-          ? deadline.expired()
-            ? 'hard-stop'
-            : 'storage-timeout'
-          : undefined;
+    const reason = unavailableReason(err, (run.failedAt ?? clock()) - began);
     if (!reason) throw err;
     return { ...unavailable(reason), audit: auditOf(reason, query, run.schema) };
   } finally {
@@ -519,11 +519,30 @@ export async function exportAssets(
   }
 }
 
+/**
+ * Why a failed export answers 503, from its first failure and how far into the export that
+ * happened; undefined for anything else, which is thrown (a 500). The hard stop, in any call or
+ * step, is `hard-stop`. A storage call that timed out on its own (a schema read included) is
+ * `storage-timeout` if it did so before the hard stop. A schema that cannot be used is
+ * `schema-unavailable`.
+ */
+function unavailableReason(err: unknown, elapsed: number): Unavailable | undefined {
+  if (err instanceof ReadDeadline) return 'hard-stop';
+  const cause = err instanceof SchemaUnavailable && err.cause !== undefined ? err.cause : err;
+  if (cause instanceof ReadDeadline) return 'hard-stop';
+  if (failureCategory(cause) === 'timeout')
+    return elapsed >= EXPORT_HARD_STOP_MS ? 'hard-stop' : 'storage-timeout';
+  if (err instanceof SchemaUnavailable) return 'schema-unavailable';
+  return undefined;
+}
+
 /** What an export has set up so far, for its ending. */
 interface Run {
   stop: () => void;
   schema?: CompiledSchema;
   sink?: Sink;
+  /** The clock when the first storage call failed: what decides the 503's reason. */
+  failedAt?: number;
 }
 
 async function exportWithin(
@@ -535,8 +554,20 @@ async function exportWithin(
   deadline: Deadline,
   run: Run,
 ): Promise<ExportResult | Refused> {
-  const late = () => clock() - began > EXPORT_TIME_BUDGET_MS;
-  const schema = await store.getActiveSchema(deadline);
+  /** The hard stop first, then the work budget: a step that ended past either is not used. */
+  const overtime = (): Refused | undefined => {
+    const spent = clock() - began;
+    if (spent >= EXPORT_HARD_STOP_MS) return hardStop();
+    if (spent > EXPORT_TIME_BUDGET_MS) return tooSlow();
+    return undefined;
+  };
+  /** A storage call, with the time of the export's first failure kept for its classification. */
+  const timed = <T>(call: Promise<T>): Promise<T> =>
+    call.catch((err: unknown) => {
+      run.failedAt ??= clock();
+      throw err;
+    });
+  const schema = await timed(store.getActiveSchema(deadline));
   if (!schema)
     return {
       refused: { statusCode: 404, body: { error: 'no active schema' } },
@@ -555,7 +586,7 @@ async function exportWithin(
   const columns = chooseColumns(schema, assetType, query.columns, options.clearance);
   if (!Array.isArray(columns)) return columns;
 
-  const ids = await listAll(store, assetType, late, deadline);
+  const ids = await listAll(store, assetType, overtime, deadline, timed);
   if (!Array.isArray(ids)) return ids;
 
   const heading = [
@@ -563,26 +594,27 @@ async function exportWithin(
     ...columns.map((c) => (header === 'name' ? c : schema.fields.get(c)!.label)),
     ...(system === 'true' ? SYSTEM_COLUMNS.map(([n, l]) => (header === 'name' ? n : l)) : []),
   ];
-  const sink = options.gzip ? compressedSink(deadline) : plainSink();
+  const sink = options.gzip ? (options.sink ?? compressedSink)(deadline) : plainSink();
   run.sink = sink;
   // A byte-order mark, so spreadsheets read the file as UTF-8.
   sink.write('\uFEFF' + line(heading.map((h) => csvCell(h))));
   const window = FETCH_CHUNK * FETCH_PARALLEL;
   for (let i = 0; i < ids.length; i += window) {
-    if (late()) return tooSlow();
+    const over = overtime();
+    if (over) return over;
     const slice = ids.slice(i, i + window);
     const chunks: string[][] = [];
     for (let j = 0; j < slice.length; j += FETCH_CHUNK)
       chunks.push(slice.slice(j, j + FETCH_CHUNK));
     const found = await allOrFirstFailure(
-      chunks.map((c) => () => store.getCurrent(c, deadline)),
+      chunks.map((c) => () => timed(store.getCurrent(c, deadline))),
       run.stop,
     );
     const records = new Map(found.flatMap((m) => [...m]));
     for (const assetId of slice) {
-      // A record can be large, so rendering checks the time row by row. The work budget ends
-      // before the hard stop, so rendering never runs into it.
-      if (late()) return tooSlow();
+      // A record can be large, so rendering checks the time row by row.
+      const late = overtime();
+      if (late) return late;
       // A listed asset whose record is moments behind still gets its row, with empty values.
       const r = records.get(assetId);
       const attributes = (r?.attributes ?? {}) as Record<string, { value?: unknown } | undefined>;
@@ -603,8 +635,12 @@ async function exportWithin(
     if ((await sink.settle()) > MAX_BODY_BYTES) return tooLarge();
   }
   // The last window's reads count too: a reply after the budget could miss the function's timeout.
-  if (late()) return tooSlow();
+  const before = overtime();
+  if (before) return before;
   const body = await sink.finish();
+  // So does the final compression.
+  const after = overtime();
+  if (after) return after;
   if (body.length > MAX_BODY_BYTES) return tooLarge();
 
   const stamp = options.now.toISOString().slice(0, 16).replace(':', '');

@@ -57,25 +57,30 @@ export function clientRequestIdFrom(event: APIGatewayProxyEventV2): string | und
   return supplied && /^[A-Za-z0-9._:-]{1,128}$/.test(supplied) ? supplied : undefined;
 }
 
-/** Body as parsed JSON, or a problem. Enforces a byte cap before parsing. */
-export function parseJsonBody(
-  event: APIGatewayProxyEventV2,
-  maxBytes: number,
-): { value?: unknown; problem?: string } {
+/**
+ * A request body: the parsed JSON, or why it was refused, as the status to answer with and a
+ * fixed message. The message never repeats the request: a content type as sent, or the JSON
+ * parser's message, which quotes the body.
+ */
+export type ParsedBody =
+  { ok: true; value: unknown } | { ok: false; status: 400 | 413; message: string };
+
+/** Body as parsed JSON, or its refusal. Enforces a byte cap before parsing. */
+export function parseJsonBody(event: APIGatewayProxyEventV2, maxBytes: number): ParsedBody {
   if (event.body === undefined || event.body === null)
-    return { problem: 'request body is required' };
+    return { ok: false, status: 400, message: 'request body is required' };
   const raw = event.isBase64Encoded
     ? Buffer.from(event.body, 'base64')
     : Buffer.from(event.body, 'utf8');
   if (raw.byteLength > maxBytes)
-    return { problem: `request body is ${raw.byteLength} bytes; the limit is ${maxBytes}` };
+    return { ok: false, status: 413, message: `request body is larger than ${maxBytes} bytes` };
   const ct = (event.headers?.['content-type'] ?? '').toLowerCase();
   if (ct && !ct.startsWith('application/json'))
-    return { problem: `content-type must be application/json (got ${ct})` };
+    return { ok: false, status: 400, message: 'content-type must be application/json' };
   try {
-    return { value: JSON.parse(raw.toString('utf8')) as unknown };
-  } catch (err) {
-    return { problem: `body is not valid JSON: ${(err as Error).message}` };
+    return { ok: true, value: JSON.parse(raw.toString('utf8')) as unknown };
+  } catch {
+    return { ok: false, status: 400, message: 'body is not valid JSON' };
   }
 }
 

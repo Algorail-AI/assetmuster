@@ -225,7 +225,8 @@ function planSearch(
   // Checked in this order, so the reply never says more about a field than its name.
   const field = (path: string, name: string): FieldDefinition | ReadResult => {
     const f = applicable.get(name);
-    if (!f) return bad(path, `'${name.slice(0, 64)}' is not a field of ${assetType}`);
+    // The name is the caller's text: the reply names only the asset type, which the schema has.
+    if (!f) return bad(path, `not a field of ${assetType}`);
     if (isMasked(name)) return bad(path, `you may not search on '${name}'`, 403);
     return f;
   };

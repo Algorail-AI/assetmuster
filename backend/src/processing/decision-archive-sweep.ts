@@ -19,6 +19,7 @@
  * - It keeps running while processing is paused, so rebuild and restore can wait for it to drain
  *   the `D` shards (section 13), except during an evidence restore, when the deployment stops it.
  */
+import { failureFields } from '../error-log.js';
 import type { Logger } from '../logging.js';
 import type { ItemKey, PendingPage, SweepCheckpointStore } from '../store/types.js';
 import type { ShardIndex, ShardReport } from '../sweep.js';
@@ -193,10 +194,7 @@ async function archiveOne(
       return 'stopped';
     }
     count(tally, ProcessingMetric.failures);
-    log.error('archiving the decision failed; will retry', {
-      error: (err as Error).message,
-      errorName: (err as Error).name,
-    });
+    log.error('archiving the decision failed; will retry', failureFields(err));
     return 'retry';
   }
 }

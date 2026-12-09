@@ -22,7 +22,7 @@ import { failureFields, logFailure } from '../error-log.js';
 import { createLogger, type Logger } from '../logging.js';
 import { CognitoCollectorIdentity } from '../store/cognito.js';
 import { documentClient, DynamoControlStore } from '../store/dynamo.js';
-import { SchemaUnavailable } from '../store/schema-revisions.js';
+import { SCHEMA_UNAVAILABLE_MESSAGE, SchemaUnavailable } from '../store/schema-revisions.js';
 import type { CollectorIdentity, ControlStore } from '../store/types.js';
 import {
   createCollector,
@@ -93,7 +93,7 @@ export function createHandler(deps: AdminHandlerDeps) {
     const body = () => parseJsonBody(event, MAX_ADMIN_BODY_BYTES);
     const withBody = async (fn: (value: unknown) => Promise<AdminResult>) => {
       const b = body();
-      if (b.problem) return problem(400, requestId, b.problem);
+      if (!b.ok) return problem(400, requestId, b.message);
       return wrap(await fn(b.value), requestId);
     };
     const notFound = () => problem(404, requestId, `no route for ${route}`);
@@ -140,9 +140,7 @@ export function createHandler(deps: AdminHandlerDeps) {
     } catch (err) {
       if (err instanceof SchemaUnavailable) {
         log.warn('active schema unavailable', failureFields(err.cause));
-        return toResult(
-          problem(503, requestId, 'the active schema could not be read; retry shortly'),
-        );
+        return toResult(problem(503, requestId, SCHEMA_UNAVAILABLE_MESSAGE));
       }
       // A category and AWS's identifiers only: an error's text can quote the request or a value.
       logFailure(log, 'admin request failed', err);
