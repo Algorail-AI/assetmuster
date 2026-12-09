@@ -625,11 +625,12 @@ export class IngestionStack extends Stack {
       },
     });
     // Verifies the collector's Cognito access token (signature, issuer, expiry, scope) and
-    // passes the client id to the ingest function. Cached per token for five minutes.
+    // passes the client id to the ingest function. No result cache: the gateway never sees a
+    // token's expiry, so a cached allow could outlive the token; every request is checked.
     const jwt = new HttpLambdaAuthorizer('CollectorToken', this.authorizerFunction, {
       responseTypes: [HttpLambdaResponseType.SIMPLE],
       identitySource: ['$request.header.Authorization'],
-      resultsCacheTtl: Duration.minutes(5),
+      resultsCacheTtl: Duration.seconds(0),
     });
     const ingestIntegration = new HttpLambdaIntegration('IngestIntegration', this.ingestFunction);
     this.api.addRoutes({

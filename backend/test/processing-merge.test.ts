@@ -446,7 +446,10 @@ describe('stored decision validation: snapshot scopes, source-scoped identifiers
         { enabled: true, allowedFields: ['plain'] },
       ),
     ).toThrow(/may not retract field fresh/);
-    expect(() => check({ scope: ['nope'] })).toThrow(/scope names nope/);
+    // A name the schema does not have came from the damaged item: the reason does not repeat it.
+    expect(() => check({ scope: ['nope'] })).toThrow(
+      /^stored observation scope names a field that is not in its schema revision$/,
+    );
   });
 
   it('refuses a source-scoped identifier naming another source, a wrong global namespace, and an oversized value', () => {

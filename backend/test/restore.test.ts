@@ -35,6 +35,7 @@ import {
 } from '../src/rebuild/run.js';
 import { DynamoObservationStore } from '../src/store/dynamo.js';
 import type { SourceRecord } from '../src/store/types.js';
+import { createLogger, type Logger } from '../src/logging.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
 import { FakeRestoreStore, inventoryItems } from './rebuild-fakes.js';
@@ -250,10 +251,16 @@ async function copy(rs: FakeRestoreStore, snapshot: AttrMap[], runId = 'r-1') {
 const FRESH_OBS = 'muster-dev-observations-g2';
 const FRESH_CTL = 'muster-dev-control-g2';
 
-function stepDeps(rs: FakeRestoreStore, stage: Stage, shards: number, remaining: () => number) {
+function stepDeps(
+  rs: FakeRestoreStore,
+  stage: Stage,
+  shards: number,
+  remaining: () => number,
+  log: Logger = silentLog,
+) {
   return {
     store: rs,
-    log: silentLog,
+    log,
     now: () => new Date(CUTOFF),
     remainingMs: remaining,
     targetTable: 'muster-dev-inventory-g2',
@@ -276,6 +283,7 @@ async function restore(
     callsPerInvocation?: number;
     /** Runs between the stages: what happens while the inventory stage is deployed. */
     between?: () => void;
+    log?: Logger;
   } = {},
 ): Promise<RunSummary> {
   const { shards = 1, runId = 'r-1', callsPerInvocation = 1_000_000 } = opts;
@@ -286,8 +294,12 @@ async function restore(
     for (let round = 0; round < 5_000 && !next; round++) {
       for (let shard = 0; shard < (rs.runs.has(runId) ? shards : 1); shard++) {
         let calls = 0;
-        const d = stepDeps(rs, stage, shards, () =>
-          calls++ < callsPerInvocation ? RESERVE_MS + 1 : 0,
+        const d = stepDeps(
+          rs,
+          stage,
+          shards,
+          () => (calls++ < callsPerInvocation ? RESERVE_MS + 1 : 0),
+          opts.log,
         );
         const action = rs.runs.has(runId) ? 'continue' : 'start';
         try {
@@ -758,6 +770,38 @@ describe('evidence restore: stops', () => {
     const { rs } = freshTables();
     await copy(rs, controlSnapshot(store));
     await stopsWith(rs, /unusable: schema revision 7 does not exist/);
+  });
+
+  it('saves and logs a fixed reason for an occurrence object that is not JSON or names no real schema revision', async () => {
+    const CANARY = 'CANARY-stored-text-9Kp';
+    const lines: string[] = [];
+    const log = createLogger({ service: 'rebuild' }, (l) => lines.push(l));
+    const obs = observe('cmdb');
+    const occ = ingest(obs);
+    const key = evidenceKeys.occurrence(
+      occ.sourceId,
+      obs.receivedAt,
+      occ.observationId,
+      occ.instance,
+    );
+    const body = store.objects.get(key)!;
+    const reasons: string[] = [];
+    for (const [damaged, reason] of [
+      [`{"note":${CANARY}}`, /unusable: .*not valid JSON\./],
+      [
+        body.replace('"schemaRevision":"1"', `"schemaRevision":"${CANARY}"`),
+        /unusable: .*invalid schema revision\./,
+      ],
+    ] as const) {
+      store.objects.set(key, damaged);
+      const { rs } = freshTables();
+      await copy(rs, controlSnapshot(store));
+      const s = await restore(rs, { log });
+      expect(s.stopped?.reason).toMatch(reason);
+      reasons.push(String(s.stopped?.reason));
+    }
+    expect(reasons.join('\n')).not.toContain(CANARY);
+    expect(lines.join('\n')).not.toContain(CANARY);
   });
 
   it('stops on an occurrence object that names no occurrence, or a malformed receivedAt', async () => {

@@ -6,14 +6,72 @@
  * instead: signature against the user pool's published keys (cached), token use
  * "access", issuer, expiry, and the ingest scope. Any registered client of the pool
  * is acceptable at this layer; the ingest handler then maps the client id to a
- * collector and its allowed sources. Results are cached by API Gateway per token.
+ * collector and its allowed sources. API Gateway does not cache the result: every request's
+ * token is checked here, and every request's collector at ingest.
+ *
+ * A refusal is logged with a fixed reason chosen by the token library's error class, never the
+ * library's message, which can repeat parts of the unverified token.
  */
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
+import {
+  FetchError,
+  JwkInvalidKtyError,
+  JwkInvalidUseError,
+  JwksNotAvailableInCacheError,
+  JwksValidationError,
+  JwkValidationError,
+  JwtExpiredError,
+  JwtInvalidClaimError,
+  JwtInvalidSignatureAlgorithmError,
+  JwtInvalidSignatureError,
+  JwtNotBeforeError,
+  JwtParseError,
+  JwtWithoutValidKidError,
+  KidNotFoundInJwksError,
+  WaitPeriodNotYetEndedJwkError,
+} from 'aws-jwt-verify/error';
 import type {
   APIGatewayRequestAuthorizerEventV2,
   APIGatewaySimpleAuthorizerWithContextResult,
 } from 'aws-lambda';
-import { createLogger } from '../logging.js';
+import { createLogger, type Logger } from '../logging.js';
+
+/** Why a token was refused, as logged: a fixed list, never the token library's text. */
+export type RejectionReason =
+  | 'expired'
+  | 'not-yet-valid'
+  | 'bad-signature'
+  | 'unknown-key'
+  | 'malformed'
+  | 'invalid-claim'
+  | 'keys-unavailable'
+  | 'other';
+
+/** The reason for a verification error, by its class. Order matters: expiry is also a claim. */
+export function rejectionReason(err: unknown): RejectionReason {
+  if (err instanceof JwtExpiredError) return 'expired';
+  if (err instanceof JwtNotBeforeError) return 'not-yet-valid';
+  if (err instanceof JwtInvalidSignatureError || err instanceof JwtInvalidSignatureAlgorithmError)
+    return 'bad-signature';
+  if (
+    err instanceof KidNotFoundInJwksError ||
+    err instanceof JwtWithoutValidKidError ||
+    err instanceof WaitPeriodNotYetEndedJwkError
+  )
+    return 'unknown-key';
+  if (err instanceof JwtParseError) return 'malformed';
+  if (err instanceof JwtInvalidClaimError) return 'invalid-claim';
+  if (
+    err instanceof FetchError ||
+    err instanceof JwksNotAvailableInCacheError ||
+    err instanceof JwksValidationError ||
+    err instanceof JwkValidationError ||
+    err instanceof JwkInvalidUseError ||
+    err instanceof JwkInvalidKtyError
+  )
+    return 'keys-unavailable';
+  return 'other';
+}
 
 export interface AuthorizerContext extends Record<string, string> {
   clientId: string;
@@ -25,8 +83,11 @@ export interface TokenVerifier {
   verify(token: string): Promise<{ client_id?: string; sub?: string; scope?: string }>;
 }
 
-export function createAuthorizer(verifier: TokenVerifier, requiredScope: string) {
-  const log = createLogger({ service: 'authorizer' });
+export function createAuthorizer(
+  verifier: TokenVerifier,
+  requiredScope: string,
+  log: Logger = createLogger({ service: 'authorizer' }),
+) {
   const deny = (): APIGatewaySimpleAuthorizerWithContextResult<AuthorizerContext> => ({
     isAuthorized: false,
     context: { clientId: '', scope: '' },
@@ -51,7 +112,7 @@ export function createAuthorizer(verifier: TokenVerifier, requiredScope: string)
       return { isAuthorized: true, context: { clientId, scope: scopes.join(' ') } };
     } catch (err) {
       log.warn('token rejected', {
-        reason: (err as Error).message,
+        reason: rejectionReason(err),
         requestId: event.requestContext?.requestId,
       });
       return deny();

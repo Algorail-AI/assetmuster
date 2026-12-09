@@ -2,8 +2,9 @@
 import { compileSchema, DEFAULT_CLEARANCE } from '@muster/shared';
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { describe, expect, it } from 'vitest';
-import { createHandler, DynamoReadStore } from '../src/read/handler.js';
+import { createHandler, DynamoReadStore, readDynamoClient } from '../src/read/handler.js';
 import type { ReviewStore } from '../src/read/review.js';
+import { BOUNDED_REQUESTS } from '../src/store/bounded-requests.js';
 import type { ChangeStore } from '../src/read/changes.js';
 import type { SearchStore } from '../src/read/search.js';
 import { getAsset, listAssets } from '../src/read/service.js';
@@ -339,6 +340,15 @@ describe('read handler errors', () => {
       ev('GET /v1/assets/{assetId}', { pathParameters: { assetId: '%E0%A4%A' } }),
     )) as { statusCode: number };
     expect(bad.statusCode).toBe(404);
+  });
+});
+
+describe("the read functions' DynamoDB client", () => {
+  it('makes at most three attempts at a call, each with bounded connection, request and socket times', async () => {
+    const client = readDynamoClient();
+    expect(await client.config.maxAttempts()).toBe(3);
+    const handler = client.config.requestHandler as unknown as { configProvider: Promise<unknown> };
+    expect(await handler.configProvider).toMatchObject(BOUNDED_REQUESTS);
   });
 });
 

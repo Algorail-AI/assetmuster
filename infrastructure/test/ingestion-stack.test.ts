@@ -76,11 +76,12 @@ describe('ingestion stack', () => {
     const byKey = Object.fromEntries(routes.map((r) => [r.RouteKey, r]));
     expect(byKey['POST /v1/observations']!.AuthorizationType).toBe('CUSTOM');
     expect(byKey['POST /v1/observations/batch']!.AuthorizationType).toBe('CUSTOM');
+    // No result cache: every request's token is verified, so an allow never outlives its token.
     template.hasResourceProperties('AWS::ApiGatewayV2::Authorizer', {
       AuthorizerType: 'REQUEST',
       AuthorizerPayloadFormatVersion: '2.0',
       EnableSimpleResponses: true,
-      AuthorizerResultTtlInSeconds: 300,
+      AuthorizerResultTtlInSeconds: 0,
       IdentitySource: ['$request.header.Authorization'],
     });
     const adminKeys = [

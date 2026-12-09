@@ -266,7 +266,9 @@ paths:
       - { in: path, name: collectorId, required: true, schema: { type: string } }
     put:
       summary: Enable, disable, or re-scope a collector
-      description: Takes effect for new requests within the gateway's five-minute authorizer cache.
+      description: >-
+        Takes effect on the collector's next request, apart from one already in progress: a
+        disabled collector's token, still within its 15-minute life, is refused from then on.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator]
       x-muster-iam: /iam/v1/collectors/{collectorId}
@@ -293,12 +295,12 @@ paths:
     delete:
       summary: Revoke a collector (deletes its credentials and records)
       description: >-
-        The record is first marked disabled and deleting (requests are refused at ingest
-        immediately, and no update can re-enable it), then its app client is deleted (no new
-        tokens), then its records are removed. A failure part-way leaves the marked record; a
-        repeated DELETE resumes and finishes. Tokens already issued are
-        refused by the disabled record; they expire within 15 minutes plus the gateway's
-        five-minute authorizer cache.
+        The record is first marked disabled and deleting (the collector's next request is
+        refused, apart from one already in progress, and no update can re-enable it), then its
+        app client is deleted (no new tokens), then its records are removed. A failure part-way
+        leaves the marked record; a repeated DELETE resumes and finishes. A token already issued
+        is refused from the first step on, though it stays within its 15-minute life: the life
+        of a token is not permission to submit.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator]
       x-muster-iam: /iam/v1/collectors/{collectorId}
@@ -398,8 +400,18 @@ paths:
         break. UTF-8 with a byte-order mark, CRLF line endings. Lists are joined with "; ",
         objects and artifact references are JSON. Fields above the caller's clearance
         (ADR-0012) are left out of the default columns and refused by name, and fields marked
-        `exportable: false` are never exported. Each export, and each refusal, is logged as an
-        audit event with the clearance and roles it ran under. Served by its own function:
+        `exportable: false` are never exported. Every storage read the export makes is bounded
+        by one deadline, 24 seconds after it starts. Audit: once the caller is authorized, the
+        function logs `inventory.export.started` with the request id and the clearance and roles
+        it runs under, then `inventory.export.finished` with the status and a reason code for
+        every outcome it handles: the file, a refusal, 413, either 503, or a failure (500). A
+        refusal records the asset type only if the schema defines it, the requested column names
+        the schema defines, and how many others were asked for, never the text as sent. A
+        function stopped before it answers (out of memory, or the platform's own timeout) leaves
+        only the started line. A request refused before the function runs (by the gateway's
+        limits, for example) has no audit line: it is only in the gateway's access log. A caller
+        the function's access check refuses is logged by that check, with a fixed reason, not as
+        an export. Served by its own function:
         at most two exports run at once, and they start at most once a second (burst 3); a
         caller over either limit gets 429, 503, or 500 without a request id, and should retry
         later.
@@ -438,6 +450,11 @@ paths:
         '413':
           description: >-
             More than 25,000 assets, a file too large to send, or more than 20 seconds of work
+        '503':
+          description: >-
+            The inventory did not answer in time (`reason: storage-timeout`), or the export
+            reached its 24-second deadline (`reason: hard-stop`); nothing is wrong with the
+            request, so try again. Without a request id, the gateway's own limit (above).
   /v1/assets/{assetId}:
     parameters:
       - { in: path, name: assetId, required: true, schema: { type: string } }

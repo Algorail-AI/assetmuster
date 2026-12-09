@@ -11,11 +11,15 @@ import { isCleared, type CompiledSchema, type Sensitivity } from '@muster/shared
 import { isUlid } from '../ids.js';
 
 export interface ReadStore {
-  /** Asset ids of a type in key order, after `startAfter`, at most `limit`; `more` when another page exists. */
+  /**
+   * Asset ids of a type in key order, after `startAfter`, at most `limit`; `more` when another
+   * page exists. With a deadline, as getCurrent.
+   */
   listType(
     assetType: string,
     startAfter: string | undefined,
     limit: number,
+    deadline?: Deadline,
   ): Promise<{ assetIds: string[]; more: boolean }>;
   /**
    * Current records by asset id; absent ids are missing from the map. With a deadline, no read or
@@ -25,10 +29,14 @@ export interface ReadStore {
     assetIds: string[],
     deadline?: Deadline,
   ): Promise<Map<string, Record<string, unknown>>>;
-  getActiveSchema(): Promise<CompiledSchema | undefined>;
+  /** The active schema, compiled. With a deadline, as getCurrent. */
+  getActiveSchema(deadline?: Deadline): Promise<CompiledSchema | undefined>;
 }
 
-/** A search's hard stop: no call starts once it has passed, and one still running is cancelled. */
+/**
+ * A request's hard stop (a search's or an export's): no call starts once it has passed, and one
+ * still running is cancelled.
+ */
 export interface Deadline {
   expired(): boolean;
   /** Fires at the stop; the store hands it to each DynamoDB call. */

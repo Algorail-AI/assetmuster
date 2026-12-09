@@ -3,6 +3,7 @@ import { parseConfigText } from '@muster/shared';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { archiveShard } from '../src/archive/shard.js';
 import { ingest, type IngestDeps } from '../src/ingest/service.js';
+import { createLogger } from '../src/logging.js';
 import { occurrenceArchiveBody } from '../src/occurrence.js';
 import type { CollectorRecord, SourceRecord } from '../src/store/types.js';
 import { FakeControlStore, FakeEvidenceStore, FakeObservationStore, silentLog } from './fakes.js';
@@ -225,6 +226,37 @@ describe('ingest', () => {
     expect(
       (await ingest(deps, req(good, false, { ...collector, enabled: false }))).statusCode,
     ).toBe(403);
+  });
+
+  it("logs a refused source as a reason code, naming it only when it is a registered source's id", async () => {
+    // A source id the collector may not use is the caller's text: well formed or not, it may be
+    // something confidential typed in the wrong place. Only a registered source's id is logged.
+    const CANARY = 'canary-secret-source-9x';
+    const lines: string[] = [];
+    const log = createLogger({ service: 'ingest' }, (l) => lines.push(l));
+    const withLog = { ...deps, log };
+    const good = OBS('valid/virtual-system-snapshot.json');
+    const narrowed = { ...collector, sourceIds: ['some-other-source'] };
+    for (const sourceId of [CANARY, `Not A Source Id ${CANARY}!`]) {
+      const r = await ingest(withLog, req({ ...good, sourceId }, false, narrowed));
+      expect(r.statusCode).toBe(403);
+      const line = JSON.parse(lines.at(-1)!);
+      expect(line).toMatchObject({
+        level: 'warn',
+        reason: 'source-not-allowed',
+        sourceKnown: false,
+      });
+      expect(line).not.toHaveProperty('sourceId');
+      expect(lines.at(-1)).not.toContain(CANARY);
+    }
+    // A registered source the collector may not use is named.
+    const r = await ingest(withLog, req(good, false, narrowed));
+    expect(r.statusCode).toBe(403);
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({
+      reason: 'source-not-allowed',
+      sourceKnown: true,
+      sourceId: 'example-cmdb',
+    });
   });
 
   it('refuses to ingest without an active schema', async () => {

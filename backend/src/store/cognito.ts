@@ -26,8 +26,8 @@ export class CognitoCollectorIdentity implements CollectorIdentity {
         ExplicitAuthFlows: [],
         PreventUserExistenceErrors: 'ENABLED',
         EnableTokenRevocation: true,
-        // Short-lived: a disabled or deleted collector stops working within this plus the
-        // gateway's authorizer cache (ADR-0010).
+        // Short-lived. A token's life is not permission to submit: a disabled or deleted
+        // collector's next request is refused whatever its token's age (ADR-0010).
         AccessTokenValidity: 15,
         TokenValidityUnits: { AccessToken: 'minutes' },
       }),

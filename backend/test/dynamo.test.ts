@@ -3,15 +3,23 @@ import {
   TransactWriteCommand,
   type DynamoDBDocumentClient,
 } from '@aws-sdk/lib-dynamodb';
+import { compileSchema, DEFAULT_CLEARANCE } from '@muster/shared';
+import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { ulid } from 'ulid';
 import { describe, expect, it } from 'vitest';
+import { createHandler as createAdminHandler } from '../src/admin/handler.js';
+import { getSchema, putSource, schemaForCaller } from '../src/admin/service.js';
+import { createHandler as createIngestHandler } from '../src/ingest/handler.js';
+import { controlKeys } from '../src/keys.js';
 import { DynamoControlStore } from '../src/store/dynamo.js';
+import { SchemaUnavailable, SCHEMA_CACHE_VERSIONS } from '../src/store/schema-revisions.js';
 import {
   CollectorExistsError,
   ConcurrentUpdateError,
   type CollectorRecord,
   type SourceRecord,
 } from '../src/store/types.js';
+import { FakeEvidenceStore, FakeIdentity, FakeObservationStore, silentLog } from './fakes.js';
 
 /** A stand-in for the DynamoDB client that scripts which transaction items "fail their condition". */
 function stubClient(
@@ -207,5 +215,363 @@ describe('DynamoControlStore registry writes', () => {
         ExpressionAttributeValues: { ':v': 3 },
       });
     }
+  });
+});
+
+const keyOf = (k: { pk: string; sk: string }) => `${k.pk}|${k.sk}`;
+
+/**
+ * A stand-in for the control table just after a change: a strongly consistent read sees the
+ * current items, an eventually consistent one may still see the old ones (`stale`, absent where
+ * a key is missing). Schema activations update the current items as the real transaction would.
+ */
+function twoViews(
+  current: Map<string, Record<string, unknown>>,
+  stale: Map<string, Record<string, unknown>>,
+  onGet: (key: string) => void = () => undefined,
+) {
+  const gets: { key: string; consistent: boolean }[] = [];
+  const doc = {
+    async send(cmd: GetCommand | TransactWriteCommand) {
+      if (cmd instanceof GetCommand) {
+        const key = keyOf(cmd.input.Key as { pk: string; sk: string });
+        const consistent = cmd.input.ConsistentRead === true;
+        gets.push({ key, consistent });
+        onGet(key);
+        const item = (consistent ? current : stale).get(key);
+        return { Item: item ? structuredClone(item) : undefined };
+      }
+      // A schema activation: the version item and the pointer, guarded on the pointer read.
+      const [version, pointer] = cmd.input.TransactItems ?? [];
+      const active = keyOf(controlKeys.schemaActive());
+      if (pointer?.Put && keyOf(pointer.Put.Item as { pk: string; sk: string }) === active) {
+        const held = current.get(active)?.version;
+        const guard = pointer.Put.ExpressionAttributeValues?.[':v'];
+        if (held !== guard)
+          throw Object.assign(new Error('cancelled'), {
+            name: 'TransactionCanceledException',
+            CancellationReasons: [{ Code: 'None' }, { Code: 'ConditionalCheckFailed' }],
+          });
+        current.set(keyOf(version!.Put!.Item as { pk: string; sk: string }), version!.Put!.Item!);
+        current.set(active, pointer.Put.Item!);
+      }
+      return {};
+    },
+  };
+  return { doc: doc as unknown as DynamoDBDocumentClient, gets };
+}
+
+/** A schema document that leaves out every setting it can, defaults included. */
+const schemaDoc = (ownerSensitivity?: 'restricted') => ({
+  schemaVersion: '1.0',
+  assetTypes: [{ name: 'server', label: 'Server' }],
+  identifierTypes: [{ name: 'k', label: 'k', strength: 'strong', namespace: { kind: 'global' } }],
+  fields: [
+    { name: 'hostname', label: 'Hostname', type: 'string' },
+    {
+      name: 'owner',
+      label: 'Owner',
+      type: 'enum',
+      allowedValues: ['ops', 'dev'],
+      default: 'ops',
+      ...(ownerSensitivity ? { sensitivity: ownerSensitivity } : {}),
+    },
+  ],
+});
+
+const schemaItems = (version: number, document: unknown) =>
+  [
+    [keyOf(controlKeys.schemaActive()), { ...controlKeys.schemaActive(), version }],
+    [
+      keyOf(controlKeys.schemaVersion(version)),
+      {
+        ...controlKeys.schemaVersion(version),
+        version,
+        activatedAt: `2026-12-0${version}T00:00:00.000Z`,
+        document,
+      },
+    ],
+  ] as const;
+
+describe('DynamoControlStore reads the current control items', () => {
+  const collectorItem = (record: CollectorRecord) => ({
+    ...controlKeys.collector(record.collectorId),
+    record,
+  });
+  const clientLink = { ...controlKeys.client('client-1'), collectorId: 'c1' };
+  const sourceItem = (record: SourceRecord) => ({ ...controlKeys.source(record.sourceId), record });
+
+  it('sees a collector disabled or deleted a moment ago', async () => {
+    const disabled = { ...collector, enabled: false };
+    const stale = new Map<string, Record<string, unknown>>([
+      [keyOf(clientLink), clientLink],
+      [keyOf(controlKeys.collector('c1')), collectorItem(collector)],
+    ]);
+    const now = new Map<string, Record<string, unknown>>([
+      [keyOf(clientLink), clientLink],
+      [keyOf(controlKeys.collector('c1')), collectorItem(disabled)],
+    ]);
+    const store = new DynamoControlStore(twoViews(now, stale).doc, 'control');
+    expect(await store.getCollectorByClientId('client-1')).toMatchObject({ enabled: false });
+    // Deleted: the client link and the record are gone.
+    const gone = new DynamoControlStore(twoViews(new Map(), stale).doc, 'control');
+    expect(await gone.getCollectorByClientId('client-1')).toBeUndefined();
+    expect(await gone.getCollector('c1')).toBeUndefined();
+  });
+
+  it('sees a source narrowed a moment ago', async () => {
+    const narrowed = { ...source, allowedAssetTypes: ['printer'], allowedFields: ['toner'] };
+    const store = new DynamoControlStore(
+      twoViews(
+        new Map([[keyOf(controlKeys.source('s1')), sourceItem(narrowed)]]),
+        new Map([[keyOf(controlKeys.source('s1')), sourceItem(source)]]),
+      ).doc,
+      'control',
+    );
+    expect(await store.getSource('s1')).toMatchObject({
+      allowedAssetTypes: ['printer'],
+      allowedFields: ['toner'],
+    });
+  });
+
+  it('applies a sensitivity raised a moment ago to what GET /v1/schema shows', async () => {
+    // Version 1 showed owner to everyone; version 2, just activated, makes it restricted.
+    const stale = new Map<string, Record<string, unknown>>(schemaItems(1, schemaDoc()));
+    const now = new Map<string, Record<string, unknown>>([
+      ...schemaItems(1, schemaDoc()),
+      ...schemaItems(2, schemaDoc('restricted')),
+    ]);
+    const store = new DynamoControlStore(twoViews(now, stale).doc, 'control');
+    const r = await getSchema(
+      { control: store, identity: new FakeIdentity(), log: silentLog, now: () => new Date() },
+      'internal',
+    );
+    const body = r.body as { version: number; document: { fields: Record<string, unknown>[] } };
+    expect(body.version).toBe(2);
+    const owner = body.document.fields.find((f) => f.name === 'owner')!;
+    expect(owner).not.toHaveProperty('default');
+    expect(owner).not.toHaveProperty('allowedValues');
+  });
+
+  it("decides between creating and updating a source on the source's current item", async () => {
+    const existing = { ...source, sourceId: 's1', createdAt: '2025-05-05T00:00:00.000Z' };
+    const now = new Map<string, Record<string, unknown>>([
+      ...schemaItems(1, schemaDoc()),
+      [keyOf(controlKeys.source('s1')), sourceItem(existing)],
+    ]);
+    // Created a moment ago: an eventually consistent read may not find it yet.
+    const stale = new Map<string, Record<string, unknown>>(schemaItems(1, schemaDoc()));
+    const store = new DynamoControlStore(twoViews(now, stale).doc, 'control');
+    const r = await putSource(
+      {
+        control: store,
+        identity: new FakeIdentity(),
+        log: silentLog,
+        now: () => new Date('2026-12-09T00:00:00.000Z'),
+      },
+      's1',
+      { displayName: 's', defaultObservationMode: 'snapshot' },
+    );
+    expect(r.statusCode).toBe(200);
+    expect((r.body as { source: SourceRecord }).source.createdAt).toBe('2025-05-05T00:00:00.000Z');
+  });
+
+  it('activates a schema over the current pointer, not a stale one', async () => {
+    const stale = new Map<string, Record<string, unknown>>(schemaItems(3, schemaDoc()));
+    const now = new Map<string, Record<string, unknown>>([
+      ...schemaItems(3, schemaDoc()),
+      ...schemaItems(4, schemaDoc()),
+    ]);
+    const store = new DynamoControlStore(twoViews(now, stale).doc, 'control', async () => {});
+    expect(await store.putSchema(schemaDoc(), '2026-12-09T00:00:00.000Z')).toBe(5);
+  });
+
+  it('reads every control item strongly', async () => {
+    const items = new Map<string, Record<string, unknown>>([
+      ...schemaItems(1, schemaDoc()),
+      [keyOf(clientLink), clientLink],
+      [keyOf(controlKeys.collector('c1')), collectorItem(collector)],
+      [keyOf(controlKeys.source('s1')), sourceItem(source)],
+    ]);
+    const { doc, gets } = twoViews(items, new Map());
+    const store = new DynamoControlStore(doc, 'control');
+    await store.getCollectorByClientId('client-1');
+    await store.getSource('s1');
+    await store.getActiveSchema();
+    await store.getRegistryVersion();
+    expect(gets.length).toBeGreaterThan(5);
+    expect(gets.every((g) => g.consistent)).toBe(true);
+  });
+});
+
+describe('DynamoControlStore caches schema revisions by version', () => {
+  const pointer = keyOf(controlKeys.schemaActive());
+  const revision = (v: number) => keyOf(controlKeys.schemaVersion(v));
+  const reads = (gets: { key: string }[], key: string) => gets.filter((g) => g.key === key).length;
+
+  it('reads the pointer on every request and each revision once', async () => {
+    const items = new Map<string, Record<string, unknown>>(schemaItems(1, schemaDoc()));
+    const { doc, gets } = twoViews(items, new Map());
+    const store = new DynamoControlStore(doc, 'control');
+    for (let i = 0; i < 3; i++) expect((await store.getActiveSchema())!.version).toBe(1);
+    expect(reads(gets, pointer)).toBe(3);
+    expect(reads(gets, revision(1))).toBe(1);
+    // A warm instance sees the pointer move on, and reads only the new revision.
+    for (const [k, v] of schemaItems(2, schemaDoc('restricted'))) items.set(k, v);
+    const active = (await store.getActiveSchema())!;
+    expect(active.version).toBe(2);
+    expect(active.compiled.fields.get('owner')!.sensitivity).toBe('restricted');
+    await store.getActiveSchema();
+    expect(reads(gets, revision(2))).toBe(1);
+    expect(reads(gets, pointer)).toBe(5);
+  });
+
+  it('retries a failed revision read on the next request, and never caches it', async () => {
+    const items = new Map<string, Record<string, unknown>>(schemaItems(1, schemaDoc()));
+    let failures = 1;
+    const { doc, gets } = twoViews(items, new Map(), (key) => {
+      if (key === revision(1) && failures-- > 0)
+        throw Object.assign(new Error('throttled'), { name: 'ThrottlingException' });
+    });
+    const store = new DynamoControlStore(doc, 'control');
+    await expect(store.getActiveSchema()).rejects.toBeInstanceOf(SchemaUnavailable);
+    expect((await store.getActiveSchema())!.version).toBe(1);
+    await store.getActiveSchema();
+    expect(reads(gets, revision(1))).toBe(2);
+  });
+
+  it('caches only a revision that compiled', async () => {
+    const items = new Map<string, Record<string, unknown>>(
+      schemaItems(1, { schemaVersion: 'not a schema' }),
+    );
+    const { doc, gets } = twoViews(items, new Map());
+    const store = new DynamoControlStore(doc, 'control');
+    await expect(store.getActiveSchema()).rejects.toBeInstanceOf(SchemaUnavailable);
+    await expect(store.getActiveSchema()).rejects.toBeInstanceOf(SchemaUnavailable);
+    expect(reads(gets, revision(1))).toBe(2);
+  });
+
+  it(`keeps at most the ${SCHEMA_CACHE_VERSIONS} most recent versions`, async () => {
+    const items = new Map<string, Record<string, unknown>>();
+    const { doc, gets } = twoViews(items, new Map());
+    const store = new DynamoControlStore(doc, 'control');
+    for (let v = 1; v <= SCHEMA_CACHE_VERSIONS + 2; v++) {
+      for (const [k, i] of schemaItems(v, schemaDoc())) items.set(k, i);
+      await store.getActiveSchema();
+    }
+    // The pointer moves back (a restore, say): the oldest kept version is still cached, the
+    // ones before it were let go.
+    for (const v of [3, 2]) {
+      items.set(pointer, { ...controlKeys.schemaActive(), version: v });
+      expect((await store.getActiveSchema())!.version).toBe(v);
+    }
+    expect(reads(gets, revision(3))).toBe(1);
+    expect(reads(gets, revision(2))).toBe(2);
+  });
+
+  it('answers GET /v1/schema the same cold and warm, for each clearance, from the document as written', async () => {
+    const document = schemaDoc();
+    const compiled = compileSchema(document);
+    const bodies = async (order: ('internal' | 'restricted')[]) => {
+      const items = new Map<string, Record<string, unknown>>(schemaItems(1, document));
+      const control = new DynamoControlStore(twoViews(items, new Map()).doc, 'control');
+      const deps = { control, identity: new FakeIdentity(), log: silentLog, now: () => new Date() };
+      const out: Record<string, unknown> = {};
+      for (const c of order) out[c] = (await getSchema(deps, c)).body;
+      return out;
+    };
+    const a = await bodies(['internal', 'restricted']);
+    const b = await bodies(['restricted', 'internal']);
+    expect(a).toEqual(b);
+    for (const c of ['internal', 'restricted'] as const)
+      expect((a[c] as { document: unknown }).document).toEqual(
+        schemaForCaller(document, compiled, c),
+      );
+    // Nothing the compiler fills in (defaults) appears: the stored document, as written.
+    expect((a.restricted as { document: unknown }).document).toEqual(document);
+  });
+});
+
+describe('a schema that cannot be read answers 503', () => {
+  const failing = () => {
+    const items = new Map<string, Record<string, unknown>>([
+      ...schemaItems(1, schemaDoc()),
+      [
+        keyOf(controlKeys.client('client-1')),
+        { ...controlKeys.client('client-1'), collectorId: 'c1' },
+      ],
+      [
+        keyOf(controlKeys.collector('c1')),
+        { ...controlKeys.collector('c1'), record: { ...collector, sourceIds: ['s1'] } },
+      ],
+      [keyOf(controlKeys.source('s1')), { ...controlKeys.source('s1'), record: source }],
+    ]);
+    return new DynamoControlStore(
+      twoViews(items, new Map(), (key) => {
+        if (key === keyOf(controlKeys.schemaVersion(1)))
+          throw Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+      }).doc,
+      'control',
+    );
+  };
+
+  it('to a collector, which may retry', async () => {
+    const handler = createIngestHandler({
+      control: failing(),
+      observations: new FakeObservationStore(),
+      evidence: new FakeEvidenceStore(),
+      maxBatchSize: 10,
+      observationHotDays: 400,
+      now: () => new Date('2026-12-09T12:00:00Z'),
+      requiredScope: 'muster-ingest/observations:write',
+      log: silentLog,
+    });
+    const r = (await handler({
+      routeKey: 'POST /v1/observations',
+      rawPath: '/v1/observations',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sourceId: 's1' }),
+      isBase64Encoded: false,
+      requestContext: {
+        requestId: 'gw-1',
+        authorizer: {
+          lambda: { clientId: 'client-1', scope: 'muster-ingest/observations:write' },
+        },
+      },
+    } as unknown as APIGatewayProxyEventV2)) as { statusCode: number; body: string };
+    expect(r.statusCode).toBe(503);
+    expect(JSON.parse(r.body)).toMatchObject({ requestId: 'gw-1' });
+  });
+
+  it('to GET /v1/schema', async () => {
+    const issuer = 'https://issuer.example.com/pool';
+    const handler = createAdminHandler({
+      control: failing(),
+      identity: new FakeIdentity(),
+      access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
+      now: () => new Date(),
+      log: silentLog,
+    });
+    const r = (await handler({
+      routeKey: 'GET /v1/schema',
+      rawPath: '/v1/schema',
+      headers: {},
+      requestContext: {
+        requestId: 'gw-2',
+        authorizer: {
+          jwt: {
+            claims: {
+              iss: issuer,
+              token_use: 'access',
+              client_id: 'web',
+              sub: 'u1',
+              'cognito:groups': ['muster-reader'],
+            },
+          },
+        },
+      },
+    } as unknown as APIGatewayProxyEventV2)) as { statusCode: number };
+    expect(r.statusCode).toBe(503);
   });
 });

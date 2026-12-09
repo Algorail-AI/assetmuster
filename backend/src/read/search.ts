@@ -17,8 +17,8 @@
  * (cut short at the first query it would need), so every request makes progress however slow the
  * index is. A page that is not full by then is returned as it is, marked `partial`, with a cursor
  * to continue. SEARCH_HARD_STOP_MS, counted from the start of the request, is a deadline on all
- * of it: after it no index query or record read starts, the first batch's included, and a call
- * still running is cancelled. A batch cut off there goes back unread, and a request that read
+ * of it, the schema read included: after it no index query or record read starts, the first
+ * batch's included, and a call still running is cancelled. A batch cut off there goes back unread, and a request that read
  * nothing by then answers 503, to be tried again.
  *
  * Guards (ADR-0012): a filter or sort on a field above the
@@ -176,7 +176,14 @@ async function searchWithin(
   started: number,
   deadline: Deadline,
 ): Promise<ReadResult> {
-  const schema = await store.getActiveSchema();
+  let schema: CompiledSchema | undefined;
+  try {
+    schema = await store.getActiveSchema(deadline);
+  } catch (err) {
+    // The schema read ran into the hard stop: nothing was read, so try again.
+    if (err instanceof ReadDeadline) return tooSlow();
+    throw err;
+  }
   if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
   const refused = typeProblem(schema, query.type);
   if (refused) return refused;

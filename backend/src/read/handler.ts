@@ -16,7 +16,6 @@ import {
   compileSchema,
   encodeKeyComponent,
   type ClearanceMap,
-  type CompiledSchema,
   type Sensitivity,
 } from '@muster/shared';
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
@@ -24,9 +23,12 @@ import { checkAccess, type AccessConfig, type Principal } from '../admin/access.
 import { clearanceOf, loadClearance } from '../clearance.js';
 import { loadConfig } from '../config.js';
 import { json, problem, requestIdFrom, toResult } from '../http.js';
+import { failureFields, logFailure } from '../error-log.js';
 import { createLogger, type Logger } from '../logging.js';
 import { controlKeys, observationKeys } from '../keys.js';
+import { BOUNDED_REQUESTS } from '../store/bounded-requests.js';
 import { documentClient } from '../store/dynamo.js';
+import { SchemaRevisionCache } from '../store/schema-revisions.js';
 import {
   getReview,
   listReviews,
@@ -142,7 +144,8 @@ export interface ReadTables {
 }
 
 export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
-  private readonly schemas = new Map<number, CompiledSchema>();
+  /** Schema revisions by version, for this function instance (store/schema-revisions.ts). */
+  private readonly schemas = new SchemaRevisionCache();
   private readonly inventory: string;
   private readonly control: string;
   private readonly observations: string;
@@ -158,19 +161,28 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
     this.observations = tables.observations;
   }
 
-  async listType(assetType: string, startAfter: string | undefined, limit: number) {
+  async listType(
+    assetType: string,
+    startAfter: string | undefined,
+    limit: number,
+    deadline?: Deadline,
+  ) {
     const pk = `TYPE#${encodeKeyComponent(assetType)}`;
-    const r = await this.doc.send(
-      new QueryCommand({
-        TableName: this.inventory,
-        KeyConditionExpression: 'pk = :pk AND begins_with(sk, :a)',
-        ExpressionAttributeValues: { ':pk': pk, ':a': 'ASSET#' },
-        ProjectionExpression: 'pk, sk, assetId',
-        // One extra item says whether another page exists without a second request.
-        Limit: limit + 1,
-        ...(startAfter ? { ExclusiveStartKey: { pk, sk: `ASSET#${startAfter}` } } : {}),
-      }),
-    );
+    if (deadline?.expired()) throw new ReadDeadline();
+    const r = await this.doc
+      .send(
+        new QueryCommand({
+          TableName: this.inventory,
+          KeyConditionExpression: 'pk = :pk AND begins_with(sk, :a)',
+          ExpressionAttributeValues: { ':pk': pk, ':a': 'ASSET#' },
+          ProjectionExpression: 'pk, sk, assetId',
+          // One extra item says whether another page exists without a second request.
+          Limit: limit + 1,
+          ...(startAfter ? { ExclusiveStartKey: { pk, sk: `ASSET#${startAfter}` } } : {}),
+        }),
+        cancelledBy(deadline),
+      )
+      .catch(cancelled(deadline));
     const ids = (r.Items ?? []).map((i) => String(i.assetId));
     // A query also stops at 1 MB read; its LastEvaluatedKey then says another page exists.
     return {
@@ -285,29 +297,36 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
     return out;
   }
 
-  /** Strongly consistent, so a sensitivity raised a moment ago is already applied to masking. */
-  async getActiveSchema() {
-    const active = await this.doc.send(
-      new GetCommand({
-        TableName: this.control,
-        Key: controlKeys.schemaActive(),
-        ConsistentRead: true,
-      }),
-    );
+  /**
+   * Strongly consistent, so a sensitivity raised a moment ago is already applied to masking. The
+   * pointer is read every time; the revision it names comes from this instance's cache once it
+   * has been read and compiled. With a deadline, as getCurrent.
+   */
+  async getActiveSchema(deadline?: Deadline) {
+    const read = async (key: { pk: string; sk: string }) => {
+      if (deadline?.expired()) throw new ReadDeadline();
+      return this.doc
+        .send(
+          new GetCommand({ TableName: this.control, Key: key, ConsistentRead: true }),
+          cancelledBy(deadline),
+        )
+        .catch(cancelled(deadline));
+    };
+    const active = await read(controlKeys.schemaActive());
     const version = Number(active.Item?.version);
     if (!Number.isSafeInteger(version) || version < 1) return undefined;
     const cached = this.schemas.get(version);
-    if (cached) return cached;
-    const item = await this.doc.send(
-      new GetCommand({
-        TableName: this.control,
-        Key: controlKeys.schemaVersion(version),
-        ConsistentRead: true,
-      }),
-    );
+    if (cached) return cached.compiled;
+    const item = await read(controlKeys.schemaVersion(version));
     if (!item.Item) return undefined;
-    const compiled = compileSchema(item.Item.document);
-    this.schemas.set(version, compiled);
+    const document: unknown = item.Item.document;
+    const compiled = compileSchema(document);
+    this.schemas.set({
+      version,
+      activatedAt: String(item.Item.activatedAt ?? ''),
+      document,
+      compiled,
+    });
     return compiled;
   }
 
@@ -384,24 +403,34 @@ export function createHandler(deps: ReadHandlerDeps) {
       let result;
       if (access.route === 'GET /v1/assets.csv') {
         const q = event.queryStringParameters ?? {};
-        const exported = await exportAssets(
-          deps.store,
-          {
-            ...(q.type !== undefined ? { type: q.type } : {}),
-            ...(q.columns !== undefined ? { columns: q.columns } : {}),
-            ...(q.header !== undefined ? { header: q.header } : {}),
-            ...(q.system !== undefined ? { system: q.system } : {}),
-          },
-          {
-            now: deps.now?.() ?? new Date(),
-            gzip: acceptsGzip(event.headers?.['accept-encoding']),
-            clearance: ceiling,
-            ...(deps.clock ? { clock: deps.clock } : {}),
-          },
-        );
-        auditExport(exported, q, log, access.principal, ceiling);
+        const audit = exportAudit(log, access.principal, ceiling);
+        let exported: ExportResult;
+        try {
+          exported = await exportAssets(
+            deps.store,
+            {
+              ...(q.type !== undefined ? { type: q.type } : {}),
+              ...(q.columns !== undefined ? { columns: q.columns } : {}),
+              ...(q.header !== undefined ? { header: q.header } : {}),
+              ...(q.system !== undefined ? { system: q.system } : {}),
+            },
+            {
+              now: deps.now?.() ?? new Date(),
+              gzip: acceptsGzip(event.headers?.['accept-encoding']),
+              clearance: ceiling,
+              ...(deps.clock ? { clock: deps.clock } : {}),
+            },
+          );
+        } catch (err) {
+          audit.failed(err);
+          return toResult(
+            problem(500, requestId, 'internal error; quote the request id when reporting it'),
+          );
+        }
+        audit.finished(exported);
         if ('filename' in exported) return toResult(csvResponse(exported, requestId));
-        result = exported;
+        // The audit stays in the log; the caller gets the answer.
+        result = { statusCode: exported.statusCode, body: exported.body };
       } else if (access.route === 'GET /v1/assets') {
         const q = event.queryStringParameters ?? {};
         // The gateway joins repeated parameters with commas, which a filter's value may hold:
@@ -450,7 +479,8 @@ export function createHandler(deps: ReadHandlerDeps) {
           : result.body;
       return toResult(json(result.statusCode, body, requestId));
     } catch (err) {
-      log.error('read request failed', { error: (err as Error).message });
+      // A category and AWS's identifiers only: an error's text can quote the request or a value.
+      logFailure(log, 'read request failed', err);
       return toResult(
         problem(500, requestId, 'internal error; quote the request id when reporting it'),
       );
@@ -460,45 +490,60 @@ export function createHandler(deps: ReadHandlerDeps) {
 
 /**
  * Who exported what, or tried to, is an audit event (requirements §13): names and counts only,
- * never a value. It records the clearance the export ran under and the roles it came from
- * (ADR-0012), so two people's different files for the same request can be explained. The IAM
- * path has no roles; it carries the administrator's ceiling (`authority: iam`).
+ * never a value. An authorized export logs `inventory.export.started` at once, then
+ * `inventory.export.finished` with its status and reason for every outcome it handles: a file,
+ * a refusal, the work budget (413), a storage timeout or the hard stop (503), or a failure
+ * (500). A function killed before it answers leaves only the started line; a request the gateway
+ * or the access check refuses is in the access log, not here. Each line records the clearance
+ * the export ran under and the roles it came from (ADR-0012), so two people's different files
+ * for the same request can be explained. The IAM path has no roles; it carries the
+ * administrator's ceiling (`authority: iam`). The asset type and columns are recorded only as
+ * names the schema defines (export.ts), never as the caller typed them.
  */
-function auditExport(
-  exported: ExportResult,
-  q: Record<string, string | undefined>,
-  log: Logger,
-  principal: Principal,
-  ceiling: Sensitivity,
-) {
+function exportAudit(log: Logger, principal: Principal, ceiling: Sensitivity) {
   const under = {
     clearance: ceiling,
     authority: principal.kind,
     roles: principal.kind === 'user' ? [...principal.roles].sort() : [],
   };
-  if ('filename' in exported)
-    log.info('audit', {
-      action: 'inventory.export',
-      assetType: exported.assetType,
-      columns: exported.columns,
-      header: exported.header,
-      system: exported.system,
-      rows: exported.rows,
-      bytes: exported.body.length,
-      ...under,
-    });
-  else
-    log.warn('audit', {
-      action: 'inventory.export.refused',
-      status: exported.statusCode,
-      ...under,
-      // As asked for, cut short: field and type names, which the caller chose.
-      assetType: q.type?.slice(0, 64),
-      columns: q.columns?.slice(0, 1024),
-      problems: ((exported.body as { problems?: { path: string }[] }).problems ?? []).map(
-        (p) => p.path,
-      ),
-    });
+  log.info('audit', { action: 'inventory.export.started', ...under });
+  return {
+    finished(exported: ExportResult) {
+      if ('filename' in exported) {
+        log.info('audit', {
+          action: 'inventory.export.finished',
+          status: 200,
+          reason: 'exported',
+          assetType: exported.assetType,
+          columns: exported.columns,
+          header: exported.header,
+          system: exported.system,
+          rows: exported.rows,
+          bytes: exported.body.length,
+          ...under,
+        });
+        return;
+      }
+      const problems = (exported.body as { problems?: { path: string }[] }).problems;
+      log.warn('audit', {
+        action: 'inventory.export.finished',
+        status: exported.statusCode,
+        ...exported.audit,
+        // Which parameter was refused: one of the fixed names type, columns, header or system.
+        ...(problems ? { problems: problems.map((p) => p.path) } : {}),
+        ...under,
+      });
+    },
+    failed(err: unknown) {
+      log.warn('audit', {
+        action: 'inventory.export.finished',
+        status: 500,
+        reason: 'error',
+        ...failureFields(err),
+        ...under,
+      });
+    },
+  };
 }
 
 /** A path parameter, percent-decoded; '' when it is absent or malformed, which no id matches. */
@@ -510,6 +555,15 @@ function decoded(raw: string | undefined): string {
   }
 }
 
+/**
+ * The read and export functions' DynamoDB client: at most three attempts at a call, each with
+ * bounded connection, request and socket times, as the processing sweeps use. With the request's
+ * deadline on top, no call can run on past the function's own timeout.
+ */
+export function readDynamoClient(): DynamoDBClient {
+  return new DynamoDBClient({ maxAttempts: 3, requestHandler: BOUNDED_REQUESTS });
+}
+
 function fromEnvironment() {
   const config = loadConfig();
   // A missing or malformed setting stops the function: every request gets a 500 (ADR-0012).
@@ -517,7 +571,7 @@ function fromEnvironment() {
   const inventory = process.env.MUSTER_INVENTORY_TABLE;
   if (!inventory) throw new Error('missing environment variable MUSTER_INVENTORY_TABLE');
   if (!config.peopleIssuer) throw new Error('missing environment variable MUSTER_PEOPLE_ISSUER');
-  const doc = documentClient(new DynamoDBClient({}));
+  const doc = documentClient(readDynamoClient());
   return createHandler({
     store: new DynamoReadStore(doc, {
       inventory,

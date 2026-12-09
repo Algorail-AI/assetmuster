@@ -12,6 +12,7 @@ import { compileSchema, type NormalizedObservation } from '@muster/shared';
 import { newRecordId, newRecordIdAfter } from '../ids.js';
 import { todoShard } from '../archive/shard.js';
 import { controlKeys, observationKeys } from '../keys.js';
+import { SchemaRevisionCache, SchemaUnavailable } from './schema-revisions.js';
 import {
   CollectorExistsError,
   ConcurrentUpdateError,
@@ -75,6 +76,9 @@ const conflictOnly = (err: unknown) => {
 const POINTER_WRITE_ATTEMPTS = 8;
 
 export class DynamoControlStore implements ControlStore {
+  /** Schema revisions by version, for this function instance (schema-revisions.ts). */
+  private readonly schemas = new SchemaRevisionCache();
+
   constructor(
     private readonly doc: DynamoDBDocumentClient,
     private readonly table: string,
@@ -87,8 +91,15 @@ export class DynamoControlStore implements ControlStore {
     return this.sleep(Math.floor(Math.random() * Math.min(1000, 50 * 2 ** attempt)));
   }
 
+  /**
+   * Strongly consistent, so every decision sees the latest committed item: a collector disabled
+   * or deleted, a source narrowed, or a schema activated a moment ago applies to the next
+   * request. These reads decide access, so a stale copy is never good enough.
+   */
   private async get<T>(key: { pk: string; sk: string }): Promise<T | undefined> {
-    const r = await this.doc.send(new GetCommand({ TableName: this.table, Key: key }));
+    const r = await this.doc.send(
+      new GetCommand({ TableName: this.table, Key: key, ConsistentRead: true }),
+    );
     return r.Item as T | undefined;
   }
 
@@ -343,19 +354,39 @@ export class DynamoControlStore implements ControlStore {
     return out;
   }
 
+  /**
+   * The pointer, read on every call; the revision it names, from this instance's cache when it
+   * is there. A read or compile that fails is not cached and throws SchemaUnavailable (503).
+   */
   async getActiveSchema(): Promise<ActiveSchema | undefined> {
-    const active = await this.get<{ version: number }>(controlKeys.schemaActive());
+    let active: { version?: unknown } | undefined;
+    try {
+      active = await this.get<{ version?: unknown }>(controlKeys.schemaActive());
+    } catch (err) {
+      throw new SchemaUnavailable({ cause: err });
+    }
     if (!active) return undefined;
-    const v = await this.get<{ version: number; activatedAt: string; document: unknown }>(
-      controlKeys.schemaVersion(active.version),
-    );
-    if (!v) return undefined;
-    return {
-      version: v.version,
-      activatedAt: v.activatedAt,
-      document: v.document,
-      compiled: compileSchema(v.document),
-    };
+    const version = Number(active.version);
+    if (!Number.isSafeInteger(version) || version < 1) throw new SchemaUnavailable();
+    const cached = this.schemas.get(version);
+    if (cached) return cached;
+    let entry: ActiveSchema;
+    try {
+      const v = await this.get<{ version: number; activatedAt: string; document: unknown }>(
+        controlKeys.schemaVersion(version),
+      );
+      if (!v) return undefined;
+      entry = {
+        version: v.version,
+        activatedAt: v.activatedAt,
+        document: v.document,
+        compiled: compileSchema(v.document),
+      };
+    } catch (err) {
+      throw new SchemaUnavailable({ cause: err });
+    }
+    this.schemas.set(entry);
+    return entry;
   }
 
   async putSchema(document: unknown, activatedAt: string): Promise<number> {

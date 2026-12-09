@@ -12,9 +12,11 @@ import {
   requestIdFrom,
   toResult,
 } from '../http.js';
-import { createLogger } from '../logging.js';
+import { failureFields, logFailure } from '../error-log.js';
+import { createLogger, type Logger } from '../logging.js';
 import { documentClient, DynamoControlStore, DynamoObservationStore } from '../store/dynamo.js';
 import { S3EvidenceStore } from '../store/evidence.js';
+import { SchemaUnavailable } from '../store/schema-revisions.js';
 import type { ControlStore } from '../store/types.js';
 import { ingest, type IngestDeps } from './service.js';
 
@@ -61,10 +63,11 @@ export interface HandlerDeps extends Omit<IngestDeps, 'log'> {
   requiredScope: string;
   /** maintenance.ingestion (ADR-0018 section 5): refuse every submission before reading it. */
   paused?: boolean;
+  log?: Logger;
 }
 
 export function createHandler(deps: HandlerDeps) {
-  const baseLog = createLogger({ service: 'ingest' });
+  const baseLog = deps.log ?? createLogger({ service: 'ingest' });
   return async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
     const requestId = requestIdFrom(event);
     const log = baseLog.child({ requestId });
@@ -103,7 +106,14 @@ export function createHandler(deps: HandlerDeps) {
       );
       return toResult(json(result.statusCode, result.body, requestId));
     } catch (err) {
-      log.error('ingest failed', { error: (err as Error).message, stack: (err as Error).stack });
+      if (err instanceof SchemaUnavailable) {
+        log.warn('active schema unavailable', failureFields(err.cause));
+        return toResult(
+          problem(503, requestId, 'the active schema could not be read; retry shortly'),
+        );
+      }
+      // A category and AWS's identifiers only: an error's text can quote the request.
+      logFailure(log, 'ingest failed', err);
       return toResult(
         problem(500, requestId, 'internal error; quote the request id when reporting it'),
       );

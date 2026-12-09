@@ -24,11 +24,16 @@ collectors and activate schemas before there is any web interface or human sign-
   on every request.
 - The client secret is returned exactly once at registration and never stored by Muster.
   Re-issuing means creating a new collector.
-- **Revocation** has two levels. Disabling a collector (`PUT /v1/collectors/{id}` with
-  `enabled: false`) stops its requests within the gateway's five-minute authorizer cache, because
-  the ingest handler checks the flag itself. Deleting a collector (`DELETE /v1/collectors/{id}`)
-  removes its app client so no new tokens can be issued; a token already in hand keeps working
-  until it expires, at most twenty minutes including the cache. Disable first, then delete.
+- **Revocation** has two levels, and both take effect on the collector's next request: the
+  gateway keeps no authorizer cache, and the ingest handler reads the collector's current record
+  (a strongly consistent read) on every request. Disabling a collector (`PUT /v1/collectors/{id}`
+  with `enabled: false`) refuses its next request. Deleting a collector
+  (`DELETE /v1/collectors/{id}`) removes its record, so its next request is refused too, and
+  removes its app client, so no new tokens can be issued. A token's 15-minute life is separate
+  from permission to submit: a token still within its life is refused once its collector is
+  disabled or deleted. The one exception is a request already in progress when the change is
+  made: it was checked when it began, and the ingest function's 29-second timeout bounds it.
+  Disable first, then delete.
 - The **administration routes** (sources, collectors, schema) are authorized by **IAM (SigV4)**
   at the gateway in Phase 1. An administrator calls them with AWS credentials that have
   `execute-api:Invoke` on those routes. The caller's ARN is logged as the audit actor. Human

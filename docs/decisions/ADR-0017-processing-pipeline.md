@@ -63,9 +63,12 @@ Facts that constrain the design:
 - **Schema limits.** An asset type has at most 250 fields. A stored field value is at most
   1,024 bytes. An identifier is at most 256 bytes. An observation is at most 300 KB
   (`shared/src/schema/definition.ts`).
-- **Strongly consistent reads.** The control store's existing helpers read with eventual
-  consistency. This pipeline must not reuse them where correctness depends on the latest
-  committed state.
+- **Strongly consistent reads.** When this record was written, the control store's helpers read
+  with eventual consistency, so this pipeline did not reuse them where correctness depends on the
+  latest committed state. They now read strongly (`DynamoControlStore.get`), so the API's next
+  request sees a collector disabled or deleted, a source narrowed, or a schema activated a
+  moment ago. A request already in progress was checked when it began and is not stopped; the
+  ingest function's 29-second timeout bounds it. Index (GSI) reads stay eventually consistent.
 
 ## Decision
 
@@ -307,7 +310,11 @@ the item never blocks other work and never retries a transaction. An operator re
 
 Resolution uses the correlation rules, identifier types and asset types of the observation's
 **frozen** `schemaRevision`. They are read strongly from `SCHEMA` / `V#<revision>` and are
-immutable, so a worker may cache them by revision. Identifiers are the stored normalized values;
+immutable, so a worker may cache them by revision. That is a trust assumption, not something the
+code checks: nothing changes or deletes a revision item in place, and a restore copies the same
+revisions back (ADR-0018). The ingest, administration and read functions rely on it too: each
+function instance caches up to eight revisions, as stored and compiled, and reads the active
+pointer strongly on every request (`backend/src/store/schema-revisions.ts`). Identifiers are the stored normalized values;
 they are never re-normalized. A schema activation therefore cannot change how an
 already-accepted observation resolves. The decision records the revision.
 

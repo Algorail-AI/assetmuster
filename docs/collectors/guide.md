@@ -105,6 +105,9 @@ counts, and one result per observation with a status of `accepted`, `duplicate`,
 and, for rejections, a list of problems with a path into your observation. A batch returns 200 when at least one observation was accepted or
 a duplicate, and 400 when nothing was usable. Treat `duplicate` as success.
 
+Muster logs your `X-Request-Id`, once it matches the header's pattern, so you can match its logs
+to yours. Put nothing confidential in it: a counter, a timestamp or a random id is enough.
+
 ## 6. Retry and back off
 
 - 401 or 403: fix credentials or registration; do not retry blindly.

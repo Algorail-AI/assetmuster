@@ -32,6 +32,9 @@ import {
   type RemergeStore,
 } from '../src/processing/remerge.js';
 import { mergeRaws } from '../src/processing/resolve.js';
+import { recordedDecision } from '../src/processing/load.js';
+import { ValidationFailure } from '../src/processing/validate.js';
+import { createLogger } from '../src/logging.js';
 import type { SourceRecord } from '../src/store/types.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
@@ -627,6 +630,74 @@ describe('cancellations, redelivery and corruption', () => {
     ).sourceId = 'evil';
     expect(await processTodo(deps, occ)).toBe('stopped');
     expect(store.decisions.size).toBe(0);
+  });
+});
+
+describe('damaged stored evidence is logged by a fixed reason, never by its content', () => {
+  // Stored text can hold anything a collector sent: a parser's message quotes it, and a name
+  // read from a damaged item is part of it.
+  const CANARY = 'CANARY-stored-text-7Hd';
+  const recorded = () => {
+    const lines: string[] = [];
+    deps = { ...deps, log: createLogger({ service: 'processing' }, (l) => lines.push(l)) };
+    return lines;
+  };
+
+  it('a stored observation that is not JSON, names no real schema revision, or has an attribute no schema has', async () => {
+    const lines = recorded();
+    // From the archive: not JSON, then JSON whose schema revision is not a revision.
+    for (const tamper of [
+      () => `{"note":${CANARY}}`,
+      (body: string) => body.replace('"schemaRevision":"1"', `"schemaRevision":"${CANARY}"`),
+    ]) {
+      const occ = ingest(observe('cmdb'));
+      store.observations.delete(`cmdb|${occ.observationId}`);
+      const [key, body] = [...store.objects].find(([k]) => k.includes(`/${occ.observationId}/`))!;
+      store.objects.set(key, tamper(body));
+      expect(await processTodo(deps, occ)).toBe('stopped');
+    }
+    // In the hot table: the same revision, and an attribute named by the damage.
+    const revision = ingest(observe('cmdb'));
+    const hot = store.observations.get(`cmdb|${revision.observationId}`)!;
+    (hot.observation as Record<string, unknown>).schemaRevision = CANARY;
+    expect(await processTodo(deps, revision)).toBe('stopped');
+    const named = ingest(observe('cmdb'));
+    const obs = store.observations.get(`cmdb|${named.observationId}`)!.observation as {
+      attributes: Record<string, unknown>;
+    };
+    obs.attributes[CANARY] = 'x';
+    expect(await processTodo(deps, named)).toBe('stopped');
+    expect(deps.metrics).toMatchObject({ ValidationFailures: 4 });
+    expect(lines).toHaveLength(4);
+    expect(lines.join('\n')).not.toContain(CANARY);
+  });
+
+  it('a decision with a field its format does not have', async () => {
+    const lines = recorded();
+    const occ = ingest(observe('cmdb'));
+    expect(await processTodo(deps, occ)).toBe('done');
+    const item = store.decisions.get(`cmdb|${occ.observationId}|${occ.instance}`)!;
+    item.decision = { ...(item.decision as object), [CANARY]: true };
+    expect(await processTodo(deps, occ)).toBe('stopped');
+    expect(lines.join('\n')).toMatch(/unexpected field/);
+    expect(lines.join('\n')).not.toContain(CANARY);
+  });
+
+  it('a decision archive that is not JSON, or not canonical JSON, is a validation failure with a fixed reason', async () => {
+    const occ = ingest(observe('cmdb'));
+    expect(await processTodo(deps, occ)).toBe('done');
+    store.decisions.clear();
+    for (const [body, reason] of [
+      [`{"note":${CANARY}}`, /decision archive is not valid JSON$/],
+      // Parses, but the canonical form refuses a number that is not finite, naming its property.
+      [`{"${CANARY}":1e400}`, /decision archive is not canonical JSON$/],
+    ] as const) {
+      store.decisionObjects.set(decisionObjectKey(occ), body);
+      const err = await recordedDecision(store, occ).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ValidationFailure);
+      expect((err as Error).message).toMatch(reason);
+      expect((err as Error).message).not.toContain(CANARY);
+    }
   });
 });
 

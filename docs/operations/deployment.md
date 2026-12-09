@@ -242,8 +242,9 @@ Use your stack's name in place of `muster-prod-ingestion` (`<prefix>-<env>-inges
 4. Hand the collector its client id, secret, `TokenUrl`, `ApiUrl`, and scope (`IngestScope`). See
    `docs/collectors/guide.md`, which shows how it gets a token and submits reports.
 
-To stop a collector, `admin PUT /v1/collectors/<id> --data '{"enabled": false}'` (takes effect
-within five minutes), then `admin DELETE /v1/collectors/<id>` to remove its credentials.
+To stop a collector, `admin PUT /v1/collectors/<id> --data '{"enabled": false}'` (its next
+request is refused, apart from one already in progress, even with a token still within its
+15-minute life), then `admin DELETE /v1/collectors/<id>` to remove its credentials.
 
 ## People sign-in
 
@@ -342,7 +343,7 @@ An unknown role or level fails the deploy before anything changes. The setting r
 admin, read and export functions (environment variable `MUSTER_CLEARANCE`), and each refuses to
 start without a valid one: every request then gets a `500` and nothing is shown unmasked. Raising
 a ceiling takes effect at the next request after the deploy. Lowering one cannot take back what
-was already seen or exported; each export's audit line records the ceiling and roles it ran under.
+was already seen or exported; each export's audit lines record the ceiling and roles it ran under.
 
 **The administrator's ceiling is not a barrier against administrators.** They control the schema,
 so one could relabel a field `internal` and every role would then read it, history included (the
@@ -1125,7 +1126,11 @@ the deployment configuration (10,000 to 1,000,000,000):
 **When `read-inventory-units` fires:**
 
 1. Check whether a rebuild, an evidence restore, or a run of CSV exports was going on. Exports are
-   logged as `audit` lines in `/muster/<env>/export`.
+   logged as `audit` lines in `/muster/<env>/export`: `inventory.export.started` once the caller
+   is authorized, then `inventory.export.finished` with the status and a reason code. A started
+   line with no finished line for the same request id means the function was stopped before it
+   answered (out of memory, or its own timeout). A request the gateway refused (its limits) has
+   no audit line; it is only in the API access log.
 2. If not, look at the API access log as above: the second query names the busiest callers.
 3. If the reading is normal for your deployment, raise `alarms.inventoryReadUnitsPerHour`.
 

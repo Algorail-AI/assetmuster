@@ -448,7 +448,9 @@ describe.each(CALLERS)('as $name', (caller) => {
         authority: iam ? 'iam' : 'user',
         roles,
       });
-    expect(audit[0]).toMatchObject({ action: 'inventory.export', columns });
+    // Each export logs a started line, then a finished line with its outcome.
+    expect(audit[0]).toMatchObject({ action: 'inventory.export.started' });
+    expect(audit[1]).toMatchObject({ action: 'inventory.export.finished', status: 200, columns });
     expect(JSON.stringify(audit)).not.toContain(OWNER);
     expect(JSON.stringify(audit)).not.toContain(`"${SECRET}"`);
   });

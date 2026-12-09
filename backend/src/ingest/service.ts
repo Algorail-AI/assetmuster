@@ -14,6 +14,7 @@
  */
 import {
   OBSERVATION_ID_PATTERN,
+  SOURCE_ID_PATTERN,
   validateObservation,
   type NormalizedObservation,
   type ObservationProblem,
@@ -147,7 +148,18 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
   }
   const sourceId = [...sourceIds][0] as string;
   if (!req.collector.sourceIds.includes(sourceId)) {
-    log.warn('collector not allowed for source', { sourceId });
+    // The id is the caller's text until it is known to be a registered source's: a well-formed
+    // string can still be something confidential sent in the wrong field, so only a registered
+    // source's id is logged.
+    const known =
+      sourceId.length <= 64 &&
+      SOURCE_ID_PATTERN.test(sourceId) &&
+      (await deps.control.getSource(sourceId)) !== undefined;
+    log.warn('collector not allowed for source', {
+      reason: 'source-not-allowed',
+      sourceKnown: known,
+      ...(known ? { sourceId } : {}),
+    });
     return fail(
       req.requestId,
       receivedAt,

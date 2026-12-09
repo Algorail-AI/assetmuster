@@ -5,10 +5,12 @@ import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from '
 import { describe, expect, it } from 'vitest';
 import {
   acceptsGzip,
+  compressedSink,
   csvCell,
   csvResponse,
   defaultExportColumns,
   defuse,
+  EXPORT_HARD_STOP_MS,
   EXPORT_MAX_ROWS,
   EXPORT_TIME_BUDGET_MS,
   exportAssets,
@@ -18,7 +20,7 @@ import { createHandler } from '../src/read/handler.js';
 import type { ReviewStore } from '../src/read/review.js';
 import type { ChangeStore } from '../src/read/changes.js';
 import type { SearchStore } from '../src/read/search.js';
-import type { ReadStore } from '../src/read/service.js';
+import { ReadDeadline, type Deadline, type ReadStore } from '../src/read/service.js';
 import type { Logger } from '../src/logging.js';
 
 const schema = compileSchema({
@@ -446,10 +448,12 @@ describe('export route', () => {
       debug: () => undefined,
       info: (message, fields = {}) => void lines.push({ message, fields: { ...base, ...fields } }),
       warn: (message, fields = {}) => void lines.push({ message, fields: { ...base, ...fields } }),
-      error: () => undefined,
+      error: (message, fields = {}) => void lines.push({ message, fields: { ...base, ...fields } }),
     });
     return { log: make({}), lines };
   }
+  const audits = (logged: { message: string; fields: Record<string, unknown> }[]) =>
+    logged.filter((l) => l.message === 'audit').map((l) => l.fields);
 
   it('lets every role export, records an audit line without values, and refuses no token', async () => {
     const { log, lines: logged } = recordingLog();
@@ -476,10 +480,21 @@ describe('export route', () => {
       const text = gunzipSync(Buffer.from(res.body!, 'base64')).toString('utf8');
       expect(text).toContain('"h1"');
     }
-    const audit = logged.filter((l) => l.message === 'audit');
-    expect(audit).toHaveLength(5);
-    expect(audit[0]!.fields).toMatchObject({
-      action: 'inventory.export',
+    const audit = audits(logged);
+    // A started line once the caller is authorized, then a finished line with the outcome.
+    expect(audit).toHaveLength(10);
+    expect(audit[0]).toEqual({
+      action: 'inventory.export.started',
+      actor: 'user:u1',
+      requestId: 'gw-1',
+      clearance: 'internal',
+      authority: 'user',
+      roles: ['reader'],
+    });
+    expect(audit[1]).toMatchObject({
+      action: 'inventory.export.finished',
+      status: 200,
+      reason: 'exported',
       actor: 'user:u1',
       requestId: 'gw-1',
       assetType: 'server',
@@ -491,6 +506,8 @@ describe('export route', () => {
     expect(JSON.stringify(audit)).not.toContain('"h1"');
     const anon = (await handler(event(undefined, { type: 'server' }))) as { statusCode: number };
     expect(anon.statusCode).toBe(401);
+    // Refused by the access check: logged there, not as an export.
+    expect(audits(logged)).toHaveLength(10);
   });
 
   it('answers a refusal as JSON with the request id and audits it, and 413 when too large', async () => {
@@ -508,12 +525,14 @@ describe('export route', () => {
     expect(refused.statusCode).toBe(403);
     expect(refused.headers?.['content-type']).toBe('application/json');
     expect(JSON.parse(refused.body!)).toMatchObject({ requestId: 'gw-1' });
-    expect(logged.find((l) => l.message === 'audit')?.fields).toMatchObject({
-      action: 'inventory.export.refused',
+    expect(audits(logged)[1]).toMatchObject({
+      action: 'inventory.export.finished',
       actor: 'user:u1',
       status: 403,
+      reason: 'column-masked',
       assetType: 'server',
-      columns: 'owner',
+      columns: ['owner'],
+      unknownColumns: 0,
       problems: ['columns'],
     });
     // About 6 MB uncompressed, for a caller that does not take gzip.
@@ -522,5 +541,186 @@ describe('export route', () => {
     )) as APIGatewayProxyStructuredResultV2;
     expect(big.statusCode).toBe(413);
     expect(JSON.parse(big.body!).error).toMatch(/too large/);
+    expect(audits(logged).at(-1)).toMatchObject({
+      action: 'inventory.export.finished',
+      status: 413,
+      reason: 'too-large',
+    });
+  });
+
+  it('records a refusal with its reason, the asset type only if it exists, and only the column names that exist', async () => {
+    // The type and columns are the caller's text: a confidential string typed into either must
+    // never reach the audit log.
+    const CANARY = 'CANARY-typed-by-mistake-3Rv';
+    const { log, lines: logged } = recordingLog();
+    const handler = createHandler({
+      store: fakeStore(3).store,
+      access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
+      log,
+    });
+    const unknownType = (await handler(
+      event('muster-reader', { type: `server-${CANARY}`, columns: `hostname,${CANARY}` }),
+    )) as APIGatewayProxyStructuredResultV2;
+    expect(unknownType.statusCode).toBe(400);
+    const first = audits(logged).at(-1)!;
+    expect(first).toMatchObject({
+      action: 'inventory.export.finished',
+      status: 400,
+      reason: 'type-unknown',
+      columns: ['hostname'],
+      unknownColumns: 1,
+    });
+    expect(first).not.toHaveProperty('assetType');
+    const unknownColumn = (await handler(
+      event('muster-reader', { type: 'server', columns: `hostname,${CANARY},owner,${CANARY}` }),
+    )) as APIGatewayProxyStructuredResultV2;
+    expect(unknownColumn.statusCode).toBe(400);
+    expect(audits(logged).at(-1)).toMatchObject({
+      status: 400,
+      reason: 'column-unknown',
+      assetType: 'server',
+      columns: ['hostname', 'owner'],
+      unknownColumns: 2,
+    });
+    expect(JSON.stringify(logged)).not.toContain(CANARY);
+  });
+
+  /** A handler over a store whose call at `step` stalls or times out, on a test clock. */
+  function stalling(step: 'schema' | 'listing' | 'records', how: 'timeout' | 'stall') {
+    const time = { now: 0 };
+    const base = fakeStore(300).store;
+    const fail = async (deadline: Deadline | undefined): Promise<never> => {
+      if (!deadline) throw new Error('the call was not given the deadline');
+      if (how === 'stall') {
+        // Still running at the hard stop: the deadline cancels it there, as the SDK's abort does.
+        time.now = EXPORT_HARD_STOP_MS;
+        throw new ReadDeadline();
+      }
+      // The SDK gave up on its attempts well before the hard stop; parallel calls give up together.
+      time.now = Math.max(time.now, 9_000);
+      throw Object.assign(new Error('socket timed out'), { name: 'TimeoutError' });
+    };
+    const store: SearchStore & ReviewStore & ChangeStore = {
+      ...base,
+      getActiveSchema: (deadline) => (step === 'schema' ? fail(deadline) : base.getActiveSchema()),
+      listType: (type, after, limit, deadline) =>
+        step === 'listing' ? fail(deadline) : base.listType(type, after, limit),
+      getCurrent: (ids, deadline) => (step === 'records' ? fail(deadline) : base.getCurrent(ids)),
+    };
+    const { log, lines: logged } = recordingLog();
+    const handler = createHandler({
+      store,
+      access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
+      log,
+      clock: () => time.now,
+    });
+    return { handler, logged };
+  }
+
+  it('answers 503 with a finished audit line when a storage call stalls at any step: storage-timeout before the hard stop, hard-stop at it', async () => {
+    for (const step of ['schema', 'listing', 'records'] as const)
+      for (const [how, reason] of [
+        ['timeout', 'storage-timeout'],
+        ['stall', 'hard-stop'],
+      ] as const) {
+        const label = `${step} ${how}`;
+        const { handler, logged } = stalling(step, how);
+        const r = (await handler(
+          event('muster-reader', { type: 'server' }, { 'accept-encoding': 'gzip' }),
+        )) as APIGatewayProxyStructuredResultV2;
+        expect(r.statusCode, label).toBe(503);
+        expect(JSON.parse(r.body!), label).toMatchObject({ requestId: 'gw-1', reason });
+        const audit = audits(logged);
+        expect(
+          audit.map((a) => a.action),
+          label,
+        ).toEqual(['inventory.export.started', 'inventory.export.finished']);
+        expect(audit[1], label).toMatchObject({ status: 503, reason, actor: 'user:u1' });
+      }
+  });
+
+  it('answers 500 with a finished audit line when the export fails, without the error text', async () => {
+    const CANARY = 'CANARY-storage-said-8Lm';
+    const { log, lines: logged } = recordingLog();
+    const handler = createHandler({
+      store: {
+        ...fakeStore(3).store,
+        getCurrent: async () => {
+          throw Object.assign(new Error(`failed on ${CANARY}`), { name: CANARY });
+        },
+      },
+      access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
+      log,
+    });
+    const r = (await handler(
+      event('muster-reader', { type: 'server' }),
+    )) as APIGatewayProxyStructuredResultV2;
+    expect(r.statusCode).toBe(500);
+    expect(JSON.parse(r.body!)).toMatchObject({ requestId: 'gw-1' });
+    const audit = audits(logged);
+    expect(audit.map((a) => a.action)).toEqual([
+      'inventory.export.started',
+      'inventory.export.finished',
+    ]);
+    expect(audit[1]).toMatchObject({ status: 500, reason: 'error', errorCategory: 'other' });
+    expect(JSON.stringify(logged)).not.toContain(CANARY);
+  });
+
+  it('still answers 413 when the work budget is spent, with a finished audit line', async () => {
+    let t = 0;
+    const { log, lines: logged } = recordingLog();
+    const handler = createHandler({
+      store: fakeStore(1_000).store,
+      access: { issuer, clientIds: ['web'] },
+      clearance: DEFAULT_CLEARANCE,
+      log,
+      clock: () => {
+        const now = t;
+        t += EXPORT_TIME_BUDGET_MS / 2 + 1;
+        return now;
+      },
+    });
+    const r = (await handler(
+      event('muster-reader', { type: 'server' }),
+    )) as APIGatewayProxyStructuredResultV2;
+    expect(r.statusCode).toBe(413);
+    expect(audits(logged).at(-1)).toMatchObject({
+      action: 'inventory.export.finished',
+      status: 413,
+      reason: 'too-slow',
+    });
+  });
+});
+
+describe('the compressed file at the hard stop', () => {
+  it('destroys the compressor and settles every pending wait on it with the deadline error at once', async () => {
+    const stop = new AbortController();
+    const sink = compressedSink({ expired: () => stop.signal.aborted, signal: stop.signal });
+    sink.write(randomBytes(200_000).toString('base64'));
+    const waits = [sink.settle(), sink.finish()];
+    stop.abort();
+    const outcome = await Promise.race([
+      Promise.allSettled(waits),
+      new Promise((r) => setTimeout(() => r('still pending'), 100)),
+    ]);
+    expect(outcome).not.toBe('still pending');
+    for (const w of outcome as PromiseSettledResult<unknown>[]) {
+      expect(w.status).toBe('rejected');
+      expect((w as PromiseRejectedResult).reason).toBeInstanceOf(ReadDeadline);
+    }
+    // A wait asked for after the stop fails at once as well.
+    await expect(sink.settle()).rejects.toBeInstanceOf(ReadDeadline);
+  });
+
+  it('settles a pending wait when the file is discarded', async () => {
+    const stop = new AbortController();
+    const sink = compressedSink({ expired: () => false, signal: stop.signal });
+    sink.write('x'.repeat(10_000));
+    const flushing = sink.settle();
+    sink.discard();
+    await expect(flushing).rejects.toThrow();
   });
 });

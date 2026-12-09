@@ -30,6 +30,7 @@ import {
 } from '../src/rebuild/run.js';
 import type { CallTimes } from '../src/rebuild/timing.js';
 import type { SourceRecord } from '../src/store/types.js';
+import { createLogger, type Logger } from '../src/logging.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
 import { FakeRebuildStore, inventoryItems } from './rebuild-fakes.js';
@@ -145,13 +146,14 @@ async function rebuild(
   shards = 1,
   order: (round: number) => number[] = () => [...Array(shards).keys()],
   until?: string,
+  log: Logger = silentLog,
 ): Promise<RunSummary> {
   for (let round = 0; round < 5_000; round++) {
     for (const shard of rb.runs.has(runId) ? order(round) : [0]) {
       let calls = 0;
       const d: RebuildDeps = {
         store: rb,
-        log: silentLog,
+        log,
         now: () => new Date('2026-10-18T09:00:00.000Z'),
         remainingMs: () => (calls++ < callsPerInvocation ? RESERVE_MS + 1 : 0),
         targetTable: 'muster-dev-inventory-g2',
@@ -1092,6 +1094,51 @@ describe('repair rebuild: conditions that stop the run', () => {
     const realRead = rb.readObject.bind(rb);
     rb.readObject = async (k) => (k === archive ? { kind: 'oversized' as const } : realRead(k));
     expect((await rebuild()).stopped?.reason).toMatch(/is oversized/);
+  });
+
+  it('saves and logs a fixed reason for damaged stored evidence, never its content', async () => {
+    // Stored text can hold anything a collector sent: a parser's message quotes it, and a name
+    // read from a damaged item is part of it.
+    const CANARY = 'CANARY-stored-text-2Wn';
+    const lines: string[] = [];
+    const log = createLogger({ service: 'rebuild' }, (l) => lines.push(l));
+    const { occ, d, key } = await oneAsset();
+    const archive = evidenceKeys.occurrence(
+      occ.sourceId,
+      d.receivedAt,
+      occ.observationId,
+      occ.instance,
+    );
+    const evidence = rb.objects.get(archive)!;
+    const decision = store.decisionObjects.get(key)!;
+    const reasons: string[] = [];
+    const stopped = async (runId: string) => {
+      const reason = String(
+        (await rebuild(1_000_000, runId, 1, undefined, undefined, log)).stopped?.reason,
+      );
+      reasons.push(reason);
+      return reason;
+    };
+    // A decision archive that is not JSON, and one with a field its format does not have. Only
+    // the archive listing reads them: the table copy is removed.
+    store.decisions.clear();
+    store.decisionObjects.set(key, `{"note":${CANARY}}`);
+    expect(await stopped('a')).toMatch(/decision archive .* is invalid: .*not valid JSON$/);
+    // A capital letter sorts first, so the body is still canonical.
+    store.decisionObjects.set(key, decision.replace('{', `{"${CANARY}":1,`));
+    expect(await stopped('b')).toMatch(/unexpected field$/);
+    store.decisionObjects.set(key, decision);
+    // Evidence that is not JSON, and evidence whose schema revision is not a revision.
+    store.observations.delete(`${occ.sourceId}|${occ.observationId}`);
+    rb.objects.set(archive, `{"note":${CANARY}}`);
+    expect(await stopped('c')).toMatch(/unusable: .*not valid JSON$/);
+    rb.objects.set(
+      archive,
+      evidence.replace('"schemaRevision":"1"', `"schemaRevision":"${CANARY}"`),
+    );
+    expect(await stopped('d')).toMatch(/unusable: .*invalid schema revision$/);
+    expect(reasons.join('\n')).not.toContain(CANARY);
+    expect(lines.join('\n')).not.toContain(CANARY);
   });
 
   it('a decision archive that is not canonical, unreadable, or holds another occurrence', async () => {

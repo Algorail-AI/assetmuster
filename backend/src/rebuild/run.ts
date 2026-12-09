@@ -70,7 +70,7 @@ import {
   type SourceView,
 } from '../processing/model.js';
 import { byteCompare, mergeRaws } from '../processing/resolve.js';
-import { validateDecision, ValidationFailure } from '../processing/validate.js';
+import { parseCanonical, validateDecision, ValidationFailure } from '../processing/validate.js';
 import { applyOccurrence, emptyView } from '../processing/views.js';
 import type { Cursor, LedgerEntry, RebuildStore, RestoreItem, RestoreStore } from './ports.js';
 import { addCalls, timed, type CallTimes } from './timing.js';
@@ -275,8 +275,19 @@ const HOLDER_ATTEMPTS = 20;
 const DECISION_LISTING = 'decisions/auto/';
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
-/** Ends the run for an operator. */
+/**
+ * Ends the run for an operator. Its message is logged and saved on the run, so it is fixed text
+ * and checked names: never a parser's message or anything else read from damaged stored text.
+ */
 export class StopRun extends Error {}
+
+/**
+ * Why stored evidence failed its check: a validator's own message, which is fixed text and
+ * checked names (processing/validate.ts), and otherwise a fixed reason, never the error's text.
+ */
+function fixedReason(err: unknown): string {
+  return err instanceof ValidationFailure ? err.message : 'it could not be checked';
+}
 /** Another invocation of the shard holds its lease: this one stops without writing. */
 class LeaseLost extends Error {}
 /** Slack on a lease beyond the invocation's own deadline, for clocks that differ. */
@@ -745,7 +756,7 @@ async function verifyTableDecision(deps: RebuildDeps, pk: string, sk: string, pa
     occ = occurrenceOf(payload);
     validateDecision(payload, occ);
   } catch (err) {
-    throw new StopRun(`table decision ${pk} / ${sk} is invalid: ${(err as Error).message}`);
+    throw new StopRun(`table decision ${pk} / ${sk} is invalid: ${fixedReason(err)}`);
   }
   const key = processingKeys.decision(occ);
   if (key.pk !== pk || key.sk !== sk)
@@ -780,12 +791,11 @@ function parseDecision(
   let occ: OccurrenceId;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(body);
-    if (canonicalJson(parsed) !== body) throw new ValidationFailure('it is not canonical JSON');
+    parsed = parseCanonical(body, 'it');
     occ = occurrenceOf(parsed);
     decision = validateDecision(parsed, occ);
   } catch (err) {
-    throw new StopRun(`decision archive ${key} is invalid: ${(err as Error).message}`);
+    throw new StopRun(`decision archive ${key} is invalid: ${fixedReason(err)}`);
   }
   if (decisionObjectKey(occ) !== key)
     throw new StopRun(`decision archive ${key} holds the decision of another occurrence`);

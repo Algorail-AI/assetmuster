@@ -150,8 +150,8 @@ In scope:
   25,000 assets, a file over 3.75 MB compressed, or an export that would take more than 20
   seconds is refused with a clear message (background exports are Phase 3). Exports run on their
   own function, two at a time, so they never take the inventory pages' capacity; the route also
-  lets exports start at most once a second. Each export, and each refused one, is an audit line
-  in the export function's log. When search and filters arrive, the export should take the same
+  lets exports start at most once a second. Each export the function handles, refused or not, is
+  a pair of audit lines in the export function's log: started, then finished with its outcome. When search and filters arrive, the export should take the same
   filter as the list.
 
 - inventory search (2026-10-27, search part 4 of 4): up to four filters, all of which must match,
