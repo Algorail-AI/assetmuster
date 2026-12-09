@@ -77,10 +77,14 @@ describe('CDK usage and version reporting', () => {
       const outdir = join(work, label);
       // What `cdk synth --version-reporting` hands the app: the context, and where to write.
       // The rest of this process's environment goes too, without any CDK, Muster or AWS
-      // setting: bundling the functions runs pnpm, which must find its own settings as they
-      // were when the packages were installed (in CI, it would otherwise try to reinstall).
+      // setting, or the file CDK reads further context from: bundling the functions runs
+      // pnpm, which must find its own settings as they were when the packages were installed
+      // (in CI, it would otherwise try to reinstall).
       const inherited = Object.fromEntries(
-        Object.entries(process.env).filter(([name]) => !/^(CDK_|MUSTER_|AWS_)/i.test(name)),
+        Object.entries(process.env).filter(
+          ([name]) =>
+            !/^(CDK_|MUSTER_|AWS_)/i.test(name) && name !== 'CONTEXT_OVERFLOW_LOCATION_ENV',
+        ),
       );
       const result = spawnSync(join(infra, 'node_modules', '.bin', 'tsx'), [entry], {
         cwd: infra,
