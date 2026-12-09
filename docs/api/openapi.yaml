@@ -172,8 +172,7 @@ paths:
           }
         '403':
           {
-            description: Collector or source disabled,
-            or collector not allowed for the source,
+            description: 'Collector or source disabled, or collector not allowed for the source',
             content:
               { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
           }
@@ -212,8 +211,7 @@ paths:
           }
         '400':
           {
-            description: Nothing usable,
-            or mixed sources,
+            description: 'Nothing usable, or mixed sources',
             content:
               { application/json: { schema: { $ref: '#/components/schemas/IngestResponse' } } },
           }
@@ -254,8 +252,7 @@ paths:
         '201': { description: Created }
         '400':
           {
-            description: Invalid,
-            or references asset types or fields the active schema does not define,
+            description: 'Invalid, or references asset types or fields the active schema does not define',
           }
         '503': { description: Configuration is paused for maintenance; retry after Retry-After }
   /v1/collectors:
@@ -494,7 +491,7 @@ paths:
       x-muster-iam: /iam/v1/assets/{assetId}
       responses:
         '200': { description: Asset }
-        '404': { description: Unknown asset id, or no active schema }
+        '404': { description: 'Unknown asset id, or no active schema' }
   /v1/assets/{assetId}/changes:
     parameters:
       - { in: path, name: assetId, required: true, schema: { type: string } }
@@ -526,8 +523,8 @@ paths:
           }
       responses:
         '200': { description: 'Entries, and nextCursor when another page may exist' }
-        '400': { description: Bad limit, or a cursor that is not one for this asset }
-        '404': { description: Unknown or malformed asset id, or no active schema }
+        '400': { description: 'Bad limit, or a cursor that is not one for this asset' }
+        '404': { description: 'Unknown or malformed asset id, or no active schema' }
   /v1/review:
     get:
       summary: List the open review items, newest first (data-model access pattern A10)
@@ -553,7 +550,7 @@ paths:
           }
       responses:
         '200': { description: 'Items, and nextCursor when another page may exist' }
-        '400': { description: Bad limit, or a cursor that is not one }
+        '400': { description: 'Bad limit, or a cursor that is not one' }
   /v1/review/{itemId}:
     parameters:
       - { in: path, name: itemId, required: true, schema: { type: string } }
@@ -572,7 +569,7 @@ paths:
       x-muster-iam: /iam/v1/review/{itemId}
       responses:
         '200': { description: 'Item, report or reportUnavailable, and candidates' }
-        '404': { description: Unknown or malformed item id, or no active schema }
+        '404': { description: 'Unknown or malformed item id, or no active schema' }
   /v1/schema:
     get:
       summary: Get the active inventory schema
@@ -601,11 +598,8 @@ paths:
           { application/json: { schema: { $ref: '../schema/inventory-schema.schema.json' } } }
       responses:
         '201': { description: Activated; body has the new version number }
-        '400': { description: Schema invalid, with problems }
-        '413':
-          {
-            description: Schema would exceed 300 KB as a DynamoDB item (measured by its rules,
-            not JSON size),
-          }
+        '400': { description: 'Schema invalid, with problems' }
+        '413': { description: 'Schema would exceed 300 KB as a DynamoDB item (measured by its rules,
+              not JSON size)' }
         '503': { description: 'Configuration is paused for maintenance (retry after Retry-After), or
               the stored active-schema pointer is damaged; nothing is written' }

@@ -16,6 +16,7 @@
  * - Paused with the pipeline, like the to-do sweep and the re-merge pass.
  */
 import { failureFields } from '../error-log.js';
+import { keyRef } from '../keys.js';
 import type { Logger } from '../logging.js';
 import type { ItemKey, SweepCheckpointStore } from '../store/types.js';
 import type { ShardReport } from '../sweep.js';
@@ -98,9 +99,9 @@ export async function runProjectionSweep(
           const assetId = assetIdOfHeadKey(key.pk, key.sk);
           if (!assetId) {
             count(tally, ProcessingMetric.corruption);
+            // Damaged: its text could be anything, so it is named only by reference.
             log.error('an entry in a projection shard is not an asset head; skipped', {
-              pk: key.pk,
-              sk: key.sk,
+              key: keyRef(key),
             });
             return 'malformed';
           }
