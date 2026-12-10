@@ -4,7 +4,10 @@ import { newRecordIdAfter } from '../src/ids.js';
 import { Lineage } from '../src/read/lineage.js';
 import type { ReadSchema } from '../src/read/service.js';
 import { CollectorExistsError, ConcurrentUpdateError } from '../src/store/types.js';
+import { MAX_ITEM_BYTES } from '../src/store/item-size.js';
+import { observationItem } from '../src/store/observation-item.js';
 import type { Logger } from '../src/logging.js';
+import { referenceItemBytes } from './dynamo-item-size.js';
 import type {
   ActiveSchema,
   ArchiveHousekeeping,
@@ -137,6 +140,11 @@ export class FakeObservationStore implements ObservationStore {
       this.failNext = false;
       throw new Error('simulated DynamoDB failure');
     }
+    // As DynamoDB does, by its own count, before any condition: an item over 400 KB is refused.
+    if (referenceItemBytes(observationItem(observation, housekeeping)) > MAX_ITEM_BYTES)
+      throw Object.assign(new Error('Item size has exceeded the maximum allowed size'), {
+        name: 'ValidationException',
+      });
     const key = `${observation.sourceId} ${observation.observationId}`;
     if (this.items.has(key)) return 'duplicate';
     this.items.set(key, { observation, ...housekeeping });
