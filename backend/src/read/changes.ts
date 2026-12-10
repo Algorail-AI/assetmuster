@@ -7,12 +7,14 @@
  * and under the active schema at read time: a field masked now is masked in every entry, whatever
  * it was when the entry was written. A masked change keeps its field name, as the record does,
  * and the reason, and nothing else.
- * - **The asset's type** comes from the entries' headers (part 0). An asset's type never changes,
- *   so an entry without a header takes it from another entry on the page. When the headers on a
- *   page disagree, or none has one, every field of the page is masked as `not-applicable`.
+ * - **The asset's type** comes from its current record, which is stored apart from the change
+ *   log. An asset's type never changes, so an entry without a header (part 0) takes it from the
+ *   record. An entry whose header names another type, or any entry of an asset whose record gives
+ *   no type, has every change masked as `not-applicable`. Each entry is judged on its own, so an
+ *   entry reads the same whatever page it is on.
  * - **Each side** of a change is judged on its own provenance, as the record's value would be.
- *   An absent side (no value) is fine; a side that is present without provenance, or that the
- *   rule withholds, withholds the whole change.
+ *   An absent side (no value) is fine; a side that is present without provenance naming an
+ *   observation or a genuine default, or that the rule withholds, withholds the whole change.
  *
  * An entry's parts are read together. A page holds whole entries only: at most `limit` of them,
  * and it stops early once about 1 MB of entries has been read, always after at least one. Reads
@@ -27,6 +29,7 @@ import { estimateItemBytes } from '../store/item-size.js';
 import {
   isObject,
   maskedFields,
+  provenanceKind,
   valueRevision,
   type Masking,
   type MaskReason,
@@ -107,15 +110,19 @@ function whole(parts: ChangeItem[]): boolean {
 }
 
 /**
- * The asset's type for a page of entries: the one every header on the page names, or undefined
- * when they disagree or none names one.
+ * The type one entry's changes are judged under: the asset's own, from its current record, which
+ * is stored apart from the change log. An entry with a part that names another type, or an asset
+ * whose record gives no type, gets none, so every change in it is masked. Each entry is judged on
+ * its own, so it reads the same whatever else is on its page.
  */
-export function pageAssetType(entries: ChangeItem[][]): string | undefined {
-  const named = new Set<unknown>();
-  for (const parts of entries)
-    for (const p of parts) if (p.part === 0 && p.assetType !== undefined) named.add(p.assetType);
-  const [only] = named;
-  return named.size === 1 && typeof only === 'string' ? only : undefined;
+export function entryAssetType(
+  parts: ChangeItem[],
+  recordType: string | undefined,
+): string | undefined {
+  if (recordType === undefined) return undefined;
+  return parts.every((p) => p.assetType === undefined || p.assetType === recordType)
+    ? recordType
+    : undefined;
 }
 
 /** One field change as shown: whole, or masked with the reason its first withheld part gave. */
@@ -129,8 +136,10 @@ function presentChange(change: unknown, masking: Masking, assetType: string | un
   for (const side of ['before', 'after'] as const) {
     if (!Object.hasOwn(change, side) || change[side] === undefined) continue;
     const s = change[side];
-    // Present without provenance: nothing says which definition it was recorded under.
-    if (!isObject(s) || !isObject(s.provenance)) return withheld('ambiguous');
+    // Present without provenance naming an observation or a genuine default: nothing says where
+    // it came from, or which definition it was recorded under. Checked on every field, before
+    // either side is shown.
+    if (!isObject(s) || !provenanceKind(s.provenance)) return withheld('ambiguous');
     const r = masking.value(assetType, name, () => valueRevision(s.provenance));
     if (r) return withheld(r);
   }
@@ -138,7 +147,7 @@ function presentChange(change: unknown, masking: Masking, assetType: string | un
 }
 
 /**
- * One entry from its parts, masked as an asset of `assetType` (pageAssetType). `incomplete` if a
+ * One entry from its parts, masked as an asset of `assetType` (entryAssetType). `incomplete` if a
  * part is missing: never expected.
  */
 export function presentEntry(
@@ -239,18 +248,20 @@ export async function getChanges(
     if (parts.length) entries[i] = parts;
   }
   const lastGen = Number(entries.at(-1)?.[0]?.mergeGen);
-  const assetType = pageAssetType(entries);
-
-  if (entries.length === 0 && below === undefined) {
-    // No history: an asset that exists but has not changed since history began, or none at all.
-    const record = (await store.getCurrent([assetId])).get(assetId);
-    if (!record) return { statusCode: 404, body: { error: `asset '${assetId}' not found` } };
-  }
+  // The asset's type, from its record: the change log's headers are checked against it, never
+  // trusted on their own.
+  const record = (await store.getCurrent([assetId])).get(assetId);
+  // No history: an asset that exists but has not changed since history began, or none at all.
+  if (entries.length === 0 && below === undefined && !record)
+    return { statusCode: 404, body: { error: `asset '${assetId}' not found` } };
+  const recordType = typeof record?.assetType === 'string' ? record.assetType : undefined;
   return {
     statusCode: 200,
     body: {
       assetId,
-      changes: entries.map((parts) => presentEntry(parts, schema, clearance, assetType)),
+      changes: entries.map((parts) =>
+        presentEntry(parts, schema, clearance, entryAssetType(parts, recordType)),
+      ),
       ...(more && Number.isSafeInteger(lastGen)
         ? { nextCursor: encodeCursor(assetId, lastGen) }
         : {}),

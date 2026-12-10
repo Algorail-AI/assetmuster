@@ -80,8 +80,8 @@ export interface ActiveSchema {
 
 /**
  * Why the API withheld a value (ADR-0012): the field does not apply to the asset's type, it is
- * above the caller's clearance, or the value was recorded under an earlier definition of the
- * field.
+ * above the caller's clearance, or the value cannot be verified as recorded under the field's
+ * current definition.
  */
 export type MaskReason = 'not-applicable' | 'clearance' | 'ambiguous';
 

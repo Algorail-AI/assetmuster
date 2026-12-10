@@ -42,6 +42,25 @@ export const SCHEMA_UNAVAILABLE_MESSAGE = 'the active schema could not be read; 
 export const isSchemaVersion = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
 
+/** The highest revision stored evidence can name. */
+export const MAX_REVISION = 999_999_999;
+const REVISION_TEXT = /^[1-9][0-9]{0,8}$/;
+
+/**
+ * True for a schema revision as stored evidence names it: an observation's `schemaRevision`, a
+ * decision's, and a merged value's `frozenSchemaRevision` or a default's `schemaRevision` in
+ * provenance. That is text holding a whole number from 1 to MAX_REVISION, with no sign, space,
+ * leading zero, point or exponent. Processing refuses stored evidence whose revision is not one
+ * (processing/validate.ts), and the read paths treat it as no revision at all (read/service.ts):
+ * both use this one check, so they agree.
+ */
+export const isRevision = (value: unknown): value is string =>
+  typeof value === 'string' && REVISION_TEXT.test(value);
+
+/** The revision `value` names, when isRevision; anything else is undefined, never converted. */
+export const revisionNumber = (value: unknown): number | undefined =>
+  isRevision(value) ? Number(value) : undefined;
+
 export class SchemaRevisionCache {
   private readonly entries = new Map<number, ActiveSchema>();
 

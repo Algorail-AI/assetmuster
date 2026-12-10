@@ -21,16 +21,19 @@
  * batch's included, and a call still running is cancelled. A batch cut off there goes back unread, and a request that read
  * nothing by then answers 503, to be tried again.
  *
- * Guards (ADR-0012): a filter or sort on a field above the
- * caller's clearance (service.ts `maskedFields`) is refused with 403, and every other problem with
- * 400, all before the index, a cursor or a record is read. Then a filter or sort on a field whose
- * values may be withheld as ambiguous on the type (one removed and added again, or changed
- * incompatibly: read/lineage.ts) is refused with 409, reason `ambiguous-history`, still before
- * anything is read: the index walk, its cursor (which carries the last indexed value) and the
- * order of a sorted listing would otherwise use values the rule withholds. Fields added later,
- * types added later and widened applicability stay searchable. Filter values
- * reach the index only in their indexed form, as expression values. The cursor holds positions,
- * never keys: the server rebuilds each start key, inside the range the request may read.
+ * Guards (ADR-0012), all before the index, a cursor or a record is read, in this order. First
+ * the request's form and every field it names: a field that is not of the type, or not
+ * searchable (sortable), is refused with 400, and one above the caller's clearance (service.ts
+ * `maskedFields`) with 403. Then a filter or sort on a field whose values may be withheld as
+ * ambiguous on the type (one whose history does not show that every value was recorded under
+ * its current definition: removed and added again, changed incompatibly, or with an unusable
+ * revision in its history; read/lineage.ts) is refused with 409, reason `ambiguous-history`: the
+ * index walk, its cursor (which carries the last indexed value) and the order of a sorted listing
+ * would otherwise use values the rule withholds. Only then is each filter's value read, by the
+ * field's current definition (400 when it is not a valid one), and the cursor. Fields added
+ * later, types added later and widened applicability stay searchable. Filter values reach the
+ * index only in their indexed form, as expression values. The cursor holds positions, never keys:
+ * the server rebuilds each start key, inside the range the request may read.
  */
 import { createHash } from 'node:crypto';
 import { storedValue, type FieldDefinition, type Sensitivity } from '@muster/shared';
@@ -58,6 +61,7 @@ import {
   typeProblem,
   ReadDeadline,
   type Deadline,
+  type Masking,
   type ReadResult,
   type ReadSchema,
   type ReadStore,
@@ -200,8 +204,6 @@ async function searchWithin(
   }
   const plan = planSearch(schema, assetType, query, clearance);
   if ('statusCode' in plan) return plan;
-  const ambiguous = ambiguousField(schema, plan, query);
-  if (ambiguous) return ambiguous;
 
   let positions: (Position | 'done')[] = plan.partitions.map(() => ({ range: 0 }));
   if (query.cursor !== undefined) {
@@ -214,20 +216,19 @@ async function searchWithin(
 
 /**
  * A 409 for the first filter, then the sort, on a field whose values may be withheld as ambiguous
- * on the searched type; undefined when there is none. The plan has passed every other check.
+ * on the searched type; undefined when there is none. Every field named has been found and its
+ * clearance checked; no filter's value has been read yet.
  */
 function ambiguousField(
-  schema: ReadSchema,
-  plan: Plan,
-  query: SearchQuery,
+  masking: Masking,
+  assetType: string,
+  used: { path: string; field: FieldDefinition }[],
 ): ReadResult | undefined {
-  const masking = maskedFields(schema, plan.clearance);
-  const used: [string, FieldDefinition][] = plan.filters.map((f, i) => [`where[${i}]`, f.field]);
-  if (query.sort !== undefined) used.push(['sort', plan.walk]);
-  for (const [path, f] of used) {
-    if (!masking.ambiguousHistory(plan.assetType, f.name)) continue;
-    // The name is one the schema defines for this type and the caller may read.
-    const message = `'${f.name}' holds values recorded under an earlier definition of the field, so it cannot be searched or sorted on`;
+  for (const { path, field: f } of used) {
+    if (!masking.ambiguousHistory(assetType, f.name)) continue;
+    // The name is one the schema defines for this type and the caller may read. Nothing is
+    // claimed about any value: there may be none.
+    const message = `'${f.name}' cannot be searched or sorted on: its history on this asset type does not show that every value was recorded under its current definition`;
     return {
       statusCode: 409,
       body: { error: message, reason: 'ambiguous-history', problems: [{ path, message }] },
@@ -236,7 +237,12 @@ function ambiguousField(
   return undefined;
 }
 
-/** The plan for a request, or the refusal; reads nothing. */
+/**
+ * The plan for a request, or the refusal; reads nothing. In three steps, so a refusal explains
+ * the request as a whole: first every filter's form and every field named, each found on the type
+ * (400) and within the caller's clearance (403); then the fields' history (409); and only then the
+ * filters' values (400), which are read by the field's current definition.
+ */
 function planSearch(
   schema: ReadSchema,
   assetType: string,
@@ -259,7 +265,7 @@ function planSearch(
     return f;
   };
 
-  const filters: Filter[] = [];
+  const named: { path: string; field: FieldDefinition; op: Operator; text: string }[] = [];
   for (const [i, where] of query.where.entries()) {
     const path = `where[${i}]`;
     if (where.length > MAX_WHERE_CHARS)
@@ -270,10 +276,7 @@ function planSearch(
     if ('statusCode' in f) return f;
     if (!f.searchable || !indexed.has(f.name))
       return bad(path, `'${f.name}' is not searchable in the active schema`);
-    const op = m[2] as Operator;
-    const value = op === 'equals' ? equalsValue(f, m[3]!) : prefixValue(f, m[3]!);
-    if (typeof value !== 'string') return bad(path, value.problem);
-    filters.push({ field: f, op, value, key: cutIndexValue(value) });
+    named.push({ path, field: f, op: m[2] as Operator, text: m[3]! });
   }
 
   let sort: FieldDefinition | undefined;
@@ -288,6 +291,19 @@ function planSearch(
     return bad('order', 'asc or desc');
   if (query.order !== undefined && !sort) return bad('order', 'an order needs a sort');
   const descending = query.order === 'desc';
+
+  const ambiguous = ambiguousField(masking, assetType, [
+    ...named,
+    ...(sort ? [{ path: 'sort', field: sort }] : []),
+  ]);
+  if (ambiguous) return ambiguous;
+
+  const filters: Filter[] = [];
+  for (const { path, field: f, op, text } of named) {
+    const value = op === 'equals' ? equalsValue(f, text) : prefixValue(f, text);
+    if (typeof value !== 'string') return bad(path, value.problem);
+    filters.push({ field: f, op, value, key: cutIndexValue(value) });
+  }
 
   let walk: FieldDefinition;
   let ranges: string[];

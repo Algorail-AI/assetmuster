@@ -7,10 +7,10 @@
  * and ADR-0012) are never exported. The default column set leaves them out, and asking for one by
  * name is refused with 403, as a filter on a field the caller cannot read is. Fields marked
  * `exportable: false` are refused too. Within a column the caller may export, a value the
- * masking rule withholds (recorded under an earlier definition of a re-added field, or held by a
- * record whose own type the field does not apply to) is an empty cell, in the default columns and
- * in named ones alike: the export reads records, not a field's index, so it masks cells rather
- * than refusing the column.
+ * masking rule withholds (one that cannot be verified as recorded under the field's current
+ * definition, or held by a record whose own type the field does not apply to) is an empty cell, in
+ * the default columns and in named ones alike: the export reads records, not a field's index, so
+ * it masks cells rather than refusing the column.
  *
  * Phase 1 exports are synchronous, so a file must fit one gateway response: at most
  * EXPORT_MAX_ROWS assets, MAX_BODY_BYTES of body and EXPORT_TIME_BUDGET_MS of work. Rows are

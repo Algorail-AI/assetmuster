@@ -16,7 +16,7 @@ export function namespaceMaskReason(namespace: Masked): string {
   if (namespace.reason === 'not-applicable')
     return 'Taken from a field that is not a field of this asset type in the active schema.';
   if (namespace.reason === 'ambiguous')
-    return 'Taken from a field recorded under an earlier definition of that field.';
+    return "Taken from a field whose value cannot be verified as recorded under that field's current definition.";
   return 'Taken from a field above your clearance.';
 }
 

@@ -7,9 +7,12 @@
  * - the asset's type is in the active schema;
  * - the field is defined and applies to that type;
  * - the caller's clearance covers the field;
- * - the value is not ambiguous: when the field's name was removed and added again on that type,
- *   or changed incompatibly (read/lineage.ts), only a value recorded under a revision from the
- *   start of its current definition to the active one is shown.
+ * - the value is not ambiguous: it can be verified as recorded under the field's current
+ *   definition. Every value of a field whose history on the type has no break can be. When it
+ *   has one (removed and added again, changed incompatibly, an unusable older revision, or the
+ *   lineage limit passed: read/lineage.ts), only a value whose provenance names an observation or
+ *   a genuine default, recorded under a revision from the start of its current definition to the
+ *   active one, can be. Ambiguous says no more than that: the value may or may not be older.
  * Otherwise it comes back as `{"masked": true, "reason": ...}`, with no value and no provenance,
  * the reason being the first rule it failed: `not-applicable`, `clearance` or `ambiguous`. The
  * caller's clearance is computed from their roles (clearance.ts) before any route runs; masking
@@ -17,6 +20,7 @@
  */
 import { isCleared, type CompiledSchema, type Sensitivity } from '@muster/shared';
 import { isUlid } from '../ids.js';
+import { revisionNumber } from '../store/schema-revisions.js';
 import type { Lineage } from './lineage.js';
 
 /** The active schema as the read paths use it. */
@@ -115,33 +119,53 @@ export function fieldMask(
   return undefined;
 }
 
-/** A revision as stored in provenance and observations: a positive whole number, as canonical text. */
-const CANONICAL_REVISION = /^[1-9][0-9]{0,14}$/;
+/**
+ * The revision `value` names, when it is one exactly as Muster writes it, in the one canonical
+ * range stored evidence is checked against (store/schema-revisions.ts `isRevision`): text holding
+ * a whole number from 1 to 999,999,999 with no sign, space, leading zero, point or exponent.
+ * Anything else, a number included, is undefined: nothing is converted.
+ */
+export const canonicalRevision = revisionNumber;
+
+/** Provenance keys only a value from an observation carries: a genuine default has none of them. */
+const OBSERVATION_PROVENANCE = [
+  'sourceId',
+  'observationId',
+  'instance',
+  'receivedAt',
+  'observedAt',
+  'frozenSchemaRevision',
+  'frozenSchemaVersion',
+] as const;
 
 /**
- * The revision `value` names, when it is one exactly as Muster writes it: text holding a positive
- * whole number with no sign, space, leading zero, point or exponent. Anything else, a number
- * included, is undefined: nothing is converted.
+ * Where a value's provenance says it came from, as processing writes it (processing/merge.ts):
+ * an observation (not marked `default`, and naming its source and observation), a genuine
+ * default (marked `default: true`, with none of an observation's metadata), or nothing
+ * recognisable.
  */
-export function canonicalRevision(value: unknown): number | undefined {
-  if (typeof value !== 'string' || !CANONICAL_REVISION.test(value)) return undefined;
-  const n = Number.parseInt(value, 10);
-  return Number.isSafeInteger(n) ? n : undefined;
+export function provenanceKind(provenance: unknown): 'observation' | 'default' | undefined {
+  if (!isObject(provenance)) return undefined;
+  const has = (k: string) => Object.hasOwn(provenance, k);
+  if (has('default')) {
+    if (provenance.default !== true) return undefined;
+    return OBSERVATION_PROVENANCE.some(has) ? undefined : 'default';
+  }
+  const named = (k: string) => has(k) && typeof provenance[k] === 'string' && provenance[k] !== '';
+  return named('sourceId') && named('observationId') ? 'observation' : undefined;
 }
 
 /**
  * The revision a merged value was recorded under, from its provenance: the frozen revision of the
- * observation it came from. Only a genuine default (marked `default`, naming no observation) uses
- * its merge's revision. Never one for the other: a value without its own is unknown.
+ * observation it came from. Only a genuine default uses its merge's revision. Never one for the
+ * other, and nothing for provenance that is neither (provenanceKind): a value without its own is
+ * unknown.
  */
 export function valueRevision(provenance: unknown): unknown {
-  if (!isObject(provenance)) return undefined;
-  const has = (k: string) => Object.hasOwn(provenance, k);
-  if (has('default') && provenance.default === true) {
-    if (has('observationId') || has('sourceId') || has('instance')) return undefined;
-    return has('schemaRevision') ? provenance.schemaRevision : undefined;
-  }
-  return has('frozenSchemaRevision') ? provenance.frozenSchemaRevision : undefined;
+  const kind = provenanceKind(provenance);
+  if (!kind || !isObject(provenance)) return undefined;
+  const key = kind === 'default' ? 'schemaRevision' : 'frozenSchemaRevision';
+  return Object.hasOwn(provenance, key) ? provenance[key] : undefined;
 }
 
 /** The one masking rule (module comment), for one caller under the active schema. */

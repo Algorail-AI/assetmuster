@@ -536,7 +536,7 @@ describe('inventory', () => {
     expect(history.getByText('(value hidden. Confidential: above your clearance.)')).toBeTruthy();
     expect(
       history.getByText(
-        '(value hidden. Recorded under an earlier definition of this field: hidden from every role.)',
+        "(value hidden. Cannot be verified as recorded under this field's current definition: hidden from every role.)",
       ),
     ).toBeTruthy();
     expect(history.getByText('example-cmdb')).toBeTruthy();
@@ -1398,7 +1398,7 @@ describe('review queue', () => {
     expect(masked).toHaveLength(2);
     expect(masked.map((m) => m.closest('[title]')?.getAttribute('title')).sort()).toEqual([
       'Confidential: above your clearance.',
-      'Taken from a field recorded under an earlier definition of that field.',
+      "Taken from a field whose value cannot be verified as recorded under that field's current definition.",
     ]);
     expect(
       screen.getByRole('link', { name: '01JASSET000000000000000001' }).getAttribute('href'),

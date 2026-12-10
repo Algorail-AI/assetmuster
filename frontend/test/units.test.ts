@@ -363,7 +363,7 @@ describe('schema summary', () => {
       'Not a field of this asset type in the active schema: hidden from every role.',
     );
     expect(maskedValueReason('ambiguous', byField)).toBe(
-      'Recorded under an earlier definition of this field: hidden from every role.',
+      "Cannot be verified as recorded under this field's current definition: hidden from every role.",
     );
     for (const other of ['clearance', undefined, 'something-new', 3])
       expect(maskedValueReason(other, byField)).toBe(byField);

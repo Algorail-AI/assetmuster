@@ -24,19 +24,21 @@ import {
   type StoredIdentifierRule,
 } from '@muster/shared';
 import { isUlid } from '../ids.js';
+import { isRevision } from '../store/schema-revisions.js';
 import type { OccurrenceId } from './keys.js';
 import { DECISION_FORMAT, MAX_LISTED_CANDIDATES, type Decision, type Occurrence } from './model.js';
+
+/**
+ * True when `value` has the form of a schema revision: the one canonical range, shared with the
+ * read paths (store/schema-revisions.ts).
+ */
+export { isRevision };
 
 export class ValidationFailure extends Error {}
 
 const MAX_DECISION_BYTES = 40 * 1024;
 const MAX_OBSERVATION_BYTES = 320 * 1024;
 const HEX64 = /^[0-9a-f]{64}$/;
-const REVISION = /^[1-9][0-9]{0,8}$/;
-
-/** True when `value` has the form of a schema revision: a positive whole number, as text. */
-export const isRevision = (value: unknown): value is string =>
-  typeof value === 'string' && REVISION.test(value);
 /** The shared normalizer's fixed-width UTC timestamp: nine fraction digits. */
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/;
 

@@ -13,9 +13,11 @@
  *
  * Masking is the asset page's rule (service.ts `maskedFields`, ADR-0012), with the report's own
  * asset type and its own schema revision deciding every attribute: a field that does not apply
- * to the type, one above the caller's clearance, and a value the revision makes ambiguous come
- * back as `{"masked": true, "reason": ...}`. A revision that is not one as Muster writes it is
- * left out of the reply rather than copied into it. Identifiers are shown, because they are why
+ * to the type, one above the caller's clearance, and a value the revision cannot verify as
+ * recorded under the field's current definition (ambiguous) come back as
+ * `{"masked": true, "reason": ...}`. A revision that is not one as Muster writes it, in the one
+ * canonical range (store/schema-revisions.ts), is left out of the reply rather than copied into
+ * it. Identifiers are shown, because they are why
  * the report was held back; the schema gives identifier types no sensitivity. A namespace taken
  * from an attribute's value is masked whenever that attribute would be.
  */

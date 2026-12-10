@@ -5,9 +5,10 @@
  *
  * A value (and its provenance, which always goes with it) is shown only if the asset's type is in
  * the active schema, the field is defined and applies to that type, the caller's clearance covers
- * it, and the value is not ambiguous: recorded under an earlier definition of a field name that
- * was removed and added again, or changed incompatibly. Each protected value and its provenance
- * carry their own canary, and none may appear in any response body or log line.
+ * it, and the value is not ambiguous: it can be verified as recorded under the field's current
+ * definition, which matters once the name was removed and added again, changed incompatibly, or
+ * has an unusable revision in its history. Each protected value and its provenance carry their
+ * own canary, and none may appear in any response body or log line.
  */
 import { DEFAULT_CLEARANCE, type NormalizedObservation } from '@muster/shared';
 import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from 'aws-lambda';
@@ -16,9 +17,11 @@ import { indexItems } from '../src/field-index.js';
 import { controlKeys, observationKeys } from '../src/keys.js';
 import type { Logger } from '../src/logging.js';
 import { changeItems } from '../src/processing/change-log.js';
+import { isRevision } from '../src/processing/validate.js';
 import { EXPORT_HARD_STOP_MS } from '../src/read/export.js';
 import { createHandler, DynamoReadStore } from '../src/read/handler.js';
 import { LINEAGE_PARALLEL } from '../src/read/lineage.js';
+import { canonicalRevision } from '../src/read/service.js';
 import { compileSchema } from '@muster/shared';
 
 type Item = Record<string, unknown> & { pk: string; sk: string };
@@ -168,6 +171,8 @@ const A = '01JASSET000000000000000001';
 const B = '01JASSET000000000000000002';
 const C = '01JASSET000000000000000003';
 const D = '01JASSET000000000000000004';
+const E = '01JASSET000000000000000005';
+const F = '01JASSET000000000000000006';
 
 /** Protected values and their provenance, each with its own canary. */
 const CANARY = {
@@ -181,6 +186,10 @@ const CANARY = {
   reportToner: 'CANARY-report-toner-Hy6',
   historyContact: 'CANARY-history-contact-Qa1',
   historyContactObs: 'CANARY-history-contact-obs-Ub9',
+  headerToner: 'CANARY-header-toner-Pc3',
+  headerTonerObs: 'CANARY-header-toner-obs-Gv6',
+  reportNamespaceToner: 'CANARY-report-namespace-toner-Ke7',
+  compilerText: 'CANARY-compiler-text-Bf2',
 };
 const ALL_CANARIES = Object.values(CANARY);
 
@@ -278,6 +287,14 @@ function report(n: number, schemaRevision: unknown, contact: string): Item {
         normalized: 'T1',
         strength: 'strong',
       },
+      // Taken from a field that does not apply to servers.
+      {
+        type: 'tag',
+        namespace: `attr:toner#${CANARY.reportNamespaceToner}`,
+        value: 'T2',
+        normalized: 'T2',
+        strength: 'strong',
+      },
     ],
     attributes: { hostname: 'host-r', contact, toner: CANARY.reportToner },
     artifacts: [],
@@ -356,7 +373,8 @@ function mainTables(): Tables {
   t.put('ctl', reviewItem(1));
   t.put('obs', report(1, '1', CANARY.reportContact));
   t.put('ctl', reviewItem(2));
-  t.put('obs', report(2, '01', CANARY.reportContact));
+  // Read as a number, '03' would be the revision of the re-add: as written, it is no revision.
+  t.put('obs', report(2, '03', CANARY.reportContact));
   t.put('ctl', reviewItem(3));
   t.put('obs', report(3, '3', 'contact-report-new'));
   return t;
@@ -484,14 +502,14 @@ describe('masking by asset type and by the revision a value was recorded under',
     x.nothingLeaked();
   });
 
-  it('history: judges each side on its own provenance, takes a headerless entry’s type from the page, and masks the page when no type can be told', async () => {
+  it('history: judges each side on its own provenance, and takes a headerless entry’s type from the asset’s record', async () => {
     const t = mainTables();
     const x = api(t);
     const changes = (await x.history('admin', A)).json().changes as any[];
     expect(changes.map((c) => c.mergeGen)).toEqual([3, 2, 1]);
     const of = (gen: number, name: string) =>
       changes.find((c) => c.mergeGen === gen).fields.find((f: any) => f.field === name);
-    // Generation 3 has no header: its type comes from the other entries.
+    // Generation 3 has no header: its type comes from the asset's record.
     expect(of(3, 'contact')).toEqual({ field: 'contact', ...MASK.ambiguous });
     expect(of(3, 'rack')).toMatchObject({ after: { value: 'rack-a' } });
     // One old side withholds the whole change; a change wholly after the re-add is shown.
@@ -500,30 +518,84 @@ describe('masking by asset type and by the revision a value was recorded under',
     expect(of(1, 'contact')).toEqual({ field: 'contact', ...MASK.ambiguous });
     expect(of(1, 'toner')).toEqual({ field: 'toner', ...MASK.notApplicable });
     expect(of(1, 'hostname')).toMatchObject({ after: { value: 'host-a' } });
-
-    // Asset C's headers disagree; asset D's entries carry none: every field is masked.
-    const server = record(C, 'server', { hostname: value('host-c', prov('3')) });
-    const later = record(C, 'server', { hostname: value('host-c2', prov('3')) });
-    const second = entry(C, 2, server, later).map((i) =>
-      i.part === 0 ? { ...i, assetType: 'printer' } : i,
-    );
-    for (const i of [...entry(C, 1, undefined, server), ...second]) t.put('inv', i);
-    for (const i of entry(D, 1, undefined, { ...server, assetId: D })) {
-      delete i.assetType;
-      t.put('inv', i);
-    }
-    for (const id of [C, D]) {
-      const fields = ((await x.history('admin', id)).json().changes as any[]).flatMap(
-        (c) => c.fields,
-      );
-      expect(fields.length, id).toBeGreaterThan(0);
-      for (const f of fields) expect(f, id).toEqual({ field: f.field, ...MASK.notApplicable });
-    }
     x.nothingLeaked();
   });
 
-  it('history: withholds a change with a side that has a value but no provenance', async () => {
+  it('history: an entry whose header disagrees with the asset’s record is masked whole, the same on one page as on pages of one entry', async () => {
     const t = mainTables();
+    const x = api(t);
+    // Asset C is a server. Its second entry's header says printer, a type toner applies to,
+    // unbroken: judged as a printer's, the toner value would be shown.
+    const first = record(C, 'server', { hostname: value('host-c', prov('3')) });
+    const second = record(C, 'server', {
+      hostname: value('host-c2', prov('3')),
+      toner: value(CANARY.headerToner, prov('1', CANARY.headerTonerObs)),
+    });
+    const third = record(C, 'server', {
+      hostname: value('host-c3', prov('3')),
+      toner: value(CANARY.headerToner, prov('1', CANARY.headerTonerObs)),
+    });
+    t.put('inv', third);
+    const mislabelled = entry(C, 2, first, second).map((i) =>
+      i.part === 0 ? { ...i, assetType: 'printer' } : i,
+    );
+    for (const i of [
+      ...entry(C, 1, undefined, first),
+      ...mislabelled,
+      ...entry(C, 3, second, third),
+    ])
+      t.put('inv', i);
+
+    const together = (await x.history('admin', C)).json().changes as any[];
+    const separate: any[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = (
+        await x.call('admin', 'GET /v1/assets/{assetId}/changes', {
+          pathParameters: { assetId: C },
+          queryStringParameters: { limit: '1', ...(cursor ? { cursor } : {}) },
+        })
+      ).json();
+      expect(page.changes).toHaveLength(1);
+      separate.push(...page.changes);
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(separate).toEqual(together);
+    expect(together.map((c) => c.mergeGen)).toEqual([3, 2, 1]);
+    const [g3, g2, g1] = together;
+    expect(g2.fields.length).toBeGreaterThan(1);
+    for (const f of g2.fields) expect(f).toEqual({ field: f.field, ...MASK.notApplicable });
+    expect(g3.fields).toEqual([expect.objectContaining({ after: value('host-c3', prov('3')) })]);
+    expect(g1.fields).toEqual([expect.objectContaining({ after: value('host-c', prov('3')) })]);
+    x.nothingLeaked();
+  });
+
+  it('history: masks every change when the asset’s type cannot be read from its record', async () => {
+    const t = mainTables();
+    const x = api(t);
+    // D's entries name no type; E's name one, but neither asset has a current record to confirm it.
+    const server = record(D, 'server', { hostname: value('host-d', prov('3')) });
+    for (const i of entry(D, 1, undefined, server)) {
+      delete i.assetType;
+      t.put('inv', i);
+    }
+    for (const i of entry(E, 1, undefined, { ...server, assetId: E })) t.put('inv', i);
+    // F's record names no type the schema has.
+    t.put('inv', record(F, 'boat', { hostname: value('host-f', prov('3')) }));
+    for (const i of entry(F, 1, undefined, { ...server, assetId: F })) t.put('inv', i);
+    for (const id of [D, E, F]) {
+      const r = await x.history('admin', id);
+      expect(r.status, id).toBe(200);
+      const fields = (r.json().changes as any[]).flatMap((c) => c.fields);
+      expect(fields.length, id).toBeGreaterThan(0);
+      for (const f of fields) expect(f, id).toEqual({ field: f.field, ...MASK.notApplicable });
+    }
+  });
+
+  it('history: withholds a change with a side that has a value but no recognisable provenance', async () => {
+    const t = mainTables();
+    const genuineDefault = { default: true, rule: 'default:secret', schemaRevision: '3' };
+    const noRevision = prov(undefined);
     t.put('inv', {
       pk: `CHANGE#${A}`,
       sk: '000000000004#0',
@@ -537,12 +609,24 @@ describe('masking by asset type and by the revision a value was recorded under',
       fields: [
         { field: 'hostname', before: value('host-a2', prov('3')), after: { value: 'host-a3' } },
         { field: 'rack', before: value('rack-a', prov('3')), after: value('rack-b', prov('3')) },
+        // Unbroken, but the new side's provenance names neither an observation nor a default.
+        { field: 'cpus', before: value(4, prov('1')), after: value(5, {}) },
+        // Broken: a revision in range, but nothing else says where the value came from.
+        { field: 'contact', after: value('c-bare', { frozenSchemaRevision: '3' }) },
+        // Unbroken: an observation's provenance without revision metadata is still shown.
+        { field: 'bay', after: value('bay-b', noRevision) },
+        // A genuine default after the re-add.
+        { field: 'secret', after: value('s-default', genuineDefault) },
       ],
     });
     const changes = (await api(t).history('admin', A)).json().changes as any[];
     expect(changes[0].fields).toEqual([
       { field: 'hostname', ...MASK.ambiguous },
       { field: 'rack', before: value('rack-a', prov('3')), after: value('rack-b', prov('3')) },
+      { field: 'cpus', ...MASK.ambiguous },
+      { field: 'contact', ...MASK.ambiguous },
+      { field: 'bay', after: value('bay-b', noRevision) },
+      { field: 'secret', after: value('s-default', genuineDefault) },
     ]);
   });
 
@@ -560,26 +644,54 @@ describe('masking by asset type and by the revision a value was recorded under',
       contact: MASK.ambiguous,
       toner: MASK.notApplicable,
     });
-    const ns = Object.fromEntries(old.report.identifiers.map((i: any) => [i.type, i.namespace]));
-    expect(ns.tag).toEqual(MASK.ambiguous);
+    const ns = (r: any) =>
+      Object.fromEntries(r.report.identifiers.map((i: any) => [i.value, i.namespace]));
+    // Taken from the old contact, and from toner, which does not apply to servers.
+    expect(ns(old)).toEqual({ 'VM-1': undefined, T1: MASK.ambiguous, T2: MASK.notApplicable });
     // Candidates: A's old contact withheld, B's new one shown.
     const [ca, cb] = old.candidates;
     expect(ca.attributes.contact).toEqual(MASK.ambiguous);
     expect(cb.attributes.contact).toEqual({ value: 'contact-b-new' });
 
-    // A malformed revision is left out of the reply, and withholds what it would decide.
+    // A malformed revision ('03') is left out of the reply, and withholds what it would decide.
     const malformed = (await x.review('steward', 2)).json();
     expect(malformed.report).not.toHaveProperty('schemaRevision');
     expect(malformed.report.attributes.contact).toEqual(MASK.ambiguous);
+    expect(ns(malformed).T1).toEqual(MASK.ambiguous);
     expect(malformed.item).toMatchObject({ observationId: 'obs-2' });
 
     const fresh = (await x.review('steward', 3)).json();
     expect(fresh.report.schemaRevision).toBe('3');
     expect(fresh.report.attributes.contact).toEqual({ value: 'contact-report-new' });
-    expect(fresh.report.identifiers.find((i: any) => i.type === 'tag').namespace).toBe(
-      'attr:contact#contact-report-new',
-    );
+    expect(ns(fresh)).toEqual({
+      'VM-1': undefined,
+      T1: 'attr:contact#contact-report-new',
+      T2: MASK.notApplicable,
+    });
     x.nothingLeaked();
+  });
+
+  it('held reports: echo a revision only within the canonical range stored evidence is checked against', async () => {
+    const t = mainTables();
+    const x = api(t);
+    const cases = [
+      ['1', true],
+      ['999999999', true],
+      ['1000000000', false],
+      ['0', false],
+      ['1e3', false],
+    ] as const;
+    for (const [i, [revision, canonical]] of cases.entries()) {
+      // Processing's check on stored evidence and the read paths' agree.
+      expect(isRevision(revision), revision).toBe(canonical);
+      expect(canonicalRevision(revision) !== undefined, revision).toBe(canonical);
+      t.put('ctl', reviewItem(10 + i));
+      t.put('obs', report(10 + i, revision, 'contact-x'));
+      const r = (await x.review('steward', 10 + i)).json();
+      expect(r.report.schemaRevision, revision).toBe(canonical ? revision : undefined);
+      // Never a revision from the re-add to the active one: the old definition's value is withheld.
+      expect(r.report.attributes.contact, revision).toEqual(MASK.ambiguous);
+    }
   });
 
   it('list and search summaries: withheld on every field shown, not only the one searched', async () => {
@@ -625,15 +737,40 @@ describe('masking by asset type and by the revision a value was recorded under',
     const r = await x.search('reader', 'where=secret%3Aequals%3Ax');
     expect(r.status).toBe(403);
     expect(t.indexReads()).toBe(0);
-    // Added later, a type added later, and widened applicability: searchable.
-    expect((await x.search('admin', 'where=rack%3Aequals%3Arack-a')).status).toBe(200);
-    expect((await x.search('admin', 'where=bay%3Aequals%3Abay-a')).status).toBe(200);
-    expect((await x.search('admin', 'where=cpus%3Aequals%3A4')).status).toBe(200);
-    const sw = await x.call('admin', 'GET /v1/assets', {
-      queryStringParameters: { type: 'switch' },
-      rawQueryString: 'type=switch&where=hostname%3Aequals%3Ax',
+    // Added later, widened from integer to number, and widened to servers: searchable, and the
+    // old record's values found and shown.
+    for (const raw of [
+      'where=rack%3Aequals%3Arack-a',
+      'where=bay%3Aequals%3Abay-a',
+      'where=cpus%3Aequals%3A4',
+    ]) {
+      const found = await x.search('admin', raw);
+      expect(found.status, raw).toBe(200);
+      expect(
+        found.json().assets.map((a: any) => a.assetId),
+        raw,
+      ).toEqual([A]);
+    }
+    // A type added later: searchable, its record found with its values shown.
+    const compiled = compileSchema(REV3);
+    const sw = record(E, 'switch', {
+      hostname: value('sw-1', prov('2')),
+      rack: value('rack-sw', prov('2')),
     });
-    expect(sw.status).toBe(200);
+    t.put('inv', sw);
+    for (const i of indexItems(sw, compiled)) t.put('inv', { ...i });
+    const swFound = await x.call('admin', 'GET /v1/assets', {
+      queryStringParameters: { type: 'switch' },
+      rawQueryString: 'type=switch&where=hostname%3Aequals%3Asw-1',
+    });
+    expect(swFound.status).toBe(200);
+    expect(swFound.json().assets).toEqual([
+      expect.objectContaining({
+        assetId: E,
+        assetType: 'switch',
+        attributes: { hostname: { value: 'sw-1' }, rack: { value: 'rack-sw' } },
+      }),
+    ]);
     x.nothingLeaked();
   });
 
@@ -684,7 +821,10 @@ describe('which revision a value counts as recorded under', () => {
     return (await api(t).asset('admin', A)).json().asset.attributes.contact;
   }
 
-  it('shows a value recorded under the revision of the re-add or later', async () => {
+  it('of two winners under the same name, withholds the one from before the re-add and shows the one from after it', async () => {
+    expect(await contactWith(prov('1'))).toEqual(MASK.ambiguous);
+    // Revision 2 had no contact field at all.
+    expect(await contactWith(prov('2'))).toEqual(MASK.ambiguous);
     expect(await contactWith(prov('3'))).toEqual(value('c-x', prov('3')));
   });
 
@@ -706,8 +846,52 @@ describe('which revision a value counts as recorded under', () => {
     });
     expect(await contactWith(def('3'))).toEqual(value('c-x', def('3')));
     expect(await contactWith(def('1'))).toEqual(MASK.ambiguous);
-    // Marked default but naming an observation: not a genuine default.
-    expect(await contactWith(def('3', { observationId: 'o-9' }))).toEqual(MASK.ambiguous);
+    // Marked default but carrying any of an observation's metadata: not a genuine default.
+    for (const extra of [
+      { observationId: 'o-9' },
+      { sourceId: 'cmdb' },
+      { instance: '01JINSTANCE000000000000001' },
+      { receivedAt: '2026-12-01T00:00:00.000000000Z' },
+      { observedAt: '2026-12-01T00:00:00.000000000Z' },
+      { frozenSchemaRevision: '1' },
+      { frozenSchemaRevision: '3' },
+      { frozenSchemaVersion: '1.0' },
+    ])
+      expect(await contactWith(def('3', extra)), JSON.stringify(extra)).toEqual(MASK.ambiguous);
+    // Not marked `default: true`, and naming no observation: nothing recognisable.
+    expect(await contactWith({ ...def('3'), default: 'true' })).toEqual(MASK.ambiguous);
+    expect(await contactWith({ rule: 'x', frozenSchemaRevision: '3' })).toEqual(MASK.ambiguous);
+  });
+
+  it('withholds a default carrying an observation’s frozen revision on detail, summaries and CSV', async () => {
+    const t = mainTables();
+    const contradictory = {
+      default: true,
+      rule: 'default:contact',
+      frozenSchemaRevision: '1',
+      schemaRevision: '3',
+    };
+    const old = record(A, 'server', {
+      hostname: value('host-a', prov('1')),
+      contact: value(CANARY.contactOld, contradictory),
+    });
+    t.put('inv', old);
+    const x = api(t);
+    expect((await x.asset('admin', A)).json().asset.attributes.contact).toEqual(MASK.ambiguous);
+    const listed = (
+      await x.call('admin', 'GET /v1/assets', { queryStringParameters: { type: 'server' } })
+    ).json();
+    expect(listed.assets.find((a: any) => a.assetId === A).attributes.contact).toEqual(
+      MASK.ambiguous,
+    );
+    const csv = await x.csv('admin', { header: 'name', columns: 'contact' });
+    expect(csv.status).toBe(200);
+    expect(csv.text.replace(/^﻿/, '').trimEnd().split('\r\n')).toEqual([
+      '"assetId","assetType","contact"',
+      `"${A}","server",`,
+      `"${B}","server","contact-b-new"`,
+    ]);
+    x.nothingLeaked();
   });
 });
 
@@ -755,18 +939,103 @@ describe('incompatible changes and gaps', () => {
     expect(b.load).toEqual(value(3, prov('2')));
   });
 
-  it('counts every field broken after a revision missing from the chain', async () => {
+  it('counts every field broken after an older revision that is missing, mislabelled or does not compile, and logs which once', async () => {
+    // Its document quotes this text where a compiler's message would repeat it.
+    const broken = {
+      ...REV1,
+      identifierTypes: IDS(false),
+      fields: [field(CANARY.compilerText, { type: CANARY.compilerText })],
+    };
+    for (const [reason, stored] of [
+      ['missing', undefined],
+      ['mislabelled', { ...controlKeys.schemaVersion(2), version: 7, document: REV1 }],
+      ['does-not-compile', { ...controlKeys.schemaVersion(2), version: 2, document: broken }],
+    ] as const) {
+      const t = new Tables();
+      putSchema(t, [REV1, undefined, REV1]);
+      if (stored) t.put('ctl', stored);
+      t.put('inv', record(A, 'server', { hostname: value('h-old', prov('1')) }));
+      t.put('inv', record(B, 'server', { hostname: value('h-new', prov('3')) }));
+      const x = api(t);
+      expect((await x.asset('admin', A)).json().asset.attributes.hostname, reason).toEqual(
+        MASK.ambiguous,
+      );
+      expect((await x.asset('admin', B)).json().asset.attributes.hostname, reason).toMatchObject({
+        value: 'h-new',
+      });
+      const r = await x.search('admin', 'where=hostname%3Aequals%3Ah-new');
+      expect(r.status, reason).toBe(409);
+      expect(t.indexReads(), reason).toBe(0);
+      const warned = x.lines.filter((l) => l.fields.revision !== undefined);
+      expect(
+        warned.map((l) => l.fields),
+        reason,
+      ).toEqual([expect.objectContaining({ revision: 2, reason })]);
+      expect(JSON.stringify(x.lines), reason).not.toContain(CANARY.compilerText);
+    }
+  });
+
+  it('logs an unusable older revision once per instance, however often it is read', async () => {
     const t = new Tables();
     putSchema(t, [REV1, undefined, REV1]);
-    t.put('inv', record(A, 'server', { hostname: value('h-old', prov('1')) }));
     t.put('inv', record(B, 'server', { hostname: value('h-new', prov('3')) }));
+    // Revision 1's first read fails, so its round is not recorded and the next request reads 2
+    // again.
+    let fail = true;
+    t.onControl = (key) => {
+      if (key.sk === 'V#000001' && fail) {
+        fail = false;
+        throw Object.assign(new Error('throttled'), { name: 'ThrottlingException' });
+      }
+    };
     const x = api(t);
-    expect((await x.asset('admin', A)).json().asset.attributes.hostname).toEqual(MASK.ambiguous);
-    expect((await x.asset('admin', B)).json().asset.attributes.hostname).toMatchObject({
-      value: 'h-new',
-    });
-    const r = await x.search('admin', 'where=hostname%3Aequals%3Ah-new');
-    expect(r.status).toBe(409);
+    expect((await x.asset('admin', B)).status).toBe(503);
+    expect((await x.asset('admin', B)).status).toBe(200);
+    expect(t.revisionReads().filter((s) => s === 'V#000002')).toHaveLength(2);
+    const warned = x.lines.filter((l) => l.fields.revision === 2);
+    expect(warned.map((l) => l.fields)).toEqual([
+      expect.objectContaining({ revision: 2, reason: 'missing' }),
+    ]);
+  });
+
+  it('search: refuses a filter on an incompatibly changed field with 409 before interpreting its value', async () => {
+    const t = new Tables();
+    const one = {
+      ...REV1,
+      identifierTypes: IDS(false),
+      fields: [
+        field('hostname', { searchable: true }),
+        field('load', { type: 'number', searchable: true, sortable: true }),
+        field('secret', { searchable: true, sensitivity: 'restricted' }),
+      ],
+    };
+    const two = {
+      ...one,
+      fields: [
+        field('hostname', { searchable: true }),
+        field('load', { type: 'integer', searchable: true, sortable: true }),
+        field('secret', { searchable: true, sensitivity: 'restricted' }),
+      ],
+    };
+    putSchema(t, [one, two]);
+    const x = api(t);
+    // Text, a decimal and a prefix: none is a valid integer filter, but the field is refused first.
+    for (const raw of [
+      'where=load%3Aequals%3Aabc',
+      'where=load%3Aequals%3A1.5',
+      'where=load%3AstartsWith%3A1',
+      'where=hostname%3Aequals%3Ah&where=load%3Aequals%3Aabc',
+    ]) {
+      const r = await x.search('admin', raw);
+      expect(r.status, raw).toBe(409);
+      expect(r.json(), raw).toMatchObject({ reason: 'ambiguous-history' });
+    }
+    // A field above the caller's clearance is refused first, wherever it is named.
+    expect(
+      (await x.search('reader', 'where=load%3Aequals%3Aabc&where=secret%3Aequals%3Ax')).status,
+    ).toBe(403);
+    // A bad value on a field whose values can all be verified is still a 400.
+    expect((await x.search('admin', 'where=hostname%3AstartsWith%3A')).status).toBe(400);
     expect(t.indexReads()).toBe(0);
   });
 
@@ -856,6 +1125,51 @@ describe('reading older revisions', () => {
     expect(t.revisionReads().filter((s) => s === 'V#000020')).toHaveLength(1);
   });
 
+  it('answers 503 when the last round of reads ends past its deadline, and the next request uses what it read', async () => {
+    const t = long(10);
+    let now = 0;
+    // Eight reads take 18.4 seconds; the ninth, the last older revision, ends past 20.
+    t.onControl = (key) => {
+      if (key.sk !== 'ACTIVE' && key.sk !== 'V#000010') now += 2_300;
+    };
+    const x = api(t, { clock: () => now });
+    const first = await x.asset('admin', B);
+    expect(first.status).toBe(503);
+    expect(t.revisionReads()).toHaveLength(10);
+    now = 0;
+    const second = await x.asset('admin', B);
+    expect(second.status).toBe(200);
+    // Nothing was read again.
+    expect(t.revisionReads()).toHaveLength(10);
+  });
+
+  it('answers 503 when a warm instance’s pointer read ends past its deadline', async () => {
+    const t = long(3);
+    let now = 0;
+    const x = api(t, { clock: () => now });
+    expect((await x.asset('admin', B)).status).toBe(200);
+    t.onControl = (key) => {
+      if (key.sk === 'ACTIVE') now += 20_000;
+    };
+    expect((await x.asset('admin', B)).status).toBe(503);
+    t.onControl = undefined;
+    expect((await x.asset('admin', B)).status).toBe(200);
+  });
+
+  it('answers 503, not "no active schema", when a pointer read that finds none ends past its deadline', async () => {
+    const t = new Tables();
+    let now = 0;
+    t.onControl = (key) => {
+      if (key.sk === 'ACTIVE') now += 20_000;
+    };
+    const x = api(t, { clock: () => now });
+    expect((await x.asset('admin', B)).status).toBe(503);
+    t.onControl = undefined;
+    const settled = await x.asset('admin', B);
+    expect(settled.status).toBe(404);
+    expect(settled.json().error).toBe('no active schema');
+  });
+
   it('retries a failed read on the next request, and never records it', async () => {
     const t = long(6);
     let fail = true;
@@ -927,5 +1241,38 @@ describe('a CSV export whose older-revision read stalls', () => {
       ).toEqual(['inventory.export.started', 'inventory.export.finished']);
       expect(audit[1], how).toMatchObject({ status: 503, reason });
     }
+  });
+
+  it('records storage-timeout when one read times out early while another in its round stalls to the hard stop', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const t = mainTables();
+    t.onControl = async (key, signal) => {
+      // The first of the round stalls until it is cancelled.
+      if (key.sk === 'V#000001')
+        return new Promise<void>((_, reject) => {
+          if (!signal) return reject(new Error('the read was not given the deadline'));
+          signal.addEventListener('abort', () =>
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+          );
+        });
+      // The second times out on its own after a second.
+      if (key.sk === 'V#000002') {
+        await new Promise((r) => setTimeout(r, 1_000));
+        throw Object.assign(new Error('socket timed out'), { name: 'TimeoutError' });
+      }
+    };
+    const x = api(t);
+    const pending = x.csv('reader', {});
+    await vi.advanceTimersByTimeAsync(EXPORT_HARD_STOP_MS + 1);
+    const r = await pending;
+    vi.useRealTimers();
+    expect(r.status).toBe(503);
+    expect(r.json()).toMatchObject({ reason: 'storage-timeout' });
+    const audit = x.lines.filter((l) => l.message === 'audit').map((l) => l.fields);
+    expect(audit.map((a) => a.action)).toEqual([
+      'inventory.export.started',
+      'inventory.export.finished',
+    ]);
+    expect(audit[1]).toMatchObject({ status: 503, reason: 'storage-timeout' });
   });
 });

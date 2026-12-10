@@ -1,8 +1,8 @@
 /**
  * Lineage (ADR-0012, ADR-0017 section 5): for the active schema revision R, since which revision
  * each asset type and field has meant what it means now. The read paths use it to withhold a value
- * recorded under an earlier definition of a reused field name, and search to refuse a filter or
- * sort on such a field.
+ * that cannot be verified as recorded under a field's current definition, since the name may have
+ * meant something else before, and search to refuse a filter or sort on such a field.
  *
  * For a type T and a field f, `since` is the earliest revision from which, in every revision up to
  * R, T exists, f is defined, f applies to T, and f's shape is compatible: the same type, list item
@@ -19,9 +19,12 @@
  * holding only the running result: for each pair that has ever applied, the start of its current
  * run, whether that run is broken, its last shape and the last revision it applied in. It reads
  * older revisions in rounds of LINEAGE_PARALLEL, applies each in order, and keeps what it applied
- * when a read fails or time runs out, so the next request goes on from there. Revisions never
- * change once activated (the trust assumption in ADR-0017 section 4), so nothing is read twice;
- * when the active revision moves on, only the new ones are read.
+ * when a read fails or time runs out, so the next request goes on from there. Within a round, the
+ * first read to fail cancels the others and is the one reported. Time is checked after every
+ * round, the last included: a walk that ends past its deadline answers nothing, and the next
+ * request uses what it read. Revisions never change once activated (the trust assumption in
+ * ADR-0017 section 4), so nothing is read twice; when the active revision moves on, only the new
+ * ones are read.
  *
  * The running result remembers pairs that no longer apply, so a re-add is recognised. It holds at
  * most MAX_LINEAGE_PAIRS. A longer history is never trimmed, since forgetting a removed name would
@@ -124,13 +127,15 @@ export class LineageWalk {
 
   /**
    * The lineage under `active`, whose compiled schema is given. Older revisions come from `read`,
-   * strongly consistent and under `deadline`: a read that fails is thrown, and the deadline is
-   * ReadDeadline. Either way, every revision applied before it is kept.
+   * strongly consistent and under the deadline it is handed: `deadline`, which a round also
+   * cancels once one of its reads has failed. The first read of a round to fail, in time, is
+   * thrown once the rest have settled; running out of `deadline`, before a round or after one,
+   * the last included, is ReadDeadline. Either way, every revision applied before it is kept.
    */
   async lineage(
     active: number,
     compiled: CompiledSchema,
-    read: (revision: number) => Promise<LineageRevision>,
+    read: (revision: number, deadline: Deadline) => Promise<LineageRevision>,
     deadline: Deadline,
   ): Promise<Lineage> {
     for (;;) {
@@ -151,17 +156,53 @@ export class LineageWalk {
         { length: Math.min(active, from + LINEAGE_PARALLEL - 1) - from + 1 },
         (_, i) => from + i,
       );
-      // Every read of the round settles before anything else happens, so none runs on.
-      const settled = await Promise.allSettled(
-        numbers.map((n) => (n === active ? Promise.resolve(compiled) : read(n))),
-      );
-      for (const [i, s] of settled.entries()) {
-        if (s.status === 'rejected') throw s.reason;
-        // In order, each onto the one before it only: a walk started over meanwhile skips it.
+      const settled = await this.round(numbers, active, compiled, read, deadline);
+      // In order, each onto the one before it only, up to the first that failed: a walk started
+      // over meanwhile skips it.
+      for (const [i, s] of settled.results.entries()) {
+        if (s.status === 'rejected') break;
         const n = numbers[i]!;
         if (this.at === n - 1 && this.overflowAt === undefined) this.apply(n, s.value);
       }
+      if (settled.failed) throw settled.failed.error;
+      // A round that ended past the deadline is kept, but nothing is returned from it.
+      if (deadline.expired()) throw new ReadDeadline();
     }
+  }
+
+  /**
+   * One round of reads, each under `deadline` and the round's own cancellation. The first to
+   * fail, when it fails, cancels the rest, so they settle at once rather than run on to the
+   * deadline; every read has settled before this returns, so none outlives the request.
+   */
+  private async round(
+    numbers: number[],
+    active: number,
+    compiled: CompiledSchema,
+    read: (revision: number, deadline: Deadline) => Promise<LineageRevision>,
+    deadline: Deadline,
+  ) {
+    const cancel = new AbortController();
+    const within: Deadline = {
+      expired: () => deadline.expired(),
+      signal: AbortSignal.any([deadline.signal, cancel.signal]),
+    };
+    let failed: { error: unknown } | undefined;
+    // Each read starts inside its own promise, so even one that throws at once is settled with
+    // the rest rather than leaving them running.
+    const one = async (n: number) => (n === active ? compiled : read(n, within));
+    const results = await Promise.allSettled(
+      numbers.map((n) =>
+        one(n).catch((error: unknown) => {
+          if (!failed) {
+            failed = { error };
+            cancel.abort();
+          }
+          throw error;
+        }),
+      ),
+    );
+    return { results, failed: failed as { error: unknown } | undefined };
   }
 
   private reset(): void {

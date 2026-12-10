@@ -206,6 +206,55 @@ describe('the lineage walk', () => {
     expect(done.of('server', 'hostname')).toEqual({ since: 1, broken: false });
   });
 
+  it('runs out of time after its last round: nothing is returned, and what it read is kept', async () => {
+    const one = revision([f('hostname')]);
+    const w = new LineageWalk();
+    const reads: number[] = [];
+    const read = async (n: number) => {
+      reads.push(n);
+      return one;
+    };
+    let checks = 0;
+    // One round covers revisions 1 to 4; time runs out while it is read.
+    const late: Deadline = { expired: () => checks++ > 0, signal: forever.signal };
+    await expect(w.lineage(5, one, read, late)).rejects.toBeInstanceOf(ReadDeadline);
+    expect(reads).toEqual([1, 2, 3, 4]);
+    const done = await w.lineage(5, one, read, forever);
+    expect(reads).toEqual([1, 2, 3, 4]);
+    expect(done.of('server', 'hostname')).toEqual({ since: 1, broken: false });
+  });
+
+  it('throws a round’s first failure when it happens, cancels the rest of the round, and keeps the revisions before it', async () => {
+    const one = revision([f('hostname')]);
+    const w = new LineageWalk();
+    const cancelled: number[] = [];
+    const read = (n: number, within: Deadline) =>
+      new Promise<LineageRevision>((resolve, reject) => {
+        if (n <= 2) return resolve(one);
+        if (n === 4) return void setTimeout(() => reject(new Error('timed out')), 1);
+        // Revision 3 and the rest of the round stall until they are cancelled.
+        within.signal.addEventListener('abort', () => {
+          cancelled.push(n);
+          reject(new Error('cancelled'));
+        });
+      });
+    await expect(w.lineage(10, one, read, forever)).rejects.toThrow('timed out');
+    expect(cancelled.sort((a, b) => a - b)).toEqual([3, 5, 6, 7, 8]);
+    // Revisions 1 and 2 were kept: the next request starts at 3.
+    const reads: number[] = [];
+    const done = await w.lineage(
+      10,
+      one,
+      async (n) => {
+        reads.push(n);
+        return one;
+      },
+      forever,
+    );
+    expect(reads).toEqual([3, 4, 5, 6, 7, 8, 9]);
+    expect(done.of('server', 'hostname')).toEqual({ since: 1, broken: false });
+  });
+
   it('starts over when the active revision is older than what it walked', async () => {
     const one = revision([f('hostname')]);
     const two = revision([f('hostname'), f('rack')]);

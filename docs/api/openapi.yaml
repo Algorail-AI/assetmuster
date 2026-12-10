@@ -37,24 +37,32 @@ x-muster-schema-errors: >-
   schema check first. A name a request gives that the schema does not define (an asset type, an
   export column, a search field) is refused on its parameter with a fixed message that does not
   repeat it. The read routes also read the older schema revisions once per function instance
-  and active revision, to tell which values were recorded under the current definition of their
-  field (x-muster-masking); a failed or late read of one is the same 503, and the next request
-  goes on from where it stopped.
+  and active revision, to tell which values can be verified as recorded under the current
+  definition of their field (x-muster-masking); a failed or late read of one is the same 503, and
+  the next request goes on from where it stopped.
 x-muster-masking: >-
   One masking rule for every read route (ADR-0012). A field's value, with its provenance, is
   shown only if the asset's type is in the active schema, the field is defined and applies to
-  that type, the caller's clearance covers the field, and the value is not ambiguous. A value is
-  ambiguous when its field's name was removed and added again on that type, or changed
-  incompatibly (another type, list item type or normalization; integer to number is
-  compatible), and the value was not recorded under a revision from the start of the field's
-  current definition to the active one; a value whose recorded revision is missing or malformed
-  counts as ambiguous. Otherwise the value is a MaskedValue with the first reason it failed:
-  `not-applicable`, `clearance` or `ambiguous`. The asset's type comes from the record, from the
-  history page's entries, or from the held report; the recorded revision from the value's
-  provenance, or the held report's own. Two kinds of refusal differ. A field the caller may not
-  read is refused whole, with 403, when a request names it (a search filter or sort, an export
-  column): nothing about it is read. A value withheld for any other reason is masked where it
-  appears, or an empty cell in an export, and the rest of the response is unchanged; only a
+  that type, the caller's clearance covers the field, and the value is not ambiguous: it can be
+  verified as recorded under the field's current definition on that type. Every value can be
+  when the field has applied to the type, with a compatible shape, ever since it first did, as
+  far as the schema history shows (integer to number is compatible; another type, list item type
+  or normalization is not); its recorded revision is then not consulted, whatever it says. When
+  it has not (the field's name was removed and added again on that type, it changed
+  incompatibly, an older schema revision is missing or cannot be read as one, or the history has
+  more type and field pairs than the lineage limit), a value can be verified only if its recorded
+  revision is a whole number from 1 to 999,999,999 as Muster writes it and lies between the start
+  of the field's current definition and the active revision; past the lineage limit that is the
+  active revision only. A missing, malformed or out-of-range recorded revision, or provenance
+  that names neither an observation nor a genuine default, cannot verify a value. Ambiguous says
+  only that: the value may or may not have been recorded under an earlier definition. Otherwise
+  the value is a MaskedValue with the first reason it failed: `not-applicable`, `clearance` or
+  `ambiguous`. The asset's type comes from the record, also for each change-history entry,
+  whose own header must agree with it, or from the held report; the recorded revision from the
+  value's provenance, or the held report's own. Two kinds of refusal differ. A field the caller
+  may not read is refused whole, with 403, when a request names it (a search filter or sort, an
+  export column): nothing about it is read. A value withheld for any other reason is masked where
+  it appears, or an empty cell in an export, and the rest of the response is unchanged; only a
   search filter or sort on a field whose values may be ambiguous is refused, with 409
   `ambiguous-history`, since the search would read and order by those values.
 components:
@@ -107,9 +115,9 @@ components:
           enum: [not-applicable, clearance, ambiguous]
           description: >-
             Why: the field does not apply to the asset's type in the active schema (or the type
-            or field is not in it), the field is above the caller's clearance, or the value was
-            recorded under an earlier definition of the field. Optional: a client should treat a
-            missing or unfamiliar reason as `clearance`.
+            or field is not in it), the field is above the caller's clearance, or the value
+            cannot be verified as recorded under the field's current definition. Optional: a
+            client should treat a missing or unfamiliar reason as `clearance`.
       required: [masked]
     ErrorResponse:
       type: object
@@ -438,12 +446,16 @@ paths:
         '404': { description: No active schema }
         '409':
           description: >-
-            `reason: ambiguous-history`: a filter or sort on a field that holds values recorded
-            under an earlier definition of it on this type (removed and added again, or changed
-            incompatibly), which the masking rule withholds. Checked after the 400 and 403 checks
-            and before the index, the cursor or any record is read. Listing without the filter
-            still shows the values recorded under the current definition. A field added later, a
-            type added later, and a field newly applied to a type stay searchable.
+            `reason: ambiguous-history`: a filter or sort on a field whose history on this type
+            does not show that every value was recorded under its current definition (removed
+            and added again, changed incompatibly, or with an unusable revision in its history),
+            so the masking rule may withhold its values. It says nothing about any value: there
+            may be none. Checked once every field named has been found on the type and its
+            clearance checked (400, 403), and before any filter's value is read (a value that
+            is not valid for the field is a 400 only on a field that passes) and before the
+            index, the cursor or any record is read. Listing without the filter still shows the
+            values that can be verified. A field added later, a type added later, and a field
+            newly applied to a type stay searchable.
         '503':
           description: >-
             A search that could read no records within 20 seconds of starting, because the
@@ -555,9 +567,11 @@ paths:
         applied). A report repeating the same values adds no entry. An entry too large to store
         whole lists only `changedFields` and carries `truncated: true`. A change is masked by the
         record's rule (x-muster-masking) as `{field, masked: true, reason}`, judging each side by
-        its own provenance: a side withheld, or present without provenance, masks the whole
-        change. The asset's type comes from the page's entries; when they disagree or name none,
-        every change on the page is masked as `not-applicable`. Cursor-paged by
+        its own provenance: a side withheld, or present without provenance naming an observation
+        or a genuine default, masks the whole change. The asset's type comes from its current
+        record; an entry whose header names another type, or every entry when the record gives
+        no type, has every change masked as `not-applicable`. Each entry is judged on its own,
+        so it reads the same whatever page it is on. Cursor-paged by
         whole entries, no totals; a page may stop before `limit` once about 1 MB has been read.
         An asset with no history yet answers an empty list.
       security: [{ peopleToken: [] }]
@@ -613,8 +627,9 @@ paths:
         later report with the same observation id took its key); and up to 25 candidate
         assets as list summaries, `pending: true` for one not merged yet. Report fields are masked
         by the asset page's rule (x-muster-masking), with the report's own asset type and schema
-        revision deciding every field; a revision that is not a positive whole number as Muster
-        writes it is left out of the report and makes every field it decides ambiguous.
+        revision deciding every field; a revision that is not a whole number from 1 to
+        999,999,999 as Muster writes it is left out of the report, and cannot verify the value
+        of any field whose history on the type has a break, which is then masked as ambiguous.
         Identifiers are shown, except a namespace taken from a field's value whenever that value
         would be masked.
       security: [{ peopleToken: [] }]
