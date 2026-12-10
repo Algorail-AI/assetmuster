@@ -34,7 +34,8 @@ explanation, and shows a masked field's provenance withheld as well.
 - **A predicate on a field the caller cannot read is refused** with `403`, not silently dropped
   and not evaluated. Matching on a value you may not see is a read of that value. This also means
   a confidential field may be `searchable` without becoming an oracle.
-- **Exports omit masked fields entirely** rather than emitting blank columns, and the export job
+- **Exports omit masked fields entirely** rather than emitting blank columns (a value withheld
+  for a reason other than clearance is an empty cell: see the 2026-12 amendment), and the export job
   records the clearance it ran under, so two people running the same profile can explain why their
   files differ.
 - **The interface says why.** A masked field renders as masked with the reason, not as empty, and
@@ -95,6 +96,69 @@ Routine choices:
   so every request gets a `500` and nothing is shown unmasked. Ingestion, archiving, processing,
   the sweeps and rebuild never see it.
 - **Identifier lookups** have no route yet; when one is built it uses the same masking function.
+
+## Amendment: masking by asset type and recorded revision (2026-12, security batch 2)
+
+Clearance was the only question the masking function asked. Two more cases could show a value
+under a definition it was never recorded under, so the one rule now asks four questions, in this
+order, and a value (with its provenance) is shown only if every answer is yes:
+
+1. **Is the asset's type in the active schema?**
+2. **Is the field defined, and does it apply to that type?** A value left on a record from before
+   a field's `appliesTo` was narrowed is not shown.
+3. **Does the caller's clearance cover the field?**
+4. **Can the value be verified as recorded under the field's current definition?** When a
+   field's name was removed and added again on a type, or changed incompatibly (another type,
+   list item type or normalization; integer to number is compatible, since the stored form does
+   not change), a value recorded before that meant something else. Each field on each type has a
+   *lineage* (ADR-0017 section 5): since which revision it has meant what it means now, and
+   whether it applied before that under a definition that ended, or the history cannot show that
+   it did not (*broken*). A value of an unbroken field is shown whatever revision it names. A
+   value of a broken field is shown only if the revision it was recorded under is a whole number
+   from 1 to 999,999,999, written as Muster writes it, from the start of the current definition
+   to the active revision. That revision is the observation's frozen revision from the value's
+   provenance, or, for a genuine schema default (marked as one, chosen by a `default:` rule and
+   not an observation winner's, with none of an observation's metadata), the revision of the
+   merge that applied it. An observation's provenance counts only when its source and
+   observation ids are written as ingest writes them. Nothing falls back to another revision.
+   An older revision that is missing, mislabelled or does not compile makes every field broken
+   after it, and past the lineage limit every field is broken from the active revision, so only
+   values recorded under it are shown. A value that fails is *ambiguous*: it cannot be verified,
+   which does not mean it was recorded under an earlier definition.
+
+A value that fails is `{"masked": true, "reason": ...}`, the reason being the first question it
+failed: `not-applicable` (1 or 2), `clearance` (3) or `ambiguous` (4). The reason is optional in
+the API and the screens use it to say why; they say "above your clearance" for any other.
+
+- **Where the type and revision come from.** Asset detail, list and search summaries, review
+  candidates and exports use the record's type and each value's provenance. History takes the
+  type from the asset's current record too, stored apart from the change log and read strongly
+  as the entries are (an asset's type never changes): an entry whose header names another type,
+  or every entry when the record gives no type, has every change masked, and each entry is
+  judged on its own, so it reads the same on any page. Each side of a change is judged on its own
+  provenance: a side withheld, or present without provenance naming an observation or a genuine
+  default, masks the whole change. A held report's own type and revision decide every field and
+  every namespace taken from a field; a revision not written as Muster writes it is left out of
+  the reply.
+- **403 versus a withheld value.** A field the caller may not read is still refused whole with
+  `403` when a request names it. A value withheld for any other reason is masked where it appears
+  (an empty cell in an export) and the rest of the response is unchanged. The one exception is
+  search: a filter or sort on a broken field is refused with `409 ambiguous-history`, once the
+  request's form and every name (`400`), every field's clearance (`403`) and whether each is
+  searchable or sortable (`400`) have been checked, each step over every filter and the sort so
+  the answer does not depend on their order, and before any filter's value is read or anything
+  is read from the table, since the index walk and its cursor would read and order by the
+  withheld values. A field added later, a type added later, and a field newly applied to a type
+  stay searchable.
+- **Trust assumption.** The revision in provenance is written by processing (ADR-0017), which
+  freezes it from the revision an observation was accepted under. The read path trusts it as it
+  trusts the value beside it; it does not re-validate a value against an older definition.
+- **Cost.** Lineage is computed once per function instance and active revision, forward from
+  revision 1, with individual strongly consistent reads of the older revisions under the read
+  and export roles' existing permissions; a new activation reads only the new revisions. Past
+  100,000 type and field pairs the history is not trimmed: every field is treated as broken and
+  the function logs a warning naming the limit. Each page of history also reads the asset's
+  current record strongly, one read under the read role's existing permission.
 
 ## Alternatives considered
 

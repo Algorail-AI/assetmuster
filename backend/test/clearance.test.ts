@@ -27,7 +27,7 @@ import { createHandler } from '../src/read/handler.js';
 import type { ReviewStore, StoredReport, StoredReview } from '../src/read/review.js';
 import type { SearchStore } from '../src/read/search.js';
 import { maskedFields } from '../src/read/service.js';
-import { FakeControlStore, FakeIdentity } from './fakes.js';
+import { FakeControlStore, FakeIdentity, readSchemaOf } from './fakes.js';
 
 const DOCUMENT = {
   schemaVersion: '1.0',
@@ -152,7 +152,7 @@ const REPORT: StoredReport = {
     attributes: { hostname: 'h1', owner: OWNER, secret: SECRET },
     artifacts: [],
     schemaVersion: '1.0',
-    schemaRevision: 'rev-1',
+    schemaRevision: '1',
     sourceRegistryVersion: 'reg-1',
   } as NormalizedObservation,
 };
@@ -185,7 +185,7 @@ function fakeStore() {
       return new Map(ids.filter((i) => i === ASSET).map((i) => [i, structuredClone(RECORD)]));
     },
     async getActiveSchema() {
-      return schema;
+      return readSchemaOf(schema);
     },
     async queryChanges() {
       reads.changes++;
@@ -298,7 +298,7 @@ function readHandler(map: ClearanceMap = DEFAULT_CLEARANCE) {
 /** Field `name` of a response body as the caller sees it: shown with a value, or masked. */
 function expectShown(field: any, shown: boolean, value: unknown, label: string) {
   if (shown) expect(field, label).toMatchObject({ value });
-  else expect(field, label).toEqual({ masked: true });
+  else expect(field, label).toEqual({ masked: true, reason: 'clearance' });
 }
 
 describe('clearanceOf', () => {
@@ -329,13 +329,19 @@ describe('clearanceOf', () => {
 });
 
 describe('maskedFields', () => {
-  it('masks above the ceiling, and a field the schema does not define at every ceiling', () => {
+  it('masks above the ceiling, and a field or type the schema does not define at every ceiling', () => {
     for (const ceiling of ['internal', 'confidential', 'restricted'] as const) {
-      const masked = maskedFields(schema, ceiling);
-      expect(masked('hostname')).toBe(false);
-      expect(masked('owner')).toBe(ceiling === 'internal');
-      expect(masked('secret')).toBe(ceiling !== 'restricted');
-      expect(masked('notInSchema')).toBe(true);
+      const masking = maskedFields(readSchemaOf(schema), ceiling);
+      const reason = (field: string, type: unknown) => masking.value(type, field, () => '1');
+      expect(reason('hostname', 'server')).toBeUndefined();
+      expect(reason('owner', 'server')).toBe(ceiling === 'internal' ? 'clearance' : undefined);
+      expect(reason('secret', 'server')).toBe(ceiling !== 'restricted' ? 'clearance' : undefined);
+      expect(reason('notInSchema', 'server')).toBe('not-applicable');
+      expect(reason('hostname', 'router')).toBe('not-applicable');
+      expect(reason('hostname', undefined)).toBe('not-applicable');
+      expect(reason('hostname', ['server'])).toBe('not-applicable');
+      // A type the schema does not define says nothing about the caller's clearance.
+      expect(reason('secret', 'router')).toBe('not-applicable');
     }
   });
 });
@@ -352,9 +358,9 @@ describe.each(CALLERS)('as $name', (caller) => {
     const a = JSON.parse(r.text).asset.attributes;
     expect(a.hostname).toEqual({ value: 'h1', provenance: prov });
     if (see.owner) expect(a.owner).toEqual({ value: OWNER, provenance: prov });
-    else expect(a.owner).toEqual({ masked: true });
+    else expect(a.owner).toEqual({ masked: true, reason: 'clearance' });
     if (see.secret) expect(a.secret).toEqual({ value: SECRET, provenance: prov });
-    else expect(a.secret).toEqual({ masked: true });
+    else expect(a.secret).toEqual({ masked: true, reason: 'clearance' });
     expect(r.text.includes(OWNER)).toBe(see.owner);
     expect(r.text.includes(`"${SECRET}"`)).toBe(see.secret);
   });
@@ -465,9 +471,9 @@ describe.each(CALLERS)('as $name', (caller) => {
     const of = (name: string) => fields.find((f) => f.field === name);
     expect(of('hostname')).not.toHaveProperty('masked');
     if (see.owner) expect(of('owner')).not.toHaveProperty('masked');
-    else expect(of('owner')).toEqual({ field: 'owner', masked: true });
+    else expect(of('owner')).toEqual({ field: 'owner', masked: true, reason: 'clearance' });
     if (see.secret) expect(of('secret')).not.toHaveProperty('masked');
-    else expect(of('secret')).toEqual({ field: 'secret', masked: true });
+    else expect(of('secret')).toEqual({ field: 'secret', masked: true, reason: 'clearance' });
     expect(r.text.includes(OWNER)).toBe(see.owner);
     expect(r.text.includes(`"${SECRET}"`)).toBe(see.secret);
   });
@@ -490,8 +496,12 @@ describe.each(CALLERS)('as $name', (caller) => {
     const ns = Object.fromEntries(
       body.report.identifiers.map((i: any) => [i.type, i.namespace ?? null]),
     );
-    expect(ns.tag).toEqual(see.owner ? `attr:owner#${OWNER}` : { masked: true });
-    expect(ns.badge).toEqual(see.secret ? `attr:secret#${SECRET}` : { masked: true });
+    expect(ns.tag).toEqual(
+      see.owner ? `attr:owner#${OWNER}` : { masked: true, reason: 'clearance' },
+    );
+    expect(ns.badge).toEqual(
+      see.secret ? `attr:secret#${SECRET}` : { masked: true, reason: 'clearance' },
+    );
     expectShown(body.candidates[0].attributes.owner, see.owner, OWNER, 'candidate owner');
     expectShown(body.candidates[0].attributes.secret, see.secret, SECRET, 'candidate secret');
     expect(r.text.includes(OWNER)).toBe(see.owner);
@@ -597,10 +607,10 @@ describe('a deployment’s own map', () => {
         (r) => JSON.parse(r.text).asset.attributes,
       );
     const iam = await page({ name: 'IAM', expect: 'internal' });
-    expect(iam.owner).toEqual({ masked: true });
-    expect(iam.secret).toEqual({ masked: true });
+    expect(iam.owner).toEqual({ masked: true, reason: 'clearance' });
+    expect(iam.secret).toEqual({ masked: true, reason: 'clearance' });
     const admin = await page({ name: 'a', groups: ['muster-administrator'], expect: 'internal' });
-    expect(admin.owner).toEqual({ masked: true });
+    expect(admin.owner).toEqual({ masked: true, reason: 'clearance' });
     const reader = await page({ name: 'r', groups: ['muster-reader'], expect: 'restricted' });
     expect(reader.secret).toMatchObject({ value: SECRET });
   });

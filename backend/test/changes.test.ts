@@ -6,7 +6,7 @@ import { changeItems } from '../src/processing/change-log.js';
 import { getChanges, PAGE_BYTES, type ChangeItem, type ChangeStore } from '../src/read/changes.js';
 import { CHANGE_ATTRIBUTES, createHandler, DynamoReadStore } from '../src/read/handler.js';
 import { estimateItemBytes } from '../src/store/item-size.js';
-import { silentLog } from './fakes.js';
+import { readSchemaOf, silentLog } from './fakes.js';
 
 const schema = compileSchema({
   schemaVersion: '1.0',
@@ -73,7 +73,7 @@ function fakeStore(
   return {
     queries,
     listType: async () => ({ assetIds: [], more: false }),
-    getActiveSchema: async () => schema,
+    getActiveSchema: async () => readSchemaOf(schema),
     async getCurrent(ids) {
       return new Map(
         opts.record === false ? [] : ids.filter((i) => i === ASSET).map((i) => [i, rec({})]),
@@ -131,8 +131,8 @@ describe('getChanges', () => {
     const created = changes.at(-1)!;
     expect(created.fields).toEqual([
       { field: 'hostname', after: { value: 'h1', provenance: prov('o-h1') } },
-      { field: 'owner', masked: true },
-      { field: 'secret', masked: true },
+      { field: 'owner', masked: true, reason: 'clearance' },
+      { field: 'secret', masked: true, reason: 'clearance' },
     ]);
     expect(JSON.stringify(changes)).not.toContain('person@example.com');
     expect(JSON.stringify(changes)).not.toContain('s3cr3t');
@@ -142,7 +142,7 @@ describe('getChanges', () => {
     const items = history(1, { gone: 'old value' });
     const [entry] = body(await getChanges(fakeStore(items), ASSET, {}, 'internal'))
       .changes as any[];
-    expect(entry.fields).toContainEqual({ field: 'gone', masked: true });
+    expect(entry.fields).toContainEqual({ field: 'gone', masked: true, reason: 'not-applicable' });
     expect(JSON.stringify(entry)).not.toContain('old value');
   });
 
@@ -205,6 +205,8 @@ describe('getChanges', () => {
           parts,
           kind: 'merge',
           at: 't',
+          // The header, on part 0, names the asset's type, as the change log writes it.
+          ...(part === 0 ? { assetType: 'server' } : {}),
           fields: [{ field: 'hostname', after: { value: `h${g}.${part}`, provenance: prov('o') } }],
         });
     }

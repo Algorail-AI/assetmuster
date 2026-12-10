@@ -78,9 +78,21 @@ export interface ActiveSchema {
   document: unknown;
 }
 
+/**
+ * Why the API withheld a value (ADR-0012): the field does not apply to the asset's type, it is
+ * above the caller's clearance, or the value cannot be verified as recorded under the field's
+ * current definition.
+ */
+export type MaskReason = 'not-applicable' | 'clearance' | 'ambiguous';
+
+/** A withheld value: no value and no provenance, only why. */
+export interface Masked {
+  masked: true;
+  reason?: MaskReason;
+}
+
 /** A field as the API returns it: value and provenance, or masked. */
-export type AssetField =
-  { masked: true } | { value: unknown; provenance?: Record<string, unknown> };
+export type AssetField = Masked | { value: unknown; provenance?: Record<string, unknown> };
 
 export interface AssetSummary {
   assetId: string;
@@ -130,7 +142,7 @@ export interface ChangeSide {
 
 /** A changed field in a history entry: before and after (absent: no value), or masked. */
 export type FieldChange =
-  { field: string; masked: true } | { field: string; before?: ChangeSide; after?: ChangeSide };
+  ({ field: string } & Masked) | { field: string; before?: ChangeSide; after?: ChangeSide };
 
 /** One entry of an asset's change history (ADR-0017 section 8): one merge that changed belief. */
 export interface ChangeEntry {
@@ -192,7 +204,7 @@ export interface ReviewIdentifier {
   strength: 'strong' | 'weak';
   value: string;
   normalized?: string;
-  namespace?: string | { masked: true };
+  namespace?: string | Masked;
 }
 
 export interface ReviewReport {
@@ -200,7 +212,8 @@ export interface ReviewReport {
   receivedAt?: string;
   assetType: string;
   observationMode: string;
-  schemaRevision: string;
+  /** Left out when the report's own revision is not one as Muster writes it. */
+  schemaRevision?: string;
   identifiers: ReviewIdentifier[];
   attributes: Record<string, AssetField>;
   artifactCount: number;

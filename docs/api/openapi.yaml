@@ -36,7 +36,37 @@ x-muster-schema-errors: >-
   retry shortly", never 404 and never 500, and nothing is written: a source change needs its
   schema check first. A name a request gives that the schema does not define (an asset type, an
   export column, a search field) is refused on its parameter with a fixed message that does not
-  repeat it.
+  repeat it. The read routes also read the older schema revisions once per function instance
+  and active revision, to tell which values can be verified as recorded under the current
+  definition of their field (x-muster-masking); a failed or late read of one is the same 503, and
+  the next request goes on from where it stopped.
+x-muster-masking: >-
+  One masking rule for every read route (ADR-0012). A field's value, with its provenance, is
+  shown only if the asset's type is in the active schema, the field is defined and applies to
+  that type, the caller's clearance covers the field, and the value is not ambiguous: it can be
+  verified as recorded under the field's current definition on that type. Every value can be
+  when the field has applied to the type, with a compatible shape, ever since it first did, as
+  far as the schema history shows (integer to number is compatible; another type, list item type
+  or normalization is not); its recorded revision is then not consulted, whatever it says. When
+  it has not (the field's name was removed and added again on that type, it changed
+  incompatibly, an older schema revision is missing or cannot be read as one, or the history has
+  more type and field pairs than the lineage limit), a value can be verified only if its recorded
+  revision is a whole number from 1 to 999,999,999 as Muster writes it and lies between the start
+  of the field's current definition and the active revision; past the lineage limit that is the
+  active revision only. A missing, malformed or out-of-range recorded revision, or provenance
+  that names neither an observation (by a source id and observation id written as ingest
+  writes them) nor a genuine default (marked `default: true`, with a `default:` rule and none of
+  an observation's metadata), cannot verify a value. Ambiguous says
+  only that: the value may or may not have been recorded under an earlier definition. Otherwise
+  the value is a MaskedValue with the first reason it failed: `not-applicable`, `clearance` or
+  `ambiguous`. The asset's type comes from the record, also for each change-history entry,
+  whose own header must agree with it, or from the held report; the recorded revision from the
+  value's provenance, or the held report's own. Two kinds of refusal differ. A field the caller
+  may not read is refused whole, with 403, when a request names it (a search filter or sort, an
+  export column): nothing about it is read. A value withheld for any other reason is masked where
+  it appears, or an empty cell in an export, and the rest of the response is unchanged; only a
+  search filter or sort on a field whose values may be ambiguous is refused, with 409
+  `ambiguous-history`, since the search would read and order by those values.
 components:
   securitySchemes:
     collectorToken:
@@ -75,6 +105,22 @@ components:
         path: { type: string }
         message: { type: string }
       required: [path, message]
+    MaskedValue:
+      type: object
+      description: >-
+        A value withheld by the masking rule (x-muster-masking): no value and no provenance. In a
+        change-history entry it also carries the `field` name.
+      properties:
+        masked: { type: boolean, const: true }
+        reason:
+          type: string
+          enum: [not-applicable, clearance, ambiguous]
+          description: >-
+            Why: the field does not apply to the asset's type in the active schema (or the type
+            or field is not in it), the field is above the caller's clearance, or the value
+            cannot be verified as recorded under the field's current definition. Optional: a
+            client should treat a missing or unfamiliar reason as `clearance`.
+      required: [masked]
     ErrorResponse:
       type: object
       properties:
@@ -330,8 +376,9 @@ paths:
       summary: List or search assets of one type (ADR-0015, data-model access patterns A2 and A3)
       description: >-
         Cursor-paged, no totals. Each asset carries a summary of up to eight display fields
-        (listed in `columns`), without provenance. A field above the caller's clearance
-        (ADR-0012) comes back as {"masked": true}.
+        (listed in `columns`), without provenance. A value the masking rule withholds
+        (x-muster-masking) comes back as a MaskedValue, for example
+        {"masked": true, "reason": "clearance"}.
 
 
         Without `where`, `sort` or `order`, every asset of the type in asset-id order; an asset
@@ -399,6 +446,20 @@ paths:
             A filter or sort on a field above the caller's clearance, refused before the index,
             the cursor or any record is read
         '404': { description: No active schema }
+        '409':
+          description: >-
+            `reason: ambiguous-history`: a filter or sort on a field whose history on this type
+            does not show that every value was recorded under its current definition (removed
+            and added again, changed incompatibly, or with an unusable revision in its history),
+            so the masking rule may withhold its values. It says nothing about any value: there
+            may be none. Each check covers every filter and the sort before the next, so the
+            answer does not depend on the filters' order: the request's form and every name
+            (400), clearance (403), searchable or sortable (400), then this 409, and only then
+            each filter's value (a value that is not valid for the field is a 400 only on a
+            field that passes) and the cursor, all before the index or any record is read.
+            Listing without the filter still shows the
+            values that can be verified. A field added later, a type added later, and a field
+            newly applied to a type stay searchable.
         '503':
           description: >-
             A search that could read no records within 20 seconds of starting, because the
@@ -417,7 +478,8 @@ paths:
         break. UTF-8 with a byte-order mark, CRLF line endings. Lists are joined with "; ",
         objects and artifact references are JSON. Fields above the caller's clearance
         (ADR-0012) are left out of the default columns and refused by name, and fields marked
-        `exportable: false` are never exported. Every storage read the export makes is bounded
+        `exportable: false` are never exported. In a column the caller may export, a value the
+        masking rule withholds for another reason (x-muster-masking) is an empty cell. Every storage read the export makes is bounded
         by one deadline, 24 seconds after it starts. Audit: once the caller is authorized, the
         function logs `inventory.export.started` with the request id and the clearance and roles
         it runs under, then `inventory.export.finished` with the status and a reason code for
@@ -470,7 +532,8 @@ paths:
         '503':
           description: >-
             The inventory did not answer in time (`reason: storage-timeout`), the export reached
-            its 24-second deadline (`reason: hard-stop`), or the active schema could not be read
+            its 24-second deadline (`reason: hard-stop`), judged by when the first read failed,
+            not by when the reads beside it finished, or the active schema could not be read
             (`reason: schema-unavailable`); nothing is wrong with the request, so try again. The
             response carries the request id that connects it to its audit lines. Without a
             request id, the gateway's own limit (above). The 24-second deadline is checked before
@@ -484,8 +547,9 @@ paths:
         The current record: every attribute with its value and provenance (source, observation,
         occurrence, rule, schema and registry versions, merge engine version), the asset's
         sources, and artifacts. A record over its size budget is returned as a blocked envelope
-        (`blocked: true`, no attributes). A field above the caller's clearance (ADR-0012) is
-        `{"masked": true}`: no value and no provenance.
+        (`blocked: true`, no attributes). A value the masking rule withholds (x-muster-masking),
+        judged by the record's type and the revision in the value's own provenance, is a
+        MaskedValue: no value and no provenance.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, operator, auditor, reader]
       x-muster-iam: /iam/v1/assets/{assetId}
@@ -506,8 +570,14 @@ paths:
         `sources` and `artifacts` (`added`, `removed`), `blocked` and `curationState` (`before`,
         `after`) when they changed, and `rules` (the schema, registry and merge engine versions
         applied). A report repeating the same values adds no entry. An entry too large to store
-        whole lists only `changedFields` and carries `truncated: true`. Fields above the caller's
-        clearance are masked as on the record: `{field, masked: true}`. Cursor-paged by
+        whole lists only `changedFields` and carries `truncated: true`. A change is masked by the
+        record's rule (x-muster-masking) as `{field, masked: true, reason}`, judging each side by
+        its own provenance: a side withheld, or present without provenance naming an observation
+        or a genuine default, masks the whole change. The asset's type comes from its current
+        record, read strongly as the entries are, so a record committed with its first entry is
+        seen; an entry whose header names another type, or every entry when the record gives
+        no type, has every change masked as `not-applicable`. Each entry is judged on its own,
+        so it reads the same whatever page it is on. Cursor-paged by
         whole entries, no totals; a page may stop before `limit` once about 1 MB has been read.
         An asset with no history yet answers an empty list.
       security: [{ peopleToken: [] }]
@@ -562,8 +632,12 @@ paths:
         table, or `reportUnavailable: true` once only the archive holds it (it aged out, or a
         later report with the same observation id took its key); and up to 25 candidate
         assets as list summaries, `pending: true` for one not merged yet. Report fields are masked
-        as on the asset page. Identifiers are shown, except a namespace taken from a masked
-        field's value.
+        by the asset page's rule (x-muster-masking), with the report's own asset type and schema
+        revision deciding every field; a revision that is not a whole number from 1 to
+        999,999,999 as Muster writes it is left out of the report, and cannot verify the value
+        of any field whose history on the type has a break, which is then masked as ambiguous.
+        Identifiers are shown, except a namespace taken from a field's value whenever that value
+        would be masked.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator, steward, auditor]
       x-muster-iam: /iam/v1/review/{itemId}

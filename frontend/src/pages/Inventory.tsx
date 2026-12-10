@@ -9,7 +9,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode, type RefOb
 import { useApp, useFailure } from '../App.js';
 import { ApiError, type AssetField } from '../api.js';
 import { href, navigate } from '../router.js';
-import { maskReason, summarize, type FieldSummary } from '../schemaDoc.js';
+import { maskedValueReason, maskReason, summarize, type FieldSummary } from '../schemaDoc.js';
 import {
   acceptsPrefix,
   checkSearch,
@@ -39,16 +39,18 @@ export function FieldValue({
   reason,
 }: {
   field: AssetField | undefined;
-  /** Why the API masked it (schemaDoc.ts maskReason). */
+  /** Why the field is masked when the caller's clearance is the reason (schemaDoc.ts maskReason). */
   reason?: string;
 }) {
   if (!field) return <span className="muted">—</span>;
-  if ('masked' in field)
+  if ('masked' in field) {
+    const why = maskedValueReason(field.reason, reason);
     return (
-      <Chip tone="off" icon="barred" {...(reason ? { title: reason } : {})}>
+      <Chip tone="off" icon="barred" {...(why ? { title: why } : {})}>
         Masked
       </Chip>
     );
+  }
   const v = field.value;
   if (v === null) return <span className="muted">empty</span>;
   if (typeof v === 'object') return <code className="value-json">{JSON.stringify(v)}</code>;

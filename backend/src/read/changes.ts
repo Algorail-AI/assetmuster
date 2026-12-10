@@ -6,7 +6,15 @@
  * Masking is the record's rule (service.ts `maskedFields`, ADR-0012), for the caller's clearance
  * and under the active schema at read time: a field masked now is masked in every entry, whatever
  * it was when the entry was written. A masked change keeps its field name, as the record does,
- * and nothing else.
+ * and the reason, and nothing else.
+ * - **The asset's type** comes from its current record, which is stored apart from the change
+ *   log. An asset's type never changes, so an entry without a header (part 0) takes it from the
+ *   record. An entry whose header names another type, or any entry of an asset whose record gives
+ *   no type, has every change masked as `not-applicable`. Each entry is judged on its own, so an
+ *   entry reads the same whatever page it is on.
+ * - **Each side** of a change is judged on its own provenance, as the record's value would be.
+ *   An absent side (no value) is fine; a side that is present without provenance naming an
+ *   observation or a genuine default, or that the rule withholds, withholds the whole change.
  *
  * An entry's parts are read together. A page holds whole entries only: at most `limit` of them,
  * and it stops early once about 1 MB of entries has been read, always after at least one. Reads
@@ -14,11 +22,21 @@
  * that moment, since a query can see some of a transaction's items before others) is read once
  * more before the page moves past it; still incomplete then, it is shown flagged `incomplete`.
  */
-import type { CompiledSchema, Sensitivity } from '@muster/shared';
+import type { Sensitivity } from '@muster/shared';
 import { isUlid } from '../ids.js';
 import { MAX_CHANGE_PARTS } from '../processing/change-log.js';
 import { estimateItemBytes } from '../store/item-size.js';
-import { maskedFields, type ReadResult, type ReadStore } from './service.js';
+import {
+  isObject,
+  maskedFields,
+  provenanceKind,
+  valueRevision,
+  type Masking,
+  type MaskReason,
+  type ReadResult,
+  type ReadSchema,
+  type ReadStore,
+} from './service.js';
 
 export type ChangeItem = Record<string, unknown> & { pk: string; sk: string };
 export type ChangeCursor = Record<string, unknown>;
@@ -91,16 +109,61 @@ function whole(parts: ChangeItem[]): boolean {
   );
 }
 
-/** One entry from its parts, masked. `incomplete` if a part is missing: never expected. */
-export function presentEntry(parts: ChangeItem[], schema: CompiledSchema, clearance: Sensitivity) {
-  const isMasked = maskedFields(schema, clearance);
+/**
+ * The type one entry's changes are judged under: the asset's own, from its current record, which
+ * is stored apart from the change log. An entry with a part that names another type, or an asset
+ * whose record gives no type, gets none, so every change in it is masked. Each entry is judged on
+ * its own, so it reads the same whatever else is on its page.
+ */
+export function entryAssetType(
+  parts: ChangeItem[],
+  recordType: string | undefined,
+): string | undefined {
+  if (recordType === undefined) return undefined;
+  return parts.every((p) => p.assetType === undefined || p.assetType === recordType)
+    ? recordType
+    : undefined;
+}
+
+/** One field change as shown: whole, or masked with the reason its first withheld part gave. */
+function presentChange(change: unknown, masking: Masking, assetType: string | undefined) {
+  // A change that names no field cannot be judged or shown.
+  if (!isObject(change) || typeof change.field !== 'string') return [];
+  const name = change.field;
+  const withheld = (reason: MaskReason) => [{ field: name, masked: true, reason }];
+  const reason = masking.field(assetType, name);
+  if (reason) return withheld(reason);
+  for (const side of ['before', 'after'] as const) {
+    if (!Object.hasOwn(change, side) || change[side] === undefined) continue;
+    const s = change[side];
+    // Present without provenance naming an observation or a genuine default: nothing says where
+    // it came from, or which definition it was recorded under. Checked on every field, before
+    // either side is shown.
+    if (!isObject(s) || !provenanceKind(s.provenance)) return withheld('ambiguous');
+    const r = masking.value(assetType, name, () => valueRevision(s.provenance));
+    if (r) return withheld(r);
+  }
+  return [change];
+}
+
+/**
+ * One entry from its parts, masked as an asset of `assetType` (entryAssetType). `incomplete` if a
+ * part is missing: never expected.
+ */
+export function presentEntry(
+  parts: ChangeItem[],
+  schema: ReadSchema,
+  clearance: Sensitivity,
+  assetType: string | undefined,
+) {
+  const masking = maskedFields(schema, clearance);
   const sorted = [...parts].sort((a, b) => Number(a.part) - Number(b.part));
   const head = sorted[0]!;
   const out: Record<string, unknown> = {};
   for (const k of HEADER) if (head[k] !== undefined) out[k] = head[k];
   out.fields = sorted.flatMap((p) =>
-    (Array.isArray(p.fields) ? (p.fields as Record<string, unknown>[]) : []).map((f) =>
-      isMasked(String(f.field)) ? { field: String(f.field), masked: true } : f,
+    (Array.isArray(p.fields) ? (p.fields as unknown[]) : []).flatMap((f) =>
+      presentChange(f, masking, assetType),
     ),
   );
   if (!whole(sorted)) out.incomplete = true;
@@ -185,17 +248,21 @@ export async function getChanges(
     if (parts.length) entries[i] = parts;
   }
   const lastGen = Number(entries.at(-1)?.[0]?.mergeGen);
-
-  if (entries.length === 0 && below === undefined) {
-    // No history: an asset that exists but has not changed since history began, or none at all.
-    const record = (await store.getCurrent([assetId])).get(assetId);
-    if (!record) return { statusCode: 404, body: { error: `asset '${assetId}' not found` } };
-  }
+  // The asset's type, from its record: the change log's headers are checked against it, never
+  // trusted on their own. Read strongly, as the entries were: the first merge commits the record
+  // and the entry together, and both must be seen.
+  const record = (await store.getCurrent([assetId], undefined, { consistent: true })).get(assetId);
+  // No history: an asset that exists but has not changed since history began, or none at all.
+  if (entries.length === 0 && below === undefined && !record)
+    return { statusCode: 404, body: { error: `asset '${assetId}' not found` } };
+  const recordType = typeof record?.assetType === 'string' ? record.assetType : undefined;
   return {
     statusCode: 200,
     body: {
       assetId,
-      changes: entries.map((parts) => presentEntry(parts, schema, clearance)),
+      changes: entries.map((parts) =>
+        presentEntry(parts, schema, clearance, entryAssetType(parts, recordType)),
+      ),
       ...(more && Number.isSafeInteger(lastGen)
         ? { nextCursor: encodeCursor(assetId, lastGen) }
         : {}),

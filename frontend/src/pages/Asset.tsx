@@ -7,7 +7,7 @@
 import { useApp, useFailure } from '../App.js';
 import type { Asset, AssetField } from '../api.js';
 import { href } from '../router.js';
-import { maskReason, summarize } from '../schemaDoc.js';
+import { maskedValueReason, maskReason, summarize } from '../schemaDoc.js';
 import { Chip, ErrorBox, Loading, Time, useLoad } from '../ui/parts.js';
 import { AssetHistory } from './AssetHistory.js';
 import { FieldValue } from './Inventory.js';
@@ -192,7 +192,7 @@ function FieldRow({
       </td>
       <td>
         {'masked' in field ? (
-          <span className="caption">Hidden. {reason}</span>
+          <span className="caption">Hidden. {maskedValueReason(field.reason, reason)}</span>
         ) : isDefault ? (
           <Chip tone="accent" icon="dot">
             Schema default

@@ -112,12 +112,20 @@ function newBackend(): Backend {
           observedAt: '2026-10-17T10:59:00.000Z',
           assetType: 'virtual-system',
           observationMode: 'snapshot',
-          schemaRevision: 'rev-3',
+          schemaRevision: '3',
           identifiers: [
             { type: 'vm-id', strength: 'strong', value: 'VM-42', normalized: 'vm-42' },
-            { type: 'tag', strength: 'weak', value: 'T-1', namespace: { masked: true } },
+            {
+              type: 'tag',
+              strength: 'weak',
+              value: 'T-1',
+              namespace: { masked: true, reason: 'ambiguous' },
+            },
           ],
-          attributes: { hostname: { value: 'web-42' }, owner: { masked: true } },
+          attributes: {
+            hostname: { value: 'web-42' },
+            owner: { masked: true, reason: 'clearance' },
+          },
           artifactCount: 0,
         },
         candidates: [
@@ -137,7 +145,10 @@ function newBackend(): Backend {
         assetType: 'virtual-system',
         lastObservedAt: '2026-10-17T10:00:00.000000000Z',
         sourceCount: 2,
-        attributes: { hostname: { value: 'web-01' }, owner: { masked: true } },
+        attributes: {
+          hostname: { value: 'web-01' },
+          owner: { masked: true, reason: 'clearance' },
+        },
       },
       { assetId: '01JASSET000000000000000002', assetType: 'virtual-system', pending: true },
       {
@@ -166,7 +177,8 @@ function newBackend(): Backend {
                 },
               },
             },
-            { field: 'owner', masked: true },
+            { field: 'owner', masked: true, reason: 'clearance' },
+            { field: 'site', masked: true, reason: 'ambiguous' },
           ],
           sources: { added: ['example-cmdb'], removed: [] },
         },
@@ -209,7 +221,8 @@ function newBackend(): Backend {
               rule: 'precedence:hostname',
             },
           },
-          owner: { masked: true },
+          owner: { masked: true, reason: 'clearance' },
+          rack: { masked: true, reason: 'not-applicable' },
           site: { value: 'bldg-1', provenance: { default: true, rule: 'default:site' } },
           tags: { value: { env: 'test' }, provenance: { sourceId: 'scan', observationId: 'o2' } },
         },
@@ -501,6 +514,12 @@ describe('inventory', () => {
     expect(fields.getByText('web-01')).toBeTruthy();
     expect(fields.getByText('obs-77')).toBeTruthy();
     expect(screen.getByText('Hidden. Confidential: above your clearance.')).toBeTruthy();
+    // Withheld for every role, whatever the clearance: the reason the API gave is shown.
+    expect(
+      screen.getByText(
+        'Hidden. Not a field of this asset type in the active schema: hidden from every role.',
+      ),
+    ).toBeTruthy();
     expect(screen.getByText('Schema default')).toBeTruthy();
     expect(screen.getByText('{"env":"test"}')).toBeTruthy();
     expect(screen.getAllByText('scan').length).toBeGreaterThan(0);
@@ -515,6 +534,11 @@ describe('inventory', () => {
       history.getByText('Reported by example-cmdb in obs-77, rule precedence:hostname.'),
     ).toBeTruthy();
     expect(history.getByText('(value hidden. Confidential: above your clearance.)')).toBeTruthy();
+    expect(
+      history.getByText(
+        "(value hidden. Cannot be verified as recorded under this field's current definition: hidden from every role.)",
+      ),
+    ).toBeTruthy();
     expect(history.getByText('example-cmdb')).toBeTruthy();
     expect(history.getByText('A repair rebuild reproduced the record unchanged.')).toBeTruthy();
     expect(history.queryByText('Record created')).toBeNull();
@@ -1369,8 +1393,13 @@ describe('review queue', () => {
     expect(screen.getByText('VM-42')).toBeTruthy();
     expect(screen.getByText('matched as vm-42')).toBeTruthy();
     expect(screen.getByText('web-42')).toBeTruthy();
-    // The masked field and the masked namespace.
-    expect(screen.getAllByText('Masked')).toHaveLength(2);
+    // The masked field and the masked namespace, each with the reason the API gave.
+    const masked = screen.getAllByText('Masked');
+    expect(masked).toHaveLength(2);
+    expect(masked.map((m) => m.closest('[title]')?.getAttribute('title')).sort()).toEqual([
+      'Confidential: above your clearance.',
+      "Taken from a field whose value cannot be verified as recorded under that field's current definition.",
+    ]);
     expect(
       screen.getByRole('link', { name: '01JASSET000000000000000001' }).getAttribute('href'),
     ).toBe('#/assets/01JASSET000000000000000001');

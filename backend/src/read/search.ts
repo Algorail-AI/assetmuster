@@ -21,19 +21,24 @@
  * batch's included, and a call still running is cancelled. A batch cut off there goes back unread, and a request that read
  * nothing by then answers 503, to be tried again.
  *
- * Guards (ADR-0012): a filter or sort on a field above the
- * caller's clearance (service.ts `maskedFields`) is refused with 403, and every other problem with
- * 400, all before the index, a cursor or a record is read. Filter values
- * reach the index only in their indexed form, as expression values. The cursor holds positions,
- * never keys: the server rebuilds each start key, inside the range the request may read.
+ * Guards (ADR-0012), all before the index, a cursor or a record is read, each step over every
+ * filter and the sort before the next, so the answer does not depend on the filters' order
+ * (planSearch). First the request's form and every name (400 for one that is not a field of the
+ * type), then clearance (403 for a field above the caller's: service.ts `maskedFields`), then
+ * whether each field is searchable (sortable) (400). Then a filter or sort on a field whose
+ * values may be withheld as ambiguous on the type (one whose history does not show that every
+ * value was recorded under its current definition: removed and added again, changed
+ * incompatibly, or with an unusable revision in its history; read/lineage.ts) is refused with
+ * 409, reason `ambiguous-history`: the index walk, its cursor (which carries the last indexed
+ * value) and the order of a sorted listing would otherwise use values the rule withholds. Only
+ * then is each filter's value read, by the field's current definition (400 when it is not a
+ * valid one), and the cursor. Fields added later, types added later and widened applicability
+ * stay searchable. Filter values reach the index only in their indexed form, as expression
+ * values. The cursor holds positions, never keys: the server rebuilds each start key, inside the
+ * range the request may read.
  */
 import { createHash } from 'node:crypto';
-import {
-  storedValue,
-  type CompiledSchema,
-  type FieldDefinition,
-  type Sensitivity,
-} from '@muster/shared';
+import { storedValue, type FieldDefinition, type Sensitivity } from '@muster/shared';
 import {
   cutIndexValue,
   encodeIndexValue,
@@ -58,7 +63,9 @@ import {
   typeProblem,
   ReadDeadline,
   type Deadline,
+  type Masking,
   type ReadResult,
+  type ReadSchema,
   type ReadStore,
 } from './service.js';
 
@@ -176,16 +183,17 @@ async function searchWithin(
   started: number,
   deadline: Deadline,
 ): Promise<ReadResult> {
-  let schema: CompiledSchema | undefined;
+  let schema: ReadSchema | undefined;
   try {
     schema = await store.getActiveSchema(deadline);
   } catch (err) {
-    // The schema read ran into the hard stop: nothing was read, so try again.
+    // The schema read (or its older revisions) ran into the hard stop: nothing was read, so try
+    // again.
     if (err instanceof ReadDeadline) return tooSlow();
     throw err;
   }
   if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
-  const refused = typeProblem(schema, query.type);
+  const refused = typeProblem(schema.compiled, query.type);
   if (refused) return refused;
   const assetType = query.type!;
 
@@ -208,58 +216,102 @@ async function searchWithin(
   return runSearch(store, schema, plan, positions, limit, clock, started, deadline);
 }
 
-/** The plan for a request, or the refusal; reads nothing. */
+/**
+ * A 409 for the first filter, then the sort, on a field whose values may be withheld as ambiguous
+ * on the searched type; undefined when there is none. Every field named has been found and its
+ * clearance checked; no filter's value has been read yet.
+ */
+function ambiguousField(
+  masking: Masking,
+  assetType: string,
+  used: { path: string; field: FieldDefinition }[],
+): ReadResult | undefined {
+  for (const { path, field: f } of used) {
+    if (!masking.ambiguousHistory(assetType, f.name)) continue;
+    // The name is one the schema defines for this type and the caller may read. Nothing is
+    // claimed about any value: there may be none.
+    const message = `'${f.name}' cannot be searched or sorted on: its history on this asset type does not show that every value was recorded under its current definition`;
+    return {
+      statusCode: 409,
+      body: { error: message, reason: 'ambiguous-history', problems: [{ path, message }] },
+    };
+  }
+  return undefined;
+}
+
+/**
+ * The plan for a request, or the refusal; reads nothing. Each step covers every filter and the
+ * sort before the next begins, so the answer does not depend on the order the filters come in:
+ * 1. the request's form, and every name found on the type (400);
+ * 2. every field named within the caller's clearance (403);
+ * 3. every field searchable (sortable) in the active schema (400), asked only of fields the caller
+ *    may read, so a reply never says more about a field above their clearance than its name;
+ * 4. every field's history (409);
+ * 5. only then the filters' values (400), read by each field's current definition.
+ * The cursor comes after the plan (searchWithin).
+ */
 function planSearch(
-  schema: CompiledSchema,
+  schema: ReadSchema,
   assetType: string,
   query: SearchQuery,
   clearance: Sensitivity,
 ): Plan | ReadResult {
   if (query.where.length > MAX_FILTERS)
     return bad('where', `at most ${MAX_FILTERS} filters, all of which must match`);
-  const isMasked = maskedFields(schema, clearance);
+  const masking = maskedFields(schema, clearance);
   const applicable = new Map(
-    (schema.fieldsByAssetType.get(assetType) ?? []).map((f) => [f.name, f]),
+    (schema.compiled.fieldsByAssetType.get(assetType) ?? []).map((f) => [f.name, f]),
   );
-  const indexed = new Set(indexedFields(schema, assetType).map((f) => f.name));
-  // Checked in this order, so the reply never says more about a field than its name.
-  const field = (path: string, name: string): FieldDefinition | ReadResult => {
-    const f = applicable.get(name);
-    // The name is the caller's text: the reply names only the asset type, which the schema has.
-    if (!f) return bad(path, `not a field of ${assetType}`);
-    if (isMasked(name)) return bad(path, `you may not search on '${name}'`, 403);
-    return f;
-  };
+  const indexed = new Set(indexedFields(schema.compiled, assetType).map((f) => f.name));
 
-  const filters: Filter[] = [];
+  // 1. Form.
+  const parsed: { path: string; name: string; op: Operator; text: string }[] = [];
   for (const [i, where] of query.where.entries()) {
     const path = `where[${i}]`;
     if (where.length > MAX_WHERE_CHARS)
       return bad(path, `longer than ${MAX_WHERE_CHARS} characters`);
     const m = /^([^:]+):(equals|startsWith):([\s\S]*)$/.exec(where);
     if (!m) return bad(path, 'write a filter as field:equals:value or field:startsWith:text');
-    const f = field(path, m[1]!);
-    if ('statusCode' in f) return f;
-    if (!f.searchable || !indexed.has(f.name))
-      return bad(path, `'${f.name}' is not searchable in the active schema`);
-    const op = m[2] as Operator;
-    const value = op === 'equals' ? equalsValue(f, m[3]!) : prefixValue(f, m[3]!);
-    if (typeof value !== 'string') return bad(path, value.problem);
-    filters.push({ field: f, op, value, key: cutIndexValue(value) });
-  }
-
-  let sort: FieldDefinition | undefined;
-  if (query.sort !== undefined) {
-    const f = field('sort', query.sort);
-    if ('statusCode' in f) return f;
-    if (!f.sortable || !indexed.has(f.name))
-      return bad('sort', `'${f.name}' is not sortable in the active schema`);
-    sort = f;
+    parsed.push({ path, name: m[1]!, op: m[2] as Operator, text: m[3]! });
   }
   if (query.order !== undefined && query.order !== 'asc' && query.order !== 'desc')
     return bad('order', 'asc or desc');
-  if (query.order !== undefined && !sort) return bad('order', 'an order needs a sort');
+  if (query.order !== undefined && query.sort === undefined)
+    return bad('order', 'an order needs a sort');
   const descending = query.order === 'desc';
+  const asked = [
+    ...parsed.map((p) => ({ path: p.path, name: p.name })),
+    ...(query.sort !== undefined ? [{ path: 'sort', name: query.sort }] : []),
+  ];
+  // 1. Names. The name is the caller's text: the reply names only the asset type.
+  for (const { path, name } of asked)
+    if (!applicable.has(name)) return bad(path, `not a field of ${assetType}`);
+  // 2. Clearance.
+  for (const { path, name } of asked)
+    if (masking.field(assetType, name)) return bad(path, `you may not search on '${name}'`, 403);
+  // 3. Searchable and sortable.
+  const named = parsed.map((p) => ({ ...p, field: applicable.get(p.name)! }));
+  for (const { path, field: f } of named)
+    if (!f.searchable || !indexed.has(f.name))
+      return bad(path, `'${f.name}' is not searchable in the active schema`);
+  const sort = query.sort !== undefined ? applicable.get(query.sort)! : undefined;
+  if (sort && (!sort.sortable || !indexed.has(sort.name)))
+    return bad('sort', `'${sort.name}' is not sortable in the active schema`);
+
+  // 4. History.
+  const ambiguous = ambiguousField(masking, assetType, [
+    ...named,
+    ...(sort ? [{ path: 'sort', field: sort }] : []),
+  ]);
+  if (ambiguous) return ambiguous;
+
+  // 5. Values.
+  const filters: Filter[] = [];
+  for (const { path, field: f, op, text } of named) {
+    const value = op === 'equals' ? equalsValue(f, text) : prefixValue(f, text);
+    if (typeof value !== 'string') return bad(path, value.problem);
+    filters.push({ field: f, op, value, key: cutIndexValue(value) });
+  }
 
   let walk: FieldDefinition;
   let ranges: string[];
@@ -414,7 +466,7 @@ interface Walk {
 
 async function runSearch(
   store: SearchStore,
-  schema: CompiledSchema,
+  schema: ReadSchema,
   plan: Plan,
   positions: (Position | 'done')[],
   limit: number,
@@ -481,7 +533,7 @@ async function runSearch(
   const failure = failed.find((e) => !(e instanceof ReadDeadline));
   if (failure !== undefined) throw failure;
   if (failed.length) return tooSlow();
-  const columns = displayColumns(schema, plan.assetType);
+  const columns = displayColumns(schema.compiled, plan.assetType);
   const found: unknown[] = [];
   const late = () => clock() - started >= SEARCH_TIME_BUDGET_MS;
   const putBack = (batch: { walk: Walk; entry: Walk['buffer'][number] }[], from: number) => {

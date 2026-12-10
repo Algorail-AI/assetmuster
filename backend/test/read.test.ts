@@ -9,7 +9,7 @@ import type { ChangeStore } from '../src/read/changes.js';
 import type { SearchStore } from '../src/read/search.js';
 import { getAsset, listAssets, ReadDeadline, type Deadline } from '../src/read/service.js';
 import { SchemaUnavailable } from '../src/store/schema-revisions.js';
-import { silentLog } from './fakes.js';
+import { readSchemaOf, silentLog } from './fakes.js';
 
 const schema = compileSchema({
   schemaVersion: '1.0',
@@ -84,7 +84,7 @@ function fakeStore(
       );
     },
     async getActiveSchema() {
-      return schema;
+      return readSchemaOf(schema);
     },
   };
 }
@@ -104,8 +104,8 @@ describe('listAssets', () => {
       sourceCount: 1,
       attributes: {
         hostname: { value: 'h1' },
-        owner: { masked: true },
-        secret: { masked: true },
+        owner: { masked: true, reason: 'clearance' },
+        secret: { masked: true, reason: 'clearance' },
         site: { value: 'bldg-1' },
       },
     });
@@ -173,9 +173,9 @@ describe('getAsset', () => {
     expect(asset).not.toHaveProperty('pk');
     expect(asset.attributes.hostname).toEqual({ value: 'h2', provenance: prov });
     expect(asset.attributes.notes).toEqual({ value: 'long', provenance: prov });
-    expect(asset.attributes.owner).toEqual({ masked: true });
-    expect(asset.attributes.secret).toEqual({ masked: true });
-    expect(asset.attributes.unknownField).toEqual({ masked: true });
+    expect(asset.attributes.owner).toEqual({ masked: true, reason: 'clearance' });
+    expect(asset.attributes.secret).toEqual({ masked: true, reason: 'clearance' });
+    expect(asset.attributes.unknownField).toEqual({ masked: true, reason: 'not-applicable' });
     expect(JSON.stringify(r.body)).not.toContain('person@example.com');
   });
 
@@ -379,13 +379,16 @@ describe('DynamoReadStore: strong schema reads, projected attributes and blocked
     const d = doc((cmd) =>
       cmd.input.Key.sk === 'ACTIVE'
         ? { Item: { version: 2 } }
-        : { Item: { version: 2, document: schemaDoc } },
+        : { Item: { version: Number(cmd.input.Key.sk.slice(2)), document: schemaDoc } },
     );
     const store = new DynamoReadStore(d.client as never, TABLES);
-    expect((await store.getActiveSchema())!.assetTypes.has('s')).toBe(true);
+    const active = (await store.getActiveSchema())!;
+    expect(active.compiled.assetTypes.has('s')).toBe(true);
+    expect(active.revision).toBe(2);
     await store.getActiveSchema();
     expect(d.sent.every((c) => c.input.ConsistentRead === true)).toBe(true);
-    expect(d.sent).toHaveLength(3); // pointer, revision, pointer again
+    // The pointer, the active revision, revision 1 for the lineage, then the pointer again.
+    expect(d.sent.map((c) => c.input.Key.sk)).toEqual(['ACTIVE', 'V#000002', 'V#000001', 'ACTIVE']);
     const none = new DynamoReadStore(doc(() => ({})).client as never, TABLES);
     expect(await none.getActiveSchema()).toBeUndefined();
   });
@@ -474,7 +477,7 @@ describe('a schema that cannot be used answers 503 on every read route', () => {
     };
     const flaky = new DynamoReadStore(client as never, TABLES);
     await expect(flaky.getActiveSchema()).rejects.toBeInstanceOf(SchemaUnavailable);
-    expect((await flaky.getActiveSchema())!.assetTypes.has('server')).toBe(true);
+    expect((await flaky.getActiveSchema())!.compiled.assetTypes.has('server')).toBe(true);
     // Only an absent pointer is no schema at all.
     expect(await control(undefined, undefined).store.getActiveSchema()).toBeUndefined();
   });

@@ -936,10 +936,10 @@ clearance_api() {
           "${RAISED:-}") echo confidential ;; *) echo internal ;; esac)" '{clearance: $c}' > "$TMP/body"; echo 200 ;;
       "/v1/assets/$ASSET_A")
         if sees "$role"; then jq -n --arg e "$e" '{asset: {attributes: {pointOfContactEmail: {value: $e, provenance: {}}}}}'
-        else echo '{"asset":{"attributes":{"pointOfContactEmail":{"masked":true}}}}'; fi > "$TMP/body"; echo 200 ;;
+        else echo '{"asset":{"attributes":{"pointOfContactEmail":{"masked":true,"reason":"clearance"}}}}'; fi > "$TMP/body"; echo 200 ;;
       "/v1/assets/$ASSET_A/changes"*)
         if sees "$role"; then jq -n --arg e "$e" '{changes: [{fields: [{field: "pointOfContactEmail", after: {value: $e}}]}]}'
-        else echo '{"changes":[{"fields":[{"field":"pointOfContactEmail","masked":true}]}]}'; fi > "$TMP/body"; echo 200 ;;
+        else echo '{"changes":[{"fields":[{"field":"pointOfContactEmail","masked":true,"reason":"clearance"}]}]}'; fi > "$TMP/body"; echo 200 ;;
       *pointOfContactEmail*)
         if sees "$role"; then jq -n --arg a "$ASSET_A" '{assets: [{assetId: $a}]}' > "$TMP/body"; echo 200
         else echo '{"error":"you may not search"}' > "$TMP/body"; echo 403; fi ;;

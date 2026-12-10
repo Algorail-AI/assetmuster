@@ -23,6 +23,7 @@ import type { ChangeStore } from '../src/read/changes.js';
 import type { SearchStore } from '../src/read/search.js';
 import { ReadDeadline, type Deadline, type ReadStore } from '../src/read/service.js';
 import type { Logger } from '../src/logging.js';
+import { readSchemaOf } from './fakes.js';
 
 const schema = compileSchema({
   schemaVersion: '1.0',
@@ -115,7 +116,7 @@ function fakeStore(
       return out;
     },
     async getActiveSchema() {
-      return schema;
+      return readSchemaOf(schema);
     },
   };
   return { store, reads, lists };

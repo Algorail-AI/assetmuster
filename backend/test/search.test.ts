@@ -21,7 +21,7 @@ import {
   type SearchStore,
 } from '../src/read/search.js';
 import { ReadDeadline, type Deadline } from '../src/read/service.js';
-import { silentLog } from './fakes.js';
+import { readSchemaOf, silentLog } from './fakes.js';
 
 const schema = compileSchema({
   schemaVersion: '1.0',
@@ -117,7 +117,7 @@ function fakeStore(
       );
     },
     async getActiveSchema() {
-      return active;
+      return readSchemaOf(active);
     },
   };
   return { store, queries, reads, index };
@@ -187,7 +187,7 @@ describe('searchAssets', () => {
     expect(body.assets.map((a) => a.assetId)).toEqual([id(1)]);
     expect(body.assets[0]!.attributes).toMatchObject({
       hostname: { value: 'Web-01' },
-      owner: { masked: true },
+      owner: { masked: true, reason: 'clearance' },
     });
     expect(JSON.stringify(body)).not.toContain('a@example.com');
     expect(body.nextCursor).toBeUndefined();

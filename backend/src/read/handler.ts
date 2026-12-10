@@ -12,7 +12,12 @@ import {
   type DynamoDBDocumentClient,
 } from '@aws-sdk/lib-dynamodb';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { encodeKeyComponent, type ClearanceMap, type Sensitivity } from '@muster/shared';
+import {
+  compileSchema,
+  encodeKeyComponent,
+  type ClearanceMap,
+  type Sensitivity,
+} from '@muster/shared';
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { checkAccess, type AccessConfig, type Principal } from '../admin/access.js';
 import { clearanceOf, loadClearance } from '../clearance.js';
@@ -20,15 +25,17 @@ import { loadConfig } from '../config.js';
 import { json, problem, requestIdFrom, toResult } from '../http.js';
 import { failureFields, logFailure } from '../error-log.js';
 import { createLogger, type Logger } from '../logging.js';
-import { observationKeys } from '../keys.js';
+import { controlKeys, observationKeys } from '../keys.js';
 import { BOUNDED_REQUESTS } from '../store/bounded-requests.js';
 import { documentClient } from '../store/dynamo.js';
 import {
   activeRevision,
+  isSchemaVersion,
   SCHEMA_UNAVAILABLE_MESSAGE,
   SchemaRevisionCache,
   SchemaUnavailable,
 } from '../store/schema-revisions.js';
+import { LineageWalk, MAX_LINEAGE_PAIRS, type Lineage, type LineageRevision } from './lineage.js';
 import {
   getReview,
   listReviews,
@@ -41,7 +48,7 @@ import { acceptsGzip, csvResponse, exportAssets, type ExportResult } from './exp
 import { gen12 } from '../processing/keys.js';
 import { getChanges, type ChangeCursor, type ChangeItem, type ChangeStore } from './changes.js';
 import { isSearch, searchAssets, type IndexEntry, type SearchStore } from './search.js';
-import { getAsset, listAssets, ReadDeadline, type Deadline } from './service.js';
+import { getAsset, listAssets, ReadDeadline, type Deadline, type ReadSchema } from './service.js';
 
 /** Attributes of a current record: the only ones the read role may fetch (section 11 spirit). */
 export const CURRENT_ATTRIBUTES = [
@@ -162,21 +169,82 @@ export interface ReadTables {
   observations: string;
 }
 
+/**
+ * The store's own deadline for the schema reads and the lineage walk of a request that has none
+ * (every route but search and export): well inside the function's 29-second timeout, so a slow
+ * walk answers 503 and the next request goes on from where it stopped.
+ */
+export const LINEAGE_STOP_MS = 20_000;
+
+export interface ReadStoreOptions {
+  /**
+   * Where the store's own warnings go: the lineage walk passing its pair limit, and an older
+   * revision it cannot use.
+   */
+  log?: Logger;
+  /** Milliseconds, for the store's own deadline; tests set it. */
+  clock?: () => number;
+  /** The lineage walk's pair limit; tests lower it. */
+  maxLineagePairs?: number;
+}
+
+/** A deadline of the store's own: `stop` ends it and cancels whatever still runs under it. */
+function ownDeadline(clock: () => number, ms: number) {
+  const started = clock();
+  const stopping = new AbortController();
+  const timer = setTimeout(() => stopping.abort(), ms);
+  const deadline: Deadline = {
+    expired: () => clock() - started >= ms,
+    signal: stopping.signal,
+  };
+  return {
+    deadline,
+    stop: () => {
+      clearTimeout(timer);
+      stopping.abort();
+    },
+  };
+}
+
 export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
   /** Schema revisions by version, for this function instance (store/schema-revisions.ts). */
   private readonly schemas = new SchemaRevisionCache();
+  /** The lineage's running result, for this function instance (lineage.ts). */
+  private readonly lineage: LineageWalk;
   private readonly inventory: string;
   private readonly control: string;
   private readonly observations: string;
+  private readonly clock: () => number;
 
   constructor(
     private readonly doc: DynamoDBDocumentClient,
     tables: ReadTables,
     private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void> = pause,
+    options: ReadStoreOptions = {},
   ) {
     this.inventory = tables.inventory;
     this.control = tables.control;
     this.observations = tables.observations;
+    this.clock = options.clock ?? Date.now;
+    const log = options.log;
+    const limit = options.maxLineagePairs ?? MAX_LINEAGE_PAIRS;
+    this.lineage = new LineageWalk({
+      maxPairs: limit,
+      // Once per function instance: from then on every field counts as broken.
+      onLimit: () =>
+        log?.warn('schema history passes the lineage limit; every field is treated as ambiguous', {
+          limit,
+        }),
+      // Once per revision and function instance, when the walk applies it, however often a
+      // failed round read it before: the number and a fixed reason code, never the stored item
+      // or a compiler's text, which quotes the document. It says why old values are masked as
+      // ambiguous and every search is refused.
+      onUnusable: (revision, reason) =>
+        log?.warn(
+          'an older schema revision cannot be used; every field is treated as changed after it',
+          { revision, reason },
+        ),
+    });
   }
 
   async listType(
@@ -277,7 +345,7 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
     };
   }
 
-  async getCurrent(assetIds: string[], deadline?: Deadline) {
+  async getCurrent(assetIds: string[], deadline?: Deadline, options?: { consistent?: boolean }) {
     const out = new Map<string, Record<string, unknown>>();
     const names = Object.fromEntries(CURRENT_ATTRIBUTES.map((a, i) => [`#a${i}`, a]));
     for (let i = 0; i < assetIds.length; i += 100) {
@@ -303,6 +371,7 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
                   Keys: keys,
                   ProjectionExpression: Object.keys(names).join(', '),
                   ExpressionAttributeNames: names,
+                  ...(options?.consistent ? { ConsistentRead: true } : {}),
                 },
               },
             }),
@@ -322,22 +391,84 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
    * pointer is read every time; the revision it names comes from this instance's cache once it
    * has been read, found to be that version, and compiled (store/schema-revisions.ts). Undefined
    * only when no pointer exists; otherwise a revision that cannot be used throws
-   * SchemaUnavailable (503), with a failed read as its cause. With a deadline, as getCurrent:
-   * the deadline's own ReadDeadline is thrown as it is.
+   * SchemaUnavailable (503), with a failed read as its cause.
+   *
+   * With it comes the active revision's lineage (lineage.ts), computed once per instance and
+   * active revision from the older revisions, each read with an individual strongly consistent
+   * GetItem under the same deadline. A failed read of one is SchemaUnavailable too, and is read
+   * again by the next request; nothing read before it is read again.
+   *
+   * With a deadline, as getCurrent: the deadline's own ReadDeadline is thrown as it is. Without
+   * one, the store sets its own (LINEAGE_STOP_MS), and running out of it is SchemaUnavailable.
+   * Either way, time is checked before anything is returned, no schema and a warm cache's answer
+   * included: an answer that comes after the deadline is not used, though what was read and
+   * computed for it is kept for the next request.
    */
-  async getActiveSchema(deadline?: Deadline) {
-    const read = async (key: { pk: string; sk: string }) => {
-      if (deadline?.expired()) throw new ReadDeadline();
-      const r = await this.doc
-        .send(
-          new GetCommand({ TableName: this.control, Key: key, ConsistentRead: true }),
-          cancelledBy(deadline),
-        )
-        .catch(cancelled(deadline));
-      return r.Item as Record<string, unknown> | undefined;
-    };
-    const active = await activeRevision(this.schemas, read, (err) => err instanceof ReadDeadline);
-    return active?.compiled;
+  async getActiveSchema(deadline?: Deadline): Promise<ReadSchema | undefined> {
+    const own = deadline ? undefined : ownDeadline(this.clock, LINEAGE_STOP_MS);
+    const within = deadline ?? own!.deadline;
+    try {
+      const active = await activeRevision(
+        this.schemas,
+        (key) => this.readControl(key, within),
+        (err) => err instanceof ReadDeadline,
+      );
+      if (within.expired()) throw new ReadDeadline();
+      if (!active) return undefined;
+      let lineage: Lineage;
+      try {
+        lineage = await this.lineage.lineage(
+          active.version,
+          active.compiled,
+          // Each read under the walk's round deadline: this one, cancelled early with its round.
+          (n, roundDeadline) => this.olderRevision(n, roundDeadline),
+          within,
+        );
+      } catch (err) {
+        if (err instanceof ReadDeadline) throw err;
+        throw new SchemaUnavailable({ cause: err });
+      }
+      if (within.expired()) throw new ReadDeadline();
+      return { revision: active.version, compiled: active.compiled, lineage };
+    } catch (err) {
+      // The store's own deadline is not a caller's: the schema could not be read in time.
+      if (own && err instanceof ReadDeadline) throw new SchemaUnavailable({ cause: err });
+      throw err;
+    } finally {
+      own?.stop();
+    }
+  }
+
+  /** One control item, strongly, under `deadline`. */
+  private async readControl(key: { pk: string; sk: string }, deadline: Deadline) {
+    if (deadline.expired()) throw new ReadDeadline();
+    const r = await this.doc
+      .send(
+        new GetCommand({ TableName: this.control, Key: key, ConsistentRead: true }),
+        cancelledBy(deadline),
+      )
+      .catch(cancelled(deadline));
+    return r.Item as Record<string, unknown> | undefined;
+  }
+
+  /**
+   * An older revision for the lineage walk: from this instance's revision cache, or read. A
+   * revision read successfully and found missing, labelled with another version, or not
+   * compiling is unknown history, with the reason, which withholds rather than fails: revisions
+   * never change, so reading it again would find the same. A failed read is thrown, never
+   * recorded. The compiler's message quotes the stored document, so only the reason is kept.
+   */
+  private async olderRevision(n: number, deadline: Deadline): Promise<LineageRevision> {
+    const cached = this.schemas.get(n);
+    if (cached) return cached.compiled;
+    const item = await this.readControl(controlKeys.schemaVersion(n), deadline);
+    if (!item) return { unusable: 'missing' };
+    if (!isSchemaVersion(item.version) || item.version !== n) return { unusable: 'mislabelled' };
+    try {
+      return compileSchema(item.document);
+    } catch {
+      return { unusable: 'does-not-compile' };
+    }
   }
 
   async listOpenReviews(startAfter: IndexPosition | undefined, limit: number) {
@@ -593,14 +724,17 @@ function fromEnvironment() {
   if (!inventory) throw new Error('missing environment variable MUSTER_INVENTORY_TABLE');
   if (!config.peopleIssuer) throw new Error('missing environment variable MUSTER_PEOPLE_ISSUER');
   const doc = documentClient(readDynamoClient());
+  const log = createLogger({ service: 'read' });
   return createHandler({
-    store: new DynamoReadStore(doc, {
-      inventory,
-      control: config.controlTable,
-      observations: config.observationsTable,
-    }),
+    store: new DynamoReadStore(
+      doc,
+      { inventory, control: config.controlTable, observations: config.observationsTable },
+      pause,
+      { log },
+    ),
     access: { issuer: config.peopleIssuer, clientIds: config.peopleClientIds },
     clearance,
+    log,
   });
 }
 

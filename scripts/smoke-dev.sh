@@ -1063,9 +1063,11 @@ clearance_check() {
         | .value == $e and (.provenance | type == "object")' "$TMP/body" >/dev/null
       expect $? "$role: it shows pointOfContactEmail with its provenance" "$(body)"
     else
-      jq -e '.asset.attributes.pointOfContactEmail == {masked: true}' "$TMP/body" >/dev/null &&
+      # Exactly the masked marker and why: no value, no provenance, nothing else.
+      jq -e '.asset.attributes.pointOfContactEmail == {masked: true, reason: "clearance"}' \
+        "$TMP/body" >/dev/null &&
         ! grep -qF "$SMOKE_EMAIL" "$TMP/body"
-      expect $? "$role: it shows pointOfContactEmail masked, with no value or provenance" "$(body)"
+      expect $? "$role: it shows pointOfContactEmail masked for clearance, with no value or provenance" "$(body)"
     fi
     # History, newest first: this run's first merge set the value. Page back until the entry.
     query="/v1/assets/$ASSET_A/changes?limit=50"
@@ -1086,7 +1088,8 @@ clearance_check() {
       expect $? "$role: history shows the pointOfContactEmail change ($pages page(s))" "$(head -c 400 "$TMP/body")"
     else
       [[ "$code" == 200 ]] && jq -e '[.changes[].fields[] | select(.field == "pointOfContactEmail")]
-        | length > 0 and all(. == {field: "pointOfContactEmail", masked: true})' "$TMP/body" >/dev/null &&
+        | length > 0 and all(. == {field: "pointOfContactEmail", masked: true, reason: "clearance"})' \
+        "$TMP/body" >/dev/null &&
         ! grep -qF "$SMOKE_EMAIL" "$TMP/body"
       expect $? "$role: history shows the pointOfContactEmail change masked ($pages page(s))" "$(head -c 400 "$TMP/body")"
     fi
