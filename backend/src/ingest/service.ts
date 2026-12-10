@@ -34,6 +34,7 @@ import type {
   EvidenceStore,
   ObservationStore,
   SourceRecord,
+  StoredObservation,
 } from '../store/types.js';
 
 export interface IngestDeps {
@@ -84,6 +85,28 @@ export interface IngestRequest {
   body: unknown;
   rawBody: Buffer;
   batch: boolean;
+  /**
+   * When the API's gateway received the request, in milliseconds since 1970 (the HTTP API
+   * event's `requestContext.timeEpoch`, set by API Gateway). The 5-minute allowance for
+   * `observedAt` runs from it, so time spent before this function reads its clock (looking up
+   * the collector, parsing the body) does not lengthen the allowance. Missing in tests and local
+   * calls, where the function's clock is used.
+   */
+  gatewayReceivedAtMs?: number;
+}
+
+/**
+ * Where the 5-minute allowance for `observedAt` starts: the earlier of the gateway's receipt time
+ * and the function's clock. The clock alone when the gateway's time is missing, or is not a
+ * number of milliseconds that names a time in years 1 to 9999.
+ */
+export function observedAtWindowStart(now: Date, gatewayReceivedAtMs: unknown): Date {
+  if (typeof gatewayReceivedAtMs !== 'number' || !Number.isFinite(gatewayReceivedAtMs)) return now;
+  const gateway = new Date(gatewayReceivedAtMs);
+  if (Number.isNaN(gateway.getTime()) || !/^\d{4}-/.test(gateway.toISOString())) return now;
+  const year = gateway.getUTCFullYear();
+  if (year < 1 || year > 9999) return now;
+  return gateway.getTime() < now.getTime() ? gateway : now;
 }
 
 function fail(
@@ -109,7 +132,11 @@ function fail(
 }
 
 export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<IngestResult> {
-  const receivedAt = deps.now().toISOString();
+  const now = deps.now();
+  // Stored with every observation, and in the receipt: the function's own clock, as always.
+  const receivedAt = now.toISOString();
+  // Checked against, never stored.
+  const windowStart = observedAtWindowStart(now, req.gatewayReceivedAtMs).toISOString();
   const log = deps.log.child({
     requestId: req.requestId,
     clientRequestId: req.clientRequestId,
@@ -177,6 +204,7 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
     const item = items[index];
     const v = validateObservation(schema.compiled, registration, item, {
       receivedAt,
+      observedAtWindowStart: windowStart,
       schemaRevision: String(schema.version),
     });
     const observationId =
@@ -223,9 +251,13 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
     }
     if (!admitted) {
       // A resubmission of an observation that was already committed under earlier rules must
-      // still be able to repair its archive, so check the identity before rejecting.
-      if (idLabel && (await deps.observations.getObservation(sourceId, idLabel))) {
-        await repairArchive(deps, sourceId, idLabel);
+      // still be able to repair its archive, so check the identity before rejecting. The archive
+      // is written from this one read: a second could find the item expired, or another.
+      const committed = idLabel
+        ? await deps.observations.getObservation(sourceId, idLabel)
+        : undefined;
+      if (idLabel && committed) {
+        await archiveCommitted(deps, sourceId, idLabel, committed);
         duplicate++;
         results.push({ index, observationId: idLabel, status: 'duplicate' });
         continue;
@@ -364,6 +396,16 @@ async function repairArchive(
       `observation ${sourceId}/${observationId} reported duplicate but could not be read back`,
     );
   }
+  await archiveCommitted(deps, sourceId, observationId, committed);
+}
+
+/** Archive a committed observation from the copy of it already read (write-once, so a no-op when present). */
+async function archiveCommitted(
+  deps: IngestDeps,
+  sourceId: string,
+  observationId: string,
+  committed: StoredObservation,
+): Promise<void> {
   // Fresh deployments only (ADR-0017 section 0): every committed item carries both.
   if (committed.instance === undefined || committed.hotUntil === undefined) {
     throw new Error(

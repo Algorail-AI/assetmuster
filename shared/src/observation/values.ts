@@ -9,6 +9,7 @@ import { matcherFor } from '../pattern/index.js';
 import type { FieldDefinition, FieldType, Normalization } from '../schema/definition.js';
 import { LIMITS } from '../schema/definition.js';
 import { artifactReferenceSchema } from './envelope.js';
+import { fixedIssueMessage } from './issues.js';
 
 const DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const DATETIME =
@@ -202,14 +203,18 @@ function scalarProblem(
   }
 }
 
+/**
+ * The first problem with an artifact reference, as fixed text (issues.ts): the reference is a
+ * strict object with no keyed members, so its path holds only its own member names, and an
+ * unknown member is reported at `artifact` without its name.
+ */
 function artifactProblem(value: unknown): string | undefined {
-  const r = artifactReferenceSchema.safeParse(value);
+  const r = artifactReferenceSchema.safeParse(value, { reportInput: true });
   if (r.success) return undefined;
   const issue = r.error.issues[0];
-  const where = issue?.path.length
-    ? `artifact.${issue.path.map(String).join('.')}: `
-    : 'artifact: ';
-  return where + (issue?.message ?? 'invalid artifact reference');
+  if (!issue) return 'artifact: is not a valid artifact reference';
+  const where = issue.path.length ? `artifact.${issue.path.map(String).join('.')}: ` : 'artifact: ';
+  return where + fixedIssueMessage(issue);
 }
 
 function lengthAndPattern(value: string, field: FieldDefinition): string | undefined {

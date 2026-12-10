@@ -64,7 +64,8 @@ problem reported at its field. Send larger integers (64-bit ids, for example) as
 decimal with more than about 17 significant digits is rounded when Muster parses it, without an
 error: the raw copy (section 7) keeps the exact text, but the stored value is the rounded one, so
 send a value that must stay exact as a string too. A literal too small to represent, such as
-`1e-400`, parses as zero and is stored as zero.
+`1e-400`, parses as zero and is stored as zero; one too large, such as `1e400`, is refused like
+any other number that cannot be stored.
 
 **Size.** Each value is at most 1 KB serialized, and an observation at most 300 KB serialized
 after normalization. As stored, an observation must also fit in one DynamoDB item (400 KB).
@@ -78,9 +79,14 @@ Validate locally before you ship:
 pnpm muster-config validate-observations --schema your-schema.yaml your-observations.json
 ```
 
-The messages are the API's own. Like the API's, they name the rule a value broke ("is not one of
-the allowed values", "is below the field's minimum"), never the field's settings and never the
-value itself: the schema has the settings. The local check differs from the API in four ways:
+The messages are the API's own. Like the API's, they name the rule a value broke in Muster's own
+words ("is not one of the allowed values", "is below the field's minimum"), with at most a count
+or a list position: never the field's settings, never the value itself, and never other text you
+sent, such as a member name the format does not have. A path names the place: a member of the format, a list position, or a field or identifier
+type by its name when that is a well-formed name. A malformed key is reported at `attributes` or
+`identifiers` without it, and an unknown member at the object that holds it, unnamed. So a
+problem repeats nothing you sent except a well-formed field or identifier type name, and is safe
+to log. The schema has the settings. The local check differs from the API in four ways:
 
 - It checks each observation on its own, so it does not make the checks only the API makes on a
   whole request: an empty batch, more than one source in a batch, more than 500 observations, a
@@ -155,8 +161,11 @@ An observation is acknowledged only by a `2xx` response whose result for it is `
   until it is acknowledged. Back off exponentially with jitter (start at one second, double, cap
   at a minute). After repeated failures, alert, but do not discard it. A `401` or `403` usually
   needs a new token, or a fix to the credentials or the registration, first.
-- **`rejected`**: correct the observation (its problems say what is wrong), then send it. The
-  same body gets the same answer.
+- **`rejected`**: correct the observation (its problems say what is wrong), then send it. One
+  rule depends on time: an `observedAt` more than 5 minutes ahead of when Muster received the
+  request. For that one, check the collector's clock first. If the timestamp is wrong, correct
+  it. If it is accurate (the data really is from that time), keep the observation unchanged and
+  send it again once that time is within 5 minutes; it can then be accepted as it is.
 - **A request refused as a whole, without results** (`400` for a malformed request, `413` for one
   too large): correct or split the request before sending it again, never unchanged.
 - **`503` with a `Retry-After` header**: Muster is paused for maintenance. Nothing in the request
@@ -174,9 +183,11 @@ same `observationId` is stored as a new observation, and both are kept as eviden
 
 - **The request's exact bytes**, under `raw/` in the evidence bucket, for every request that
   passed the checks made on the whole request: Muster is not paused; the token is valid, with the
-  ingest scope, for a registered collector that is enabled; the body is JSON of at most 6 MB (for
-  a batch, an array of 1 to 500 observations); every observation names the same source; the
-  collector may submit for it; the source is registered and enabled; and a schema is active.
+  ingest scope, for a registered collector that is enabled; the request's `Content-Type`, if it
+  has one, is `application/json` (a parameter such as a charset may follow, and with any other
+  type nothing is kept); the body is JSON of at most 6 MB (for a batch, an array of
+  1 to 500 observations); every observation names the same source; the collector may submit for
+  it; the source is registered and enabled; and a schema is active.
   Observations the request carries that are then rejected are in it too. The copy is kept
   indefinitely, moved to a colder storage class after `retention.rawArchiveAfterDays` (90 days by
   default), except objects under 128 KB, which S3 keeps in standard storage. With the evidence
@@ -184,8 +195,10 @@ same `observationId` is stored as a new observation, and both are kept as eviden
   object at the moment a response is sent.
 - **Each accepted observation**, normalized: an item in DynamoDB (section 6 says for how long) and
   an archive object in S3, kept indefinitely.
-- **A receipt for each request** whose observations were read: its counts of accepted, duplicate
-  and rejected observations.
+- **A receipt for each request** whose observations were all processed, each to its own result:
+  its counts of accepted, duplicate and rejected observations. It is written after the last
+  observation, so a request that fails part way through (a `500`) can have a raw copy and some
+  stored observations but no receipt.
 
 A request refused by one of the checks on the whole request is not kept, and neither are the
 problems reported for a rejected observation. Never send secrets, or anything you would not want

@@ -1,5 +1,10 @@
 import { readFileSync } from 'node:fs';
-import { parseConfigText, UNSTORABLE_NUMBER_MESSAGE } from '@muster/shared';
+import {
+  MAX_ADMISSION_PROBLEMS,
+  MORE_PROBLEMS_LEFT_OUT,
+  parseConfigText,
+  UNSTORABLE_NUMBER_MESSAGE,
+} from '@muster/shared';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   createCollector,
@@ -298,9 +303,15 @@ describe('admin (collector lifecycle)', () => {
       );
     const problemsOf = (r: { body: unknown }) =>
       (r.body as { problems?: { path: string; message: string }[] }).problems;
-    // Not a finite number at all: refused before it is looked at as one.
-    expect((await withHours('1e400')).statusCode).toBe(400);
-    for (const literal of ['1e-131', '-1e-131', '9007199254740992', '-9007199254740992']) {
+    // 1e400 parses as Infinity: refused with the same message as the rest.
+    for (const literal of [
+      '1e-131',
+      '-1e-131',
+      '9007199254740992',
+      '-9007199254740992',
+      '1e400',
+      '-1e400',
+    ]) {
       const r = await withHours(literal);
       expect(r.statusCode, literal).toBe(400);
       expect(problemsOf(r), literal).toEqual([
@@ -313,6 +324,7 @@ describe('admin (collector lifecycle)', () => {
       '0',
       '1e-400',
       '9007199254740990',
+      '-9007199254740990',
       '9007199254740991',
       '-9007199254740991',
     ]) {
@@ -347,6 +359,25 @@ describe('admin (collector lifecycle)', () => {
         label,
       ).toContain(UNSTORABLE_NUMBER_MESSAGE);
     }
+    expect(control.schemas).toHaveLength(0);
+  });
+
+  it('answers a schema full of numbers it cannot store with a bounded list of problems', async () => {
+    // About 2 MiB of JSON, the most the route reads: one problem a number would not fit a response.
+    const doc = JSON.parse(
+      `{"schemaVersion":"1.0","assetTypes":[],"identifierTypes":[],"fields":[],"extra":[${Array(
+        290_000,
+      )
+        .fill('-1e-131')
+        .join(',')}]}`,
+    ) as unknown;
+    const r = await putSchema(deps, doc);
+    expect(r.statusCode).toBe(400);
+    const problems = (r.body as { problems: { path: string; message: string }[] }).problems;
+    expect(problems).toHaveLength(MAX_ADMISSION_PROBLEMS + 1);
+    expect(problems.at(-1)).toEqual(MORE_PROBLEMS_LEFT_OUT);
+    expect(problems).toContainEqual({ path: 'extra[0]', message: UNSTORABLE_NUMBER_MESSAGE });
+    expect(Buffer.byteLength(JSON.stringify(r.body))).toBeLessThan(64 * 1024);
     expect(control.schemas).toHaveLength(0);
   });
 

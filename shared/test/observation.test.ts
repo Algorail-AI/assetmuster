@@ -140,8 +140,13 @@ describe('validateObservation', () => {
 
   it('scope must be consistent with reported attributes', () => {
     const r = v(schema, cmdb, base({ scope: ['deviceName'] }));
-    expect(r.problems[0]?.path).toBe('scope');
-    expect(r.problems[0]?.message).toMatch(/subsystem/);
+    // At the attribute that is not in scope; the message itself names nothing.
+    expect(r.problems).toEqual([
+      {
+        path: 'attributes.subsystem',
+        message: 'is reported but not in scope; add it to scope or drop it',
+      },
+    ]);
   });
 
   it('freezes scope from the source allowed fields in snapshot mode', () => {
@@ -744,6 +749,9 @@ describe('validateObservation: numbers must be stored exactly', () => {
     ['-1e-131', Array(6).fill('unstorable')],
     // Parses as zero, and is stored as zero.
     ['1e-400', ['ok', 'ok', 'ok', 'ok', 'ok', 'ok']],
+    // Parses as Infinity: the same message as any other unstorable number, everywhere.
+    ['1e400', Array(6).fill('unstorable')],
+    ['-1e400', Array(6).fill('unstorable')],
   ];
 
   it('refuses a number that cannot be stored exactly where it is, at every place a number can be', () => {
@@ -960,6 +968,100 @@ describe('validateObservation: messages name the rule, never its settings or the
     ]);
     expect(JSON.stringify(r.problems).toLowerCase()).not.toContain(lower);
   });
+
+  // Member and key names are the caller's text too: none may come back, in a message or a path.
+  const KEY = 'MemberCanary9Zq';
+  const ref = { sha256: 'a'.repeat(64), mediaType: 'application/json', bytes: 1 };
+  const obs = (more: Record<string, unknown>) =>
+    v(s, cmdb, {
+      sourceId: 'example-cmdb',
+      observationId: 'o',
+      observedAt: '2026-09-07T00:00:00Z',
+      assetType: 'x',
+      ...more,
+    });
+  const S2 = compileSchema({
+    ...s.document,
+    fields: [...s.document.fields, { name: 'report', label: 'r', type: 'artifact' }],
+  });
+  const noCanary = (problems: unknown) =>
+    expect(JSON.stringify(problems).toLowerCase()).not.toContain(KEY.toLowerCase());
+
+  it('for an unknown member of an artifact-typed attribute: at the attribute, unnamed', () => {
+    const r = v(S2, cmdb, {
+      sourceId: 'example-cmdb',
+      observationId: 'o',
+      observedAt: '2026-09-07T00:00:00Z',
+      assetType: 'x',
+      attributes: { report: { ...ref, [KEY]: 'x' } },
+    });
+    expect(r.problems).toEqual([
+      {
+        path: 'attributes.report',
+        message: 'artifact: has a member that is not part of the format',
+      },
+    ]);
+    noCanary(r.problems);
+  });
+
+  it("for an unknown member of the envelope's artifacts: at the artifact, unnamed", () => {
+    const r = obs({ artifacts: [ref, { ...ref, [KEY]: 'x' }] });
+    expect(r.problems).toEqual([
+      { path: 'artifacts[1]', message: 'has a member that is not part of the format' },
+    ]);
+    noCanary(r.problems);
+  });
+
+  it('for an unknown member of the envelope: at the envelope, unnamed', () => {
+    const r = obs({ [KEY]: 1, [`${KEY}Two`]: 2 });
+    expect(r.problems).toEqual([
+      { path: '(envelope)', message: 'has a member that is not part of the format' },
+    ]);
+    noCanary(r.problems);
+  });
+
+  it('for a key of attributes or identifiers that is not a well-formed name: at its parent, unnamed', () => {
+    const r = obs({
+      attributes: { [`Bad ${KEY}`]: 1, [`${KEY}!`]: 2 },
+      identifiers: { [`Bad ${KEY}`]: 'x' },
+    });
+    expect(r.problems).toEqual([
+      { path: 'identifiers', message: 'has a key that is not a well-formed name' },
+      { path: 'attributes', message: 'has a key that is not a well-formed name' },
+    ]);
+    noCanary(r.problems);
+    // A well-formed key keeps its place: it names a field or identifier type.
+    expect(obs({ identifiers: { tagged: 5 } }).problems).toEqual([
+      { path: 'identifiers.tagged', message: 'expected a string' },
+    ]);
+  });
+
+  it('for an attribute reported but not in scope: at the attribute, and the message names nothing', () => {
+    const r = obs({ attributes: { setcanaryVendor: 'acme' }, scope: ['kind'] });
+    expect(r.problems).toEqual([
+      {
+        path: 'attributes.setcanaryVendor',
+        message: 'is reported but not in scope; add it to scope or drop it',
+      },
+    ]);
+  });
+
+  it("for the envelope's own rules: fixed text, never a pattern or a value", () => {
+    const r = obs({
+      sourceId: `Not An Id ${KEY}`,
+      observationMode: KEY,
+      artifacts: [{ ...ref, sha256: KEY, bytes: -1, kind: '' }],
+    });
+    expect(r.problems).toEqual([
+      { path: 'sourceId', message: 'is not in the required format' },
+      { path: 'observationMode', message: 'is not one of the allowed values' },
+      { path: 'artifacts[0].kind', message: 'is empty' },
+      { path: 'artifacts[0].sha256', message: 'sha256 must be 64 lowercase hex characters' },
+      { path: 'artifacts[0].bytes', message: 'must be at least 0' },
+    ]);
+    noCanary(r.problems);
+    expect(JSON.stringify(r.problems)).not.toContain('^[a-z]');
+  });
 });
 
 describe('validateObservation: a refused or unknown asset type stops validation', () => {
@@ -986,6 +1088,33 @@ describe('validateObservation: a refused or unknown asset type stops validation'
     ]);
     // The same observation for a type it may report has all of them.
     expect(v(schema, cmdb, base(rest)).problems.length).toBeGreaterThan(5);
+  });
+
+  it('reports only the asset type problem when attributes, identifiers and scope are malformed too', () => {
+    // Not merely invalid for the schema: each member has the wrong shape, which the envelope's
+    // own format refuses. The asset type is checked first, so none of it is reported.
+    const malformed = {
+      identifiers: { hostname: 5, 'Not A Type': 'x' },
+      attributes: { 'Not A Field': 1 },
+      scope: 'not-a-list',
+    };
+    expect(v(schema, cmdb, base({ ...malformed, assetType: 'no-such-type' })).problems).toEqual([
+      { path: 'assetType', message: 'unknown asset type' },
+    ]);
+    expect(
+      v(schema, { ...cmdb, allowedAssetTypes: ['cloud-resource'] }, base(malformed)).problems,
+    ).toEqual([
+      { path: 'assetType', message: 'this source is not registered to report this asset type' },
+    ]);
+    // A malformed member of the envelope itself is still reported, and still none of those.
+    expect(
+      v(schema, cmdb, base({ ...malformed, assetType: 'no-such-type', observationId: '' }))
+        .problems,
+    ).toEqual([{ path: 'observationId', message: 'is not in the required format' }]);
+    // For a type the source may report, every member's shape is reported in one round.
+    expect(
+      v(schema, cmdb, base({ ...malformed, observationId: '' })).problems.map((p) => p.path),
+    ).toEqual(['observationId', 'scope', 'identifiers.hostname', 'identifiers', 'attributes']);
   });
 
   it('keeps only what was found before the asset type: source, times and context', () => {
@@ -1024,6 +1153,25 @@ describe('validateObservation: observedAt at most 5 minutes after receipt', () =
 
   it('has no lower bound: a ten-year-old observation is accepted', () => {
     expect(at('2016-09-07T16:00:00Z', '2026-09-07T16:00:00Z').problems).toEqual([]);
+  });
+
+  it('runs from the window start when one is given, and still stores receivedAt', () => {
+    // Received by the function 2 seconds after the gateway received the request.
+    const ctx = {
+      receivedAt: '2026-09-07T16:00:02Z',
+      observedAtWindowStart: '2026-09-07T16:00:00.000Z',
+      schemaRevision: 'rev-1',
+    };
+    const ok = v(schema, cmdb, base({ observedAt: '2026-09-07T17:05:00+01:00' }), ctx);
+    expect(ok.observation?.receivedAt).toBe('2026-09-07T16:00:02.000000000Z');
+    expect(
+      v(schema, cmdb, base({ observedAt: '2026-09-07T17:05:00.000000001+01:00' }), ctx).problems,
+    ).toEqual([AHEAD]);
+    expect(
+      v(schema, cmdb, base(), { ...ctx, observedAtWindowStart: 'not a time' }).problems,
+    ).toEqual([
+      { path: '(context)', message: 'observedAtWindowStart is not an RFC 3339 timestamp' },
+    ]);
   });
 });
 

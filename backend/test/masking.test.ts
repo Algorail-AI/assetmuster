@@ -1063,9 +1063,9 @@ describe('incompatible changes and gaps', () => {
     }
   });
 
-  it('reads through an older revision activated before every number had to be stored exactly', async () => {
-    // Admission now refuses both numbers. The lineage walk compiles the revision as stored, so
-    // a value recorded under it is still shown, not withheld as unusable history.
+  it('compiler compatibility: the lineage walk reads an older revision without the admission rule', async () => {
+    // Compiler separation only, not what DynamoDB holds: numbers injected after decoding (the SDK gives 2^60 as a bigint).
+    // A value recorded under the revision is still shown, not withheld as unusable history.
     const older = {
       ...REV1,
       fields: [...REV1.fields, field('n', { type: 'number', default: 2 ** 60 })],

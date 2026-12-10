@@ -10,8 +10,11 @@ application code never changes when this file changes.
   (a JSON Schema; point your editor at it for completion and inline errors)
 - Validate: `pnpm muster-config validate path/to/schema.yaml`
 
-Muster refuses to activate a schema that fails validation, and it reports every problem at
-once with a path into the file, so a fix is one pass rather than a loop.
+Muster refuses to activate a schema that fails validation, and it reports its problems at
+once with a path into the file, so a fix is usually one pass rather than a loop. The list stops
+at 100 problems (the shape and cross-reference problems first, then numbers that cannot be
+stored), with a last entry saying more were left out; a path or message longer than 500
+characters is cut short. Activation and the `validate` and `json` commands report the same list.
 
 ## The document
 
@@ -261,9 +264,15 @@ pnpm muster-config validate-observations --schema config/example-schema.yaml \
 ```
 
 The output names every problem with a path (`attributes.cpuCount: expected an integer`) and is
-the same text a collector gets back from the API. A message names the rule a value broke
-(`attributes.environment: is not one of the allowed values`), never the field's settings or the
-value, so it is safe to log; the schema says what the settings are. Without `--source`, each
+the same text a collector gets back from the API. A message names the rule a value broke, in
+Muster's own words (`attributes.environment: is not one of the allowed values`), with at most a
+count or a list position: never the field's settings, never the value, and never other text
+from the observation, such as the name of a member the format does not have. A path holds only the place: a member the format defines, a
+list position, or a field or identifier type by its name, kept only when that key is a
+well-formed name. A malformed key is reported at `attributes` or `identifiers` without it, and
+an unknown member at the object that holds it, unnamed. So a problem carries no value and no
+other text from the observation, except a well-formed field or identifier type name in its path,
+which makes problems safe to log. The schema says what the settings are. Without `--source`, each
 envelope's own `sourceId` is trusted with no field or asset-type restrictions; pass `--source
 <id>` to check that a file's observations really come from one source. The local check differs
 from the API in a few ways (it cannot apply the stored-size limit, the source's registration or

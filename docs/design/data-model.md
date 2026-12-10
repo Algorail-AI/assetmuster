@@ -101,17 +101,24 @@ same pair is stored as a new observation, and both are kept as evidence.
 
 **Admission.** Each observation in a request is checked on its own, and a refusal is that
 observation's result; the rest of the request is stored. Beyond the schema's rules: `observedAt`
-may be at most 5 minutes after the request's receipt time (compared as UTC instants to the
-nanosecond; there is no lower bound); every number must be one DynamoDB stores exactly (zero, or
-a magnitude from 1e-130 to 9,007,199,254,740,991), so larger integers travel as strings, and a
+may be at most 5 minutes after the API received the request (compared as UTC instants to the
+nanosecond; there is no lower bound). That is the API gateway's own receipt time, or the
+function's clock if that is earlier or the gateway gives none, so time spent before the function
+reads the body does not lengthen the allowance; the stored `receivedAt` is still the function's
+clock. Every number must be one DynamoDB stores exactly (zero, or a magnitude from 1e-130 to
+9,007,199,254,740,991; `1e400` parses as infinity and is refused the same way), so larger
+integers travel as strings, and a
 decimal with more than about 17 significant digits is rounded when parsed (the raw copy keeps
 the exact text); and the item as ingestion writes it, and as the archiver later leaves it, must
 fit in DynamoDB's 400 KB by a bound that never under-counts (6.4). These are admission rules
 only: stored observations are never checked against them again, so rebuilds and restores read
-evidence accepted before them unchanged. A refusal message names the rule, never the field's
-settings (allowed values, patterns, bounds) and never the value. Once an asset type is unknown,
-or one the source may not report, nothing about the observation's attributes, identifiers or
-scope is reported.
+evidence accepted before them unchanged. A refusal message names the rule in Muster's own words,
+never the field's settings (allowed values, patterns, bounds), never the value, and never other
+text from the observation: an unknown member is reported, unnamed, at the object that holds it,
+and a key of `attributes` or `identifiers` that is not a well-formed name at that member, without
+the key. Once an asset type is unknown, or one the source may not report, nothing about the
+observation's attributes, identifiers or scope is reported, not even their shape: the envelope's
+other members and the asset type are checked before those are parsed.
 
 **Frozen interpretation.** At ingestion Muster records, inside the stored observation, everything
 needed to interpret it the same way later: the effective `observationMode`, the effective `scope`

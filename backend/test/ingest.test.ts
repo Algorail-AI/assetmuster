@@ -465,6 +465,46 @@ describe('ingest: each observation refused on its own', () => {
     expect([...observations.items.keys()]).toEqual([`example-cmdb ${valid.observationId}`]);
     expect(evidence.observations.map((o) => o.observationId)).toEqual([valid.observationId]);
   });
+
+  it('repairs a refused retry from its one read of the committed item, though the item is gone a moment later', async () => {
+    // Committed, but its archive write failed.
+    const valid = OBS('valid/virtual-system-snapshot.json');
+    evidence.failArchiveNext = true;
+    await expect(ingest(deps, req(valid))).rejects.toThrow(/S3/);
+    const committed = [...observations.items.values()][0]!;
+    // From now on the hot item expires right after it is read: any second read finds nothing.
+    let reads = 0;
+    const realGet = observations.getObservation.bind(observations);
+    observations.getObservation = async (s, id) => {
+      reads++;
+      const got = await realGet(s, id);
+      observations.items.delete(`${s} ${id}`);
+      return got;
+    };
+    // The retry is now refused for its time; the next item in the batch is valid.
+    const body = [
+      { ...valid, observedAt: '2026-09-09T13:00:00Z' },
+      { ...valid, observationId: 'after-the-retry' },
+    ];
+    const r = await ingest(deps, req(body, true));
+    expect(r.statusCode).toBe(200);
+    expect(r.body.results).toEqual([
+      { index: 0, observationId: valid.observationId, status: 'duplicate' },
+      { index: 1, observationId: 'after-the-retry', status: 'accepted' },
+    ]);
+    expect(reads).toBe(1);
+    // Archived from that read, never from the resubmission.
+    expect(evidence.occurrences[0]).toEqual({
+      observation: committed.observation,
+      instance: committed.instance,
+      receivedAt: committed.observation.receivedAt,
+      hotUntil: committed.hotUntil,
+    });
+    expect(evidence.observations.map((o) => o.observationId)).toEqual([
+      valid.observationId,
+      'after-the-retry',
+    ]);
+  });
 });
 
 describe('ingest: the stored-size bound', () => {
@@ -559,7 +599,10 @@ describe('ingest: the stored-size bound', () => {
     expect(evidence.observations.map((o) => o.observationId)).not.toContain('blob-0002');
   });
 
-  it('never counts less than DynamoDB would, for an item just within its limit by its own count', async () => {
+  it('refuses a fixture DynamoDB would store (395 to 400 KB by its count): the bound is at least that count', async () => {
+    // What this proves: for nested short negative numbers, the admission bound is at least
+    // DynamoDB's documented count, as written and as archived. It does not prove DynamoDB stores
+    // the item; ingestion refuses it, as the bound is generous, and the test asserts that.
     // A small one stored, to take the item ingestion builds; then its attributes replaced.
     expect((await ingest(deps, req(blob('blob-0005', attributes(1, 'a'))))).body.accepted).toBe(1);
     const s = stored('blob-0005')!;
@@ -590,9 +633,14 @@ describe('ingest: the stored-size bound', () => {
     // The bound is at least DynamoDB's count, as written and as archived.
     expect(admissionItemBytes(item)).toBeGreaterThanOrEqual(referenceItemBytes(item));
     expect(admissionItemBytes(archivedObservationItem(item))).toBeGreaterThanOrEqual(reference);
-    // And generous: DynamoDB would take this one, but ingestion refuses it.
+    // And generous: DynamoDB would take this one, but ingestion refuses it, and stores nothing.
     const r = await ingest(deps, req(blob('blob-0006', attrs)));
-    expect(r.body.results[0]).toMatchObject({ status: 'rejected', problems: [TOO_LARGE_TO_STORE] });
+    expect(r.statusCode).toBe(400);
+    expect(r.body.results).toEqual([
+      { index: 0, observationId: 'blob-0006', status: 'rejected', problems: [TOO_LARGE_TO_STORE] },
+    ]);
+    expect(stored('blob-0006')).toBeUndefined();
+    expect(evidence.observations.map((o) => o.observationId)).not.toContain('blob-0006');
   });
 
   it('refuses an item DynamoDB would refuse, and stores the rest of the batch, a valid one of the same id included', async () => {
@@ -627,6 +675,85 @@ describe('ingest: the stored-size bound', () => {
     expect(r.body.results).toEqual([{ index: 0, observationId: 'blob-0004', status: 'duplicate' }]);
     // Archived from the committed item, never from the resubmission.
     expect(evidence.observations).toEqual([stored('blob-0004')!.observation]);
+  });
+});
+
+describe('the 5 minutes allowed ahead run from when the API received the request', () => {
+  const SCOPE = 'muster-ingest/observations:write';
+  const GATEWAY = Date.parse('2026-09-09T12:00:00Z');
+  const AHEAD = {
+    path: 'observedAt',
+    message: "is more than 5 minutes after the request was received; check the collector's clock",
+  };
+  const valid = () => OBS('valid/virtual-system-snapshot.json');
+  // Exactly 5 minutes after the gateway's receipt, and one nanosecond more, with an offset.
+  const atLimit = () => ({ ...valid(), observedAt: '2026-09-09T13:05:00+01:00' });
+  const past = () => ({
+    ...valid(),
+    observationId: 'one-ns-past',
+    observedAt: '2026-09-09T13:05:00.000000001+01:00',
+  });
+
+  it('at the handler: a slow collector lookup does not lengthen it, and the stored receipt time is the clock', async () => {
+    await control.createCollector(collector);
+    let clock = GATEWAY;
+    // The lookup takes 2 seconds; the function reads its clock after it.
+    const slow = Object.create(control) as FakeControlStore;
+    slow.getCollectorByClientId = async (clientId) => {
+      clock += 2000;
+      return control.getCollectorByClientId(clientId);
+    };
+    const handler = createIngestHandler({
+      ...deps,
+      control: slow,
+      now: () => new Date(clock),
+      requiredScope: SCOPE,
+    });
+    const event = {
+      version: '2.0',
+      routeKey: 'POST /v1/observations/batch',
+      rawPath: '/v1/observations/batch',
+      rawQueryString: '',
+      headers: { 'content-type': 'application/json' },
+      requestContext: {
+        requestId: 'gw-req-5',
+        timeEpoch: GATEWAY,
+        http: { method: 'POST', path: '/v1/observations/batch' },
+        authorizer: { lambda: { clientId: 'client-1', scope: SCOPE } },
+      },
+      isBase64Encoded: false,
+      body: JSON.stringify([atLimit(), past()]),
+    } as unknown as APIGatewayProxyEventV2;
+    const r = (await handler(event)) as { statusCode: number; body: string };
+    expect(r.statusCode).toBe(200);
+    expect(JSON.parse(r.body).results).toEqual([
+      { index: 0, observationId: valid().observationId, status: 'accepted' },
+      { index: 1, observationId: 'one-ns-past', status: 'rejected', problems: [AHEAD] },
+    ]);
+    // What is stored is unchanged: the function's own clock, after the lookup.
+    const stored = [...observations.items.values()][0]!;
+    expect(stored.observation.receivedAt).toBe('2026-09-09T12:00:02.000000000Z');
+    expect(JSON.parse(r.body).receivedAt).toBe('2026-09-09T12:00:02.000Z');
+  });
+
+  it("uses the function's clock when it is earlier, or the gateway's time is missing or not a time", async () => {
+    // The clock reads GATEWAY. A gateway time a minute later is not used: the earlier one is.
+    const later = await ingest(deps, {
+      ...req([atLimit(), past()], true),
+      gatewayReceivedAtMs: GATEWAY + 60_000,
+    });
+    expect(later.body.results.map((x) => x.status)).toEqual(['accepted', 'rejected']);
+    // Not a time, or past Date's range, or year 0 (Muster's times run from year 1 to 9999), or
+    // beyond year 9999.
+    const odds = [undefined, Number.NaN, Infinity, -Infinity, 8.7e15, -62167219200000, 2.6e14];
+    for (const odd of odds) {
+      observations.items.clear();
+      const r = await ingest(deps, { ...req([atLimit(), past()], true), gatewayReceivedAtMs: odd });
+      expect(
+        r.body.results.map((x) => x.status),
+        String(odd),
+      ).toEqual(['accepted', 'rejected']);
+    }
   });
 });
 

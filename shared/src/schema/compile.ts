@@ -4,6 +4,7 @@
  * validators and (later) the merge engine read.
  */
 import { z } from 'zod';
+import { isNonFiniteNumberIssue } from '../observation/issues.js';
 import { isStorableNumber, UNSTORABLE_NUMBER_MESSAGE } from '../observation/numbers.js';
 import { normalizeScalar, storedValue } from '../observation/values.js';
 import {
@@ -56,17 +57,21 @@ function formatZodPath(path: PropertyKey[]): string {
   return out || '(document)';
 }
 
-/** Structural validation only; returns problems instead of throwing. */
+/**
+ * Structural validation only; returns problems instead of throwing. A number that parsed as
+ * Infinity (a literal such as `1e400`) gets the same message as any other number that cannot be
+ * stored exactly, not the library's "received Infinity".
+ */
 export function parseSchemaDocument(raw: unknown): {
   document?: InventorySchemaDocument;
   problems: SchemaProblem[];
 } {
-  const result = inventorySchemaDocument.safeParse(raw);
+  const result = inventorySchemaDocument.safeParse(raw, { reportInput: true });
   if (result.success) return { document: result.data, problems: [] };
   return {
     problems: result.error.issues.map((issue) => ({
       path: formatZodPath(issue.path),
-      message: issue.message,
+      message: isNonFiniteNumberIssue(issue) ? UNSTORABLE_NUMBER_MESSAGE : issue.message,
     })),
   };
 }
@@ -274,13 +279,14 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
  * lineage walk compile revisions that are already stored and active, and a rule added later must
  * not make one of those stop compiling (it would stop processing and mask every field after it).
  * It walks the raw document, so a number is refused as unstorable even where the document's
- * shape is refused too. Iterative and cycle-safe, so it is safe on any value.
+ * shape is refused too. Iterative and cycle-safe, so it is safe on any value. It stops once it
+ * has found `limit` problems.
  */
-export function checkAdmissionRules(raw: unknown): SchemaProblem[] {
+export function checkAdmissionRules(raw: unknown, limit = Infinity): SchemaProblem[] {
   const problems: SchemaProblem[] = [];
   const stack: { value: unknown; path: string }[] = [{ value: raw, path: '' }];
   const seen = new Set<object>();
-  while (stack.length) {
+  while (stack.length && problems.length < limit) {
     const { value, path } = stack.pop()!;
     if (typeof value === 'number') {
       if (!isStorableNumber(value))
@@ -298,9 +304,32 @@ export function checkAdmissionRules(raw: unknown): SchemaProblem[] {
   return problems;
 }
 
+/** Most problems an admission reports, before the entry that says more were left out. */
+export const MAX_ADMISSION_PROBLEMS = 100;
+/** Longest path or message an admission reports; a longer one is cut, and ends in `...`. */
+export const MAX_ADMISSION_PROBLEM_TEXT = 500;
+/** The last entry when an admission found more problems than it reports. */
+export const MORE_PROBLEMS_LEFT_OUT: SchemaProblem = {
+  path: '(document)',
+  message: `more problems were found and left out (at most ${MAX_ADMISSION_PROBLEMS} are listed); fix these and check again`,
+};
+
+function cut(text: string): string {
+  return text.length > MAX_ADMISSION_PROBLEM_TEXT
+    ? `${text.slice(0, MAX_ADMISSION_PROBLEM_TEXT - 3)}...`
+    : text;
+}
+
 /**
  * Everything that keeps a raw document from being admitted, in one pass: the structural problems
  * when it does not parse, otherwise the cross-reference rules; and the admission rules either way.
+ *
+ * Bounded, so the answer always fits a response: a document of 2 MiB can hold hundreds of
+ * thousands of numbers, each a problem. The first MAX_ADMISSION_PROBLEMS are kept, the shape and
+ * cross-reference problems (which name a field's own rules) ahead of the unstorable numbers, each
+ * path and message cut at MAX_ADMISSION_PROBLEM_TEXT characters, and MORE_PROBLEMS_LEFT_OUT ends
+ * the list when there were more. A problem found twice at one place (an infinite number, which
+ * both the shape and the number rule refuse) is listed once.
  */
 export function admissionProblems(raw: unknown): {
   document?: InventorySchemaDocument;
@@ -308,7 +337,26 @@ export function admissionProblems(raw: unknown): {
 } {
   const parsed = parseSchemaDocument(raw);
   const rules = parsed.document ? checkSchemaRules(parsed.document) : parsed.problems;
-  const problems = [...rules, ...checkAdmissionRules(raw)];
+  const problems: SchemaProblem[] = [];
+  const seen = new Set<string>();
+  let more = false;
+  const add = (p: SchemaProblem) => {
+    const id = `${p.path}\n${p.message}`;
+    if (seen.has(id)) return;
+    if (problems.length === MAX_ADMISSION_PROBLEMS) {
+      more = true;
+      return;
+    }
+    seen.add(id);
+    problems.push({ path: cut(p.path), message: cut(p.message) });
+  };
+  for (const p of rules) {
+    add(p);
+    if (more) break;
+  }
+  // One more than can be listed (plus any already listed) tells whether some were left out.
+  if (!more) for (const p of checkAdmissionRules(raw, MAX_ADMISSION_PROBLEMS + 1)) add(p);
+  if (more) problems.push(MORE_PROBLEMS_LEFT_OUT);
   return parsed.document ? { document: parsed.document, problems } : { problems };
 }
 

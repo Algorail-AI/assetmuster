@@ -6,6 +6,7 @@
 import {
   compileSchemaForAdmission,
   isCleared,
+  isNonFiniteNumberIssue,
   isStorableNumber,
   SchemaError,
   SOURCE_ID_PATTERN,
@@ -73,10 +74,15 @@ export const collectorInputSchema = z
   })
   .strict();
 
+/**
+ * Problems from a parse made with `{ reportInput: true }`: a number that parsed as Infinity (a
+ * literal such as `1e400`) gets the message every unstorable number gets, not the library's
+ * "received Infinity". The input itself is never repeated.
+ */
 function zodProblems(issues: z.ZodIssue[]): SchemaProblem[] {
   return issues.map((i) => ({
     path: i.path.map(String).join('.') || '(body)',
-    message: i.message,
+    message: isNonFiniteNumberIssue(i) ? UNSTORABLE_NUMBER_MESSAGE : i.message,
   }));
 }
 
@@ -96,7 +102,7 @@ export async function putSource(
       statusCode: 400,
       body: { error: 'invalid source id', problems: zodProblems(idCheck.error.issues) },
     };
-  const parsed = sourceInputSchema.safeParse(body);
+  const parsed = sourceInputSchema.safeParse(body, { reportInput: true });
   if (!parsed.success)
     return {
       statusCode: 400,

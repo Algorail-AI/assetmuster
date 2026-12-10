@@ -388,8 +388,8 @@ describe('DynamoProcessingStore: projection and archive', () => {
     expect(sent).toHaveLength(1);
   });
 
-  it('compiles a frozen revision activated before every number had to be stored exactly', async () => {
-    // Admission now refuses both numbers; a revision already active must still be processed.
+  it('compiler compatibility: compiles a frozen revision without the admission rule', async () => {
+    // Compiler separation only, not what DynamoDB holds: numbers injected after decoding (the SDK gives 2^60 as a bigint).
     const doc = {
       schemaVersion: '1.0',
       assetTypes: [{ name: 't', label: 't' }],

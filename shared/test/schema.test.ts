@@ -4,6 +4,9 @@ import {
   admissionProblems,
   compileSchema,
   compileSchemaForAdmission,
+  MAX_ADMISSION_PROBLEM_TEXT,
+  MAX_ADMISSION_PROBLEMS,
+  MORE_PROBLEMS_LEFT_OUT,
   validateSchema,
   SchemaError,
 } from '../src/schema/compile.js';
@@ -555,6 +558,7 @@ describe('schema admission: every number must be stored exactly', () => {
     ['9007199254740991', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
     ['-9007199254740991', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
     ['9007199254740990', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
+    ['-9007199254740990', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
     ['9007199254740992', Array(9).fill('unstorable')],
     ['-9007199254740992', Array(9).fill('unstorable')],
     ['1e-130', ['ok', 'ok', 'ok', 'ok', 'ok', 'rule', 'ok', 'ok', 'ok']],
@@ -563,6 +567,9 @@ describe('schema admission: every number must be stored exactly', () => {
     ['-1e-131', Array(9).fill('unstorable')],
     // Parses as zero.
     ['1e-400', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'ok', 'ok']],
+    // Parses as Infinity.
+    ['1e400', Array(9).fill('unstorable')],
+    ['-1e400', Array(9).fill('unstorable')],
   ];
 
   it('refuses a number that cannot be stored exactly, wherever it is in the document', () => {
@@ -577,12 +584,14 @@ describe('schema admission: every number must be stored exactly', () => {
         }
         const here = problems.filter((p) => p.path === PATHS[place]);
         expect(here, label).not.toEqual([]);
-        if (outcomes[i] === 'unstorable')
-          expect(here, label).toContainEqual({
-            path: PATHS[place],
-            message: UNSTORABLE_NUMBER_MESSAGE,
-          });
-        else
+        if (outcomes[i] === 'unstorable') {
+          // Once, and with the common message only: never the library's "received Infinity".
+          expect(
+            here.filter((p) => p.message === UNSTORABLE_NUMBER_MESSAGE),
+            label,
+          ).toHaveLength(1);
+          expect(JSON.stringify(here), label).not.toMatch(/Infinity/);
+        } else
           expect(
             here.map((p) => p.message),
             label,
@@ -591,9 +600,8 @@ describe('schema admission: every number must be stored exactly', () => {
     }
   });
 
-  it('applies on admission only: a stored revision holding such numbers still compiles', () => {
-    // Activated before numbers had to be exact. Processing, the read paths and the lineage walk
-    // compile stored revisions with compileSchema, which must keep accepting it.
+  it('compiler compatibility: compileSchema stays apart from the admission rule', () => {
+    // Proves compileSchema (stored revisions) does not apply the number rule, not what DynamoDB can hold.
     const stored = docWith('default', String(2 ** 60)) as { fields: { default?: unknown }[] };
     const more = JSON.parse(
       text({ ...BASE, default: String(2 ** 60), maximum: '1e20', threshold: '1e-131' }),
@@ -620,5 +628,40 @@ describe('schema admission: every number must be stored exactly', () => {
     expect(rules.problems).toEqual([
       { path: 'correlation.rules[0].confidence', message: UNSTORABLE_NUMBER_MESSAGE },
     ]);
+  });
+
+  it('lists at most 100 problems, the shape problems first, and says when more were left out', () => {
+    // About 2 MiB, what PUT /v1/schema reads at most: a bad field, then 290,000 numbers it
+    // cannot store. Listed whole, the problems would not fit a response.
+    const good = JSON.parse(text(BASE)) as { fields: unknown[] };
+    const body = `{"bad":[${Array(290_000).fill('1e-131').join(',')}]}`;
+    expect(body.length).toBeGreaterThan(2_000_000);
+    const doc = {
+      ...good,
+      fields: [...good.fields, { name: 'Not A Name', label: 'n', type: 'nope' }],
+      ...(JSON.parse(body) as object),
+    };
+    for (const problems of [admissionProblems(doc).problems, validateSchema(doc)]) {
+      expect(problems).toHaveLength(MAX_ADMISSION_PROBLEMS + 1);
+      expect(problems.at(-1)).toEqual(MORE_PROBLEMS_LEFT_OUT);
+      // The field's own problems lead; then the numbers, in document order.
+      expect(problems.slice(0, 2).map((p) => p.path)).toEqual(['fields[2].name', 'fields[2].type']);
+      expect(problems[3]).toEqual({ path: 'bad[0]', message: UNSTORABLE_NUMBER_MESSAGE });
+      expect(JSON.stringify(problems).length).toBeLessThan(64 * 1024);
+    }
+    // Exactly 100 (the unknown member `bad`, and 99 numbers): nothing left out, nor said to be.
+    const fewer = { ...good, bad: Array(99).fill(1e-131) };
+    expect(admissionProblems(fewer).problems).toHaveLength(100);
+    expect(admissionProblems(fewer).problems).not.toContainEqual(MORE_PROBLEMS_LEFT_OUT);
+  });
+
+  it('cuts a long path or message, so each problem stays small', () => {
+    const good = JSON.parse(text(BASE)) as object;
+    const name = 'k'.repeat(20_000);
+    const [problem] = admissionProblems({ ...good, bad: { [name]: 1e-131 } }).problems.filter(
+      (p) => p.message === UNSTORABLE_NUMBER_MESSAGE,
+    );
+    expect(problem!.path).toHaveLength(MAX_ADMISSION_PROBLEM_TEXT);
+    expect(problem!.path).toBe(`bad.${name}`.slice(0, MAX_ADMISSION_PROBLEM_TEXT - 3) + '...');
   });
 });

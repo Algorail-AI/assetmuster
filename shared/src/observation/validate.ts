@@ -6,15 +6,24 @@
  * never validated again here, so a later rule never changes what an old observation means.
  */
 import { isIP } from 'node:net';
+import type { z } from 'zod';
 import { normalize } from '../normalize/index.js';
 import { matcherFor } from '../pattern/index.js';
 import type { CompiledSchema } from '../schema/compile.js';
-import { LIMITS, type IdentifierTypeDefinition, type Normalization } from '../schema/definition.js';
+import {
+  KEBAB_PATTERN,
+  LIMITS,
+  NAME_PATTERN,
+  type IdentifierTypeDefinition,
+  type Normalization,
+} from '../schema/definition.js';
 import {
   MAX_OBSERVED_AHEAD_SECONDS,
   observationEnvelopeSchema,
+  observationHeaderSchema,
   type ObservationEnvelope,
 } from './envelope.js';
+import { fixedIssueMessage } from './issues.js';
 import { unstorableNumberProblem } from './numbers.js';
 import {
   isValidDateTime,
@@ -50,6 +59,12 @@ export interface SourceRegistration {
 export interface IngestionContext {
   /** When the platform received the request; part of the observation ordering (data-model.md 3.2). */
   receivedAt: string;
+  /**
+   * When the 5-minute allowance for `observedAt` starts, if not at `receivedAt`: ingestion gives
+   * the API's own receipt time, which comes first, so time the request spent waiting before
+   * `receivedAt` was taken does not lengthen it. An RFC 3339 timestamp. Only checked, never stored.
+   */
+  observedAtWindowStart?: string;
   /** The stored, immutable revision of the schema the observation was validated against (control table SCHEMA/V#n). */
   schemaRevision: string;
 }
@@ -113,13 +128,47 @@ export function identifierKey(ident: NormalizedIdentifier): string {
 /** The envelope adds up to four levels around an attribute value (root, attributes, value...). */
 const MAX_ENVELOPE_DEPTH = MAX_NESTING_DEPTH + 4;
 
-function formatZodPath(path: PropertyKey[]): string {
+function formatZodPath(path: readonly PropertyKey[]): string {
   let out = '';
   for (const seg of path) {
     if (typeof seg === 'number') out += `[${seg}]`;
     else out += out ? `.${String(seg)}` : String(seg);
   }
   return out || '(envelope)';
+}
+
+/** The name each keyed member's keys must have: a field name, or an identifier type's. */
+const KEY_PATTERNS: Record<string, RegExp> = {
+  attributes: NAME_PATTERN,
+  identifiers: KEBAB_PATTERN,
+};
+
+/**
+ * A structural problem as a collector sees it: fixed text (issues.ts), at a path that holds no
+ * text of the caller's. A key of `attributes` or `identifiers` is the caller's: it stays in the
+ * path only when it is a well-formed name, so a malformed one is reported at `attributes` or
+ * `identifiers` itself. An unknown member is reported at the object that holds it, unnamed.
+ */
+function envelopeIssueProblem(issue: z.core.$ZodIssue): ObservationProblem {
+  let path: readonly PropertyKey[] =
+    issue.code === 'invalid_key' ? issue.path.slice(0, -1) : issue.path;
+  const [member, key] = path;
+  const pattern = typeof member === 'string' ? KEY_PATTERNS[member] : undefined;
+  if (pattern && path.length > 1 && !(typeof key === 'string' && pattern.test(key)))
+    path = path.slice(0, 1);
+  return { path: formatZodPath(path), message: fixedIssueMessage(issue) };
+}
+
+/** Add each structural problem once: several malformed keys of one member are one problem. */
+function addIssues(problems: ObservationProblem[], issues: readonly z.core.$ZodIssue[]) {
+  const seen = new Set(problems.map((p) => `${p.path}\n${p.message}`));
+  for (const issue of issues) {
+    const p = envelopeIssueProblem(issue);
+    const id = `${p.path}\n${p.message}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    problems.push(p);
+  }
 }
 
 /*
@@ -282,28 +331,51 @@ export function validateObservation(
   // reported where it is, not as the whole envelope.
   const nesting = nestingProblem(raw, 0, new Set(), MAX_ENVELOPE_DEPTH, false);
   if (nesting) return { ok: false, problems: [{ path: '(envelope)', message: nesting }] };
-  const parsed = observationEnvelopeSchema.safeParse(raw);
-  if (!parsed.success) {
-    for (const issue of parsed.error.issues) bad(formatZodPath(issue.path), issue.message);
+  const assetTypeProblem = (assetType: string) =>
+    !schema.assetTypes.has(assetType)
+      ? 'unknown asset type'
+      : source.allowedAssetTypes.length && !source.allowedAssetTypes.includes(assetType)
+        ? 'this source is not registered to report this asset type'
+        : undefined;
+  // The envelope first, without the members whose meaning depends on the asset type: those are
+  // parsed only once the asset type is known and allowed. Inputs are reported to the issues
+  // only so issues.ts can tell an infinite number from a wrong type; they are never repeated.
+  const header = observationHeaderSchema.safeParse(raw, { reportInput: true });
+  if (!header.success) {
+    addIssues(problems, header.error.issues);
+    // With an asset type the source may report, the other members' shape too, so they can all
+    // be fixed in one round: nothing they say then describes a type the source may not see.
+    const assetType =
+      typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+        ? (raw as { assetType?: unknown }).assetType
+        : undefined;
+    if (typeof assetType === 'string' && !assetTypeProblem(assetType)) {
+      const whole = observationEnvelopeSchema.safeParse(raw, { reportInput: true });
+      if (!whole.success) addIssues(problems, whole.error.issues);
+    }
     return { ok: false, problems };
   }
-  const env = parsed.data;
+  const head = header.data;
 
   // Source and envelope-level checks.
-  if (env.sourceId !== source.sourceId)
+  if (head.sourceId !== source.sourceId)
     bad('sourceId', 'observation names another source than the one it was submitted for');
   if (!source.enabled) bad('sourceId', 'source is disabled');
   if (!source.registryVersion) bad('(context)', 'source registration has no registry version');
-  const observedAtValid = isValidDateTime(env.observedAt);
+  const observedAtValid = isValidDateTime(head.observedAt);
   const receivedAtValid = isValidDateTime(context.receivedAt);
   if (!observedAtValid) bad('observedAt', 'is not an RFC 3339 timestamp with a real calendar date');
   if (!receivedAtValid) bad('(context)', 'receivedAt is not an RFC 3339 timestamp');
-  if (observedAtValid && receivedAtValid) {
+  const windowStart = context.observedAtWindowStart ?? context.receivedAt;
+  const windowStartValid = isValidDateTime(windowStart);
+  if (context.observedAtWindowStart !== undefined && !windowStartValid)
+    bad('(context)', 'observedAtWindowStart is not an RFC 3339 timestamp');
+  if (observedAtValid && receivedAtValid && windowStartValid) {
     // Newer observations win when views merge, so a fast clock would win every comparison.
     // Compared as canonical UTC instants at the nanosecond precision Muster keeps. No lower
     // bound: late history is welcome. Only admission checks this; stored evidence never is.
-    const latest = latestObservedAt(context.receivedAt);
-    if (latest !== undefined && toUtcTimestamp(env.observedAt) > latest)
+    const latest = latestObservedAt(windowStart);
+    if (latest !== undefined && toUtcTimestamp(head.observedAt) > latest)
       bad(
         'observedAt',
         `is more than ${MAX_OBSERVED_AHEAD_SECONDS / 60} minutes after the request was received; check the collector's clock`,
@@ -311,16 +383,21 @@ export function validateObservation(
   }
   if (!context.schemaRevision) bad('(context)', 'ingestion context has no schema revision');
   // The asset type decides which fields and identifiers apply, so after an unknown or refused
-  // one nothing is checked further: the problems would describe a type the source may not see.
-  // Only what was found before it (the envelope's shape, source, times and context) stays.
-  if (!schema.assetTypes.has(env.assetType)) {
-    bad('assetType', 'unknown asset type');
+  // one nothing is checked further, not even the shape of attributes, identifiers or scope: the
+  // problems would describe a type the source may not see. Only what was found before it (the
+  // envelope's other members, source, times and context) stays.
+  const typeProblem = assetTypeProblem(head.assetType);
+  if (typeProblem) {
+    bad('assetType', typeProblem);
     return { ok: false, problems };
   }
-  if (source.allowedAssetTypes.length && !source.allowedAssetTypes.includes(env.assetType)) {
-    bad('assetType', 'this source is not registered to report this asset type');
+  // Now the whole envelope: the header has passed, so only those members can fail here.
+  const parsed = observationEnvelopeSchema.safeParse(raw, { reportInput: true });
+  if (!parsed.success) {
+    addIssues(problems, parsed.error.issues);
     return { ok: false, problems };
   }
+  const env = parsed.data;
   const mode = env.observationMode ?? source.defaultObservationMode;
   const fieldAllowed = (name: string) =>
     source.allowedFields.length === 0 || source.allowedFields.includes(name);
@@ -453,13 +530,11 @@ export function validateObservation(
       else if (!fieldAllowed(name))
         bad(`scope[${i}]`, 'this source is not registered to report this field');
     });
-    // Named: an accepted attribute's name is a field of this type that the source may report.
+    // At the attribute, whose name is a field of this type that the source may report; the
+    // message itself stays fixed.
     for (const name of Object.keys(attributes)) {
       if (!scope.includes(name))
-        bad(
-          `scope`,
-          `attribute '${name}' is reported but not in scope; add it to scope or drop it`,
-        );
+        bad(`attributes.${name}`, 'is reported but not in scope; add it to scope or drop it');
     }
   } else if (mode === 'snapshot') {
     // Freeze the expansion: the source's allowed fields at ingestion, or every applicable field.

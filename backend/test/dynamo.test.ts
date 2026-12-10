@@ -460,8 +460,8 @@ describe('DynamoControlStore caches schema revisions by version', () => {
     expect(reads(gets, pointer)).toBe(5);
   });
 
-  it('serves an active revision activated before every number had to be stored exactly', async () => {
-    // Ingestion and the read paths compile the active revision: admission rules stay out.
+  it('compiler compatibility: serves the active revision without the admission rule', async () => {
+    // Compiler separation only, not what DynamoDB holds: numbers injected after decoding (the SDK gives 2^60 as a bigint).
     const doc = { ...schemaDoc(), correlation: { threshold: 1e-131, rules: [] } };
     doc.fields.push({ name: 'n', label: 'n', type: 'number', default: 2 ** 60 } as never);
     expect(validateSchema(doc).map((p) => p.message)).toContain(UNSTORABLE_NUMBER_MESSAGE);
