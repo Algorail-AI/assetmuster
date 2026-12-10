@@ -54,7 +54,9 @@ x-muster-masking: >-
   revision is a whole number from 1 to 999,999,999 as Muster writes it and lies between the start
   of the field's current definition and the active revision; past the lineage limit that is the
   active revision only. A missing, malformed or out-of-range recorded revision, or provenance
-  that names neither an observation nor a genuine default, cannot verify a value. Ambiguous says
+  that names neither an observation (by a source id and observation id written as ingest
+  writes them) nor a genuine default (marked `default: true`, with a `default:` rule and none of
+  an observation's metadata), cannot verify a value. Ambiguous says
   only that: the value may or may not have been recorded under an earlier definition. Otherwise
   the value is a MaskedValue with the first reason it failed: `not-applicable`, `clearance` or
   `ambiguous`. The asset's type comes from the record, also for each change-history entry,
@@ -450,10 +452,12 @@ paths:
             does not show that every value was recorded under its current definition (removed
             and added again, changed incompatibly, or with an unusable revision in its history),
             so the masking rule may withhold its values. It says nothing about any value: there
-            may be none. Checked once every field named has been found on the type and its
-            clearance checked (400, 403), and before any filter's value is read (a value that
-            is not valid for the field is a 400 only on a field that passes) and before the
-            index, the cursor or any record is read. Listing without the filter still shows the
+            may be none. Each check covers every filter and the sort before the next, so the
+            answer does not depend on the filters' order: the request's form and every name
+            (400), clearance (403), searchable or sortable (400), then this 409, and only then
+            each filter's value (a value that is not valid for the field is a 400 only on a
+            field that passes) and the cursor, all before the index or any record is read.
+            Listing without the filter still shows the
             values that can be verified. A field added later, a type added later, and a field
             newly applied to a type stay searchable.
         '503':
@@ -528,7 +532,8 @@ paths:
         '503':
           description: >-
             The inventory did not answer in time (`reason: storage-timeout`), the export reached
-            its 24-second deadline (`reason: hard-stop`), or the active schema could not be read
+            its 24-second deadline (`reason: hard-stop`), judged by when the first read failed,
+            not by when the reads beside it finished, or the active schema could not be read
             (`reason: schema-unavailable`); nothing is wrong with the request, so try again. The
             response carries the request id that connects it to its audit lines. Without a
             request id, the gateway's own limit (above). The 24-second deadline is checked before
@@ -569,7 +574,8 @@ paths:
         record's rule (x-muster-masking) as `{field, masked: true, reason}`, judging each side by
         its own provenance: a side withheld, or present without provenance naming an observation
         or a genuine default, masks the whole change. The asset's type comes from its current
-        record; an entry whose header names another type, or every entry when the record gives
+        record, read strongly as the entries are, so a record committed with its first entry is
+        seen; an entry whose header names another type, or every entry when the record gives
         no type, has every change masked as `not-applicable`. Each entry is judged on its own,
         so it reads the same whatever page it is on. Cursor-paged by
         whole entries, no totals; a page may stop before `limit` once about 1 MB has been read.

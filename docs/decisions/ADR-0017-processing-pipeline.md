@@ -440,10 +440,11 @@ a lineage (`backend/src/read/lineage.ts`):
   widened to T at `since`); **broken** when it applied before under a definition that ended
   (removed and added again, its type removed and added again, or changed incompatibly).
 - A revision that is missing, mislabelled or does not compile is unknown history: every pair is
-  broken from the revision after it. The read function logs a fixed warning once per such
-  revision and function instance, with the revision's number and a reason code (`missing`,
-  `mislabelled` or `does-not-compile`), never the stored item or the compiler's text, so an
-  operator can tell why old values are masked and search refused.
+  broken from the revision after it. The read function logs a fixed warning when the walk applies
+  such a revision, which happens once per revision and function instance (revisions are applied
+  in order and never twice, so nothing is kept to remember it), with the revision's number and a
+  reason code (`missing`, `mislabelled` or `does-not-compile`), never the stored item or the
+  compiler's text, so an operator can tell why old values are masked and search refused.
 
 ADR-0012's masking rule uses it: a value of a broken pair is shown only if the revision it was
 recorded under (the observation's `frozenSchemaRevision` in its provenance, or a genuine default's

@@ -50,8 +50,14 @@ export interface FieldLineage {
   readonly broken: boolean;
 }
 
-/** What the walk gets for an older revision: its compiled schema, or unknown history. */
-export type LineageRevision = CompiledSchema | 'unknown';
+/**
+ * Why an older revision cannot be used: read successfully, it was not there, it named another
+ * version, or its document did not compile.
+ */
+export type UnusableRevision = 'missing' | 'mislabelled' | 'does-not-compile';
+
+/** What the walk gets for an older revision: its compiled schema, or unknown history and why. */
+export type LineageRevision = CompiledSchema | { readonly unusable: UnusableRevision };
 
 /** The lineage of every pair that applies under one active revision. Immutable. */
 export class Lineage {
@@ -104,12 +110,20 @@ export interface LineageWalkOptions {
   maxPairs?: number;
   /** Called once when the history passes the pair limit, so the read can log it. */
   onLimit?: () => void;
+  /**
+   * Called when an unusable revision is applied, so the read can say why fields count as broken.
+   * Revisions are applied strictly in order and never twice, so this comes once per revision
+   * for as long as the walk is kept, however often a failed round read it, and nothing needs
+   * remembering to make it so.
+   */
+  onUnusable?: (revision: number, reason: UnusableRevision) => void;
 }
 
 /** The running result, kept per function instance by the read store. */
 export class LineageWalk {
   private readonly maxPairs: number;
   private readonly onLimit: () => void;
+  private readonly onUnusable: (revision: number, reason: UnusableRevision) => void;
   /** The last revision applied. */
   private at = 0;
   /** A revision before `at` was unknown history. */
@@ -123,6 +137,7 @@ export class LineageWalk {
   constructor(options: LineageWalkOptions = {}) {
     this.maxPairs = options.maxPairs ?? MAX_LINEAGE_PAIRS;
     this.onLimit = options.onLimit ?? (() => undefined);
+    this.onUnusable = options.onUnusable ?? (() => undefined);
   }
 
   /**
@@ -196,6 +211,9 @@ export class LineageWalk {
         one(n).catch((error: unknown) => {
           if (!failed) {
             failed = { error };
+            // Told now, before the rest settle: the moment of the first failure, not the last,
+            // decides how a caller classifies it.
+            deadline.noteFailure?.();
             cancel.abort();
           }
           throw error;
@@ -218,8 +236,9 @@ export class LineageWalk {
     this.at = n;
     // Nothing shows what an unknown revision held: every run ends here, and every later one is
     // broken, a pair never seen before included.
-    if (revision === 'unknown') {
+    if ('unusable' in revision) {
       this.gap = true;
+      this.onUnusable(n, revision.unusable);
       return;
     }
     for (const assetType of revision.assetTypes.keys()) {

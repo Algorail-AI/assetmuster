@@ -176,9 +176,6 @@ export interface ReadTables {
  */
 export const LINEAGE_STOP_MS = 20_000;
 
-/** Why an older schema revision cannot be used for lineage: the reason code its warning logs. */
-export type UnusableRevision = 'missing' | 'mislabelled' | 'does-not-compile';
-
 export interface ReadStoreOptions {
   /**
    * Where the store's own warnings go: the lineage walk passing its pair limit, and an older
@@ -214,13 +211,10 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
   private readonly schemas = new SchemaRevisionCache();
   /** The lineage's running result, for this function instance (lineage.ts). */
   private readonly lineage: LineageWalk;
-  /** Older revisions found unusable and logged, at most one entry per revision. */
-  private readonly unusable = new Set<number>();
   private readonly inventory: string;
   private readonly control: string;
   private readonly observations: string;
   private readonly clock: () => number;
-  private readonly log: Logger | undefined;
 
   constructor(
     private readonly doc: DynamoDBDocumentClient,
@@ -232,15 +226,23 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
     this.control = tables.control;
     this.observations = tables.observations;
     this.clock = options.clock ?? Date.now;
-    this.log = options.log;
+    const log = options.log;
     const limit = options.maxLineagePairs ?? MAX_LINEAGE_PAIRS;
     this.lineage = new LineageWalk({
       maxPairs: limit,
       // Once per function instance: from then on every field counts as broken.
       onLimit: () =>
-        this.log?.warn(
-          'schema history passes the lineage limit; every field is treated as ambiguous',
-          { limit },
+        log?.warn('schema history passes the lineage limit; every field is treated as ambiguous', {
+          limit,
+        }),
+      // Once per revision and function instance, when the walk applies it, however often a
+      // failed round read it before: the number and a fixed reason code, never the stored item
+      // or a compiler's text, which quotes the document. It says why old values are masked as
+      // ambiguous and every search is refused.
+      onUnusable: (revision, reason) =>
+        log?.warn(
+          'an older schema revision cannot be used; every field is treated as changed after it',
+          { revision, reason },
         ),
     });
   }
@@ -343,7 +345,7 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
     };
   }
 
-  async getCurrent(assetIds: string[], deadline?: Deadline) {
+  async getCurrent(assetIds: string[], deadline?: Deadline, options?: { consistent?: boolean }) {
     const out = new Map<string, Record<string, unknown>>();
     const names = Object.fromEntries(CURRENT_ATTRIBUTES.map((a, i) => [`#a${i}`, a]));
     for (let i = 0; i < assetIds.length; i += 100) {
@@ -369,6 +371,7 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
                   Keys: keys,
                   ProjectionExpression: Object.keys(names).join(', '),
                   ExpressionAttributeNames: names,
+                  ...(options?.consistent ? { ConsistentRead: true } : {}),
                 },
               },
             }),
@@ -451,39 +454,21 @@ export class DynamoReadStore implements SearchStore, ReviewStore, ChangeStore {
   /**
    * An older revision for the lineage walk: from this instance's revision cache, or read. A
    * revision read successfully and found missing, labelled with another version, or not
-   * compiling is unknown history, which withholds rather than fails: revisions never change, so
-   * reading it again would find the same. A failed read is thrown, never recorded.
+   * compiling is unknown history, with the reason, which withholds rather than fails: revisions
+   * never change, so reading it again would find the same. A failed read is thrown, never
+   * recorded. The compiler's message quotes the stored document, so only the reason is kept.
    */
   private async olderRevision(n: number, deadline: Deadline): Promise<LineageRevision> {
     const cached = this.schemas.get(n);
     if (cached) return cached.compiled;
     const item = await this.readControl(controlKeys.schemaVersion(n), deadline);
-    if (!item) return this.unknownHistory(n, 'missing');
-    if (!isSchemaVersion(item.version) || item.version !== n)
-      return this.unknownHistory(n, 'mislabelled');
+    if (!item) return { unusable: 'missing' };
+    if (!isSchemaVersion(item.version) || item.version !== n) return { unusable: 'mislabelled' };
     try {
       return compileSchema(item.document);
     } catch {
-      // The compiler's message quotes the stored document: only the fixed reason is logged.
-      return this.unknownHistory(n, 'does-not-compile');
+      return { unusable: 'does-not-compile' };
     }
-  }
-
-  /**
-   * Unknown history, logged once per revision and function instance, however often the revision
-   * is read: a fixed warning with the revision's number and a reason code, never the stored item
-   * or a compiler's text. Every field is treated as changed after it (lineage.ts), so this says
-   * why old values are masked as ambiguous and every search is refused.
-   */
-  private unknownHistory(n: number, reason: UnusableRevision): 'unknown' {
-    if (!this.unusable.has(n)) {
-      this.unusable.add(n);
-      this.log?.warn(
-        'an older schema revision cannot be used; every field is treated as changed after it',
-        { revision: n, reason },
-      );
-    }
-    return 'unknown';
   }
 
   async listOpenReviews(startAfter: IndexPosition | undefined, limit: number) {

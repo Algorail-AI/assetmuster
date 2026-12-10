@@ -134,7 +134,11 @@ describe('the lineage walk', () => {
 
   it('breaks every field after a revision that is missing from the chain, a new one included', async () => {
     const one = revision([f('hostname')]);
-    const { lineage } = await walk([one, 'unknown', revision([f('hostname'), f('rack')])]);
+    const { lineage } = await walk([
+      one,
+      { unusable: 'missing' },
+      revision([f('hostname'), f('rack')]),
+    ]);
     expect(lineage.of('server', 'hostname')).toEqual({ since: 3, broken: true });
     expect(lineage.of('server', 'rack')).toEqual({ since: 3, broken: true });
   });
@@ -228,6 +232,9 @@ describe('the lineage walk', () => {
     const one = revision([f('hostname')]);
     const w = new LineageWalk();
     const cancelled: number[] = [];
+    const events: string[] = [];
+    // The deadline is told of the failure the moment it happens, before anything is cancelled.
+    const noting: Deadline = { ...forever, noteFailure: () => void events.push('failed') };
     const read = (n: number, within: Deadline) =>
       new Promise<LineageRevision>((resolve, reject) => {
         if (n <= 2) return resolve(one);
@@ -235,11 +242,13 @@ describe('the lineage walk', () => {
         // Revision 3 and the rest of the round stall until they are cancelled.
         within.signal.addEventListener('abort', () => {
           cancelled.push(n);
+          events.push('cancelled');
           reject(new Error('cancelled'));
         });
       });
-    await expect(w.lineage(10, one, read, forever)).rejects.toThrow('timed out');
+    await expect(w.lineage(10, one, read, noting)).rejects.toThrow('timed out');
     expect(cancelled.sort((a, b) => a - b)).toEqual([3, 5, 6, 7, 8]);
+    expect(events).toEqual(['failed', ...cancelled.map(() => 'cancelled')]);
     // Revisions 1 and 2 were kept: the next request starts at 3.
     const reads: number[] = [];
     const done = await w.lineage(
@@ -253,6 +262,29 @@ describe('the lineage walk', () => {
     );
     expect(reads).toEqual([3, 4, 5, 6, 7, 8, 9]);
     expect(done.of('server', 'hostname')).toEqual({ since: 1, broken: false });
+  });
+
+  it('reports an unusable revision when it applies it: once, though a failed round read it before', async () => {
+    const one = revision([f('hostname')]);
+    const seen: [number, string][] = [];
+    const w = new LineageWalk({ onUnusable: (n, reason) => void seen.push([n, reason]) });
+    let fail = true;
+    const read = async (n: number): Promise<LineageRevision> => {
+      if (n === 1 && fail) {
+        fail = false;
+        throw new Error('throttled');
+      }
+      return n === 2 ? { unusable: 'mislabelled' } : one;
+    };
+    // Revision 2 is read, but its round fails at revision 1, so it is not applied.
+    await expect(w.lineage(4, one, read, forever)).rejects.toThrow('throttled');
+    expect(seen).toEqual([]);
+    const done = await w.lineage(4, one, read, forever);
+    expect(seen).toEqual([[2, 'mislabelled']]);
+    expect(done.of('server', 'hostname')).toEqual({ since: 3, broken: true });
+    // Nothing is applied twice.
+    await w.lineage(4, one, read, forever);
+    expect(seen).toEqual([[2, 'mislabelled']]);
   });
 
   it('starts over when the active revision is older than what it walked', async () => {

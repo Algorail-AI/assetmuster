@@ -509,11 +509,16 @@ export async function exportAssets(
   const began = clock();
   const stopping = new AbortController();
   const timer = setTimeout(() => stopping.abort(), EXPORT_HARD_STOP_MS);
+  const run: Run = { stop: () => stopping.abort() };
   const deadline: Deadline = {
     expired: () => clock() - began >= EXPORT_HARD_STOP_MS,
     signal: stopping.signal,
+    // A read among parallel ones (the schema's older revisions) is timed when it fails, not when
+    // the reads it cancelled have settled, which can be after the hard stop.
+    noteFailure: () => {
+      run.failedAt ??= clock();
+    },
   };
-  const run: Run = { stop: () => stopping.abort() };
   try {
     const result = await exportWithin(store, query, options, clock, began, deadline, run);
     if (!isRefused(result)) return result;

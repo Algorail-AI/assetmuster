@@ -18,7 +18,14 @@
  * caller's clearance is computed from their roles (clearance.ts) before any route runs; masking
  * follows the active schema at read time, so an unknown field or type fails closed.
  */
-import { isCleared, type CompiledSchema, type Sensitivity } from '@muster/shared';
+import {
+  isCleared,
+  MAX_NAME_LENGTH,
+  OBSERVATION_ID_PATTERN,
+  SOURCE_ID_PATTERN,
+  type CompiledSchema,
+  type Sensitivity,
+} from '@muster/shared';
 import { isUlid } from '../ids.js';
 import { revisionNumber } from '../store/schema-revisions.js';
 import type { Lineage } from './lineage.js';
@@ -46,10 +53,12 @@ export interface ReadStore {
   /**
    * Current records by asset id; absent ids are missing from the map. With a deadline, no read or
    * retry starts once it has passed and a read still running is cancelled: ReadDeadline is thrown.
+   * `consistent` reads strongly, so a record committed a moment ago is seen.
    */
   getCurrent(
     assetIds: string[],
     deadline?: Deadline,
+    options?: { consistent?: boolean },
   ): Promise<Map<string, Record<string, unknown>>>;
   /**
    * The active schema, compiled, with its revision and lineage. With a deadline, as getCurrent;
@@ -66,6 +75,12 @@ export interface Deadline {
   expired(): boolean;
   /** Fires at the stop; the store hands it to each DynamoDB call. */
   signal: AbortSignal;
+  /**
+   * Told the moment a call made under it in parallel with others fails, before the others it
+   * cancels have settled (the lineage walk's rounds): an export classifies its 503 by when its
+   * first failure happened, not by when the failure reached it.
+   */
+  noteFailure?: () => void;
 }
 
 /** A read gave up because its caller's deadline passed; nothing it read is returned. */
@@ -140,19 +155,28 @@ const OBSERVATION_PROVENANCE = [
 
 /**
  * Where a value's provenance says it came from, as processing writes it (processing/merge.ts):
- * an observation (not marked `default`, and naming its source and observation), a genuine
- * default (marked `default: true`, with none of an observation's metadata), or nothing
- * recognisable.
+ * - an observation: not marked `default`, and naming its source and report as ingest writes them
+ *   (a source id of at most 64 characters matching SOURCE_ID_PATTERN, and an observation id
+ *   matching OBSERVATION_ID_PATTERN);
+ * - a genuine default: marked `default: true`, chosen by a `default:` rule rather than an
+ *   observation winner's (`precedence:`, `freshest:`, ...), and with none of an observation's
+ *   metadata;
+ * - otherwise nothing recognisable.
  */
 export function provenanceKind(provenance: unknown): 'observation' | 'default' | undefined {
   if (!isObject(provenance)) return undefined;
   const has = (k: string) => Object.hasOwn(provenance, k);
+  const text = (k: string) => (has(k) && typeof provenance[k] === 'string' ? provenance[k] : '');
   if (has('default')) {
-    if (provenance.default !== true) return undefined;
+    if (provenance.default !== true || !text('rule').startsWith('default:')) return undefined;
     return OBSERVATION_PROVENANCE.some(has) ? undefined : 'default';
   }
-  const named = (k: string) => has(k) && typeof provenance[k] === 'string' && provenance[k] !== '';
-  return named('sourceId') && named('observationId') ? 'observation' : undefined;
+  const sourceId = text('sourceId');
+  return sourceId.length <= MAX_NAME_LENGTH &&
+    SOURCE_ID_PATTERN.test(sourceId) &&
+    OBSERVATION_ID_PATTERN.test(text('observationId'))
+    ? 'observation'
+    : undefined;
 }
 
 /**

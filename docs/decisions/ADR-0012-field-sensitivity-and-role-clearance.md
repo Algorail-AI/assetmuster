@@ -117,8 +117,10 @@ order, and a value (with its provenance) is shown only if every answer is yes:
    value of a broken field is shown only if the revision it was recorded under is a whole number
    from 1 to 999,999,999, written as Muster writes it, from the start of the current definition
    to the active revision. That revision is the observation's frozen revision from the value's
-   provenance, or, for a genuine schema default (marked as one, with none of an observation's
-   metadata), the revision of the merge that applied it. Nothing falls back to another revision.
+   provenance, or, for a genuine schema default (marked as one, chosen by a `default:` rule and
+   not an observation winner's, with none of an observation's metadata), the revision of the
+   merge that applied it. An observation's provenance counts only when its source and
+   observation ids are written as ingest writes them. Nothing falls back to another revision.
    An older revision that is missing, mislabelled or does not compile makes every field broken
    after it, and past the lineage limit every field is broken from the active revision, so only
    values recorded under it are shown. A value that fails is *ambiguous*: it cannot be verified,
@@ -130,21 +132,24 @@ the API and the screens use it to say why; they say "above your clearance" for a
 
 - **Where the type and revision come from.** Asset detail, list and search summaries, review
   candidates and exports use the record's type and each value's provenance. History takes the
-  type from the asset's current record too, stored apart from the change log (an asset's type
-  never changes): an entry whose header names another type, or every entry when the record
-  gives no type, has every change masked, and each entry is judged on its own, so it reads the
-  same on any page. Each side of a change is judged on its own provenance: a side withheld, or
-  present without provenance naming an observation or a genuine default, masks the whole change.
-  A held report's own type and revision decide every field and every namespace taken from a
-  field; a revision not written as Muster writes it is left out of the reply.
+  type from the asset's current record too, stored apart from the change log and read strongly
+  as the entries are (an asset's type never changes): an entry whose header names another type,
+  or every entry when the record gives no type, has every change masked, and each entry is
+  judged on its own, so it reads the same on any page. Each side of a change is judged on its own
+  provenance: a side withheld, or present without provenance naming an observation or a genuine
+  default, masks the whole change. A held report's own type and revision decide every field and
+  every namespace taken from a field; a revision not written as Muster writes it is left out of
+  the reply.
 - **403 versus a withheld value.** A field the caller may not read is still refused whole with
   `403` when a request names it. A value withheld for any other reason is masked where it appears
   (an empty cell in an export) and the rest of the response is unchanged. The one exception is
-  search: a filter or sort on a broken field is refused with `409 ambiguous-history`, once every
-  field named has been found and its clearance checked (`400`, `403`) and before any filter's
-  value is read or anything is read from the table, since the index walk and its cursor would
-  read and order by the withheld values. A field added later, a type added later, and a field
-  newly applied to a type stay searchable.
+  search: a filter or sort on a broken field is refused with `409 ambiguous-history`, once the
+  request's form and every name (`400`), every field's clearance (`403`) and whether each is
+  searchable or sortable (`400`) have been checked, each step over every filter and the sort so
+  the answer does not depend on their order, and before any filter's value is read or anything
+  is read from the table, since the index walk and its cursor would read and order by the
+  withheld values. A field added later, a type added later, and a field newly applied to a type
+  stay searchable.
 - **Trust assumption.** The revision in provenance is written by processing (ADR-0017), which
   freezes it from the revision an observation was accepted under. The read path trusts it as it
   trusts the value beside it; it does not re-validate a value against an older definition.
@@ -153,7 +158,7 @@ the API and the screens use it to say why; they say "above your clearance" for a
   and export roles' existing permissions; a new activation reads only the new revisions. Past
   100,000 type and field pairs the history is not trimmed: every field is treated as broken and
   the function logs a warning naming the limit. Each page of history also reads the asset's
-  current record, one small read under the read role's existing permission.
+  current record strongly, one read under the read role's existing permission.
 
 ## Alternatives considered
 

@@ -37,6 +37,8 @@ class Tables {
   readonly items = new Map<string, Map<string, Item>>();
   readonly sent: { op: string; table: string; pk?: string; sk?: string }[] = [];
   onControl?: (key: { pk: string; sk: string }, signal?: AbortSignal) => Promise<void> | void;
+  /** Current records just written: only a strongly consistent read sees them yet. */
+  freshCurrent = false;
 
   put(table: string, item: Item): void {
     let t = this.items.get(table);
@@ -77,6 +79,7 @@ class Tables {
         const found = (req.Keys as { pk: string; sk: string }[])
           .map((k) => this.get(table, k))
           .filter((x): x is Item => !!x)
+          .filter((x) => !this.freshCurrent || req.ConsistentRead === true || x.sk !== 'CURRENT')
           .map((x) => structuredClone(x));
         return { Responses: { [table]: found } };
       }
@@ -592,6 +595,27 @@ describe('masking by asset type and by the revision a value was recorded under',
     }
   });
 
+  it('history: reads the asset’s type strongly, so a record committed with its first entry is seen', async () => {
+    const t = mainTables();
+    // The first merge writes the entry and the record together; an eventually consistent read
+    // may not see the record yet.
+    t.freshCurrent = true;
+    const fresh = record(E, 'server', { hostname: value('host-e', prov('3')) });
+    t.put('inv', fresh);
+    for (const i of entry(E, 1, undefined, fresh)) t.put('inv', i);
+    const x = api(t);
+    const changes = (await x.history('admin', E)).json().changes as any[];
+    expect(changes).toHaveLength(1);
+    expect(changes[0].fields).toEqual([
+      expect.objectContaining({ field: 'hostname', after: value('host-e', prov('3')) }),
+    ]);
+    // An asset with no history yet is found the same way.
+    t.put('inv', record(F, 'server', { hostname: value('host-f', prov('3')) }));
+    const none = await x.history('admin', F);
+    expect(none.status).toBe(200);
+    expect(none.json().changes).toEqual([]);
+  });
+
   it('history: withholds a change with a side that has a value but no recognisable provenance', async () => {
     const t = mainTables();
     const genuineDefault = { default: true, rule: 'default:secret', schemaRevision: '3' };
@@ -627,6 +651,53 @@ describe('masking by asset type and by the revision a value was recorded under',
       { field: 'contact', ...MASK.ambiguous },
       { field: 'bay', after: value('bay-b', noRevision) },
       { field: 'secret', after: value('s-default', genuineDefault) },
+    ]);
+  });
+
+  it('history: withholds a side whose provenance names a source or report not written as ingest writes them', async () => {
+    const t = mainTables();
+    const odd = (ids: Record<string, string>) => ({ ...prov('3'), ...ids });
+    const unbroken = ['hostname', 'rack', 'cpus', 'bay'];
+    const cases: Record<string, string>[] = [
+      { sourceId: '   ' },
+      { observationId: '  ' },
+      { sourceId: 'CMDB' },
+      { sourceId: `s${'a'.repeat(64)}` },
+      { observationId: 'obs 1' },
+    ];
+    t.put('inv', {
+      pk: `CHANGE#${A}`,
+      sk: '000000000004#0',
+      assetId: A,
+      mergeGen: 4,
+      part: 0,
+      parts: 1,
+      kind: 'merge',
+      at: 't',
+      assetType: 'server',
+      fields: [
+        ...cases.slice(0, 4).map((ids, i) => ({
+          field: unbroken[i],
+          after: value(`v-${i}`, odd(ids)),
+        })),
+        // Broken, with a revision from the re-add: the source still decides.
+        { field: 'contact', after: value('c-odd', odd(cases[4]!)) },
+        // Written as ingest writes them: shown.
+        {
+          field: 'secret',
+          after: value('s-ok', odd({ sourceId: 'cmdb-2', observationId: 'o:1' })),
+        },
+      ],
+    });
+    const x = api(t);
+    const changes = (await x.history('admin', A)).json().changes as any[];
+    expect(changes[0].fields).toEqual([
+      ...unbroken.map((field) => ({ field, ...MASK.ambiguous })),
+      { field: 'contact', ...MASK.ambiguous },
+      {
+        field: 'secret',
+        after: value('s-ok', odd({ sourceId: 'cmdb-2', observationId: 'o:1' })),
+      },
     ]);
   });
 
@@ -858,9 +929,26 @@ describe('which revision a value counts as recorded under', () => {
       { frozenSchemaVersion: '1.0' },
     ])
       expect(await contactWith(def('3', extra)), JSON.stringify(extra)).toEqual(MASK.ambiguous);
+    // Marked default but chosen as an observation's winner is, or with no rule at all.
+    for (const rule of ['freshest:contact', 'precedence:contact', 'default', undefined, 7])
+      expect(await contactWith({ ...def('3'), rule }), String(rule)).toEqual(MASK.ambiguous);
     // Not marked `default: true`, and naming no observation: nothing recognisable.
     expect(await contactWith({ ...def('3'), default: 'true' })).toEqual(MASK.ambiguous);
     expect(await contactWith({ rule: 'x', frozenSchemaRevision: '3' })).toEqual(MASK.ambiguous);
+    // An observation's provenance whose source or report is not written as ingest writes them.
+    for (const ids of [
+      { sourceId: ' ' },
+      { observationId: '\t' },
+      { sourceId: 'Cmdb' },
+      { sourceId: 'a'.repeat(65) },
+      { observationId: '-starts-with-a-dash' },
+    ])
+      expect(await contactWith({ ...prov('3'), ...ids }), JSON.stringify(ids)).toEqual(
+        MASK.ambiguous,
+      );
+    expect(await contactWith({ ...prov('3'), sourceId: 'a'.repeat(64) })).toMatchObject({
+      value: 'c-x',
+    });
   });
 
   it('withholds a default carrying an observation’s frozen revision on detail, summaries and CSV', async () => {
@@ -1036,6 +1124,31 @@ describe('incompatible changes and gaps', () => {
     ).toBe(403);
     // A bad value on a field whose values can all be verified is still a 400.
     expect((await x.search('admin', 'where=hostname%3AstartsWith%3A')).status).toBe(400);
+    expect(t.indexReads()).toBe(0);
+  });
+
+  it('search: answers the same whatever order the filters come in: form and names, then clearance, then history, then values', async () => {
+    const t = mainTables();
+    const x = api(t);
+    const restricted = 'where=secret%3Aequals%3Ax';
+    const both = (a: string, b: string) => [`${a}&${b}`, `${b}&${a}`];
+    // A malformed filter, or one naming no field of the type: 400 beside a restricted one.
+    for (const other of ['where=no-operator-here', 'where=nosuchfield%3Aequals%3Ax'])
+      for (const raw of both(restricted, other)) {
+        const r = await x.search('reader', raw);
+        expect(r.status, raw).toBe(400);
+        // The refusal names the bad filter, never the restricted field.
+        expect(r.text, raw).not.toContain('secret');
+      }
+    // A restricted filter beside a broken field: 403 either way.
+    for (const raw of both(restricted, 'where=contact%3Aequals%3Ac'))
+      expect((await x.search('reader', raw)).status, raw).toBe(403);
+    // A broken field beside a bad value on another: 409 either way.
+    for (const raw of both('where=contact%3Aequals%3Ac', 'where=hostname%3AstartsWith%3A'))
+      expect((await x.search('admin', raw)).status, raw).toBe(409);
+    // A malformed sort order beside a restricted filter: 400.
+    const order = await x.search('reader', restricted, { sort: 'hostname', order: 'sideways' });
+    expect(order.status).toBe(400);
     expect(t.indexReads()).toBe(0);
   });
 
@@ -1274,5 +1387,41 @@ describe('a CSV export whose older-revision read stalls', () => {
       'inventory.export.finished',
     ]);
     expect(audit[1]).toMatchObject({ status: 503, reason: 'storage-timeout' });
+  });
+
+  it('records storage-timeout for a read that timed out just before the hard stop, though its round settles just after it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const t = mainTables();
+    t.onControl = async (key, signal) => {
+      // Cancelled with its round, it takes two milliseconds to settle: until 24,001.
+      if (key.sk === 'V#000001')
+        return new Promise<void>((_, reject) => {
+          if (!signal) return reject(new Error('the read was not given the deadline'));
+          signal.addEventListener('abort', () =>
+            setTimeout(
+              () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+              2,
+            ),
+          );
+        });
+      // Times out on its own at 23,999, one millisecond before the hard stop.
+      if (key.sk === 'V#000002') {
+        await new Promise((r) => setTimeout(r, EXPORT_HARD_STOP_MS - 1));
+        throw Object.assign(new Error('socket timed out'), { name: 'TimeoutError' });
+      }
+    };
+    const x = api(t);
+    const pending = x.csv('reader', {});
+    await vi.advanceTimersByTimeAsync(EXPORT_HARD_STOP_MS + 10);
+    const r = await pending;
+    vi.useRealTimers();
+    expect(r.status).toBe(503);
+    expect(r.json()).toMatchObject({ reason: 'storage-timeout' });
+    const audit = x.lines.filter((l) => l.message === 'audit').map((l) => l.fields);
+    expect(audit[1]).toMatchObject({
+      action: 'inventory.export.finished',
+      status: 503,
+      reason: 'storage-timeout',
+    });
   });
 });

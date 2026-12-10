@@ -249,8 +249,9 @@ export async function getChanges(
   }
   const lastGen = Number(entries.at(-1)?.[0]?.mergeGen);
   // The asset's type, from its record: the change log's headers are checked against it, never
-  // trusted on their own.
-  const record = (await store.getCurrent([assetId])).get(assetId);
+  // trusted on their own. Read strongly, as the entries were: the first merge commits the record
+  // and the entry together, and both must be seen.
+  const record = (await store.getCurrent([assetId], undefined, { consistent: true })).get(assetId);
   // No history: an asset that exists but has not changed since history began, or none at all.
   if (entries.length === 0 && below === undefined && !record)
     return { statusCode: 404, body: { error: `asset '${assetId}' not found` } };
