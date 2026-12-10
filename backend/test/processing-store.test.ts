@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import type { DecisionCommit } from '../src/processing/ports.js';
 import { DynamoRemergeStore } from '../src/processing/remerge-store.js';
 import { DynamoProcessingStore } from '../src/processing/store.js';
+import { ValidationFailure } from '../src/processing/validate.js';
 import { emptyView } from '../src/processing/views.js';
 
 interface Sent {
@@ -382,6 +383,24 @@ describe('DynamoProcessingStore: projection and archive', () => {
     await store.getSchemaRevision('2');
     expect(sent).toHaveLength(1);
     expect(await store.getSchemaRevision('nope')).toBeUndefined();
+    expect(await store.getSchemaRevision('1e0')).toBeUndefined();
+    expect(sent).toHaveLength(1);
+  });
+
+  it('stops on a frozen revision that does not compile, with a fixed reason; a failed read stays retryable', async () => {
+    const CANARY = 'CANARY-schema-doc-7Hw';
+    let n = 0;
+    const { store } = stub(() =>
+      n++ === 0
+        ? { Item: { document: { schemaVersion: '1.0', assetTypes: CANARY } } }
+        : new Error(`read failed ${CANARY}`),
+    );
+    const err = await store.getSchemaRevision('3').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ValidationFailure);
+    expect((err as Error).message).toBe('schema revision 3 does not compile');
+    // Nothing was cached: the next call reads again, and its read failure is not a validation one.
+    const again = await store.getSchemaRevision('3').catch((e: unknown) => e);
+    expect(again).not.toBeInstanceOf(ValidationFailure);
   });
 });
 

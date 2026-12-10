@@ -543,8 +543,13 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
         ...(cursor ? { ExclusiveStartKey: cursor } : {}),
       }),
     );
+    // As stored: the run checks each asset id before it uses one (run.ts, `listedAssetId`).
     return {
-      assetIds: (r.Items ?? []).map((i) => String(i.assetId)),
+      entries: (r.Items ?? []).map((i) => ({
+        pk: String(i.pk),
+        sk: String(i.sk),
+        ...(i.assetId !== undefined ? { assetId: i.assetId } : {}),
+      })),
       ...(r.LastEvaluatedKey ? { cursor: r.LastEvaluatedKey } : {}),
     };
   }

@@ -8,10 +8,16 @@ import {
   QueryCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
-import { compileSchema, type NormalizedObservation } from '@muster/shared';
+import type { NormalizedObservation } from '@muster/shared';
 import { newRecordId, newRecordIdAfter } from '../ids.js';
 import { todoShard } from '../archive/shard.js';
 import { controlKeys, observationKeys } from '../keys.js';
+import {
+  activeRevision,
+  isSchemaVersion,
+  SchemaRevisionCache,
+  SchemaUnavailable,
+} from './schema-revisions.js';
 import {
   CollectorExistsError,
   ConcurrentUpdateError,
@@ -75,6 +81,9 @@ const conflictOnly = (err: unknown) => {
 const POINTER_WRITE_ATTEMPTS = 8;
 
 export class DynamoControlStore implements ControlStore {
+  /** Schema revisions by version, for this function instance (schema-revisions.ts). */
+  private readonly schemas = new SchemaRevisionCache();
+
   constructor(
     private readonly doc: DynamoDBDocumentClient,
     private readonly table: string,
@@ -87,8 +96,15 @@ export class DynamoControlStore implements ControlStore {
     return this.sleep(Math.floor(Math.random() * Math.min(1000, 50 * 2 ** attempt)));
   }
 
+  /**
+   * Strongly consistent, so every decision sees the latest committed item: a collector disabled
+   * or deleted, a source narrowed, or a schema activated a moment ago applies to the next
+   * request. These reads decide access, so a stale copy is never good enough.
+   */
   private async get<T>(key: { pk: string; sk: string }): Promise<T | undefined> {
-    const r = await this.doc.send(new GetCommand({ TableName: this.table, Key: key }));
+    const r = await this.doc.send(
+      new GetCommand({ TableName: this.table, Key: key, ConsistentRead: true }),
+    );
     return r.Item as T | undefined;
   }
 
@@ -343,27 +359,31 @@ export class DynamoControlStore implements ControlStore {
     return out;
   }
 
+  /**
+   * The pointer, read on every call; the revision it names, from this instance's cache when it
+   * is there (schema-revisions.ts). Undefined only when no pointer exists; a pointer whose
+   * revision cannot be read, is missing, is not that version, or does not compile throws
+   * SchemaUnavailable (503), and nothing is cached.
+   */
   async getActiveSchema(): Promise<ActiveSchema | undefined> {
-    const active = await this.get<{ version: number }>(controlKeys.schemaActive());
-    if (!active) return undefined;
-    const v = await this.get<{ version: number; activatedAt: string; document: unknown }>(
-      controlKeys.schemaVersion(active.version),
-    );
-    if (!v) return undefined;
-    return {
-      version: v.version,
-      activatedAt: v.activatedAt,
-      document: v.document,
-      compiled: compileSchema(v.document),
-    };
+    return activeRevision(this.schemas, (key) => this.get<Record<string, unknown>>(key));
   }
 
   async putSchema(document: unknown, activatedAt: string): Promise<number> {
     // Version item and ACTIVE pointer in one transaction, guarded on the pointer's current
     // value, so a concurrent or interrupted activation can neither skip nor wedge a version.
     for (let attempt = 0; attempt < POINTER_WRITE_ATTEMPTS; attempt++) {
-      const active = await this.get<{ version: number }>(controlKeys.schemaActive());
-      const version = (active?.version ?? 0) + 1;
+      const active = await this.get<{ version: unknown }>(controlKeys.schemaActive());
+      // No pointer: the first activation. A pointer that is not a positive whole number, as the
+      // readers require (schema-revisions.ts), would make a version none of them accepts ("2"
+      // becomes "21"): the activation is refused with 503 and nothing is written.
+      let current = 0;
+      if (active) {
+        if (!isSchemaVersion(active.version)) throw new SchemaUnavailable();
+        current = active.version;
+      }
+      const version = current + 1;
+      if (!isSchemaVersion(version)) throw new SchemaUnavailable();
       try {
         await this.doc.send(
           new TransactWriteCommand({
@@ -382,7 +402,7 @@ export class DynamoControlStore implements ControlStore {
                   ...(active
                     ? {
                         ConditionExpression: 'version = :v',
-                        ExpressionAttributeValues: { ':v': active.version },
+                        ExpressionAttributeValues: { ':v': current },
                       }
                     : { ConditionExpression: 'attribute_not_exists(pk)' }),
                 },

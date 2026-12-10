@@ -7,12 +7,15 @@
  * together, atomically, and acts on what it finds. Contention is never classified as ambiguity.
  */
 import { canonicalJson } from '@muster/shared';
+import { failureFields } from '../error-log.js';
 import { newAssetId } from '../ids.js';
 import type { Logger } from '../logging.js';
 import { hotUntilOf } from '../occurrence.js';
+import { keyRef } from '../keys.js';
 import {
   decisionObjectKey,
   occurrenceIdentity,
+  occurrenceIsWellFormed,
   processingKeys,
   reviewKey,
   shardOf,
@@ -95,10 +98,11 @@ export async function processTodo(deps: DecideDeps, occ: OccurrenceId): Promise<
       return 'stopped';
     }
     count(deps.metrics, ProcessingMetric.failures);
-    log.error(decided ? 'processing failed after its decision' : 'processing failed; will retry', {
-      error: (err as Error).message,
-      errorName: (err as Error).name,
-    });
+    // By category only: a storage error's text can quote the item it failed on.
+    log.error(
+      decided ? 'processing failed after its decision' : 'processing failed; will retry',
+      failureFields(err),
+    );
     return decided ? 'unfinished' : 'retry';
   }
 }
@@ -394,7 +398,11 @@ export async function archiveDecision(
       }
       if (parsed === undefined || r.body !== body) {
         count(deps.metrics, ProcessingMetric.archiveMismatches);
-        log.error('decision archive differs from the decision; it will not expire', { key });
+        // The object key holds the occurrence's parts: named as it is only when they are
+        // well formed, and otherwise by reference.
+        log.error('decision archive differs from the decision; it will not expire', {
+          key: occurrenceIsWellFormed(occ) ? key : keyRef(key),
+        });
         return 'mismatch';
       }
       break;

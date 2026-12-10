@@ -99,8 +99,8 @@ a:hover { color: #164C86; }
           </tbody>
         </table>
         <div style="padding: 10px 16px; border-top: 1px solid #E6EAEE; background: #FBFCFD; font-size: 11px; color: #4A5560; display: flex; align-items: center; gap: 14px">
-          <span><strong style="color: #14181D; font-weight: 600">Enable and disable take about 5 minutes</strong> to reach the API gateway.</span>
-          <span><strong style="color: #14181D; font-weight: 600">Delete</strong> revokes credentials; tokens already issued stop working within about 20 minutes.</span>
+          <span><strong style="color: #14181D; font-weight: 600">Enable and disable take effect on the collector's next request</strong>, apart from one already in progress.</span>
+          <span><strong style="color: #14181D; font-weight: 600">Delete</strong> revokes the credentials; a token already issued is refused from then on, even within its 15-minute life.</span>
         </div>
       </div>
 
@@ -108,7 +108,7 @@ a:hover { color: #164C86; }
       <section aria-labelledby="h-del" style="background: #FFFFFF; border: 1px solid #EFC9BC; border-radius: 6px; padding: 14px 16px">
         <h2 id="h-del" style="margin: 0 0 6px; font-size: 13px; font-weight: 600; color: #8A2814">Delete collector col-fac-import</h2>
         <ul style="margin: 0 0 12px; padding-left: 17px; font-size: 12px; color: #4A5560; display: flex; flex-direction: column; gap: 5px">
-          <li>Its client credentials are revoked immediately and cannot be restored. Issued tokens stop working within about 20 minutes.</li>
+          <li>Its client credentials are revoked immediately and cannot be restored. Its next request is refused, apart from one already in progress, even with a token still within its 15-minute life.</li>
           <li>Facilities spreadsheet will have no collector and will keep failing until a new one is registered.</li>
           <li>Observations it already submitted are untouched — evidence is never deleted with a credential.</li>
         </ul>

@@ -7,13 +7,19 @@
  * ingestion's identifier checks, so the worker and the rebuild accept exactly the same evidence.
  */
 import { createHash } from 'node:crypto';
-import { canonicalJson } from '@muster/shared';
+import { isUlid } from '../ids.js';
 import { evidenceKeys } from '../keys.js';
 import { ARCHIVE_FORMAT, occurrenceArchiveBody } from '../occurrence.js';
 import { decisionObjectKey, type OccurrenceId } from './keys.js';
 import type { Decision, Occurrence } from './model.js';
 import type { ProcessingStore, RawObservationItem } from './ports.js';
-import { validateDecision, validateStoredObservation, ValidationFailure } from './validate.js';
+import {
+  isRevision,
+  parseCanonical,
+  validateDecision,
+  validateStoredObservation,
+  ValidationFailure,
+} from './validate.js';
 
 /** The shared normalizer's fixed-width UTC timestamp, which every receivedAt is. */
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/;
@@ -51,7 +57,7 @@ export async function loadOccurrence(
   const body = await readArchiveBody(store, key);
   // The key's date comes from receivedAt; the object must say the same receivedAt.
   if (body.receivedAt !== receivedAt)
-    throw new ValidationFailure(`archive object ${key} names another receivedAt`);
+    throw new ValidationFailure('the archive object names another receivedAt');
   return validateLoaded(store, occ, {
     observation: body.observation,
     receivedAt: body.receivedAt,
@@ -60,7 +66,11 @@ export async function loadOccurrence(
   });
 }
 
-/** An archive object's body: bounded, UTF-8, canonical JSON, format 2. */
+/**
+ * An archive object's body: bounded, UTF-8, canonical JSON, format 2. Failures never name the
+ * key, which holds the source and observation ids: the caller knows which object it read, and a
+ * rebuild names it by reference.
+ */
 async function readArchiveBody(
   store: Pick<ProcessingStore, 'readObject'>,
   key: string,
@@ -68,20 +78,15 @@ async function readArchiveBody(
   const r = await store.readObject(key);
   if (r.kind === 'missing')
     throw new ValidationFailure('the occurrence is in neither the hot table nor the archive');
-  if (r.kind === 'invalid') throw new ValidationFailure(`archive object ${key} is not UTF-8`);
-  if (r.kind !== 'found') throw new ValidationFailure(`archive object ${key} is ${r.kind}`);
-  let body: Record<string, unknown>;
-  try {
-    const parsed: unknown = JSON.parse(r.body);
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
-      throw new Error('not an object');
-    if (canonicalJson(parsed) !== r.body) throw new Error('not canonical JSON');
-    body = parsed as Record<string, unknown>;
-  } catch (err) {
-    throw new ValidationFailure(`archive object ${key} is malformed: ${(err as Error).message}`);
-  }
+  if (r.kind === 'invalid') throw new ValidationFailure('the archive object is not UTF-8');
+  if (r.kind !== 'found') throw new ValidationFailure(`the archive object is ${r.kind}`);
+  // Fixed reasons only: a parser's message quotes the stored text.
+  const parsed = parseCanonical(r.body, 'the archive object');
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
+    throw new ValidationFailure('the archive object is not an object');
+  const body = parsed as Record<string, unknown>;
   if (body.format !== ARCHIVE_FORMAT)
-    throw new ValidationFailure(`archive object ${key} is not format ${ARCHIVE_FORMAT}`);
+    throw new ValidationFailure(`the archive object is not format ${ARCHIVE_FORMAT}`);
   return body;
 }
 
@@ -106,12 +111,12 @@ export async function readArchivedOccurrence(
     typeof instance !== 'string' ||
     typeof receivedAt !== 'string'
   )
-    throw new ValidationFailure(`archive object ${key} does not name its occurrence`);
+    throw new ValidationFailure('the archive object does not name its occurrence');
   if (!TIMESTAMP.test(receivedAt))
-    throw new ValidationFailure(`archive object ${key} has a receivedAt that is not canonical`);
+    throw new ValidationFailure('the archive object has a receivedAt that is not canonical');
   const occ = { sourceId: obs.sourceId, observationId: obs.observationId, instance };
   if (evidenceKeys.occurrence(occ.sourceId, receivedAt, occ.observationId, instance) !== key)
-    throw new ValidationFailure(`archive object ${key} holds an occurrence of another key`);
+    throw new ValidationFailure('the archive object holds an occurrence of another key');
   const occurrence = await validateLoaded(store, occ, {
     observation: body.observation,
     receivedAt,
@@ -131,10 +136,18 @@ export async function validateLoaded(
     schemaRevision?: unknown;
     sourceRegistryVersion?: unknown;
   };
-  const revision = String(obs.schemaRevision);
+  // Both are read from the stored item, so each is named in a failure only once it has the form
+  // it should: anything else could be any text at all.
+  const revision = obs.schemaRevision;
+  if (!isRevision(revision))
+    throw new ValidationFailure('stored observation has an invalid schema revision');
   const schema = await store.getSchemaRevision(revision);
   if (!schema) throw new ValidationFailure(`schema revision ${revision} does not exist`);
-  const version = String(obs.sourceRegistryVersion);
+  // Registry versions are ULIDs. Checked as stored, with no conversion, before it is read: a
+  // one-element array or a number would otherwise turn into a valid-looking version.
+  const version = obs.sourceRegistryVersion;
+  if (typeof version !== 'string' || !isUlid(version))
+    throw new ValidationFailure('stored observation has an invalid source registry version');
   const registration = await store.getRegistration(occ.sourceId, version);
   if (!registration || registration.registryVersion !== version)
     throw new ValidationFailure(`the source has no registration at version ${version}`);
@@ -154,13 +167,5 @@ export async function recordedDecision(
   if (snap.decision !== undefined) return validateDecision(snap.decision, occ);
   const r = await store.readDecisionObject(decisionObjectKey(occ));
   if (r.kind !== 'found') throw new ValidationFailure(`the occurrence's decision is ${r.kind}`);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(r.body);
-  } catch {
-    throw new ValidationFailure("the occurrence's decision archive is not JSON");
-  }
-  if (canonicalJson(parsed) !== r.body)
-    throw new ValidationFailure("the occurrence's decision archive is not canonical JSON");
-  return validateDecision(parsed, occ);
+  return validateDecision(parseCanonical(r.body, "the occurrence's decision archive"), occ);
 }

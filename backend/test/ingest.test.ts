@@ -1,8 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { parseConfigText } from '@muster/shared';
 import { beforeEach, describe, expect, it } from 'vitest';
+import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { archiveShard } from '../src/archive/shard.js';
+import { createHandler as createIngestHandler } from '../src/ingest/handler.js';
 import { ingest, type IngestDeps } from '../src/ingest/service.js';
+import { createLogger } from '../src/logging.js';
 import { occurrenceArchiveBody } from '../src/occurrence.js';
 import type { CollectorRecord, SourceRecord } from '../src/store/types.js';
 import { FakeControlStore, FakeEvidenceStore, FakeObservationStore, silentLog } from './fakes.js';
@@ -227,6 +230,63 @@ describe('ingest', () => {
     ).toBe(403);
   });
 
+  it("logs a refused source as a reason code, naming it only when it is a registered source's id", async () => {
+    // A source id the collector may not use is the caller's text: well formed or not, it may be
+    // something confidential typed in the wrong place. Only a registered source's id is logged.
+    const CANARY = 'canary-secret-source-9x';
+    const lines: string[] = [];
+    const log = createLogger({ service: 'ingest' }, (l) => lines.push(l));
+    const withLog = { ...deps, log };
+    const good = OBS('valid/virtual-system-snapshot.json');
+    const narrowed = { ...collector, sourceIds: ['some-other-source'] };
+    for (const sourceId of [CANARY, `Not A Source Id ${CANARY}!`]) {
+      const r = await ingest(withLog, req({ ...good, sourceId }, false, narrowed));
+      expect(r.statusCode).toBe(403);
+      const line = JSON.parse(lines.at(-1)!);
+      expect(line).toMatchObject({
+        level: 'warn',
+        reason: 'source-not-allowed',
+        sourceKnown: false,
+      });
+      expect(line).not.toHaveProperty('sourceId');
+      expect(lines.at(-1)).not.toContain(CANARY);
+      // The response does not repeat the unconfirmed id either: a fixed message.
+      expect(JSON.stringify(r.body)).not.toContain(CANARY);
+      expect(r.body.error).toBe('this collector may not submit for that source');
+    }
+    // A registered source the collector may not use is named.
+    const r = await ingest(withLog, req(good, false, narrowed));
+    expect(r.statusCode).toBe(403);
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({
+      reason: 'source-not-allowed',
+      sourceKnown: true,
+      sourceId: 'example-cmdb',
+    });
+  });
+
+  it('still refuses a source the collector may not use, and logs it, when the lookup for the log fails', async () => {
+    const lines: string[] = [];
+    const log = createLogger({ service: 'ingest' }, (l) => lines.push(l));
+    const failing = Object.create(control) as FakeControlStore;
+    failing.getSource = async () => {
+      throw Object.assign(new Error('throttled'), { name: 'ThrottlingException' });
+    };
+    const good = OBS('valid/virtual-system-snapshot.json');
+    const r = await ingest(
+      { ...deps, control: failing, log },
+      req(good, false, { ...collector, sourceIds: ['some-other-source'] }),
+    );
+    expect(r.statusCode).toBe(403);
+    expect(r.body.error).toBe('this collector may not submit for that source');
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({
+      level: 'warn',
+      reason: 'source-not-allowed',
+      sourceKnown: false,
+    });
+    expect(JSON.parse(lines.at(-1)!)).not.toHaveProperty('sourceId');
+    expect(evidence.raw).toHaveLength(0);
+  });
+
   it('refuses to ingest without an active schema', async () => {
     control.schemas = [];
     const r = await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
@@ -357,5 +417,71 @@ describe('ingest', () => {
     await expect(ingest(deps, req(OBS('valid/virtual-system-snapshot.json')))).rejects.toThrow(
       /predates ADR-0017/,
     );
+  });
+});
+
+describe("the collector's X-Request-Id", () => {
+  const SCOPE = 'muster-ingest/observations:write';
+  const event = (o: { clientId?: string; scope?: string; body?: string; header?: string }) =>
+    ({
+      version: '2.0',
+      routeKey: 'POST /v1/observations',
+      rawPath: '/v1/observations',
+      rawQueryString: '',
+      headers: { 'content-type': 'application/json', 'x-request-id': o.header ?? 'client-7' },
+      requestContext: {
+        requestId: 'gw-req-9',
+        http: { method: 'POST', path: '/v1/observations' },
+        ...(o.clientId === undefined
+          ? {}
+          : { authorizer: { lambda: { clientId: o.clientId, scope: o.scope ?? SCOPE } } }),
+      },
+      isBase64Encoded: false,
+      body: o.body ?? JSON.stringify(OBS('valid/virtual-system-snapshot.json')),
+    }) as unknown as APIGatewayProxyEventV2;
+
+  it('comes back in every response, and is on a log line of every request, early refusals included', async () => {
+    await control.createCollector(collector);
+    const lines: string[] = [];
+    const handler = (paused = false) =>
+      createIngestHandler({
+        ...deps,
+        log: createLogger({ service: 'ingest' }, (l) => lines.push(l)),
+        requiredScope: SCOPE,
+        paused,
+      });
+    const other = JSON.stringify({ ...OBS('valid/virtual-system-snapshot.json'), sourceId: 'x' });
+    for (const [name, paused, o, status] of [
+      ['paused', true, { clientId: 'client-1' }, 503],
+      ['no client identity', false, {}, 401],
+      ['no ingest scope', false, { clientId: 'client-1', scope: 'other' }, 403],
+      ['no collector for the client', false, { clientId: 'nobody' }, 403],
+      ['a body that is not JSON', false, { clientId: 'client-1', body: '{' }, 400],
+      ['a source the collector may not use', false, { clientId: 'client-1', body: other }, 403],
+      ['accepted', false, { clientId: 'client-1' }, 202],
+      ['a duplicate', false, { clientId: 'client-1' }, 202],
+    ] as const) {
+      lines.length = 0;
+      const r = (await handler(paused)(event(o))) as { statusCode: number; body: string };
+      expect(r.statusCode, name).toBe(status);
+      expect(JSON.parse(r.body), name).toMatchObject({
+        requestId: 'gw-req-9',
+        clientRequestId: 'client-7',
+      });
+      expect(
+        lines.some((l) => JSON.parse(l).clientRequestId === 'client-7'),
+        `${name}: ${lines.join('\n')}`,
+      ).toBe(true);
+    }
+    // One that does not match the header's pattern is neither echoed nor logged.
+    lines.length = 0;
+    const r = (await handler()(
+      event({ clientId: 'client-1', header: 'has spaces CANARY-9Xk' }),
+    )) as {
+      body: string;
+    };
+    expect(r.body).not.toContain('CANARY-9Xk');
+    expect(JSON.parse(r.body)).not.toHaveProperty('clientRequestId');
+    expect(lines.join('\n')).not.toContain('CANARY-9Xk');
   });
 });

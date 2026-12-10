@@ -100,10 +100,19 @@ builtin printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" |
 ## 5. Read the response
 
 Every response has `requestId` (Muster's own id for the request, which is what its logs and
-evidence are keyed by), `clientRequestId` if you sent an `X-Request-Id` header, `receivedAt`,
-counts, and one result per observation with a status of `accepted`, `duplicate`, or `rejected`
-and, for rejections, a list of problems with a path into your observation. A batch returns 200 when at least one observation was accepted or
-a duplicate, and 400 when nothing was usable. Treat `duplicate` as success.
+evidence are keyed by). A response to a request Muster read has `receivedAt`, counts, and one
+result per observation with a status of `accepted`, `duplicate`, or `rejected` and, for
+rejections, a list of problems with a path into your observation. A refusal has `error` instead.
+A batch returns 200 when at least one observation was accepted or a duplicate, and 400 when
+nothing was usable. Treat `duplicate` as success.
+
+If you send an `X-Request-Id` header of 1 to 128 letters, digits, `.`, `_`, `:` or `-`, every
+response from the submission routes carries it back as `clientRequestId`, refusals included,
+and every request leaves at least one log line carrying it next to Muster's `requestId`, so you
+can match its logs to yours. A header that does not match that pattern is ignored: neither
+returned nor logged. Put nothing confidential in it: a counter, a timestamp or a random id is
+enough. A request the gateway refuses before Muster's function runs (a token it cannot verify,
+or its rate limit) gets the gateway's own answer, without either id.
 
 ## 6. Retry and back off
 

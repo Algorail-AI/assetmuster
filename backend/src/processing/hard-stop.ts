@@ -19,19 +19,6 @@ export interface HardStop {
 }
 
 /**
- * Per-attempt bounds for every client the sweep uses. `requestTimeout` stops counting once the
- * response headers arrive, so `socketTimeout` (under 6 seconds, which the handler registers on
- * the socket at once and keeps until the request closes) covers a response body that stalls.
- * Without `throwOnRequestTimeout` the handler would only log a warning.
- */
-export const BOUNDED_REQUESTS = {
-  connectionTimeout: 3_000,
-  requestTimeout: 10_000,
-  socketTimeout: 5_000,
-  throwOnRequestTimeout: true,
-} as const;
-
-/**
  * Refuse every operation the client issues at or after `stop.at`. The check runs once per
  * operation at the `initialize` step, before the SDK's retries, so a refusal is never retried
  * and nothing is sent.

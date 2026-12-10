@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import { keyRef } from '../src/keys.js';
 import {
   runDecisionArchiveSweep,
   DEFAULT_DECISION_ARCHIVE_BUDGET,
@@ -20,6 +21,7 @@ import {
   type ProjectionSweepDeps,
 } from '../src/processing/projection-sweep.js';
 import type { ProcessingSweepBudget } from '../src/processing/sweep-run.js';
+import { ValidationFailure } from '../src/processing/validate.js';
 import { FakeCheckpoints } from './archive-fakes.js';
 import {
   FakeDecisionIndex,
@@ -145,7 +147,7 @@ describe('the projection sweep (ADR-0017 section 12)', () => {
     expect(await processTodo(decideDeps(), occ)).toBe('done'); // merged by the stream
     const merged = assetOf(occ);
     const old = '2026-10-17T11:00:00.000Z';
-    const ghost = processingKeys.head('01GHOSTASSET0000000000000');
+    const ghost = processingKeys.head('01GHXSTASSET00000000000000');
     index.extra.push({ shard: qShard(merged), key: processingKeys.head(merged), receivedAt: old });
     // A restore copied a checkpoint whose retry list names an asset the fresh table never had.
     checkpoints.saved.set('Q00', { lastRunAt: old, retry: [ghost] });
@@ -154,7 +156,7 @@ describe('the projection sweep (ADR-0017 section 12)', () => {
     expect(r.outcomes).toEqual({ done: 2 });
     expect(head(merged).mergeGen).toBe(mergeGen);
     expect(results(merged)).toEqual(['clear']);
-    expect(results('01GHOSTASSET0000000000000')).toEqual(['absent']);
+    expect(results('01GHXSTASSET00000000000000')).toEqual(['absent']);
     expect(checkpoints.saved.get('Q00')?.retry).toBeUndefined();
   });
 
@@ -229,15 +231,43 @@ describe('the projection sweep (ADR-0017 section 12)', () => {
     expect(emitted[0]).toEqual({ Failures: 1 });
   });
 
-  it('counts a key that is not an asset head as corruption and skips it', async () => {
-    index.extra.push({
-      shard: 'Q00',
-      key: { pk: 'ASSET#x', sk: 'CURRENT' },
-      receivedAt: '2026-10-17T11:00:00.000Z',
-    });
+  it('counts a key that is not an asset head as corruption and skips it, naming it only by reference', async () => {
+    const key = { pk: 'ASSET#CANARY-host-7Qd', sk: 'CURRENT' };
+    index.extra.push({ shard: 'Q00', key, receivedAt: '2026-10-17T11:00:00.000Z' });
     const r = await runProjectionSweep(deps({ shards: ['Q00'] }));
     expect(r.outcomes).toEqual({ malformed: 1 });
     expect(emitted[0]!.Corruption).toBe(1);
+    const line = rec.lines.find((l) => l.msg.includes('is not an asset head'));
+    expect(line?.fields).toMatchObject({ key: keyRef(key) });
+    expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
+  });
+
+  it("names a head's asset in its log lines only when the id is a ULID", async () => {
+    const key = processingKeys.head('CANARYhost7Qd');
+    index.extra.push({ shard: 'Q00', key, receivedAt: '2026-10-17T11:00:00.000Z' });
+    await runProjectionSweep(deps({ shards: ['Q00'] }));
+    expect(rec.lines.some((l) => l.fields.key === keyRef(key))).toBe(true);
+    expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
+  });
+
+  it('logs only which kind of stop it was when a damaged head stops projection', async () => {
+    const key = processingKeys.head('CANARYhost8Qd');
+    index.extra.push({ shard: 'Q00', key, receivedAt: '2026-10-17T11:00:00.000Z' });
+    // Pending, so projection runs, and stops on a head that fails its check; the failure's text
+    // names the asset, as these stops do.
+    const store = Object.create(w.store) as typeof w.store;
+    store.projectionPending = async () => 'pending';
+    store.getHead = async (id: string) => {
+      throw new ValidationFailure(`the head of ${id} is damaged`);
+    };
+    const r = await runProjectionSweep(deps({ shards: ['Q00'], store }));
+    expect(r.outcomes).toEqual({ stopped: 1 });
+    const line = rec.lines.find((l) => l.msg === 'projection stopped for an operator');
+    expect(line?.fields).toMatchObject({ key: keyRef(key) });
+    expect(line?.fields.reason).toMatch(
+      /^(validation-failure|missing-marker|change-log-collision)$/,
+    );
+    expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
   });
 });
 

@@ -27,6 +27,16 @@ x-muster-admin-errors: >-
   Every administration operation can also answer 401 (no valid token or signature for this
   route) and 403 (a valid caller whose roles do not permit the operation, an ID token, or a
   token for another app client).
+x-muster-schema-errors: >-
+  Every operation that reads the active schema (submissions, administration, inventory reads,
+  the review queue and CSV export) tells "none" from "unreadable". No schema activated yet is
+  404 on reads and 503 "no active inventory schema" on submissions. A schema pointer that names
+  a revision that cannot be read or used (a storage failure, or a revision missing, mislabelled
+  or failing to compile) is 503 with the fixed message "the active schema could not be read;
+  retry shortly", never 404 and never 500, and nothing is written: a source change needs its
+  schema check first. A name a request gives that the schema does not define (an asset type, an
+  export column, a search field) is refused on its parameter with a fixed message that does not
+  repeat it.
 components:
   securitySchemes:
     collectorToken:
@@ -69,6 +79,11 @@ components:
       type: object
       properties:
         requestId: { type: string }
+        clientRequestId:
+          {
+            type: string,
+            description: "Submissions only: the caller's X-Request-Id, if one was sent that matches its pattern.",
+          }
         error: { type: string }
         problems: { type: array, items: { $ref: '#/components/schemas/Problem' } }
       required: [requestId, error]
@@ -90,7 +105,11 @@ components:
             type: string,
             description: Platform-generated; keys the raw evidence object and the batch receipt.,
           }
-        clientRequestId: { type: string, description: The caller's X-Request-Id, if one was sent. }
+        clientRequestId:
+          {
+            type: string,
+            description: "The caller's X-Request-Id, if one was sent that matches its pattern.",
+          }
         receivedAt: { type: string, format: date-time }
         sourceId: { type: string }
         accepted: { type: integer }
@@ -153,8 +172,7 @@ paths:
           }
         '403':
           {
-            description: Collector or source disabled,
-            or collector not allowed for the source,
+            description: 'Collector or source disabled, or collector not allowed for the source',
             content:
               { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
           }
@@ -167,7 +185,7 @@ paths:
         '413': { description: Body too large }
         '503':
           {
-            description: 'No active schema, or ingestion is paused for maintenance (Retry-After gives the seconds to wait)',
+            description: 'No active schema, the active schema could not be read (retry shortly; nothing was stored), or ingestion is paused for maintenance (Retry-After gives the seconds to wait)',
           }
   /v1/observations/batch:
     post:
@@ -193,15 +211,14 @@ paths:
           }
         '400':
           {
-            description: Nothing usable,
-            or mixed sources,
+            description: 'Nothing usable, or mixed sources',
             content:
               { application/json: { schema: { $ref: '#/components/schemas/IngestResponse' } } },
           }
         '413': { description: Too many observations or body too large }
         '503':
           {
-            description: 'No active schema, or ingestion is paused for maintenance (Retry-After gives the seconds to wait)',
+            description: 'No active schema, the active schema could not be read (retry shortly; nothing was stored), or ingestion is paused for maintenance (Retry-After gives the seconds to wait)',
           }
   /v1/sources:
     get:
@@ -235,8 +252,7 @@ paths:
         '201': { description: Created }
         '400':
           {
-            description: Invalid,
-            or references asset types or fields the active schema does not define,
+            description: 'Invalid, or references asset types or fields the active schema does not define',
           }
         '503': { description: Configuration is paused for maintenance; retry after Retry-After }
   /v1/collectors:
@@ -266,7 +282,9 @@ paths:
       - { in: path, name: collectorId, required: true, schema: { type: string } }
     put:
       summary: Enable, disable, or re-scope a collector
-      description: Takes effect for new requests within the gateway's five-minute authorizer cache.
+      description: >-
+        Takes effect on the collector's next request, apart from one already in progress: a
+        disabled collector's token, still within its 15-minute life, is refused from then on.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator]
       x-muster-iam: /iam/v1/collectors/{collectorId}
@@ -293,12 +311,12 @@ paths:
     delete:
       summary: Revoke a collector (deletes its credentials and records)
       description: >-
-        The record is first marked disabled and deleting (requests are refused at ingest
-        immediately, and no update can re-enable it), then its app client is deleted (no new
-        tokens), then its records are removed. A failure part-way leaves the marked record; a
-        repeated DELETE resumes and finishes. Tokens already issued are
-        refused by the disabled record; they expire within 15 minutes plus the gateway's
-        five-minute authorizer cache.
+        The record is first marked disabled and deleting (the collector's next request is
+        refused, apart from one already in progress, and no update can re-enable it), then its
+        app client is deleted (no new tokens), then its records are removed. A failure part-way
+        leaves the marked record; a repeated DELETE resumes and finishes. A token already issued
+        is refused from the first step on, though it stays within its 15-minute life: the life
+        of a token is not permission to submit.
       security: [{ peopleToken: [] }]
       x-muster-roles: [administrator]
       x-muster-iam: /iam/v1/collectors/{collectorId}
@@ -384,7 +402,8 @@ paths:
         '503':
           description: >-
             A search that could read no records within 20 seconds of starting, because the
-            inventory was answering too slowly; try again
+            inventory was answering too slowly, or an active schema that could not be read; try
+            again
   /v1/assets.csv:
     get:
       summary: Export every asset of one type as CSV (requirements 11.1, Phase 1)
@@ -398,8 +417,18 @@ paths:
         break. UTF-8 with a byte-order mark, CRLF line endings. Lists are joined with "; ",
         objects and artifact references are JSON. Fields above the caller's clearance
         (ADR-0012) are left out of the default columns and refused by name, and fields marked
-        `exportable: false` are never exported. Each export, and each refusal, is logged as an
-        audit event with the clearance and roles it ran under. Served by its own function:
+        `exportable: false` are never exported. Every storage read the export makes is bounded
+        by one deadline, 24 seconds after it starts. Audit: once the caller is authorized, the
+        function logs `inventory.export.started` with the request id and the clearance and roles
+        it runs under, then `inventory.export.finished` with the status and a reason code for
+        every outcome it handles: the file, a refusal, 413, either 503, or a failure (500). A
+        refusal records the asset type only if the schema defines it, the requested column names
+        the schema defines, and how many others were asked for, never the text as sent. A
+        function stopped before it answers (out of memory, or the platform's own timeout) leaves
+        only the started line. A request refused before the function runs (by the gateway's
+        limits, for example) has no audit line: it is only in the gateway's access log. A caller
+        the function's access check refuses is logged by that check, with a fixed reason, not as
+        an export. Served by its own function:
         at most two exports run at once, and they start at most once a second (burst 3); a
         caller over either limit gets 429, 503, or 500 without a request id, and should retry
         later.
@@ -438,6 +467,14 @@ paths:
         '413':
           description: >-
             More than 25,000 assets, a file too large to send, or more than 20 seconds of work
+        '503':
+          description: >-
+            The inventory did not answer in time (`reason: storage-timeout`), the export reached
+            its 24-second deadline (`reason: hard-stop`), or the active schema could not be read
+            (`reason: schema-unavailable`); nothing is wrong with the request, so try again. The
+            response carries the request id that connects it to its audit lines. Without a
+            request id, the gateway's own limit (above). The 24-second deadline is checked before
+            the 20-second work limit, so an export past both is a 503, not a 413.
   /v1/assets/{assetId}:
     parameters:
       - { in: path, name: assetId, required: true, schema: { type: string } }
@@ -454,7 +491,7 @@ paths:
       x-muster-iam: /iam/v1/assets/{assetId}
       responses:
         '200': { description: Asset }
-        '404': { description: Unknown asset id, or no active schema }
+        '404': { description: 'Unknown asset id, or no active schema' }
   /v1/assets/{assetId}/changes:
     parameters:
       - { in: path, name: assetId, required: true, schema: { type: string } }
@@ -486,8 +523,8 @@ paths:
           }
       responses:
         '200': { description: 'Entries, and nextCursor when another page may exist' }
-        '400': { description: Bad limit, or a cursor that is not one for this asset }
-        '404': { description: Unknown or malformed asset id, or no active schema }
+        '400': { description: 'Bad limit, or a cursor that is not one for this asset' }
+        '404': { description: 'Unknown or malformed asset id, or no active schema' }
   /v1/review:
     get:
       summary: List the open review items, newest first (data-model access pattern A10)
@@ -513,7 +550,7 @@ paths:
           }
       responses:
         '200': { description: 'Items, and nextCursor when another page may exist' }
-        '400': { description: Bad limit, or a cursor that is not one }
+        '400': { description: 'Bad limit, or a cursor that is not one' }
   /v1/review/{itemId}:
     parameters:
       - { in: path, name: itemId, required: true, schema: { type: string } }
@@ -532,7 +569,7 @@ paths:
       x-muster-iam: /iam/v1/review/{itemId}
       responses:
         '200': { description: 'Item, report or reportUnavailable, and candidates' }
-        '404': { description: Unknown or malformed item id, or no active schema }
+        '404': { description: 'Unknown or malformed item id, or no active schema' }
   /v1/schema:
     get:
       summary: Get the active inventory schema
@@ -561,10 +598,8 @@ paths:
           { application/json: { schema: { $ref: '../schema/inventory-schema.schema.json' } } }
       responses:
         '201': { description: Activated; body has the new version number }
-        '400': { description: Schema invalid, with problems }
-        '413':
-          {
-            description: Schema would exceed 300 KB as a DynamoDB item (measured by its rules,
-            not JSON size),
-          }
-        '503': { description: Configuration is paused for maintenance; retry after Retry-After }
+        '400': { description: 'Schema invalid, with problems' }
+        '413': { description: 'Schema would exceed 300 KB as a DynamoDB item (measured by its rules,
+              not JSON size)' }
+        '503': { description: 'Configuration is paused for maintenance (retry after Retry-After), or
+              the stored active-schema pointer is damaged; nothing is written' }

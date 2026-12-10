@@ -14,6 +14,7 @@
  */
 import {
   OBSERVATION_ID_PATTERN,
+  SOURCE_ID_PATTERN,
   validateObservation,
   type NormalizedObservation,
   type ObservationProblem,
@@ -110,25 +111,20 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
     collectorId: req.collector.collectorId,
   });
 
-  if (!req.collector.enabled) return fail(req.requestId, receivedAt, 403, 'collector is disabled');
+  // A refusal before anything is stored, logged by its status so every request has a line.
+  const refuse = (statusCode: number, error: string, problems?: ObservationProblem[]) => {
+    log.info('request refused', { status: statusCode });
+    return fail(req.requestId, receivedAt, statusCode, error, problems);
+  };
+
+  if (!req.collector.enabled) return refuse(403, 'collector is disabled');
 
   const items: unknown[] = req.batch ? (Array.isArray(req.body) ? req.body : []) : [req.body];
   if (req.batch && !Array.isArray(req.body))
-    return fail(
-      req.requestId,
-      receivedAt,
-      400,
-      'a batch body must be a JSON array of observations',
-    );
-  if (items.length === 0) return fail(req.requestId, receivedAt, 400, 'no observations in request');
-  if (items.length > deps.maxBatchSize) {
-    return fail(
-      req.requestId,
-      receivedAt,
-      413,
-      `batch has ${items.length} observations; the limit is ${deps.maxBatchSize}`,
-    );
-  }
+    return refuse(400, 'a batch body must be a JSON array of observations');
+  if (items.length === 0) return refuse(400, 'no observations in request');
+  if (items.length > deps.maxBatchSize)
+    return refuse(413, `batch has ${items.length} observations; the limit is ${deps.maxBatchSize}`);
 
   // Every observation in one request must name one source, and the collector must be allowed to submit for it.
   const sourceIds = new Set(
@@ -136,38 +132,31 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
       typeof i === 'object' && i !== null ? (i as { sourceId?: unknown }).sourceId : undefined,
     ),
   );
-  if (sourceIds.size !== 1 || typeof [...sourceIds][0] !== 'string') {
-    return fail(
-      req.requestId,
-      receivedAt,
-      400,
-      'every observation in a request must carry the same sourceId',
-      [{ path: 'sourceId', message: `found ${sourceIds.size} distinct values` }],
-    );
-  }
+  if (sourceIds.size !== 1 || typeof [...sourceIds][0] !== 'string')
+    return refuse(400, 'every observation in a request must carry the same sourceId', [
+      { path: 'sourceId', message: `found ${sourceIds.size} distinct values` },
+    ]);
   const sourceId = [...sourceIds][0] as string;
   if (!req.collector.sourceIds.includes(sourceId)) {
-    log.warn('collector not allowed for source', { sourceId });
-    return fail(
-      req.requestId,
-      receivedAt,
-      403,
-      `collector '${req.collector.collectorId}' may not submit for source '${sourceId}'`,
-    );
+    // The collector's scope has decided the 403 already. The id is the caller's text until it is
+    // known to be a registered source's: a well-formed string can still be something
+    // confidential sent in the wrong field, so only a registered source's id is logged, and the
+    // reply never repeats it. The lookup only names the source in the log, so a failed one
+    // changes nothing but that.
+    const known = await isRegisteredSource(deps.control, sourceId);
+    log.warn('collector not allowed for source', {
+      reason: 'source-not-allowed',
+      sourceKnown: known,
+      ...(known ? { sourceId } : {}),
+    });
+    return fail(req.requestId, receivedAt, 403, 'this collector may not submit for that source');
   }
+  // The collector's own registration names this source, so its id is not the caller's text.
   const source = await deps.control.getSource(sourceId);
-  if (!source)
-    return fail(req.requestId, receivedAt, 404, `source '${sourceId}' is not registered`);
-  if (!source.enabled)
-    return fail(req.requestId, receivedAt, 403, `source '${sourceId}' is disabled`);
+  if (!source) return refuse(404, `source '${sourceId}' is not registered`);
+  if (!source.enabled) return refuse(403, `source '${sourceId}' is disabled`);
   const schema = await deps.control.getActiveSchema();
-  if (!schema)
-    return fail(
-      req.requestId,
-      receivedAt,
-      503,
-      'no active inventory schema; an administrator must activate one',
-    );
+  if (!schema) return refuse(503, 'no active inventory schema; an administrator must activate one');
 
   // Raw evidence first: the exact bytes, before any interpretation.
   await deps.evidence.putRaw(sourceId, receivedAt, req.requestId, req.rawBody);
@@ -303,6 +292,19 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
       results,
     },
   };
+}
+
+/**
+ * True when `sourceId` is a registered source's id. Best effort, for a log line only: a read that
+ * fails counts as not registered.
+ */
+async function isRegisteredSource(control: ControlStore, sourceId: string): Promise<boolean> {
+  if (sourceId.length > 64 || !SOURCE_ID_PATTERN.test(sourceId)) return false;
+  try {
+    return (await control.getSource(sourceId)) !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 /** Archive the committed copy of an observation. Failing to find it after a duplicate is an error, never silent. */

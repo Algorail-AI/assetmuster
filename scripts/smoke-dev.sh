@@ -394,7 +394,7 @@ observation() { # observation SOURCE OBSERVATION-ID [jq-edit]
 }
 
 # tamper JWT: same structure, one signature character changed, so the token is well formed
-# and fresh (a new authorizer cache key) but its signature cannot verify.
+# and fresh but its signature cannot verify.
 tamper() {
   local jwt=$1 i c
   i=$((${#jwt} - 12))
@@ -427,6 +427,24 @@ next_obs() {
   code=$(ingest /v1/observations "$TMP/next.json" "$TOKEN")
   [[ "$code" == 202 ]] && ! jq -e '.accepted == 1' "$TMP/body" >/dev/null 2>&1 && code=202-not-accepted
   echo "$code"
+}
+
+# ingest_latency N: the median time, in seconds, of N resubmissions of $TMP/obs.json, as this
+# machine sees it; or why it could not be measured. Each is a duplicate, so no new occurrence or
+# processing work is made, but each request is still stored: its raw evidence object and its
+# batch receipt are written as for any other. Every request reads the collector, its sources and
+# the schema pointer strongly, and has its token checked, so this is what a collector waits.
+ingest_latency() {
+  local i out times=()
+  for ((i = 0; i < $1; i++)); do
+    out=$(curl -K <(curl_secrets bearer "$TOKEN") -sS --proto =https -o /dev/null \
+      -w '%{http_code} %{time_total}' -X POST "$API/v1/observations" \
+      -H 'Content-Type: application/json' --data-binary "@$TMP/obs.json") || { echo transport-error; return; }
+    [[ "${out%% *}" == 202 ]] || { echo "status ${out%% *}"; return; }
+    times+=("${out#* }")
+  done
+  printf '%s\n' "${times[@]}" | sort -n |
+    awk '{ t[NR] = $1 } END { if (NR % 2) print t[(NR + 1) / 2]; else printf "%.6f\n", (t[NR / 2] + t[NR / 2 + 1]) / 2 }'
 }
 
 # ---- Processing helpers (ADR-0017).
@@ -1754,9 +1772,23 @@ else
   echo "skip evidence copy: evidenceCopy is not enabled in $CONFIG"
 fi
 
+# The waits above (the evidence copy's up to 15 minutes) can outlast the collector token's
+# 15-minute life, so the duplicate check and the timing use a fresh one.
+TOKEN=$(token_for "$CLIENT_ID" "$CLIENT_SECRET")
+[[ -n "$TOKEN" ]]
+expect $? "a fresh collector token for the duplicate check and the timing"
 check "same observation again is a duplicate (202)" 202 "$(ingest /v1/observations "$TMP/obs.json" "$TOKEN")" "$(body)"
 jq -e '.duplicate == 1 and .accepted == 0' "$TMP/body" >/dev/null
 expect $? "response reports duplicate"
+LATENCY=$(ingest_latency 5)
+if [[ "$LATENCY" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  check "ingest latency measured" ok ok
+  # One fixed line, so the runs against two deployments (before and after a change) can be
+  # compared: grep both logs for it. Both runs must be from the same machine.
+  echo "     ingest-latency-median-seconds=$LATENCY samples=5 (duplicate submissions, seen from this machine)"
+else
+  check "ingest latency measured" ok "$LATENCY"
+fi
 
 PROCESSING=$(configured_stack processing .processing.enabled WorkerFunctionName) || exit 2
 if [[ -z "$PROCESSING" ]]; then
@@ -2036,7 +2068,11 @@ if [[ -n "${ASSET_A:-}" ]]; then
     "$(asset_where "$ASSET_A" "[.asset.sources[].sourceId] | (index(\"$SRC_A\") != null and index(\"$SRC_B\") != null)")" "$(body)"
 fi
 check "disable collector" 200 "$(admin PUT "/v1/collectors/$COLLECTOR" '{"enabled":false}')" "$(body)"
-settle "observation from a disabled collector is refused" 403 "collector is disabled" -- next_obs "$SRC_B"
+# Ingest reads the collector strongly and the gateway keeps no authorizer cache, so the very next
+# request is refused, with a token still within its life: one attempt, no retry.
+DISABLED_CODE=$(next_obs "$SRC_B")
+[[ "$DISABLED_CODE" == 403 ]] && ! error_is "collector is disabled" && DISABLED_CODE="403 (other reason)"
+check "first observation after disabling the collector is refused" 403 "$DISABLED_CODE" "$(body)"
 
 echo "--- revocation"
 check "delete collector" 204 "$(admin DELETE "/v1/collectors/$COLLECTOR")" "$(body)"

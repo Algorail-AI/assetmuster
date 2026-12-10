@@ -14,6 +14,7 @@
  * since the last clean pass, and alarms past 24 hours.
  */
 import { mapLimit } from '../sweep.js';
+import { failureFields } from '../error-log.js';
 import type { Logger } from '../logging.js';
 import { HEAD_SHARDS } from './keys.js';
 import { newerEngine, targetKeyOf } from './merge.js';
@@ -237,7 +238,7 @@ function save(run: Run): void {
   const snapshot = structuredClone(run.cp);
   run.saving = run.saving.then(() =>
     run.deps.store.putCheckpoint(snapshot).catch((err: unknown) => {
-      run.deps.log.warn('re-merge checkpoint save failed', { error: (err as Error).message });
+      run.deps.log.warn('re-merge checkpoint save failed', failureFields(err));
     }),
   );
 }
@@ -295,10 +296,12 @@ async function remergeShard(run: Run, shard: string): Promise<void> {
             cp.failed++;
             if (err instanceof ValidationFailure)
               count(run.tally, ProcessingMetric.validationFailures);
+            // A validation failure's text is fixed; anything else is logged by category.
             log.error('re-merge of an asset failed; left for the next pass', {
               assetId: entry.assetId,
-              error: (err as Error).message,
-              errorName: (err as Error).name,
+              ...(err instanceof ValidationFailure
+                ? { error: err.message, errorCategory: 'validation' }
+                : failureFields(err)),
             });
           }
           return 'done';
@@ -329,7 +332,7 @@ async function remergeShard(run: Run, shard: string): Promise<void> {
     // The shard's paging failed: count it, keep its cursor, and try again next run.
     run.totals.failed++;
     cp.failed++;
-    log.error('re-merge shard failed', { error: (err as Error).message });
+    log.error('re-merge shard failed', failureFields(err));
   }
 }
 

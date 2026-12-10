@@ -242,8 +242,9 @@ Use your stack's name in place of `muster-prod-ingestion` (`<prefix>-<env>-inges
 4. Hand the collector its client id, secret, `TokenUrl`, `ApiUrl`, and scope (`IngestScope`). See
    `docs/collectors/guide.md`, which shows how it gets a token and submits reports.
 
-To stop a collector, `admin PUT /v1/collectors/<id> --data '{"enabled": false}'` (takes effect
-within five minutes), then `admin DELETE /v1/collectors/<id>` to remove its credentials.
+To stop a collector, `admin PUT /v1/collectors/<id> --data '{"enabled": false}'` (its next
+request is refused, apart from one already in progress, even with a token still within its
+15-minute life), then `admin DELETE /v1/collectors/<id>` to remove its credentials.
 
 ## People sign-in
 
@@ -342,7 +343,7 @@ An unknown role or level fails the deploy before anything changes. The setting r
 admin, read and export functions (environment variable `MUSTER_CLEARANCE`), and each refuses to
 start without a valid one: every request then gets a `500` and nothing is shown unmasked. Raising
 a ceiling takes effect at the next request after the deploy. Lowering one cannot take back what
-was already seen or exported; each export's audit line records the ceiling and roles it ran under.
+was already seen or exported; each export's audit lines record the ceiling and roles it ran under.
 
 **The administrator's ceiling is not a barrier against administrators.** They control the schema,
 so one could relabel a field `internal` and every role would then read it, history included (the
@@ -1125,7 +1126,11 @@ the deployment configuration (10,000 to 1,000,000,000):
 **When `read-inventory-units` fires:**
 
 1. Check whether a rebuild, an evidence restore, or a run of CSV exports was going on. Exports are
-   logged as `audit` lines in `/muster/<env>/export`.
+   logged as `audit` lines in `/muster/<env>/export`: `inventory.export.started` once the caller
+   is authorized, then `inventory.export.finished` with the status and a reason code. A started
+   line with no finished line for the same request id means the function was stopped before it
+   answered (out of memory, or its own timeout). A request the gateway refused (its limits) has
+   no audit line; it is only in the API access log.
 2. If not, look at the API access log as above: the second query names the busiest callers.
 3. If the reading is normal for your deployment, raise `alarms.inventoryReadUnitsPerHour`.
 
@@ -1245,6 +1250,19 @@ deployed runner's (and, when resuming, the run's).
      run. Fix the cause and start a new run into a fresh generation.
    - A **report** does not stop the run: a review whose decision is missing or not parked, a
      parked decision without its review, a to-do that already has a decision. Look at each.
+   - **Stop reasons and reports name storage keys by reference.** A key holds source and
+     observation ids, and an identifier claim's key holds the identifier's value and namespace,
+     so the run never logs or saves one. It names the key as `ref ` and 16 hex digits instead:
+     the start of the SHA-256 of the key's text. An S3 key is hashed as it is. A table key is
+     hashed as a JSON array of its two parts, `["<pk>","<sk>"]` with no spaces, so two different
+     keys never share a text. To check whether a key you suspect is the one meant, compute its
+     reference and compare: `printf '%s' '["SRC#cmdb","OBS#obs-1"]' | sha256sum | cut -c1-16`.
+     (A part that holds `"` or `\` needs a `\` before it, as in any JSON string.) A review is
+     named by its review id when its key is exactly the one its occurrence gives it, and
+     otherwise by reference. An asset id is named as it is once it has been checked to be one
+     (a type listing entry that does not hold one is named by reference). A stored value or
+     identifier is never named: a piece of evidence that fails its checks is named by its field
+     or identifier type and the check it failed.
      `unchecked-reviews` appears only on a run that had passed its review check before you
      upgraded to a version that also checks the month before the first schema activation; start
      a new run if you want that month checked.

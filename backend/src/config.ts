@@ -22,13 +22,13 @@ export interface BackendConfig {
   maintenance: { ingestion: boolean; configuration: boolean };
 }
 
-function required(name: string): string {
-  const v = process.env[name];
-  if (!v) throw new Error(`missing environment variable ${name}`);
-  return v;
-}
-
+/** Every setting, required or not, comes from `env`: a caller that passes its own gets those. */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig {
+  const required = (name: string): string => {
+    const v = env[name];
+    if (!v) throw new Error(`missing environment variable ${name}`);
+    return v;
+  };
   const num = (name: string, fallback: number) => {
     const raw = env[name];
     if (raw === undefined || raw === '') return fallback;

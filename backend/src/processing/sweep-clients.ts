@@ -6,8 +6,9 @@
  */
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { S3Client } from '@aws-sdk/client-s3';
+import { BOUNDED_REQUESTS } from '../store/bounded-requests.js';
 import { documentClient } from '../store/dynamo.js';
-import { addHardStop, BOUNDED_REQUESTS, type HardStop } from './hard-stop.js';
+import { addHardStop, type HardStop } from './hard-stop.js';
 
 /** One S3 read, every attempt and the body included. */
 export const OBJECT_READ_TIMEOUT_MS = 15_000;

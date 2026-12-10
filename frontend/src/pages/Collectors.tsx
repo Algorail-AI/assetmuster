@@ -129,11 +129,12 @@ function CollectorTable({
         </table>
         <div className="card-foot caption">
           <span>
-            <strong>Enable and disable take about 5 minutes</strong> to reach the API gateway.
+            <strong>Enable and disable take effect on the collector&apos;s next request</strong>,
+            apart from one already in progress.
           </span>{' '}
           <span>
-            <strong>Delete</strong> revokes the credentials; tokens already issued stop working
-            within about 20 minutes.
+            <strong>Delete</strong> revokes the credentials; a token already issued is refused from
+            then on, even within its 15-minute life.
           </span>
         </div>
       </div>
@@ -358,8 +359,9 @@ function DeleteCollector({
       </h2>
       <ul className="consequences">
         <li>
-          Its client credentials are revoked immediately and cannot be restored. Issued tokens stop
-          working within about 20 minutes.
+          Its client credentials are revoked immediately and cannot be restored. Its next request is
+          refused, apart from one already in progress, even with a token still within its 15-minute
+          life.
         </li>
         <li>
           {sourceNames(collector.sourceIds, sources)} will need another collector to keep reporting.
@@ -537,8 +539,8 @@ function SecretShownOnce({
           Collector <span className="mono">{collector.collectorId}</span> is registered
         </h1>
         <p className="muted">
-          It may submit for {sourceNames(collector.sourceIds, sources)}. It becomes usable at the
-          gateway within about 5 minutes.
+          It may submit for {sourceNames(collector.sourceIds, sources)}, from its first request with
+          a token. Disabling or deleting it takes effect on its next request.
         </p>
       </header>
       <div className="page-body">

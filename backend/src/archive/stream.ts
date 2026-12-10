@@ -7,6 +7,7 @@
  * and, after its retries, sends it to the dead-letter queue. The sweep catches whatever is left.
  */
 import type { DynamoDBBatchResponse, DynamoDBRecord, DynamoDBStreamEvent } from 'aws-lambda';
+import { failureFields } from '../error-log.js';
 import type { Logger } from '../logging.js';
 import type { ItemKey } from '../store/types.js';
 import type { ConfirmOutcome } from './confirm.js';
@@ -47,7 +48,7 @@ export async function handleStream(
       deps.log.error('stream confirmation failed', {
         pk: key.pk,
         sk: key.sk,
-        error: (err as Error).message,
+        ...failureFields(err),
       });
     }
     if (outcome === 'confirmed') confirmations++;

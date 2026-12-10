@@ -82,7 +82,10 @@ export interface ControlStore {
   deleteCollector(record: CollectorRecord): Promise<string>;
   listCollectors(): Promise<CollectorRecord[]>;
   getActiveSchema(): Promise<ActiveSchema | undefined>;
-  /** Stores a new version and makes it active; returns the version number. */
+  /**
+   * Stores a new version and makes it active; returns the version number. A pointer that is not
+   * a positive whole number throws SchemaUnavailable (503) before anything is written.
+   */
   putSchema(document: unknown, activatedAt: string): Promise<number>;
   /** Monotonic registry version (an ISO timestamp), bumped on any source or collector change. */
   getRegistryVersion(): Promise<string>;

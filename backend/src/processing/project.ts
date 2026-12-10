@@ -5,6 +5,7 @@
  * repeat run is a no-op.
  */
 import { indexChanges, indexItems, type IndexItem } from '../field-index.js';
+import { isUlid } from '../ids.js';
 import { ChangeLogCollision, changeItems } from './change-log.js';
 import { estimateItemBytes } from '../store/item-size.js';
 import type { Logger } from '../logging.js';
@@ -206,7 +207,11 @@ async function merge(
   const blocked = bytes > MAX_CURRENT_RECORD_BYTES;
   if (blocked) {
     count(deps.metrics, ProcessingMetric.blockedMerges);
-    deps.log.error('current record over budget; published a blocked envelope', { assetId, bytes });
+    // A damaged asset id is left out: the caller's log names the key by reference.
+    deps.log.error('current record over budget; published a blocked envelope', {
+      ...(isUlid(assetId) ? { assetId } : {}),
+      bytes,
+    });
   }
   const current = blocked ? blockedEnvelope(record, bytes) : record;
   const index = indexChanges(before, indexItems(current, schema.compiled));

@@ -15,6 +15,7 @@
  *   shard tries them first, by key, on its next turn, so a failure is retried by the next run even
  *   part-way through a pass that spans several runs. No entry is worked on twice in one run.
  */
+import { failureFields } from './error-log.js';
 import type { Logger } from './logging.js';
 import type {
   ItemKey,
@@ -116,7 +117,7 @@ export async function sweepShards<O extends string>(
 
   const reports = await mapLimit(shards, deps.budget.shardsInParallel, (shard) =>
     sweepShard(deps, shard, deadline, slice, perShard).catch((err: unknown): ShardReport<O> => {
-      deps.log.error('sweep shard failed', { shard, error: (err as Error).message });
+      deps.log.error('sweep shard failed', { shard, ...failureFields(err) });
       // It failed, but it did get its turn; rotation must move past it, not stick on it.
       return {
         shard,
@@ -198,7 +199,7 @@ async function sweepShard<O extends string>(
         shard,
         pk: key.pk,
         sk: key.sk,
-        error: (err as Error).message,
+        ...failureFields(err),
       });
     }
   };

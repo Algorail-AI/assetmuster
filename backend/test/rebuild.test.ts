@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs';
 import {
   canonicalJson,
+  normalize,
   parseConfigText,
   validateObservation,
   type CompiledSchema,
@@ -13,11 +14,12 @@ import {
   type NormalizedObservation,
 } from '@muster/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { evidenceKeys } from '../src/keys.js';
+import { evidenceKeys, keyRef } from '../src/keys.js';
 import { occurrenceArchiveBody } from '../src/occurrence.js';
 import { processTodo, type DecideDeps } from '../src/processing/decide.js';
 import { decisionObjectKey, processingKeys, reviewKey } from '../src/processing/keys.js';
 import type { Decision } from '../src/processing/model.js';
+import { ValidationFailure } from '../src/processing/validate.js';
 import { targetKeyOf } from '../src/processing/merge.js';
 import { compareInventories } from '../src/rebuild/compare.js';
 import {
@@ -30,6 +32,7 @@ import {
 } from '../src/rebuild/run.js';
 import type { CallTimes } from '../src/rebuild/timing.js';
 import type { SourceRecord } from '../src/store/types.js';
+import { createLogger, type Logger } from '../src/logging.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
 import { FakeRebuildStore, inventoryItems } from './rebuild-fakes.js';
@@ -145,13 +148,14 @@ async function rebuild(
   shards = 1,
   order: (round: number) => number[] = () => [...Array(shards).keys()],
   until?: string,
+  log: Logger = silentLog,
 ): Promise<RunSummary> {
   for (let round = 0; round < 5_000; round++) {
     for (const shard of rb.runs.has(runId) ? order(round) : [0]) {
       let calls = 0;
       const d: RebuildDeps = {
         store: rb,
-        log: silentLog,
+        log,
         now: () => new Date('2026-10-18T09:00:00.000Z'),
         remainingMs: () => (calls++ < callsPerInvocation ? RESERVE_MS + 1 : 0),
         targetTable: 'muster-dev-inventory-g2',
@@ -336,6 +340,58 @@ describe('repair rebuild: acceptance', () => {
       }),
     ]);
     expect(rb.target.size).toBe(0);
+  });
+
+  it('names an orphaned review by its id only when its whole key is the one its occurrence gives it', async () => {
+    const occ = {
+      sourceId: 'cmdb',
+      observationId: 'CANARY-obs-3Wp',
+      instance: '01JINST0000000000000000000',
+      receivedAt: '2026-10-02T00:00:00.000Z',
+    };
+    const real = reviewKey(occ);
+    store.reviews.set(`${real.pk}|${real.sk}`, { status: 'open', occurrence: occ });
+    // Damaged rows that end in the real review's id: another timestamp, and another month.
+    const otherTime = { pk: real.pk, sk: `2026-10-05T00:00:00.000Z#${real.reviewId}` };
+    const otherMonth = { pk: 'REVIEW#2026-09', sk: real.sk };
+    for (const key of [otherTime, otherMonth])
+      store.reviews.set(`${key.pk}|${key.sk}`, { status: 'open', occurrence: occ });
+    const s = await rebuild();
+    expect(s.done).toBe(true);
+    // September is walked first.
+    expect(s.reports.map((r) => r.detail)).toEqual([
+      expect.stringContaining(`(${keyRef(otherMonth)})`),
+      expect.stringContaining(`(review ${real.reviewId})`),
+      expect.stringContaining(`(${keyRef(otherTime)})`),
+    ]);
+    expect(s.reports.filter((r) => r.detail.includes(real.reviewId))).toHaveLength(1);
+    expect(JSON.stringify(s)).not.toContain('CANARY');
+  });
+
+  it('names a review by reference when its arrival time is not a real time, even if its key agrees', async () => {
+    const copied = [
+      // Not a time at all; and the form of one, on a day September does not have.
+      { observationId: 'obs-9', receivedAt: '2026-10-invalid' },
+      { observationId: 'obs-10', receivedAt: '2026-09-31T00:00:00.000Z' },
+    ].map(({ observationId, receivedAt }) => {
+      const occ = {
+        sourceId: 'cmdb',
+        observationId,
+        instance: '01JKNST0000000000000000009',
+        receivedAt,
+      };
+      const key = reviewKey(occ);
+      store.reviews.set(`${key.pk}|${key.sk}`, { status: 'open', occurrence: occ });
+      return key;
+    });
+    const s = await rebuild();
+    expect(s.done).toBe(true);
+    // September is walked first.
+    expect(s.reports.map((r) => r.detail)).toEqual([
+      expect.stringContaining(`(${keyRef({ pk: copied[1]!.pk, sk: copied[1]!.sk })})`),
+      expect.stringContaining(`(${keyRef({ pk: copied[0]!.pk, sk: copied[0]!.sk })})`),
+    ]);
+    for (const key of copied) expect(JSON.stringify(s)).not.toContain(key.reviewId);
   });
 
   it('checks the month before schema revision 1 was activated, and nothing older', async () => {
@@ -1080,6 +1136,55 @@ describe('repair rebuild: conditions that stop the run', () => {
     expect(occ.instance).toBeTruthy();
   });
 
+  it('a type listing entry that does not name a valid asset id, before it is used or saved', async () => {
+    const CANARY = 'CANARY-asset-5Rk';
+    const VALID = '01JASSET999999999999999999';
+    for (const [n, entry] of [
+      { sk: `ASSET#${CANARY}`, assetId: CANARY },
+      { sk: `ASSET#${CANARY}`, assetId: 7 },
+      { sk: `ASSET#${CANARY}` },
+      // A valid id, filed under a key that names another one.
+      { sk: `ASSET#${CANARY}`, assetId: VALID },
+    ].entries()) {
+      store = new FakeProcessingStore();
+      compiled = store.addSchema(1, SCHEMA);
+      store.pointers = { schemaRevision: '1', registryVersion: REGISTRY };
+      for (const s of ['cmdb', 'hv', 'scan']) store.registrations.set(s, source(s));
+      rb = new FakeRebuildStore(store);
+      deps.store = store;
+      await oneAsset();
+      const damaged = { pk: 'TYPE#virtual-system', ...entry };
+      const at = `${damaged.pk}\u0000${damaged.sk}`;
+      const realList = rb.listTypeAssets.bind(rb);
+      rb.listTypeAssets = async (t, c) => {
+        rb.target.set(at, structuredClone(damaged));
+        return realList(t, c);
+      };
+      const lines: string[] = [];
+      const s = await rebuild(
+        1_000_000,
+        'run-1',
+        1,
+        undefined,
+        undefined,
+        createLogger({ service: 'rebuild' }, (l) => lines.push(l)),
+      );
+      expect(s.stopped, `${n}`).toMatchObject({
+        phase: 'views',
+        reason: `a type listing entry (${keyRef(damaged)}) does not name a valid asset id`,
+      });
+      // Named by reference only: not in the summary, the saved run or the log.
+      expect(JSON.stringify(s), `${n}`).not.toContain(CANARY);
+      expect(JSON.stringify(rb.runs.get('run-1')), `${n}`).not.toContain(CANARY);
+      expect(lines.join('\n'), `${n}`).not.toContain(CANARY);
+      // Nothing was written under it.
+      expect(
+        [...rb.target.keys()].filter((key) => key.includes(CANARY) && key !== at),
+        `${n}`,
+      ).toEqual([]);
+    }
+  });
+
   it('an oversized archive object', async () => {
     const { occ, d } = await oneAsset();
     store.observations.delete(`${occ.sourceId}|${occ.observationId}`);
@@ -1092,6 +1197,150 @@ describe('repair rebuild: conditions that stop the run', () => {
     const realRead = rb.readObject.bind(rb);
     rb.readObject = async (k) => (k === archive ? { kind: 'oversized' as const } : realRead(k));
     expect((await rebuild()).stopped?.reason).toMatch(/is oversized/);
+  });
+
+  it('saves and logs a fixed reason for damaged stored evidence, never its content', async () => {
+    // Stored text can hold anything a collector sent: a parser's message quotes it, and a name
+    // read from a damaged item is part of it.
+    const CANARY = 'CANARY-stored-text-2Wn';
+    const lines: string[] = [];
+    const log = createLogger({ service: 'rebuild' }, (l) => lines.push(l));
+    const { occ, d, key } = await oneAsset();
+    const archive = evidenceKeys.occurrence(
+      occ.sourceId,
+      d.receivedAt,
+      occ.observationId,
+      occ.instance,
+    );
+    const evidence = rb.objects.get(archive)!;
+    const decision = store.decisionObjects.get(key)!;
+    const reasons: string[] = [];
+    const stopped = async (runId: string) => {
+      const reason = String(
+        (await rebuild(1_000_000, runId, 1, undefined, undefined, log)).stopped?.reason,
+      );
+      reasons.push(reason);
+      return reason;
+    };
+    // A decision archive that is not JSON, and one with a field its format does not have. Only
+    // the archive listing reads them: the table copy is removed.
+    store.decisions.clear();
+    store.decisionObjects.set(key, `{"note":${CANARY}}`);
+    expect(await stopped('a')).toMatch(/decision archive .* is invalid: .*not valid JSON$/);
+    // A capital letter sorts first, so the body is still canonical.
+    store.decisionObjects.set(key, decision.replace('{', `{"${CANARY}":1,`));
+    expect(await stopped('b')).toMatch(/unexpected field$/);
+    store.decisionObjects.set(key, decision);
+    // Evidence that is not JSON, and evidence whose schema revision is not a revision.
+    store.observations.delete(`${occ.sourceId}|${occ.observationId}`);
+    rb.objects.set(archive, `{"note":${CANARY}}`);
+    expect(await stopped('c')).toMatch(/unusable: .*not valid JSON$/);
+    rb.objects.set(
+      archive,
+      evidence.replace('"schemaRevision":"1"', `"schemaRevision":"${CANARY}"`),
+    );
+    expect(await stopped('d')).toMatch(/unusable: .*invalid schema revision$/);
+    expect(reasons.join('\n')).not.toContain(CANARY);
+    expect(lines.join('\n')).not.toContain(CANARY);
+  });
+
+  it('saves and logs evidence that fails its frozen rules by field and identifier type only, never a value', async () => {
+    const VALUE = 'CANARY-stored-value-6Tb';
+    const IDENT = 'canary_ident_2vx!';
+    const lines: string[] = [];
+    const log = createLogger({ service: 'rebuild' }, (l) => lines.push(l));
+    const { occ, d } = await oneAsset();
+    const archive = evidenceKeys.occurrence(
+      occ.sourceId,
+      d.receivedAt,
+      occ.observationId,
+      occ.instance,
+    );
+    const evidence = rb.objects.get(archive)!;
+    // Only the archive is read: the hot item is gone.
+    store.observations.delete(`${occ.sourceId}|${occ.observationId}`);
+    type Stored = {
+      attributes: Record<string, unknown>;
+      identifiers: Record<string, unknown>[];
+    };
+    const damaged = (change: (o: Stored) => void) => {
+      const body = JSON.parse(evidence) as { observation: Stored };
+      change(body.observation);
+      return canonicalJson(body);
+    };
+    rb.objects.set(
+      archive,
+      damaged((o) => {
+        o.attributes.environment = VALUE;
+      }),
+    );
+    const valued = await rebuild(1_000_000, 'v', 1, undefined, undefined, log);
+    expect(valued.stopped?.reason).toMatch(
+      /unusable: attribute environment holds a value its field does not allow$/,
+    );
+    rb.objects.set(
+      archive,
+      damaged((o) => {
+        const host = o.identifiers.find((i) => i.type === 'hostname')!;
+        host.value = IDENT;
+        host.normalized = normalize('hostname', IDENT);
+      }),
+    );
+    const named = await rebuild(1_000_000, 'w', 1, undefined, undefined, log);
+    expect(named.stopped?.reason).toMatch(/unusable: identifier hostname fails its type's checks$/);
+    // Not in the status, the saved run, or the log.
+    const everything = JSON.stringify([valued, named, [...rb.runs.values()], lines]);
+    for (const secret of [VALUE, 'canary_ident', 'staging', 'production'])
+      expect(everything).not.toContain(secret);
+  });
+
+  it('names a claimed identifier and a key that is not an occurrence archive key only by an opaque reference', async () => {
+    const lines: string[] = [];
+    const log = createLogger({ service: 'rebuild' }, (l) => lines.push(l));
+    const IDENT = 'vm-marker-ident-3x';
+    const NAMESPACE = 'hv-marker-ns-4y';
+    // Two decisions claiming one strong identifier, as in the test above, with markers in the
+    // identifier's value and in the attribute that namespaces it.
+    const marked = {
+      identifiers: { 'vm-id': IDENT },
+      attributes: { deviceName: 'w', hypervisor: NAMESPACE, cpuCount: 2 },
+    };
+    const first = await process(observe('cmdb', marked));
+    const other = await process(
+      observe('cmdb', { ...marked, identifiers: { 'vm-id': 'vm-0002' } }),
+    );
+    const d1 = decisionOf(first) as Decision & { assetId: string };
+    const forged = { ...d1, assetId: (decisionOf(other) as { assetId: string }).assetId };
+    store.decisions.get(`${first.sourceId}|${first.observationId}|${first.instance}`)!.decision =
+      forged;
+    store.decisionObjects.set(decisionObjectKey(first), canonicalJson(forged));
+    await process(observe('hv', marked));
+    const claimed = await rebuild(1_000_000, 'c', 1, undefined, undefined, log);
+    expect(claimed.stopped).toMatchObject({ phase: 'identity' });
+    expect(claimed.stopped?.reason).toMatch(
+      /^an identifier claim \(ref [0-9a-f]{16}\) is held by 01JASSET\d+ and claimed by 01JASSET\d+$/,
+    );
+    // An object listed among the occurrence archives at a key that is not one.
+    const KEY = 'MARKER-archive-key-5z';
+    rb.objects.set(`observations/2026-10-17/cmdb/${KEY}.json`, '{}');
+    const listed = await rebuild(1_000_000, 'k', 1, undefined, undefined, log);
+    expect(listed.stopped?.reason).toMatch(
+      /^an object listed with the occurrence archives \(ref [0-9a-f]{16}\) is not at an occurrence archive key$/,
+    );
+    const everything = JSON.stringify([claimed, listed, [...rb.runs.values()], lines]);
+    for (const secret of [IDENT, NAMESPACE, KEY]) expect(everything).not.toContain(secret);
+  });
+
+  it('stops for an operator, with a fixed reason, when a frozen schema revision cannot be used', async () => {
+    await oneAsset();
+    rb.getSchemaRevision = async (revision: string) => {
+      throw new ValidationFailure(`schema revision ${revision} does not compile`);
+    };
+    const s = await rebuild();
+    expect(s.stopped).toMatchObject({
+      phase: 'config',
+      reason: 'the active schema revision 1 is unusable: schema revision 1 does not compile',
+    });
   });
 
   it('a decision archive that is not canonical, unreadable, or holds another occurrence', async () => {
@@ -1130,7 +1379,7 @@ describe('repair rebuild: conditions that stop the run', () => {
     const s = await rebuild();
     expect(s.stopped).toMatchObject({
       phase: 'identity',
-      reason: expect.stringContaining('is claimed by'),
+      reason: expect.stringContaining('and claimed by'),
     });
   });
 

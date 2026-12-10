@@ -3,7 +3,8 @@ import type { AddressInfo } from 'node:net';
 import { DynamoDBClient, GetItemCommand } from '@aws-sdk/client-dynamodb';
 import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { addHardStop, BOUNDED_REQUESTS, SweepDeadline } from '../src/processing/hard-stop.js';
+import { addHardStop, SweepDeadline } from '../src/processing/hard-stop.js';
+import { BOUNDED_REQUESTS } from '../src/store/bounded-requests.js';
 import { readBoundedObject } from '../src/store/bounded-object.js';
 
 const credentials = { accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'secret' };

@@ -354,7 +354,11 @@ export const collectorUpdateSchema = z
   })
   .strict();
 
-/** Enable, disable, or re-scope a collector. Takes effect within the gateway's authorizer cache window. */
+/**
+ * Enable, disable, or re-scope a collector. Takes effect on the collector's next request, apart
+ * from one already in progress: ingest reads the record strongly on every request, and the
+ * gateway caches no authorizer result (ADR-0010).
+ */
 export async function updateCollector(
   deps: AdminDeps,
   collectorId: string,
@@ -432,8 +436,9 @@ function beingDeleted(collectorId: string): AdminResult {
  * side effect, and from then on ordinary updates are refused, so nothing can re-enable it;
  * (2) delete the app client, so no new tokens can be issued (already gone counts as done);
  * (3) remove the record and its client link, conditioned on the claimed version. A failure after
- * step 1 leaves a claimed record that a repeated DELETE resumes at step 2. Existing tokens expire
- * within minutes; the disabled record refuses them immediately at ingest.
+ * step 1 leaves a claimed record that a repeated DELETE resumes at step 2. From step 1 on, the
+ * collector's next request is refused, apart from one already in progress: a token still within
+ * its 15-minute life no longer grants permission to submit (ADR-0010).
  */
 export async function deleteCollector(
   deps: AdminDeps,

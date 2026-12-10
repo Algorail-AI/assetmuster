@@ -1284,12 +1284,24 @@ describe('CSV export', () => {
     const busy = /could not start, most likely because other exports are running/;
     for (const [status, message] of [
       [429, 'Too Many Requests'],
+      [503, 'Service Unavailable'],
       [500, 'Internal Server Error'],
     ] as const) {
       b.override['GET /v1/assets.csv'] = () => jsonResponse(status, { message });
       fireEvent.click(screen.getByRole('button', { name: 'Download CSV' }));
       expect(await screen.findByText(busy)).toBeTruthy();
     }
+    // Muster's own 503 (storage slow, the export out of time, the schema unreadable) says why
+    // and carries a request id: it is shown as it is, not as a busy signal.
+    b.override['GET /v1/assets.csv'] = () =>
+      jsonResponse(503, {
+        requestId: 'req-503',
+        error: 'the export did not finish in time; try again',
+      });
+    fireEvent.click(screen.getByRole('button', { name: 'Download CSV' }));
+    expect(await screen.findByText('req-503')).toBeTruthy();
+    expect(screen.getByText(/the export did not finish in time; try again/)).toBeTruthy();
+    expect(screen.queryByText(busy)).toBeNull();
     // Muster's own 500 carries a request id: that is a failure to report, not a busy signal.
     b.override['GET /v1/assets.csv'] = () =>
       jsonResponse(500, { requestId: 'req-500', error: 'internal error; quote the request id' });

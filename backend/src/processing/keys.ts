@@ -4,9 +4,49 @@
  * key's shape.
  */
 import { createHash } from 'node:crypto';
-import { canonicalJson, encodeKeyComponent, type NormalizedIdentifier } from '@muster/shared';
+import {
+  canonicalJson,
+  encodeKeyComponent,
+  OBSERVATION_ID_PATTERN,
+  SOURCE_ID_PATTERN,
+  type NormalizedIdentifier,
+} from '@muster/shared';
+import { isUlid } from '../ids.js';
+import { keyRef } from '../keys.js';
 
 const enc = encodeKeyComponent;
+
+/**
+ * What a log line may say about an occurrence read back from a shard index: its parts when each
+ * has the form ingest gives it, and otherwise only a reference to the key it came from, since a
+ * damaged key's text could be anything. Processing itself is unchanged either way.
+ */
+export function occurrenceLogFields(
+  occ: OccurrenceId,
+  key: { pk: string; sk: string },
+): Record<string, string> {
+  return occurrenceIsWellFormed(occ)
+    ? { sourceId: occ.sourceId, observationId: occ.observationId, instance: occ.instance }
+    : { key: keyRef(key) };
+}
+
+/** Whether every part of an occurrence has the form ingest gives it. */
+export function occurrenceIsWellFormed(occ: OccurrenceId): boolean {
+  return (
+    occ.sourceId.length <= 64 &&
+    SOURCE_ID_PATTERN.test(occ.sourceId) &&
+    OBSERVATION_ID_PATTERN.test(occ.observationId) &&
+    isUlid(occ.instance)
+  );
+}
+
+/** The same for an asset head's key: the asset id when it is a ULID, as Muster mints them. */
+export function assetLogFields(
+  assetId: string,
+  key: { pk: string; sk: string },
+): Record<string, string> {
+  return isUlid(assetId) ? { assetId } : { key: keyRef(key) };
+}
 
 /** 12-digit zero-padded generation, so byte order is numeric order (section 0). */
 export function gen12(n: number): string {

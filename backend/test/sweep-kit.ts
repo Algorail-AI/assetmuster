@@ -86,7 +86,8 @@ export function world() {
       if (!v.ok) throw new Error(JSON.stringify(v.problems));
       return store.ingest(
         v.observation as NormalizedObservation,
-        `01JINST${String(n).padStart(19, '0')}`,
+        // A well-formed ULID, as ingest mints: the sweeps log an occurrence's parts only then.
+        `01JKNST${String(n).padStart(19, '0')}`,
       );
     },
     decisionOf: (o: OccurrenceId) =>

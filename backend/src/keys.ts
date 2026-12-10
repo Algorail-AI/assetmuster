@@ -3,6 +3,7 @@
  * comes from data is percent-encoded with the same function the validator uses,
  * so keys are unambiguous and the validator's size guarantees hold.
  */
+import { createHash } from 'node:crypto';
 import { encodeKeyComponent } from '@muster/shared';
 
 const enc = encodeKeyComponent;
@@ -75,3 +76,16 @@ export const evidenceKeys = {
   occurrence: (sourceId: string, receivedAt: string, observationId: string, instance: string) =>
     `observations/${receivedAt.slice(0, 10)}/${component(sourceId)}/${component(observationId)}/${component(instance)}.json`,
 };
+
+/**
+ * A short, opaque reference to a storage key, for a log line or a saved stop reason that must
+ * not carry the key itself: keys hold source and observation ids, identifier values and their
+ * namespaces. It is `ref ` and the first 16 hex digits of the key's SHA-256. A table key is
+ * hashed as the JSON array of its two parts (`["<pk>","<sk>"]`), which no two keys share
+ * whatever their parts hold; an object key as its own text. An operator who has a candidate key
+ * computes the same reference (docs/operations/deployment.md) and compares.
+ */
+export function keyRef(key: string | { pk: string; sk: string }): string {
+  const text = typeof key === 'string' ? key : JSON.stringify([key.pk, key.sk]);
+  return `ref ${createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16)}`;
+}

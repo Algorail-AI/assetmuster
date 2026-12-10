@@ -507,6 +507,29 @@ describe('searchAssets', () => {
     expect(time.now).toBe(SEARCH_HARD_STOP_MS);
   });
 
+  it('gives its schema read the deadline, and answers 503 when that read runs into the hard stop', async () => {
+    const time = testTime();
+    let queries = 0;
+    const base = fakeStore([record(1, { hostname: 'a' })]).store;
+    const slow: SearchStore = {
+      ...base,
+      // A schema read still running at the stop is cancelled there; one without the deadline
+      // would run on past it.
+      getActiveSchema: async (deadline?: Deadline) => {
+        if (!deadline) return base.getActiveSchema();
+        await time.takes(SEARCH_HARD_STOP_MS + 5_000, deadline);
+        return base.getActiveSchema();
+      },
+      queryIndex: async (...a) => {
+        queries++;
+        return base.queryIndex(...a);
+      },
+    };
+    const r = await search(slow, { sort: 'hostname' }, time.clock);
+    expect(r.statusCode).toBe(503);
+    expect([queries, time.now]).toEqual([0, SEARCH_HARD_STOP_MS]);
+  });
+
   it('cancels an index query still running at the hard stop, and reads no records', async () => {
     const time = testTime();
     let reads = 0;
@@ -688,6 +711,30 @@ describe('searchAssets refusals, before the index is read', () => {
       const r = await refused(q);
       expect(r.statusCode).toBe(403);
       expect(JSON.stringify(r.body)).not.toContain('a@example.com');
+    }
+  });
+
+  it('refuses an unknown field or type on its parameter with a fixed message that does not repeat it', async () => {
+    const CANARY = 'CANARY-field-typed-by-mistake-5Wd';
+    const cases: [Partial<SearchQuery>, string, string][] = [
+      [{ where: [`${CANARY}:equals:x`] }, 'where[0]', 'not a field of server'],
+      [
+        { where: ['hostname:equals:web', `${CANARY}:startsWith:x`] },
+        'where[1]',
+        'not a field of server',
+      ],
+      [{ sort: CANARY }, 'sort', 'not a field of server'],
+      [
+        { type: `boat-${CANARY}`, sort: 'hostname' },
+        'type',
+        'not an asset type in the active schema',
+      ],
+    ];
+    for (const [q, path, message] of cases) {
+      const r = await refused(q);
+      expect(r.statusCode, path).toBe(400);
+      expect(JSON.stringify(r.body), path).not.toContain(CANARY);
+      expect((r.body as { problems: unknown[] }).problems, path).toEqual([{ path, message }]);
     }
   });
 
@@ -878,6 +925,44 @@ describe('DynamoReadStore search reads', () => {
         until(() => false),
       ),
     ).rejects.toThrow('ProvisionedThroughputExceeded');
+  });
+
+  it('gives the schema reads and the type listing the deadline too', async () => {
+    // As the SDK does: a call given an abort signal fails when the signal fires.
+    const sent: any[] = [];
+    const client = {
+      send: (cmd: any, options?: { abortSignal?: AbortSignal }) => {
+        sent.push(cmd);
+        return new Promise((_, reject) => {
+          const signal = options?.abortSignal;
+          if (!signal) return reject(new Error('the call was not given the deadline'));
+          signal.addEventListener('abort', () =>
+            reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' })),
+          );
+        });
+      },
+    };
+    const store = new DynamoReadStore(client as never, TABLES);
+    for (const call of [
+      (d: Deadline) => store.getActiveSchema(d),
+      (d: Deadline) => store.listType('server', undefined, 10, d),
+    ]) {
+      const stop = new AbortController();
+      const outcome = call({ expired: () => stop.signal.aborted, signal: stop.signal }).catch(
+        (err: unknown) => err,
+      );
+      await new Promise((r) => setImmediate(r));
+      stop.abort();
+      expect(await outcome).toBeInstanceOf(ReadDeadline);
+    }
+    // Past the deadline, nothing is sent at all.
+    sent.length = 0;
+    const passed = until(() => true);
+    await expect(store.getActiveSchema(passed)).rejects.toBeInstanceOf(ReadDeadline);
+    await expect(store.listType('server', undefined, 10, passed)).rejects.toBeInstanceOf(
+      ReadDeadline,
+    );
+    expect(sent).toHaveLength(0);
   });
 
   it('starts no index query, nor a further page of one, once its deadline has passed', async () => {

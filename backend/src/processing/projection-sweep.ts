@@ -15,11 +15,14 @@
  *   compare-and-swap on the head.
  * - Paused with the pipeline, like the to-do sweep and the re-merge pass.
  */
+import { failureFields } from '../error-log.js';
+import { isUlid } from '../ids.js';
+import { keyRef } from '../keys.js';
 import type { Logger } from '../logging.js';
 import type { ItemKey, SweepCheckpointStore } from '../store/types.js';
 import type { ShardReport } from '../sweep.js';
 import type { HardStop } from './hard-stop.js';
-import { assetIdOfHeadKey, PROJECT_PENDING_SHARDS } from './keys.js';
+import { assetIdOfHeadKey, assetLogFields, PROJECT_PENDING_SHARDS } from './keys.js';
 import { count, ProcessingMetric, type ProcessingMetricsWriter } from './metrics.js';
 import type { ProcessingStore } from './ports.js';
 import type { ProjectPendingIndex } from './project-pending-index.js';
@@ -97,13 +100,13 @@ export async function runProjectionSweep(
           const assetId = assetIdOfHeadKey(key.pk, key.sk);
           if (!assetId) {
             count(tally, ProcessingMetric.corruption);
+            // Damaged: its text could be anything, so it is named only by reference.
             log.error('an entry in a projection shard is not an asset head; skipped', {
-              pk: key.pk,
-              sk: key.sk,
+              key: keyRef(key),
             });
             return 'malformed';
           }
-          const alog = log.child({ assetId });
+          const alog = log.child(assetLogFields(assetId, key));
           try {
             const pending = await deps.store.projectionPending(assetId);
             if (pending !== 'pending') {
@@ -135,18 +138,27 @@ export async function runProjectionSweep(
               // counted here.
               if (err instanceof ValidationFailure)
                 count(tally, ProcessingMetric.validationFailures);
+              // These three carry fixed text and asset ids only, so their text is logged when the
+              // asset id is well formed; for a damaged one, only which of the three it was.
               alog.error('projection stopped for an operator', {
                 outcome: 'stopped',
-                error: err.message,
-                errorName: err.name,
+                ...(isUlid(assetId)
+                  ? { error: err.message }
+                  : {
+                      reason:
+                        err instanceof ValidationFailure
+                          ? 'validation-failure'
+                          : err instanceof MissingMarkerError
+                            ? 'missing-marker'
+                            : 'change-log-collision',
+                    }),
               });
               return 'stopped';
             }
             count(tally, ProcessingMetric.failures);
             alog.error('projection failed; will retry', {
               outcome: 'retry',
-              error: (err as Error).message,
-              errorName: (err as Error).name,
+              ...failureFields(err),
             });
             return 'retry';
           }

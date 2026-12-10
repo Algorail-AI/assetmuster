@@ -12,7 +12,7 @@ import {
   UpdateCommand,
   type DynamoDBDocumentClient,
 } from '@aws-sdk/lib-dynamodb';
-import { compileSchema } from '@muster/shared';
+import { compileSchema, type CompiledSchema } from '@muster/shared';
 import { controlKeys, observationKeys } from '../keys.js';
 import { readBoundedObject } from '../store/bounded-object.js';
 import { estimateItemBytes } from '../store/item-size.js';
@@ -29,6 +29,7 @@ import type {
   ProcessingStore,
   RawObservationItem,
 } from './ports.js';
+import { isRevision, ValidationFailure } from './validate.js';
 import { emptyView } from './views.js';
 
 type TransactItem = NonNullable<
@@ -183,16 +184,23 @@ export class DynamoProcessingStore implements ProcessingStore {
   async getSchemaRevision(revision: string): Promise<FrozenSchema | undefined> {
     const cached = this.schemas.get(revision);
     if (cached) return cached;
-    const n = Number(revision);
-    if (!Number.isSafeInteger(n) || n < 1) return undefined;
+    if (!isRevision(revision)) return undefined;
     // Revisions are immutable, so a worker may cache them (section 4).
-    const item = await this.get(this.t.control, controlKeys.schemaVersion(n));
+    const item = await this.get(this.t.control, controlKeys.schemaVersion(Number(revision)));
     if (!item) return undefined;
+    // A stored revision that no longer compiles is damage, not a passing failure: retrying cannot
+    // help, so it stops the work item for an operator. The compiler's message quotes the document.
+    let compiled: CompiledSchema;
+    try {
+      compiled = compileSchema(item.document);
+    } catch {
+      throw new ValidationFailure(`schema revision ${revision} does not compile`);
+    }
     const document = item.document as { schemaVersion?: unknown };
     const frozen: FrozenSchema = {
       revision,
       schemaVersion: String(document.schemaVersion),
-      compiled: compileSchema(item.document),
+      compiled,
     };
     this.schemas.set(revision, frozen);
     return frozen;

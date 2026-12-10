@@ -1,14 +1,14 @@
 import { canonicalJson } from '@muster/shared';
 import type { DynamoDBRecord } from 'aws-lambda';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { observationKeys } from '../src/keys.js';
+import { keyRef, observationKeys } from '../src/keys.js';
 import {
   DEFAULT_DECISION_ARCHIVE_BUDGET,
   runDecisionArchiveSweep,
   type DecisionArchiveBudget,
   type DecisionArchiveDeps,
 } from '../src/processing/decision-archive-sweep.js';
-import { processTodo, type DecideDeps } from '../src/processing/decide.js';
+import { archiveDecision, processTodo, type DecideDeps } from '../src/processing/decide.js';
 import { createHandler } from '../src/processing/handler.js';
 import { SweepDeadline, type HardStop } from '../src/processing/hard-stop.js';
 import {
@@ -166,15 +166,45 @@ describe('the decision-archive sweep (ADR-0017 sections 10 and 12)', () => {
     expect(emitted[1]!.ArchiveMismatches).toBe(1);
   });
 
-  it('counts a key that is not a decision as corruption and skips it', async () => {
-    index.extra.push({
-      shard: 'D00',
-      key: observationKeys.todo('cmdb', 'x', 'y'),
-      receivedAt: '2026-10-17T11:00:00.000Z',
-    });
+  it('names the differing archive copy of a damaged occurrence only by reference', async () => {
+    const occ = await uncopied(10 * MIN);
+    const damaged = { ...occ, instance: 'CANARY-not-a-ulid' };
+    const key = decisionObjectKey(damaged);
+    w.store.decisionObjects.set(key, '{"tampered":true}');
+    const out = await archiveDecision(
+      { store: w.store, metrics: {}, now: w.now },
+      { ...w.decisionOf(occ)!, instance: damaged.instance },
+      rec.log,
+    );
+    expect(out).toBe('mismatch');
+    const line = rec.lines.find((l) => l.msg.includes('differs from the decision'));
+    expect(line?.fields).toMatchObject({ key: keyRef(key) });
+    expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
+  });
+
+  it('counts a key that is not a decision as corruption and skips it, naming it only by reference', async () => {
+    const key = observationKeys.todo('cmdb-CANARY-src', 'CANARY-obs-7Qd', 'y');
+    index.extra.push({ shard: 'D00', key, receivedAt: '2026-10-17T11:00:00.000Z' });
     const r = await runDecisionArchiveSweep(deps({ shards: ['D00'] }));
     expect(r.outcomes).toEqual({ malformed: 1 });
     expect(emitted[0]!.Corruption).toBe(1);
+    const line = rec.lines.find((l) => l.msg.includes('is not a decision'));
+    expect(line?.fields).toMatchObject({ key: keyRef(key) });
+    // The key holds source and observation ids: neither part reaches the log.
+    expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
+  });
+
+  it("names a decision's parts in its log lines only when each has ingest's form", async () => {
+    const key = processingKeys.decision({
+      sourceId: 'cmdb',
+      observationId: 'obs-1',
+      instance: 'CANARY-not-a-ulid',
+    });
+    index.extra.push({ shard: 'D00', key, receivedAt: '2026-10-17T11:00:00.000Z' });
+    await runDecisionArchiveSweep(deps({ shards: ['D00'] }));
+    expect(rec.lines.length).toBeGreaterThan(0);
+    expect(rec.lines.some((l) => l.fields.key === keyRef(key))).toBe(true);
+    expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
   });
 
   it('stops for an operator on an invalid decision, or one filed under the wrong shard', async () => {

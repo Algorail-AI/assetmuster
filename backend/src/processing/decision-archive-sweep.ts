@@ -19,6 +19,8 @@
  * - It keeps running while processing is paused, so rebuild and restore can wait for it to drain
  *   the `D` shards (section 13), except during an evidence restore, when the deployment stops it.
  */
+import { failureFields } from '../error-log.js';
+import { keyRef } from '../keys.js';
 import type { Logger } from '../logging.js';
 import type { ItemKey, PendingPage, SweepCheckpointStore } from '../store/types.js';
 import type { ShardIndex, ShardReport } from '../sweep.js';
@@ -28,6 +30,7 @@ import {
   DECISION_ARCHIVE_SHARDS,
   decisionOccurrenceOfKey,
   occurrenceIdentity,
+  occurrenceLogFields,
   shardOf,
   type OccurrenceId,
 } from './keys.js';
@@ -133,14 +136,15 @@ export async function runDecisionArchiveSweep(
           const occ = decisionOccurrenceOfKey(key.pk, key.sk);
           if (!occ) {
             count(tally, ProcessingMetric.corruption);
+            // Named by reference only: a key holds source and observation ids.
             log.error('an entry in a decision shard is not a decision; skipped', {
-              pk: key.pk,
-              sk: key.sk,
+              key: keyRef(key),
             });
             return 'malformed';
           }
-          const outcome = await archiveOne(deps, archive, log.child({ ...occ }), occ);
-          log.info('decision handled', { ...occ, outcome });
+          const fields = occurrenceLogFields(occ, key);
+          const outcome = await archiveOne(deps, archive, log.child(fields), occ);
+          log.info('decision handled', { ...fields, outcome });
           return outcome;
         };
       },
@@ -193,10 +197,7 @@ async function archiveOne(
       return 'stopped';
     }
     count(tally, ProcessingMetric.failures);
-    log.error('archiving the decision failed; will retry', {
-      error: (err as Error).message,
-      errorName: (err as Error).name,
-    });
+    log.error('archiving the decision failed; will retry', failureFields(err));
     return 'retry';
   }
 }
