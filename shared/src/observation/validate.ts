@@ -150,14 +150,16 @@ const KEY_RULES: Record<string, (key: string) => boolean> = {
  * A structural problem as a collector sees it: fixed text (issues.ts), at a path that holds no
  * text of the caller's. A key of `attributes` or `identifiers` is the caller's: it stays in the
  * path only when it is a well-formed name, so a malformed one is reported at `attributes` or
- * `identifiers` itself. An unknown member is reported at the object that holds it, unnamed.
+ * `identifiers` itself, as a malformed key: the problem with its value would describe a value
+ * the path no longer names. An unknown member is reported at the object that holds it, unnamed.
  */
 function envelopeIssueProblem(issue: z.core.$ZodIssue): ObservationProblem {
-  let path: readonly PropertyKey[] =
+  const path: readonly PropertyKey[] =
     issue.code === 'invalid_key' ? issue.path.slice(0, -1) : issue.path;
   const [member, key] = path;
   const rule = typeof member === 'string' ? KEY_RULES[member] : undefined;
-  if (rule && path.length > 1 && !(typeof key === 'string' && rule(key))) path = path.slice(0, 1);
+  if (rule && path.length > 1 && !(typeof key === 'string' && rule(key)))
+    return { path: formatZodPath(path.slice(0, 1)), message: MALFORMED_KEY_MESSAGE };
   return { path: formatZodPath(path), message: fixedIssueMessage(issue) };
 }
 

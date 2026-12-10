@@ -82,14 +82,21 @@ export function parseSchemaDocument(raw: unknown): {
   document?: InventorySchemaDocument;
   problems: SchemaProblem[];
 } {
+  const problems: SchemaProblem[] = [];
+  const document = parseStructure(raw, (path, message) => problems.push({ path, message }));
+  return document ? { document, problems: [] } : { problems };
+}
+
+/** parseSchemaDocument, reporting each structural problem as it is formatted: `bad` may stop it by throwing. */
+function parseStructure(raw: unknown, bad: Report): InventorySchemaDocument | undefined {
   const result = inventorySchemaDocument.safeParse(raw, { reportInput: true });
-  if (result.success) return { document: result.data, problems: [] };
-  return {
-    problems: result.error.issues.map((issue) => ({
-      path: formatZodPath(issue.path),
-      message: isNonFiniteNumberIssue(issue) ? UNSTORABLE_NUMBER_MESSAGE : issue.message,
-    })),
-  };
+  if (result.success) return result.data;
+  for (const issue of result.error.issues)
+    bad(
+      formatZodPath(issue.path),
+      isNonFiniteNumberIssue(issue) ? UNSTORABLE_NUMBER_MESSAGE : issue.message,
+    );
+  return undefined;
 }
 
 /**
@@ -355,15 +362,16 @@ class ProblemListFull extends Error {}
  * both the shape and the number rule refuse) is listed once, and counted once.
  *
  * Muster's own checks stop at the first distinct problem past the cap, so the work, not only the
- * answer, is bounded. The schema library's parse (parseSchemaDocument) still collects every issue
- * it finds: its work is bounded by the document's size, which the API limits to 2 MiB before this
- * runs (MAX_ADMIN_BODY_BYTES), and the CLI reads the administrator's own file.
+ * answer, is bounded. The schema library's parse still collects every issue it finds: its work is
+ * bounded by the document's size, which the API limits to 2 MiB before this runs
+ * (MAX_ADMIN_BODY_BYTES), and the CLI reads the administrator's own file. Its issues are then
+ * formatted one at a time into the same reporter, so that formatting stops at the cap as well.
  */
 export function admissionProblems(raw: unknown): {
   document?: InventorySchemaDocument;
   problems: SchemaProblem[];
 } {
-  const parsed = parseSchemaDocument(raw);
+  let document: InventorySchemaDocument | undefined;
   const problems: SchemaProblem[] = [];
   const seen = new Set<string>();
   // Counted and compared uncut, so two problems that differ only past the cut are both counted.
@@ -375,14 +383,15 @@ export function admissionProblems(raw: unknown): {
     problems.push({ path: cut(path), message: cut(message) });
   };
   try {
-    if (parsed.document) schemaRules(parsed.document, report);
-    else for (const p of parsed.problems) report(p.path, p.message);
+    // The library's issues go straight to the reporter, so formatting stops at the cap too.
+    document = parseStructure(raw, report);
+    if (document) schemaRules(document, report);
     checkAdmissionRules(raw, report);
   } catch (err) {
     if (!(err instanceof ProblemListFull)) throw err;
     problems.push(MORE_PROBLEMS_LEFT_OUT);
   }
-  return parsed.document ? { document: parsed.document, problems } : { problems };
+  return document ? { document, problems } : { problems };
 }
 
 /** compileSchema for a document being admitted: also refuses what checkAdmissionRules refuses. */

@@ -1064,9 +1064,12 @@ describe('validateObservation: messages name the rule, never its settings or the
       { path: 'identifiers', message: 'has a key that is not a well-formed name' },
     ]);
     noCanary(r.problems);
-    // Where the envelope's own format refuses the member's value, the same.
+    // Where the envelope's own format refuses the member's value, the same: the key is what is
+    // reported, since a problem with the value would describe a value the path does not name.
     const empty = obs({ identifiers: { [type]: '' } });
-    expect(empty.problems).toEqual([{ path: 'identifiers', message: 'is empty' }]);
+    expect(empty.problems).toEqual([
+      { path: 'identifiers', message: 'has a key that is not a well-formed name' },
+    ]);
     noCanary(empty.problems);
     // At 64 characters a name is well-formed, and names the place.
     const at64 = `a${KEY}`.padEnd(64, 'x');
