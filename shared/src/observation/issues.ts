@@ -33,16 +33,22 @@ const EXPECTED: Record<string, string> = {
 };
 
 /**
- * True for the library's refusal of Infinity or -Infinity where it expected a number: what a
- * literal such as `1e400` parses to. Needs the issue's input (`reportInput`).
+ * True for the library's refusal of Infinity or -Infinity where it expected a number (an integer
+ * too: the library calls that a number as well): what a literal such as `1e400` parses to. Where
+ * it expected something else, a string say, no number would do, so the ordinary wrong-type
+ * message stands. Needs the issue's input (`reportInput`).
  */
 export function isNonFiniteNumberIssue(issue: Issue): boolean {
   return (
     issue.code === 'invalid_type' &&
+    issue.expected === 'number' &&
     typeof issue.input === 'number' &&
     !Number.isFinite(issue.input)
   );
 }
+
+/** The problem for a key of `attributes` or `identifiers` that is not a well-formed name. */
+export const MALFORMED_KEY_MESSAGE = 'has a key that is not a well-formed name';
 
 /** A bound from Muster's own schema (never the caller's), as text. */
 function bound(n: number | bigint): string {
@@ -64,7 +70,7 @@ export function fixedIssueMessage(issue: Issue): string {
       // The members are not named: their names are the caller's text.
       return 'has a member that is not part of the format';
     case 'invalid_key':
-      return 'has a key that is not a well-formed name';
+      return MALFORMED_KEY_MESSAGE;
     case 'invalid_value':
       return 'is not one of the allowed values';
     case 'invalid_format':

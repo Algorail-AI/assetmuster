@@ -14,7 +14,10 @@ Muster refuses to activate a schema that fails validation, and it reports its pr
 once with a path into the file, so a fix is usually one pass rather than a loop. The list stops
 at 100 problems (the shape and cross-reference problems first, then numbers that cannot be
 stored), with a last entry saying more were left out; a path or message longer than 500
-characters is cut short. Activation and the `validate` and `json` commands report the same list.
+characters is cut short. In a path, a key other than a plain name (a letter or `_`, then letters,
+digits, `_` or `-`) is quoted in brackets, as in `extra["a.b"]`, so a key `a.b` and a key `b`
+inside a key `a` never share a path. Activation and the `validate` and `json` commands report the
+same list.
 
 ## The document
 
@@ -269,7 +272,8 @@ Muster's own words (`attributes.environment: is not one of the allowed values`),
 count or a list position: never the field's settings, never the value, and never other text
 from the observation, such as the name of a member the format does not have. A path holds only the place: a member the format defines, a
 list position, or a field or identifier type by its name, kept only when that key is a
-well-formed name. A malformed key is reported at `attributes` or `identifiers` without it, and
+well-formed name: one that meets every naming rule for its kind, the 64-character limit and the
+reserved names included. A malformed key is reported at `attributes` or `identifiers` without it, and
 an unknown member at the object that holds it, unnamed. So a problem carries no value and no
 other text from the observation, except a well-formed field or identifier type name in its path,
 which makes problems safe to log. The schema says what the settings are. Without `--source`, each

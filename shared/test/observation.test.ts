@@ -12,6 +12,7 @@ import {
   type SourceRegistration,
 } from '../src/observation/validate.js';
 import { UNSTORABLE_NUMBER_MESSAGE } from '../src/observation/numbers.js';
+import { FORBIDDEN_KEY_MESSAGE } from '../src/observation/values.js';
 import { compileSchema, validateSchema, type CompiledSchema } from '../src/schema/compile.js';
 import { loadSchemaFile } from '../src/schema/load.js';
 
@@ -796,6 +797,20 @@ describe('validateObservation: numbers must be stored exactly', () => {
       { path: 'attributes.n', message: UNSTORABLE_NUMBER_MESSAGE },
     ]);
   });
+
+  it('keeps the wrong-type message for an infinite number where no number would do', () => {
+    // A member that holds text: no advice to send a number that can be stored.
+    const at = JSON.parse(
+      '{"sourceId":"example-cmdb","observationId":"o","observedAt":1e400,"assetType":"x"}',
+    ) as unknown;
+    expect(v(s, cmdb, at).problems).toEqual([{ path: 'observedAt', message: 'expected a string' }]);
+    expect(run('"collectorId":-1e400').problems).toEqual([
+      { path: 'collectorId', message: 'expected a string' },
+    ]);
+    expect(run('"identifiers":{"h":1e400}').problems).toEqual([
+      { path: 'identifiers.h', message: 'expected a string' },
+    ]);
+  });
 });
 
 describe('validateObservation: messages name the rule, never its settings or the value', () => {
@@ -1036,6 +1051,30 @@ describe('validateObservation: messages name the rule, never its settings or the
     ]);
   });
 
+  it('for a key past the 64-character limit, or a reserved name: at its parent, unnamed', () => {
+    // Each fits the name pattern; only the whole naming rule tells it from a field or type name.
+    const field = `a${KEY}`.padEnd(65, 'x');
+    const type = `a${KEY.toLowerCase()}`.padEnd(65, 'x');
+    const r = obs({
+      attributes: { [field]: 1, toString: 2, [`a${KEY}.valueOf`]: 3 },
+      identifiers: { [type]: 'x' },
+    });
+    expect(r.problems).toEqual([
+      { path: 'attributes', message: 'has a key that is not a well-formed name' },
+      { path: 'identifiers', message: 'has a key that is not a well-formed name' },
+    ]);
+    noCanary(r.problems);
+    // Where the envelope's own format refuses the member's value, the same.
+    const empty = obs({ identifiers: { [type]: '' } });
+    expect(empty.problems).toEqual([{ path: 'identifiers', message: 'is empty' }]);
+    noCanary(empty.problems);
+    // At 64 characters a name is well-formed, and names the place.
+    const at64 = `a${KEY}`.padEnd(64, 'x');
+    expect(obs({ attributes: { [at64]: 1 } }).problems).toEqual([
+      { path: `attributes.${at64}`, message: 'unknown field' },
+    ]);
+  });
+
   it('for an attribute reported but not in scope: at the attribute, and the message names nothing', () => {
     const r = obs({ attributes: { setcanaryVendor: 'acme' }, scope: ['kind'] });
     expect(r.problems).toEqual([
@@ -1115,6 +1154,49 @@ describe('validateObservation: a refused or unknown asset type stops validation'
     expect(
       v(schema, cmdb, base({ ...malformed, observationId: '' })).problems.map((p) => p.path),
     ).toEqual(['observationId', 'scope', 'identifiers.hostname', 'identifiers', 'attributes']);
+  });
+
+  it('reports only the asset type problem when attributes, identifiers or scope would fail the nesting walk', () => {
+    let deep: unknown = 'leaf';
+    for (let i = 0; i < 50; i++) deep = { a: deep };
+    const cycle: Record<string, unknown> = {};
+    cycle.self = cycle;
+    for (const members of [
+      { attributes: { prototype: {} } },
+      { attributes: JSON.parse('{"__proto__":{"polluted":true}}') as unknown },
+      { attributes: { 'cloud.tags': deep } },
+      { attributes: { ['k\udc00']: 1 } },
+      { identifiers: { constructor: 'x' } },
+      { scope: [cycle] },
+    ]) {
+      const label = Object.keys(members)[0];
+      expect(
+        v(schema, cmdb, base({ ...members, assetType: 'no-such-type' })).problems,
+        label,
+      ).toEqual([{ path: 'assetType', message: 'unknown asset type' }]);
+      expect(
+        v(schema, { ...cmdb, allowedAssetTypes: ['cloud-resource'] }, base(members)).problems,
+        label,
+      ).toEqual([
+        { path: 'assetType', message: 'this source is not registered to report this asset type' },
+      ]);
+    }
+  });
+
+  it('walks those members once the type is allowed, and reports at the member in fixed text', () => {
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const attributes = JSON.parse(`{"cloud.tags":{"${key}":1}}`) as unknown;
+      expect(v(schema, cmdb, base({ attributes })).problems, key).toEqual([
+        { path: 'attributes', message: FORBIDDEN_KEY_MESSAGE },
+      ]);
+    }
+    // With the envelope's other members malformed too, both, in one round.
+    expect(
+      v(schema, cmdb, base({ observationId: '', identifiers: { prototype: 'x' } })).problems,
+    ).toEqual([
+      { path: 'observationId', message: 'is not in the required format' },
+      { path: 'identifiers', message: FORBIDDEN_KEY_MESSAGE },
+    ]);
   });
 
   it('keeps only what was found before the asset type: source, times and context', () => {

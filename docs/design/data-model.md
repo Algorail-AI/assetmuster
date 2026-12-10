@@ -115,10 +115,12 @@ only: stored observations are never checked against them again, so rebuilds and 
 evidence accepted before them unchanged. A refusal message names the rule in Muster's own words,
 never the field's settings (allowed values, patterns, bounds), never the value, and never other
 text from the observation: an unknown member is reported, unnamed, at the object that holds it,
-and a key of `attributes` or `identifiers` that is not a well-formed name at that member, without
-the key. Once an asset type is unknown, or one the source may not report, nothing about the
-observation's attributes, identifiers or scope is reported, not even their shape: the envelope's
-other members and the asset type are checked before those are parsed.
+and a key of `attributes` or `identifiers` that is not a well-formed name (one that meets every
+naming rule for its kind, the 64-character limit and the reserved names included) at that
+member, without the key. Once an asset type is unknown, or one the source may not report,
+nothing about the observation's attributes, identifiers or scope is reported, not even their
+shape or nesting: the envelope's other members and the asset type are checked before those are
+walked or parsed.
 
 **Frozen interpretation.** At ingestion Muster records, inside the stored observation, everything
 needed to interpret it the same way later: the effective `observationMode`, the effective `scope`

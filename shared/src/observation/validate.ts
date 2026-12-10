@@ -11,9 +11,9 @@ import { normalize } from '../normalize/index.js';
 import { matcherFor } from '../pattern/index.js';
 import type { CompiledSchema } from '../schema/compile.js';
 import {
-  KEBAB_PATTERN,
+  isFieldName,
+  isTypeName,
   LIMITS,
-  NAME_PATTERN,
   type IdentifierTypeDefinition,
   type Normalization,
 } from '../schema/definition.js';
@@ -23,7 +23,7 @@ import {
   observationHeaderSchema,
   type ObservationEnvelope,
 } from './envelope.js';
-import { fixedIssueMessage } from './issues.js';
+import { fixedIssueMessage, MALFORMED_KEY_MESSAGE } from './issues.js';
 import { unstorableNumberProblem } from './numbers.js';
 import {
   isValidDateTime,
@@ -137,10 +137,13 @@ function formatZodPath(path: readonly PropertyKey[]): string {
   return out || '(envelope)';
 }
 
-/** The name each keyed member's keys must have: a field name, or an identifier type's. */
-const KEY_PATTERNS: Record<string, RegExp> = {
-  attributes: NAME_PATTERN,
-  identifiers: KEBAB_PATTERN,
+/**
+ * The rule each keyed member's keys must meet, in full (the length limit and reserved names
+ * included): a field name's, or an identifier type's.
+ */
+const KEY_RULES: Record<string, (key: string) => boolean> = {
+  attributes: isFieldName,
+  identifiers: isTypeName,
 };
 
 /**
@@ -153,22 +156,39 @@ function envelopeIssueProblem(issue: z.core.$ZodIssue): ObservationProblem {
   let path: readonly PropertyKey[] =
     issue.code === 'invalid_key' ? issue.path.slice(0, -1) : issue.path;
   const [member, key] = path;
-  const pattern = typeof member === 'string' ? KEY_PATTERNS[member] : undefined;
-  if (pattern && path.length > 1 && !(typeof key === 'string' && pattern.test(key)))
-    path = path.slice(0, 1);
+  const rule = typeof member === 'string' ? KEY_RULES[member] : undefined;
+  if (rule && path.length > 1 && !(typeof key === 'string' && rule(key))) path = path.slice(0, 1);
   return { path: formatZodPath(path), message: fixedIssueMessage(issue) };
 }
 
-/** Add each structural problem once: several malformed keys of one member are one problem. */
-function addIssues(problems: ObservationProblem[], issues: readonly z.core.$ZodIssue[]) {
-  const seen = new Set(problems.map((p) => `${p.path}\n${p.message}`));
-  for (const issue of issues) {
-    const p = envelopeIssueProblem(issue);
-    const id = `${p.path}\n${p.message}`;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    problems.push(p);
+/** The members whose meaning depends on the asset type, as validateObservation walks them. */
+const TYPED_MEMBERS: readonly string[] = ['attributes', 'identifiers', 'scope'];
+
+/**
+ * The envelope as the first nesting walk sees it: without TYPED_MEMBERS, which are walked only
+ * once the asset type is known and allowed. Only a plain object is copied (each key as an own
+ * key, `__proto__` included, so the walk still sees it); anything else is walked as it is, and
+ * the walk or the parse refuses it.
+ */
+function withoutTypedMembers(raw: unknown): unknown {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return raw;
+  const proto: unknown = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) return raw;
+  return Object.fromEntries(Object.entries(raw).filter(([k]) => !TYPED_MEMBERS.includes(k)));
+}
+
+/**
+ * The nesting walk over TYPED_MEMBERS of an envelope the first walk passed (so a plain object),
+ * each at its depth inside the envelope, with a problem reported at the member.
+ */
+function typedMemberProblems(raw: object): ObservationProblem[] {
+  const problems: ObservationProblem[] = [];
+  for (const member of TYPED_MEMBERS) {
+    const value: unknown = (raw as Record<string, unknown>)[member];
+    const p = nestingProblem(value, 1, new Set(), MAX_ENVELOPE_DEPTH, false);
+    if (p) problems.push({ path: member, message: p });
   }
+  return problems;
 }
 
 /*
@@ -323,13 +343,28 @@ export function validateObservation(
   context: IngestionContext,
 ): ValidationResult {
   const problems: ObservationProblem[] = [];
-  const bad = (path: string, message: string) => problems.push({ path, message });
+  const seen = new Set<string>();
+  // Each problem once: several malformed keys of one member are one problem.
+  const bad = (path: string, message: string) => {
+    const id = `${path}\n${message}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    problems.push({ path, message });
+  };
+  const addIssues = (issues: readonly z.core.$ZodIssue[]) => {
+    for (const issue of issues) {
+      const p = envelopeIssueProblem(issue);
+      bad(p.path, p.message);
+    }
+  };
 
-  // Guard the envelope as a whole before anything walks it; attribute values get the
-  // documented per-value depth limit separately inside storedValue(). Numbers are left to the
-  // checks that own them (each attribute's, an artifact's byte count), so a refused number is
-  // reported where it is, not as the whole envelope.
-  const nesting = nestingProblem(raw, 0, new Set(), MAX_ENVELOPE_DEPTH, false);
+  // Guard the envelope before anything parses it, except the members whose meaning depends on
+  // the asset type: those are walked once the type is known and allowed, so a refused type gets
+  // that problem, not one about them. Attribute values get the documented per-value depth limit
+  // separately inside storedValue(). Numbers are left to the checks that own them (each
+  // attribute's, an artifact's byte count), so a refused number is reported where it is, not as
+  // the whole envelope.
+  const nesting = nestingProblem(withoutTypedMembers(raw), 0, new Set(), MAX_ENVELOPE_DEPTH, false);
   if (nesting) return { ok: false, problems: [{ path: '(envelope)', message: nesting }] };
   const assetTypeProblem = (assetType: string) =>
     !schema.assetTypes.has(assetType)
@@ -342,7 +377,7 @@ export function validateObservation(
   // only so issues.ts can tell an infinite number from a wrong type; they are never repeated.
   const header = observationHeaderSchema.safeParse(raw, { reportInput: true });
   if (!header.success) {
-    addIssues(problems, header.error.issues);
+    addIssues(header.error.issues);
     // With an asset type the source may report, the other members' shape too, so they can all
     // be fixed in one round: nothing they say then describes a type the source may not see.
     const assetType =
@@ -350,8 +385,12 @@ export function validateObservation(
         ? (raw as { assetType?: unknown }).assetType
         : undefined;
     if (typeof assetType === 'string' && !assetTypeProblem(assetType)) {
-      const whole = observationEnvelopeSchema.safeParse(raw, { reportInput: true });
-      if (!whole.success) addIssues(problems, whole.error.issues);
+      const nested = typedMemberProblems(raw as object);
+      for (const p of nested) bad(p.path, p.message);
+      if (!nested.length) {
+        const whole = observationEnvelopeSchema.safeParse(raw, { reportInput: true });
+        if (!whole.success) addIssues(whole.error.issues);
+      }
     }
     return { ok: false, problems };
   }
@@ -383,18 +422,24 @@ export function validateObservation(
   }
   if (!context.schemaRevision) bad('(context)', 'ingestion context has no schema revision');
   // The asset type decides which fields and identifiers apply, so after an unknown or refused
-  // one nothing is checked further, not even the shape of attributes, identifiers or scope: the
-  // problems would describe a type the source may not see. Only what was found before it (the
-  // envelope's other members, source, times and context) stays.
+  // one nothing is checked further, not even the shape or nesting of attributes, identifiers or
+  // scope: the problems would describe a type the source may not see. Only what was found before
+  // it (the envelope's other members, source, times and context) stays.
   const typeProblem = assetTypeProblem(head.assetType);
   if (typeProblem) {
     bad('assetType', typeProblem);
     return { ok: false, problems };
   }
-  // Now the whole envelope: the header has passed, so only those members can fail here.
+  // Now those members: walked, then the whole envelope parsed. The header has passed, so only
+  // they can fail here.
+  const nested = typedMemberProblems(raw as object);
+  if (nested.length) {
+    for (const p of nested) bad(p.path, p.message);
+    return { ok: false, problems };
+  }
   const parsed = observationEnvelopeSchema.safeParse(raw, { reportInput: true });
   if (!parsed.success) {
-    addIssues(problems, parsed.error.issues);
+    addIssues(parsed.error.issues);
     return { ok: false, problems };
   }
   const env = parsed.data;
@@ -405,6 +450,12 @@ export function validateObservation(
   // Attributes first: namespaces may depend on stored attribute values.
   const attributes: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(env.attributes)) {
+    // The envelope checked the name's form; a name past the length limit, or a reserved one,
+    // names no field, and is not repeated.
+    if (!isFieldName(name)) {
+      bad('attributes', MALFORMED_KEY_MESSAGE);
+      continue;
+    }
     const field = schema.fields.get(name);
     const at = `attributes.${name}`;
     if (!field) {
@@ -450,6 +501,10 @@ export function validateObservation(
       `${identifierCount} identifiers; an observation may carry at most ${MAX_IDENTIFIERS_PER_OBSERVATION}`,
     );
   for (const [typeName, value] of Object.entries(env.identifiers)) {
+    if (!isTypeName(typeName)) {
+      bad('identifiers', MALFORMED_KEY_MESSAGE);
+      continue;
+    }
     const type = schema.identifierTypes.get(typeName);
     const at = `identifiers.${typeName}`;
     if (!type) {

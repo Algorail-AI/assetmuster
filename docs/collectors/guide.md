@@ -83,7 +83,9 @@ The messages are the API's own. Like the API's, they name the rule a value broke
 words ("is not one of the allowed values", "is below the field's minimum"), with at most a count
 or a list position: never the field's settings, never the value itself, and never other text you
 sent, such as a member name the format does not have. A path names the place: a member of the format, a list position, or a field or identifier
-type by its name when that is a well-formed name. A malformed key is reported at `attributes` or
+type by its name when that is a well-formed name (one that meets every naming rule for its kind,
+the 64-character limit and the reserved names included). A malformed key is reported at
+`attributes` or
 `identifiers` without it, and an unknown member at the object that holds it, unnamed. So a
 problem repeats nothing you sent except a well-formed field or identifier type name, and is safe
 to log. The schema has the settings. The local check differs from the API in four ways:
@@ -183,9 +185,11 @@ same `observationId` is stored as a new observation, and both are kept as eviden
 
 - **The request's exact bytes**, under `raw/` in the evidence bucket, for every request that
   passed the checks made on the whole request: Muster is not paused; the token is valid, with the
-  ingest scope, for a registered collector that is enabled; the request's `Content-Type`, if it
-  has one, is `application/json` (a parameter such as a charset may follow, and with any other
-  type nothing is kept); the body is JSON of at most 6 MB (for a batch, an array of
+  ingest scope, for a registered collector that is enabled; the request has no `Content-Type`, an
+  empty one, or one that begins with `application/json` in any mix of upper and lower case (so
+  `application/json; charset=utf-8` passes, and so does any type whose name only starts that way,
+  such as `application/json-patch+json`; a request with any other type is refused and nothing of
+  it is kept); the body is JSON of at most 6 MB (for a batch, an array of
   1 to 500 observations); every observation names the same source; the collector may submit for
   it; the source is registered and enabled; and a schema is active.
   Observations the request carries that are then rejected are in it too. The copy is kept

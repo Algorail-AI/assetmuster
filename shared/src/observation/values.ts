@@ -96,6 +96,9 @@ export function numberProblem(n: number): string | undefined {
 }
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+/** The problem for an object key in FORBIDDEN_KEYS. */
+export const FORBIDDEN_KEY_MESSAGE =
+  'object keys __proto__, constructor and prototype are not allowed';
 
 /**
  * Walk a value as JSON data: refuse cycles, excessive nesting, non-plain objects
@@ -134,7 +137,8 @@ export function nestingProblem(
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return 'objects must be plain key/value maps';
     for (const key of Object.keys(value)) {
-      if (FORBIDDEN_KEYS.has(key)) return `object key '${key}' is not allowed`;
+      // Fixed text: the key is the caller's, and is never repeated.
+      if (FORBIDDEN_KEYS.has(key)) return FORBIDDEN_KEY_MESSAGE;
       const p = stringProblem(key);
       if (p) return `object key: ${p}`;
     }

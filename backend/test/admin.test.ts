@@ -6,6 +6,7 @@ import {
   UNSTORABLE_NUMBER_MESSAGE,
 } from '@muster/shared';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { MAX_ADMIN_BODY_BYTES } from '../src/admin/handler.js';
 import {
   createCollector,
   deleteCollector,
@@ -290,6 +291,34 @@ describe('admin (collector lifecycle)', () => {
     expect(first).toMatchObject({ displayName: 'Example CMDB', registryVersion: v1 });
   });
 
+  it('keeps the wrong-type message for an infinite number where no number would do', async () => {
+    await putSchema(deps, SCHEMA);
+    const problemsFor = async (members: string) => {
+      const r = await putSource(
+        deps,
+        'example-cmdb',
+        JSON.parse(`{"displayName":"d","defaultObservationMode":"snapshot",${members}}`),
+      );
+      expect(r.statusCode, members).toBe(400);
+      return (r.body as { problems: { path: string; message: string }[] }).problems;
+    };
+    // Text and true-or-false: no number would do, so no advice to send one that can be stored.
+    for (const [members, path] of [
+      ['"description":1e400', 'description'],
+      ['"enabled":-1e400', 'enabled'],
+    ]) {
+      const problems = await problemsFor(members!);
+      expect(problems.map((p) => p.path)).toEqual([path]);
+      expect(problems[0]!.message, members).not.toBe(UNSTORABLE_NUMBER_MESSAGE);
+      expect(problems[0]!.message, members).toMatch(/expected (string|boolean)/);
+    }
+    // A whole number is a number: there, the storage message.
+    expect(await problemsFor('"defaultPriority":1e400')).toEqual([
+      { path: 'defaultPriority', message: UNSTORABLE_NUMBER_MESSAGE },
+    ]);
+    expect(control.history.size).toBe(0);
+  });
+
   it("refuses a source's expected update frequency that cannot be stored exactly", async () => {
     await putSchema(deps, SCHEMA);
     // As the API parses the body: literal JSON numbers.
@@ -363,14 +392,16 @@ describe('admin (collector lifecycle)', () => {
   });
 
   it('answers a schema full of numbers it cannot store with a bounded list of problems', async () => {
-    // About 2 MiB of JSON, the most the route reads: one problem a number would not fit a response.
-    const doc = JSON.parse(
-      `{"schemaVersion":"1.0","assetTypes":[],"identifierTypes":[],"fields":[],"extra":[${Array(
-        290_000,
-      )
-        .fill('-1e-131')
-        .join(',')}]}`,
-    ) as unknown;
+    // Close to the most the route reads (2 MiB), and within it: one problem a number would not
+    // fit a response.
+    const body = `{"schemaVersion":"1.0","assetTypes":[],"identifierTypes":[],"fields":[],"extra":[${Array(
+      250_000,
+    )
+      .fill('-1e-131')
+      .join(',')}]}`;
+    expect(Buffer.byteLength(body)).toBeLessThanOrEqual(MAX_ADMIN_BODY_BYTES);
+    expect(Buffer.byteLength(body)).toBeGreaterThan(0.9 * MAX_ADMIN_BODY_BYTES);
+    const doc = JSON.parse(body) as unknown;
     const r = await putSchema(deps, doc);
     expect(r.statusCode).toBe(400);
     const problems = (r.body as { problems: { path: string; message: string }[] }).problems;

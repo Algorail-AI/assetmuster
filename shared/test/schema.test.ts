@@ -664,4 +664,66 @@ describe('schema admission: every number must be stored exactly', () => {
     expect(problem!.path).toHaveLength(MAX_ADMISSION_PROBLEM_TEXT);
     expect(problem!.path).toBe(`bad.${name}`.slice(0, MAX_ADMISSION_PROBLEM_TEXT - 3) + '...');
   });
+
+  it('gives a key with a dot, and a key nested under its first part, different paths', () => {
+    const good = JSON.parse(text(BASE)) as object;
+    const { problems } = admissionProblems({
+      ...good,
+      bad: { 'a.b': 1e-131, a: { b: 1e-131 }, 'say "x"': 1e-131 },
+    });
+    expect(
+      problems.filter((p) => p.message === UNSTORABLE_NUMBER_MESSAGE).map((p) => p.path),
+    ).toEqual(['bad["a.b"]', 'bad.a.b', 'bad["say \\"x\\""]']);
+  });
+
+  it('counts distinct problems: places that would once have shared a path all count toward the cap', () => {
+    // 60 keys with a dot and 60 nested keys, pairwise alike but for the dot: 120 numbers at 120
+    // places, and the unknown member `bad`. More than can be listed, and said so.
+    const good = JSON.parse(text(BASE)) as object;
+    const bad: Record<string, unknown> = {};
+    for (let i = 0; i < 60; i++) {
+      bad[`k${i}.v`] = 1e-131;
+      bad[`k${i}`] = { v: 1e-131 };
+    }
+    const { problems } = admissionProblems({ ...good, bad });
+    expect(problems).toHaveLength(MAX_ADMISSION_PROBLEMS + 1);
+    expect(problems.at(-1)).toEqual(MORE_PROBLEMS_LEFT_OUT);
+    expect(problems).toContainEqual({ path: 'bad["k0.v"]', message: UNSTORABLE_NUMBER_MESSAGE });
+    expect(problems).toContainEqual({ path: 'bad.k0.v', message: UNSTORABLE_NUMBER_MESSAGE });
+    expect(new Set(problems.map((p) => `${p.path}\n${p.message}`)).size).toBe(problems.length);
+  });
+
+  it('counts a problem found twice at one place once, at the cap as below it', () => {
+    // An infinite hour count is refused by the document's shape and by the number rule, at the
+    // same path: one problem.
+    const hours = (n: number) =>
+      admissionProblems(
+        minimal({
+          freshness: {
+            byAssetType: Object.fromEntries(Array.from({ length: n }, (_, i) => [`t${i}`, 1 / 0])),
+          },
+        }),
+      ).problems;
+    expect(hours(100)).toHaveLength(100);
+    expect(hours(100)).not.toContainEqual(MORE_PROBLEMS_LEFT_OUT);
+    expect(hours(100)[0]).toEqual({
+      path: 'freshness.byAssetType.t0',
+      message: UNSTORABLE_NUMBER_MESSAGE,
+    });
+    expect(hours(101)).toHaveLength(MAX_ADMISSION_PROBLEMS + 1);
+    expect(hours(101).at(-1)).toEqual(MORE_PROBLEMS_LEFT_OUT);
+  });
+
+  it('keeps the wrong-type message for an infinite number where no number would do', () => {
+    const doc = minimal({
+      assetTypes: [{ name: 'virtual-system', label: JSON.parse('1e400') as number }],
+    });
+    const at = admissionProblems(doc).problems.filter((p) => p.path === 'assetTypes[0].label');
+    // The shape's own message stands; the number rule, which every number in the document
+    // meets or not, adds its own beside it.
+    expect(at.map((p) => p.message)).toEqual([
+      'Invalid input: expected string, received Infinity',
+      UNSTORABLE_NUMBER_MESSAGE,
+    ]);
+  });
 });

@@ -48,14 +48,30 @@ export interface CompiledSchema {
   fieldApplies(field: FieldDefinition, assetType: string): boolean;
 }
 
-function formatZodPath(path: PropertyKey[]): string {
+/** A key a path writes as it is; any other key is quoted (pathStep). */
+const PLAIN_KEY = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+/**
+ * One step of a path: `[3]` for a list position, `name` (`.name` after the first step) for a
+ * plain key, and `["a.b"]` for any other key, quoted as JSON text. So a key `a.b` and a key `b`
+ * inside a key `a` never share a path, and two problems at different places are never counted
+ * as one (admissionProblems).
+ */
+function pathStep(seg: PropertyKey, first: boolean): string {
+  if (typeof seg === 'number') return `[${seg}]`;
+  const key = String(seg);
+  if (PLAIN_KEY.test(key)) return first ? key : `.${key}`;
+  return `[${JSON.stringify(key)}]`;
+}
+
+function formatZodPath(path: readonly PropertyKey[]): string {
   let out = '';
-  for (const seg of path) {
-    if (typeof seg === 'number') out += `[${seg}]`;
-    else out += out ? `.${String(seg)}` : String(seg);
-  }
+  for (const seg of path) out += pathStep(seg, out === '');
   return out || '(document)';
 }
+
+/** Where a check reports each problem it finds. */
+type Report = (path: string, message: string) => void;
 
 /**
  * Structural validation only; returns problems instead of throwing. A number that parsed as
@@ -82,8 +98,12 @@ export function parseSchemaDocument(raw: unknown): {
  */
 export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] {
   const problems: SchemaProblem[] = [];
-  const bad = (path: string, message: string) => problems.push({ path, message });
+  schemaRules(doc, (path, message) => problems.push({ path, message }));
+  return problems;
+}
 
+/** checkSchemaRules, reporting each problem as it is found: `bad` may stop the checks by throwing. */
+function schemaRules(doc: InventorySchemaDocument, bad: Report): void {
   // Unique names.
   const seenAsset = new Set<string>();
   doc.assetTypes.forEach((t, i) => {
@@ -267,8 +287,6 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
       );
     }
   });
-
-  return problems;
 }
 
 /**
@@ -279,29 +297,31 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
  * lineage walk compile revisions that are already stored and active, and a rule added later must
  * not make one of those stop compiling (it would stop processing and mask every field after it).
  * It walks the raw document, so a number is refused as unstorable even where the document's
- * shape is refused too. Iterative and cycle-safe, so it is safe on any value. It stops once it
- * has found `limit` problems.
+ * shape is refused too. Iterative and cycle-safe, so it is safe on any value. Each problem goes
+ * to `bad` as it is found, at a path written as formatZodPath writes it, so a number both checks
+ * refuse is the same problem twice; `bad` may stop the walk by throwing.
  */
-export function checkAdmissionRules(raw: unknown, limit = Infinity): SchemaProblem[] {
-  const problems: SchemaProblem[] = [];
-  const stack: { value: unknown; path: string }[] = [{ value: raw, path: '' }];
+function checkAdmissionRules(raw: unknown, bad: Report): void {
+  // A path is built only when its entry is reached.
+  const stack: { value: unknown; parent: string; step?: PropertyKey }[] = [
+    { value: raw, parent: '' },
+  ];
   const seen = new Set<object>();
-  while (stack.length && problems.length < limit) {
-    const { value, path } = stack.pop()!;
+  while (stack.length) {
+    const { value, parent, step } = stack.pop()!;
+    const path = step === undefined ? parent : parent + pathStep(step, parent === '');
     if (typeof value === 'number') {
-      if (!isStorableNumber(value))
-        problems.push({ path: path || '(document)', message: UNSTORABLE_NUMBER_MESSAGE });
+      if (!isStorableNumber(value)) bad(path || '(document)', UNSTORABLE_NUMBER_MESSAGE);
     } else if (typeof value === 'object' && value !== null && !seen.has(value)) {
       seen.add(value);
-      const entries = Array.isArray(value)
-        ? value.map((v, i) => [`[${i}]`, v] as const)
-        : Object.entries(value).map(([k, v]) => [path ? `.${k}` : k, v] as const);
+      const entries: [PropertyKey, unknown][] = Array.isArray(value)
+        ? value.map((v, i) => [i, v])
+        : Object.entries(value);
       // Reversed onto the stack, so problems come out in document order.
       for (let i = entries.length - 1; i >= 0; i--)
-        stack.push({ value: entries[i]![1], path: path + entries[i]![0] });
+        stack.push({ value: entries[i]![1], parent: path, step: entries[i]![0] });
     }
   }
-  return problems;
 }
 
 /** Most problems an admission reports, before the entry that says more were left out. */
@@ -320,6 +340,9 @@ function cut(text: string): string {
     : text;
 }
 
+/** How admissionProblems stops its checks at the first distinct problem it cannot list. */
+class ProblemListFull extends Error {}
+
 /**
  * Everything that keeps a raw document from being admitted, in one pass: the structural problems
  * when it does not parse, otherwise the cross-reference rules; and the admission rules either way.
@@ -329,34 +352,36 @@ function cut(text: string): string {
  * cross-reference problems (which name a field's own rules) ahead of the unstorable numbers, each
  * path and message cut at MAX_ADMISSION_PROBLEM_TEXT characters, and MORE_PROBLEMS_LEFT_OUT ends
  * the list when there were more. A problem found twice at one place (an infinite number, which
- * both the shape and the number rule refuse) is listed once.
+ * both the shape and the number rule refuse) is listed once, and counted once.
+ *
+ * Muster's own checks stop at the first distinct problem past the cap, so the work, not only the
+ * answer, is bounded. The schema library's parse (parseSchemaDocument) still collects every issue
+ * it finds: its work is bounded by the document's size, which the API limits to 2 MiB before this
+ * runs (MAX_ADMIN_BODY_BYTES), and the CLI reads the administrator's own file.
  */
 export function admissionProblems(raw: unknown): {
   document?: InventorySchemaDocument;
   problems: SchemaProblem[];
 } {
   const parsed = parseSchemaDocument(raw);
-  const rules = parsed.document ? checkSchemaRules(parsed.document) : parsed.problems;
   const problems: SchemaProblem[] = [];
   const seen = new Set<string>();
-  let more = false;
-  const add = (p: SchemaProblem) => {
-    const id = `${p.path}\n${p.message}`;
+  // Counted and compared uncut, so two problems that differ only past the cut are both counted.
+  const report: Report = (path, message) => {
+    const id = `${path}\n${message}`;
     if (seen.has(id)) return;
-    if (problems.length === MAX_ADMISSION_PROBLEMS) {
-      more = true;
-      return;
-    }
+    if (problems.length === MAX_ADMISSION_PROBLEMS) throw new ProblemListFull();
     seen.add(id);
-    problems.push({ path: cut(p.path), message: cut(p.message) });
+    problems.push({ path: cut(path), message: cut(message) });
   };
-  for (const p of rules) {
-    add(p);
-    if (more) break;
+  try {
+    if (parsed.document) schemaRules(parsed.document, report);
+    else for (const p of parsed.problems) report(p.path, p.message);
+    checkAdmissionRules(raw, report);
+  } catch (err) {
+    if (!(err instanceof ProblemListFull)) throw err;
+    problems.push(MORE_PROBLEMS_LEFT_OUT);
   }
-  // One more than can be listed (plus any already listed) tells whether some were left out.
-  if (!more) for (const p of checkAdmissionRules(raw, MAX_ADMISSION_PROBLEMS + 1)) add(p);
-  if (more) problems.push(MORE_PROBLEMS_LEFT_OUT);
   return parsed.document ? { document: parsed.document, problems } : { problems };
 }
 
