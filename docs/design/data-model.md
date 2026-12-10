@@ -90,9 +90,37 @@ brief's `entityId` is the same concept.
 
 **Identity.** The canonical identity of an observation is the pair `(sourceId, observationId)`.
 `observationId` is unique per source; resubmitting the same pair is an idempotent no-op even if
-other fields (including `observedAt`) differ, and the receipt reports it as a duplicate. Two
+other fields (including `observedAt`) differ, for as long as the duplicate window below lasts. Two
 sources may reuse the same `observationId` string without colliding. Every reference to an
 observation elsewhere in the system (assignments, provenance, findings) carries the pair.
+
+**The duplicate window.** A resubmission is recognised, and the receipt reports it as a
+duplicate, while the observation's hot item exists: at least `retention.observationHotDays` from
+receipt, and longer, until the item has been archived and actually removed (3.4). After that the
+same pair is stored as a new observation, and both are kept as evidence.
+
+**Admission.** Each observation in a request is checked on its own, and a refusal is that
+observation's result; the rest of the request is stored. Beyond the schema's rules: `observedAt`
+may be at most 5 minutes after the API received the request (compared as UTC instants to the
+nanosecond; there is no lower bound). That is the API gateway's own receipt time, or the
+function's clock if that is earlier or the gateway gives none, so time spent before the function
+reads the body does not lengthen the allowance; the stored `receivedAt` is still the function's
+clock. Every number must be one DynamoDB stores exactly (zero, or a magnitude from 1e-130 to
+9,007,199,254,740,991; `1e400` parses as infinity and is refused the same way), so larger
+integers travel as strings, and a
+decimal with more than about 17 significant digits is rounded when parsed (the raw copy keeps
+the exact text); and the item as ingestion writes it, and as the archiver later leaves it, must
+fit in DynamoDB's 400 KB by a bound that never under-counts (6.4). These are admission rules
+only: stored observations are never checked against them again, so rebuilds and restores read
+evidence accepted before them unchanged. A refusal message names the rule in Muster's own words,
+never the field's settings (allowed values, patterns, bounds), never the value, and never other
+text from the observation: an unknown member is reported, unnamed, at the object that holds it,
+and a key of `attributes` or `identifiers` that is not a well-formed name (one that meets every
+naming rule for its kind, the 64-character limit and the reserved names included) at that
+member, without the key. Once an asset type is unknown, or one the source may not report,
+nothing about the observation's attributes, identifiers or scope is reported, not even their
+shape or nesting: the envelope's other members and the asset type are checked before those are
+walked or parsed.
 
 **Frozen interpretation.** At ingestion Muster records, inside the stored observation, everything
 needed to interpret it the same way later: the effective `observationMode`, the effective `scope`
@@ -130,6 +158,12 @@ forward, reading the assignments in order through the `byAsset` index. The resul
 to what an in-order arrival would have produced, so worker arrival order cannot change the
 inventory, and a rebuild (which is the same fold over the full history) reproduces it exactly.
 
+**Observations from the future.** Ingestion refuses an `observedAt` more than 5 minutes after
+receipt (3.1), which keeps a collector with a fast clock from sorting ahead of every later
+report. Observations stored with a later date before that rule existed stay, since evidence is
+immutable: their values, or a snapshot's retraction of fields, keep winning until an
+observation that sorts after them replaces them. The passing of time alone changes nothing.
+
 A source view retraction feeds two things: the merge (that source no longer competes for the field)
 and a **finding** ("source S used to report field F for this asset and stopped"), which is distinct
 from a source that stopped reporting entirely.
@@ -157,7 +191,7 @@ decision, not a cost optimization.
 |---|---|---|
 | Normalized observation in DynamoDB | 400 days from receipt, then expired, but only once its S3 archive is confirmed | Hot copy for API reads, history views, rebuilds |
 | Archived observation in S3 | Retained indefinitely | Permanent evidence; input to rebuilds beyond the hot window. Objects of 128 KB or more move to the cold tier; smaller ones stay in Standard, because S3 does not transition them by default and the cold tiers bill a 128 KB minimum per object |
-| Raw request payload in S3 | Retained indefinitely, cold tier after 90 days | Exact bytes received, for disputes and forensics |
+| Raw request payload in S3 | Retained indefinitely; cold tier after `retention.rawArchiveAfterDays` (90), except objects under 128 KB, which stay in Standard | Exact bytes received, for disputes and forensics: every request that passed the checks on the whole request (collector, source, size, one source), observations later rejected included. A request refused by those checks, and the problems reported for a rejected observation, are not kept |
 | Change log in the inventory table | Indefinite; copied by a repair rebuild, not carried by an evidence restore yet (#102) | Answers "why did we believe X in January" without reading observations |
 | Assignment history (DynamoDB and S3 archive) | Indefinite | Answers "which asset did this observation belong to, and who changed it" |
 | Manual override events (DynamoDB item plus S3 archive of every change) | Indefinite | Steward decisions are evidence, not projection |
@@ -334,7 +368,7 @@ conditions.
 
 | Prefix | Content | Lifecycle |
 |---|---|---|
-| `raw/<sourceId>/<yyyy>/<mm>/<dd>/<requestId>.json` | Exact request bytes | Cold tier after 90 days, retained |
+| `raw/<sourceId>/<yyyy>/<mm>/<dd>/<requestId>.json` | Exact request bytes of every request that passed the checks on the whole request, rejected observations included, written before any observation is validated (3.4) | Retained; cold tier after `retention.rawArchiveAfterDays` (90) for objects of 128 KB or more |
 | `observations/<received date>/<sourceId>/<observationId>/<instance>.json` (each element percent-encoded as one path component, so `/` in an id cannot add segments) | One occurrence's version-2 archive object (ADR-0017 section 1): canonical JSON (RFC 8785) of `{format: 2, instance, receivedAt, hotUntil, observation}`, written at ingestion | Retained; cold tier for objects of 128 KB or more |
 | `assignments/<sourceId>/<observationId>/<assignedAt>.json` | Assignment record, written when created or superseded | Retained |
 | `manual/<assetId>/<field>/<ts>.json` | Manual override event | Retained |
@@ -441,6 +475,16 @@ enough; the record itself has a budget, enforced in three places:
   refuses to mark a field indexable without that cap; ingestion rejects values that exceed it.
 - Ingestion rejects an observation containing any value over the field's cap, with an error that
   names the field and points the collector at artifacts.
+- The observation item itself must fit. Ingestion builds the item it is about to write (one
+  function, `backend/src/store/observation-item.ts`, that the store also writes from), adds the
+  largest `ttl` and `archivedAt` the archiver could set, and refuses that observation when either
+  form is over 400 KB by an upper bound: a number counts as its decimal text plus 2 bytes, a name
+  or string as its UTF-8 length, a list or map as 3 bytes plus 1 per element
+  (`admissionItemBytes` in `backend/src/store/item-size.ts`). DynamoDB stores about one byte per
+  two digits, so the bound is generous: an observation a little under the limit by DynamoDB's
+  own count can be refused, one over it never reaches DynamoDB. The 300 KB JSON cap does not
+  bound this, since nested lists and short negative numbers cost DynamoDB nearly twice their
+  JSON size. Processing and the rebuild keep their own estimator for the records they write.
 - Merge computes the serialized size of the record it is about to write. If a schema change or
   an edge case pushes it over 380 KB, merge publishes a bounded **blocked envelope** in its
   place: the asset's identity and sizes, no attributes (ADR-0017 section 6, which amended this

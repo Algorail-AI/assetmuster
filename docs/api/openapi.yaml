@@ -171,7 +171,13 @@ components:
         description: { type: string, maxLength: 2000 }
         owner: { type: string, maxLength: 200 }
         expectedAssetCoverage: { type: string, maxLength: 2000 }
-        expectedUpdateFrequencyHours: { type: number, exclusiveMinimum: 0 }
+        expectedUpdateFrequencyHours:
+          {
+            type: number,
+            minimum: 1.0e-130,
+            maximum: 8784,
+            description: 'At least 1e-130 (a number DynamoDB stores exactly), at most a leap year of hours.',
+          }
         enabled: { type: boolean, default: true }
         defaultPriority: { type: integer, minimum: 0, maximum: 1000, default: 100 }
         defaultObservationMode: { type: string, enum: [snapshot, patch] }
@@ -212,9 +218,21 @@ paths:
           }
         '400':
           {
-            description: Rejected with per-field problems,
+            description: "Rejected with per-field problems (an IngestResponse), or a request that is not one observation. Each problem names the rule that was broken in Muster's own words, never the field's settings, the value or other text of the observation's own. Beyond the schema's own rules: observedAt more than 5 minutes after the API received the request; a number that cannot be stored exactly (anything but zero or a magnitude from 1e-130 to 9,007,199,254,740,991); an observation too large to store as one item. After an unknown asset type, or one the source may not report, only that and the envelope's problems are reported. The raw request was kept, so correct the observation before sending it again. A request refused as a whole (not JSON, a Content-Type other than application/json, or no sourceId) has no results and was not kept: an ErrorResponse when the body was not read (missing, not JSON, or another Content-Type), otherwise an IngestResponse with error and empty results.",
             content:
-              { application/json: { schema: { $ref: '#/components/schemas/IngestResponse' } } },
+              {
+                application/json:
+                  {
+                    schema:
+                      {
+                        anyOf:
+                          [
+                            { $ref: '#/components/schemas/IngestResponse' },
+                            { $ref: '#/components/schemas/ErrorResponse' },
+                          ],
+                      },
+                  },
+              },
           }
         '403':
           {
@@ -257,9 +275,21 @@ paths:
           }
         '400':
           {
-            description: 'Nothing usable, or mixed sources',
+            description: 'Nothing usable (every observation rejected, each with its problems, by the same rules as the single route; the raw request and a receipt were still kept), or a request refused as a whole with no results (not JSON, a Content-Type other than application/json, not an array, empty, or mixed sources), which nothing was kept for and which must be corrected before it is sent again: an ErrorResponse when the body was not read (missing, not JSON, or another Content-Type), otherwise an IngestResponse with error and empty results.',
             content:
-              { application/json: { schema: { $ref: '#/components/schemas/IngestResponse' } } },
+              {
+                application/json:
+                  {
+                    schema:
+                      {
+                        anyOf:
+                          [
+                            { $ref: '#/components/schemas/IngestResponse' },
+                            { $ref: '#/components/schemas/ErrorResponse' },
+                          ],
+                      },
+                  },
+              },
           }
         '413': { description: Too many observations or body too large }
         '503':
@@ -298,7 +328,7 @@ paths:
         '201': { description: Created }
         '400':
           {
-            description: 'Invalid, or references asset types or fields the active schema does not define',
+            description: 'Invalid (expectedUpdateFrequencyHours included: a number DynamoDB stores exactly, above 0 and at most 8,784), or references asset types or fields the active schema does not define',
           }
         '503': { description: Configuration is paused for maintenance; retry after Retry-After }
   /v1/collectors:
@@ -672,7 +702,10 @@ paths:
           { application/json: { schema: { $ref: '../schema/inventory-schema.schema.json' } } }
       responses:
         '201': { description: Activated; body has the new version number }
-        '400': { description: 'Schema invalid, with problems' }
+        '400':
+          {
+            description: 'Schema invalid, with problems; a number anywhere in the document must be one DynamoDB stores exactly (zero, or a magnitude from 1e-130 to 9,007,199,254,740,991)',
+          }
         '413': { description: 'Schema would exceed 300 KB as a DynamoDB item (measured by its rules,
               not JSON size)' }
         '503': { description: 'Configuration is paused for maintenance (retry after Retry-After), or

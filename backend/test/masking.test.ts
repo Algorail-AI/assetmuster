@@ -22,7 +22,7 @@ import { EXPORT_HARD_STOP_MS } from '../src/read/export.js';
 import { createHandler, DynamoReadStore } from '../src/read/handler.js';
 import { LINEAGE_PARALLEL } from '../src/read/lineage.js';
 import { canonicalRevision } from '../src/read/service.js';
-import { compileSchema } from '@muster/shared';
+import { compileSchema, UNSTORABLE_NUMBER_MESSAGE, validateSchema } from '@muster/shared';
 
 type Item = Record<string, unknown> & { pk: string; sk: string };
 const TABLES = { inventory: 'inv', control: 'ctl', observations: 'obs' };
@@ -1061,6 +1061,26 @@ describe('incompatible changes and gaps', () => {
       ).toEqual([expect.objectContaining({ revision: 2, reason })]);
       expect(JSON.stringify(x.lines), reason).not.toContain(CANARY.compilerText);
     }
+  });
+
+  it('compiler compatibility: the lineage walk reads an older revision without the admission rule', async () => {
+    // Compiler separation only, not what DynamoDB holds: numbers injected after decoding (the SDK gives 2^60 as a bigint).
+    // A value recorded under the revision is still shown, not withheld as unusable history.
+    const older = {
+      ...REV1,
+      fields: [...REV1.fields, field('n', { type: 'number', default: 2 ** 60 })],
+      correlation: { threshold: 1e-131, rules: [] },
+    };
+    expect(validateSchema(older).map((p) => p.message)).toContain(UNSTORABLE_NUMBER_MESSAGE);
+    const t = new Tables();
+    putSchema(t, [older, REV1]);
+    t.put('inv', record(A, 'server', { hostname: value('h-old', prov('1', 'o-1', '2')) }));
+    const x = api(t);
+    expect((await x.asset('admin', A)).json().asset.attributes.hostname).toMatchObject({
+      value: 'h-old',
+    });
+    expect(t.revisionReads()).toContain('V#000001');
+    expect(x.lines.filter((l) => l.fields.revision !== undefined)).toEqual([]);
   });
 
   it('logs an unusable older revision once per instance, however often it is read', async () => {

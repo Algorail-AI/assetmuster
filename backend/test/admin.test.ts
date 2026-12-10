@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs';
-import { parseConfigText } from '@muster/shared';
+import {
+  MAX_ADMISSION_PROBLEMS,
+  MORE_PROBLEMS_LEFT_OUT,
+  parseConfigText,
+  UNSTORABLE_NUMBER_MESSAGE,
+} from '@muster/shared';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { MAX_ADMIN_BODY_BYTES } from '../src/admin/handler.js';
 import {
   createCollector,
   deleteCollector,
@@ -283,6 +289,127 @@ describe('admin (collector lifecycle)', () => {
     await putSource(deps, 'example-cmdb', { ...sourceBody, displayName: 'Renamed' });
     expect(control.history.get(`source example-cmdb ${v1}`)).toEqual(first);
     expect(first).toMatchObject({ displayName: 'Example CMDB', registryVersion: v1 });
+  });
+
+  it('keeps the wrong-type message for an infinite number where no number would do', async () => {
+    await putSchema(deps, SCHEMA);
+    const problemsFor = async (members: string) => {
+      const r = await putSource(
+        deps,
+        'example-cmdb',
+        JSON.parse(`{"displayName":"d","defaultObservationMode":"snapshot",${members}}`),
+      );
+      expect(r.statusCode, members).toBe(400);
+      return (r.body as { problems: { path: string; message: string }[] }).problems;
+    };
+    // Text and true-or-false: no number would do, so no advice to send one that can be stored.
+    for (const [members, path] of [
+      ['"description":1e400', 'description'],
+      ['"enabled":-1e400', 'enabled'],
+    ]) {
+      const problems = await problemsFor(members!);
+      expect(problems.map((p) => p.path)).toEqual([path]);
+      expect(problems[0]!.message, members).not.toBe(UNSTORABLE_NUMBER_MESSAGE);
+      expect(problems[0]!.message, members).toMatch(/expected (string|boolean)/);
+    }
+    // A whole number is a number: there, the storage message.
+    expect(await problemsFor('"defaultPriority":1e400')).toEqual([
+      { path: 'defaultPriority', message: UNSTORABLE_NUMBER_MESSAGE },
+    ]);
+    expect(control.history.size).toBe(0);
+  });
+
+  it("refuses a source's expected update frequency that cannot be stored exactly", async () => {
+    await putSchema(deps, SCHEMA);
+    // As the API parses the body: literal JSON numbers.
+    const withHours = (literal: string) =>
+      putSource(
+        deps,
+        'example-cmdb',
+        JSON.parse(
+          `{"displayName":"d","defaultObservationMode":"snapshot","expectedUpdateFrequencyHours":${literal}}`,
+        ),
+      );
+    const problemsOf = (r: { body: unknown }) =>
+      (r.body as { problems?: { path: string; message: string }[] }).problems;
+    // 1e400 parses as Infinity: refused with the same message as the rest.
+    for (const literal of [
+      '1e-131',
+      '-1e-131',
+      '9007199254740992',
+      '-9007199254740992',
+      '1e400',
+      '-1e400',
+    ]) {
+      const r = await withHours(literal);
+      expect(r.statusCode, literal).toBe(400);
+      expect(problemsOf(r), literal).toEqual([
+        { path: 'expectedUpdateFrequencyHours', message: UNSTORABLE_NUMBER_MESSAGE },
+      ]);
+    }
+    // Storable, then the setting's own bounds: positive, at most a leap year of hours.
+    for (const literal of [
+      '-1e-130',
+      '0',
+      '1e-400',
+      '9007199254740990',
+      '-9007199254740990',
+      '9007199254740991',
+      '-9007199254740991',
+    ]) {
+      const r = await withHours(literal);
+      expect(r.statusCode, literal).toBe(400);
+      expect(problemsOf(r)?.[0]?.message, literal).not.toBe(UNSTORABLE_NUMBER_MESSAGE);
+    }
+    expect(control.history.size).toBe(0);
+    for (const literal of ['1e-130', '8784', '0.5']) {
+      const r = await withHours(literal);
+      expect(r.statusCode, literal).toBeLessThan(300);
+    }
+  });
+
+  it('refuses a schema holding a number that cannot be stored exactly, wherever it is', async () => {
+    type Doc = { fields: unknown[]; correlation: { threshold: number } };
+    const places: [string, (d: Doc) => void][] = [
+      [
+        "a new field's default",
+        (d) => d.fields.push({ name: 'n', label: 'n', type: 'number', default: 2 ** 53 }),
+      ],
+      ['the correlation threshold', (d) => (d.correlation.threshold = 1e-131)],
+    ];
+    for (const [label, place] of places) {
+      const doc = structuredClone(SCHEMA) as Doc;
+      place(doc);
+      const r = await putSchema(deps, doc);
+      expect(r.statusCode, label).toBe(400);
+      const problems = (r.body as { problems: { path: string; message: string }[] }).problems;
+      expect(
+        problems.map((p) => p.message),
+        label,
+      ).toContain(UNSTORABLE_NUMBER_MESSAGE);
+    }
+    expect(control.schemas).toHaveLength(0);
+  });
+
+  it('answers a schema full of numbers it cannot store with a bounded list of problems', async () => {
+    // Close to the most the route reads (2 MiB), and within it: one problem a number would not
+    // fit a response.
+    const body = `{"schemaVersion":"1.0","assetTypes":[],"identifierTypes":[],"fields":[],"extra":[${Array(
+      250_000,
+    )
+      .fill('-1e-131')
+      .join(',')}]}`;
+    expect(Buffer.byteLength(body)).toBeLessThanOrEqual(MAX_ADMIN_BODY_BYTES);
+    expect(Buffer.byteLength(body)).toBeGreaterThan(0.9 * MAX_ADMIN_BODY_BYTES);
+    const doc = JSON.parse(body) as unknown;
+    const r = await putSchema(deps, doc);
+    expect(r.statusCode).toBe(400);
+    const problems = (r.body as { problems: { path: string; message: string }[] }).problems;
+    expect(problems).toHaveLength(MAX_ADMISSION_PROBLEMS + 1);
+    expect(problems.at(-1)).toEqual(MORE_PROBLEMS_LEFT_OUT);
+    expect(problems).toContainEqual({ path: 'extra[0]', message: UNSTORABLE_NUMBER_MESSAGE });
+    expect(Buffer.byteLength(JSON.stringify(r.body))).toBeLessThan(64 * 1024);
+    expect(control.schemas).toHaveLength(0);
   });
 
   it('refuses a schema document too large for one control-table item', async () => {

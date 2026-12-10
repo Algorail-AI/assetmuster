@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- these tests assert on SDK command and response shapes */
 import type { S3Client } from '@aws-sdk/client-s3';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
+import { UNSTORABLE_NUMBER_MESSAGE, validateSchema } from '@muster/shared';
 import { describe, expect, it } from 'vitest';
 import type { DecisionCommit } from '../src/processing/ports.js';
 import { DynamoRemergeStore } from '../src/processing/remerge-store.js';
@@ -385,6 +386,23 @@ describe('DynamoProcessingStore: projection and archive', () => {
     expect(await store.getSchemaRevision('nope')).toBeUndefined();
     expect(await store.getSchemaRevision('1e0')).toBeUndefined();
     expect(sent).toHaveLength(1);
+  });
+
+  it('compiler compatibility: compiles a frozen revision without the admission rule', async () => {
+    // Compiler separation only, not what DynamoDB holds: numbers injected after decoding (the SDK gives 2^60 as a bigint).
+    const doc = {
+      schemaVersion: '1.0',
+      assetTypes: [{ name: 't', label: 't' }],
+      identifierTypes: [
+        { name: 'k', label: 'k', strength: 'strong', namespace: { kind: 'global' } },
+      ],
+      fields: [{ name: 'n', label: 'n', type: 'number', default: 2 ** 60 }],
+      correlation: { threshold: 1e-131, rules: [] },
+    };
+    expect(validateSchema(doc).map((p) => p.message)).toContain(UNSTORABLE_NUMBER_MESSAGE);
+    const { store } = stub(() => ({ Item: { document: doc } }));
+    const frozen = (await store.getSchemaRevision('2'))!;
+    expect(frozen.compiled.fields.get('n')?.default).toBe(2 ** 60);
   });
 
   it('stops on a frozen revision that does not compile, with a fixed reason; a failed read stays retryable', async () => {

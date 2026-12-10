@@ -1,6 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { compileSchema, validateSchema, SchemaError } from '../src/schema/compile.js';
+import {
+  admissionProblems,
+  compileSchema,
+  compileSchemaForAdmission,
+  MAX_ADMISSION_PROBLEM_TEXT,
+  MAX_ADMISSION_PROBLEMS,
+  MORE_PROBLEMS_LEFT_OUT,
+  validateSchema,
+  SchemaError,
+} from '../src/schema/compile.js';
+import { UNSTORABLE_NUMBER_MESSAGE } from '../src/observation/numbers.js';
 import { inventorySchemaJsonSchema, LIMITS } from '../src/schema/definition.js';
 import { valueProblem } from '../src/observation/values.js';
 import { loadSchemaFile, parseConfigText } from '../src/schema/load.js';
@@ -217,7 +227,7 @@ describe('schema compile: patterns, defaults, namespaces and names', () => {
   it('validates defaults like reported values', () => {
     const cases: [Record<string, unknown>, RegExp][] = [
       [{ type: 'integer', default: 'hello' }, /expected an integer/],
-      [{ type: 'integer', validation: { minimum: 5 }, default: 1 }, /below minimum/],
+      [{ type: 'integer', validation: { minimum: 5 }, default: 1 }, /below the field's minimum/],
       [{ type: 'enum', allowedValues: ['1'], default: 1 }, /allowed values/],
       [{ type: 'string', default: 'x'.repeat(2000) }, /1024/],
     ];
@@ -496,5 +506,224 @@ describe('ADR-0017 schema rules', () => {
     expect(
       validateSchema(doc({ schemaVersion: `1.${'0'.repeat(70)}` })).map((p) => p.path),
     ).toContain('schemaVersion');
+  });
+});
+
+describe('schema admission: every number must be stored exactly', () => {
+  // The document as PUT /v1/schema receives it: JSON text, one number replaced by a literal.
+  const BASE = {
+    default: '0',
+    minimum: '-9007199254740991',
+    maximum: '9007199254740991',
+    freshnessHours: '24',
+    defaultHours: '24',
+    fraction: '0.75',
+    byType: '48',
+    threshold: '0',
+    confidence: '1',
+  };
+  type Place = keyof typeof BASE;
+  const text = (n: Record<Place, string>) => `{
+    "schemaVersion": "1.0",
+    "assetTypes": [{ "name": "server", "label": "Server" }],
+    "identifierTypes": [{ "name": "k", "label": "k", "strength": "strong", "namespace": { "kind": "global" } }],
+    "fields": [
+      { "name": "d", "label": "d", "type": "number", "default": ${n.default} },
+      { "name": "b", "label": "b", "type": "number", "freshnessHours": ${n.freshnessHours},
+        "validation": { "minimum": ${n.minimum}, "maximum": ${n.maximum} } }
+    ],
+    "freshness": { "defaultHours": ${n.defaultHours}, "expiringAfterFraction": ${n.fraction},
+      "byAssetType": { "server": ${n.byType} } },
+    "correlation": { "threshold": ${n.threshold},
+      "rules": [{ "name": "r", "identifiers": ["k"], "confidence": ${n.confidence} }] }
+  }`;
+  const docWith = (place: Place, literal: string) =>
+    JSON.parse(text({ ...BASE, [place]: literal })) as unknown;
+  const PATHS: Record<Place, string> = {
+    default: 'fields[0].default',
+    minimum: 'fields[1].validation.minimum',
+    maximum: 'fields[1].validation.maximum',
+    freshnessHours: 'fields[1].freshnessHours',
+    defaultHours: 'freshness.defaultHours',
+    fraction: 'freshness.expiringAfterFraction',
+    byType: 'freshness.byAssetType.server',
+    threshold: 'correlation.threshold',
+    confidence: 'correlation.rules[0].confidence',
+  };
+  const places = Object.keys(BASE) as Place[];
+  type Outcome = 'ok' | 'unstorable' | 'rule';
+  // In the order of `places`. 'rule': refused by the setting's own bounds, never as unstorable
+  // (hours are positive and at most 8,784; the fraction 0.1 to 0.99; confidence 0 to 1).
+  const cases: [string, Outcome[]][] = [
+    ['9007199254740991', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
+    ['-9007199254740991', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
+    ['9007199254740990', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
+    ['-9007199254740990', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
+    ['9007199254740992', Array(9).fill('unstorable')],
+    ['-9007199254740992', Array(9).fill('unstorable')],
+    ['1e-130', ['ok', 'ok', 'ok', 'ok', 'ok', 'rule', 'ok', 'ok', 'ok']],
+    ['-1e-130', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
+    ['1e-131', Array(9).fill('unstorable')],
+    ['-1e-131', Array(9).fill('unstorable')],
+    // Parses as zero.
+    ['1e-400', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'ok', 'ok']],
+    // Parses as Infinity.
+    ['1e400', Array(9).fill('unstorable')],
+    ['-1e400', Array(9).fill('unstorable')],
+  ];
+
+  it('refuses a number that cannot be stored exactly, wherever it is in the document', () => {
+    expect(validateSchema(JSON.parse(text(BASE)))).toEqual([]);
+    for (const [literal, outcomes] of cases) {
+      places.forEach((place, i) => {
+        const label = `${literal} as ${place}`;
+        const problems = validateSchema(docWith(place, literal));
+        if (outcomes[i] === 'ok') {
+          expect(problems, label).toEqual([]);
+          return;
+        }
+        const here = problems.filter((p) => p.path === PATHS[place]);
+        expect(here, label).not.toEqual([]);
+        if (outcomes[i] === 'unstorable') {
+          // Once, and with the common message only: never the library's "received Infinity".
+          expect(
+            here.filter((p) => p.message === UNSTORABLE_NUMBER_MESSAGE),
+            label,
+          ).toHaveLength(1);
+          expect(JSON.stringify(here), label).not.toMatch(/Infinity/);
+        } else
+          expect(
+            here.map((p) => p.message),
+            label,
+          ).not.toContain(UNSTORABLE_NUMBER_MESSAGE);
+      });
+    }
+  });
+
+  it('compiler compatibility: compileSchema stays apart from the admission rule', () => {
+    // Proves compileSchema (stored revisions) does not apply the number rule, not what DynamoDB can hold.
+    const stored = docWith('default', String(2 ** 60)) as { fields: { default?: unknown }[] };
+    const more = JSON.parse(
+      text({ ...BASE, default: String(2 ** 60), maximum: '1e20', threshold: '1e-131' }),
+    );
+    for (const doc of [stored, more]) {
+      expect(validateSchema(doc).map((p) => p.message)).toContain(UNSTORABLE_NUMBER_MESSAGE);
+      expect(() => compileSchemaForAdmission(doc)).toThrow(SchemaError);
+      const compiled = compileSchema(doc);
+      expect(compiled.fields.get('d')?.default).toBe(2 ** 60);
+    }
+    expect(compileSchema(more).document.correlation.threshold).toBe(1e-131);
+  });
+
+  it('is what the admission paths share: problems from the document shape, its rules and its numbers together', () => {
+    // 1e-131 is below the fraction's own minimum too: both problems, though the shape fails.
+    const shape = admissionProblems(docWith('fraction', '1e-131'));
+    expect(shape.document).toBeUndefined();
+    expect(shape.problems.map((p) => p.path)).toEqual([
+      'freshness.expiringAfterFraction',
+      'freshness.expiringAfterFraction',
+    ]);
+    const rules = admissionProblems(docWith('confidence', '1e-131'));
+    expect(rules.document).toBeDefined();
+    expect(rules.problems).toEqual([
+      { path: 'correlation.rules[0].confidence', message: UNSTORABLE_NUMBER_MESSAGE },
+    ]);
+  });
+
+  it('lists at most 100 problems, the shape problems first, and says when more were left out', () => {
+    // About 2 MiB, what PUT /v1/schema reads at most: a bad field, then 290,000 numbers it
+    // cannot store. Listed whole, the problems would not fit a response.
+    const good = JSON.parse(text(BASE)) as { fields: unknown[] };
+    const body = `{"bad":[${Array(290_000).fill('1e-131').join(',')}]}`;
+    expect(body.length).toBeGreaterThan(2_000_000);
+    const doc = {
+      ...good,
+      fields: [...good.fields, { name: 'Not A Name', label: 'n', type: 'nope' }],
+      ...(JSON.parse(body) as object),
+    };
+    for (const problems of [admissionProblems(doc).problems, validateSchema(doc)]) {
+      expect(problems).toHaveLength(MAX_ADMISSION_PROBLEMS + 1);
+      expect(problems.at(-1)).toEqual(MORE_PROBLEMS_LEFT_OUT);
+      // The field's own problems lead; then the numbers, in document order.
+      expect(problems.slice(0, 2).map((p) => p.path)).toEqual(['fields[2].name', 'fields[2].type']);
+      expect(problems[3]).toEqual({ path: 'bad[0]', message: UNSTORABLE_NUMBER_MESSAGE });
+      expect(JSON.stringify(problems).length).toBeLessThan(64 * 1024);
+    }
+    // Exactly 100 (the unknown member `bad`, and 99 numbers): nothing left out, nor said to be.
+    const fewer = { ...good, bad: Array(99).fill(1e-131) };
+    expect(admissionProblems(fewer).problems).toHaveLength(100);
+    expect(admissionProblems(fewer).problems).not.toContainEqual(MORE_PROBLEMS_LEFT_OUT);
+  });
+
+  it('cuts a long path or message, so each problem stays small', () => {
+    const good = JSON.parse(text(BASE)) as object;
+    const name = 'k'.repeat(20_000);
+    const [problem] = admissionProblems({ ...good, bad: { [name]: 1e-131 } }).problems.filter(
+      (p) => p.message === UNSTORABLE_NUMBER_MESSAGE,
+    );
+    expect(problem!.path).toHaveLength(MAX_ADMISSION_PROBLEM_TEXT);
+    expect(problem!.path).toBe(`bad.${name}`.slice(0, MAX_ADMISSION_PROBLEM_TEXT - 3) + '...');
+  });
+
+  it('gives a key with a dot, and a key nested under its first part, different paths', () => {
+    const good = JSON.parse(text(BASE)) as object;
+    const { problems } = admissionProblems({
+      ...good,
+      bad: { 'a.b': 1e-131, a: { b: 1e-131 }, 'say "x"': 1e-131 },
+    });
+    expect(
+      problems.filter((p) => p.message === UNSTORABLE_NUMBER_MESSAGE).map((p) => p.path),
+    ).toEqual(['bad["a.b"]', 'bad.a.b', 'bad["say \\"x\\""]']);
+  });
+
+  it('counts distinct problems: places that would once have shared a path all count toward the cap', () => {
+    // 60 keys with a dot and 60 nested keys, pairwise alike but for the dot: 120 numbers at 120
+    // places, and the unknown member `bad`. More than can be listed, and said so.
+    const good = JSON.parse(text(BASE)) as object;
+    const bad: Record<string, unknown> = {};
+    for (let i = 0; i < 60; i++) {
+      bad[`k${i}.v`] = 1e-131;
+      bad[`k${i}`] = { v: 1e-131 };
+    }
+    const { problems } = admissionProblems({ ...good, bad });
+    expect(problems).toHaveLength(MAX_ADMISSION_PROBLEMS + 1);
+    expect(problems.at(-1)).toEqual(MORE_PROBLEMS_LEFT_OUT);
+    expect(problems).toContainEqual({ path: 'bad["k0.v"]', message: UNSTORABLE_NUMBER_MESSAGE });
+    expect(problems).toContainEqual({ path: 'bad.k0.v', message: UNSTORABLE_NUMBER_MESSAGE });
+    expect(new Set(problems.map((p) => `${p.path}\n${p.message}`)).size).toBe(problems.length);
+  });
+
+  it('counts a problem found twice at one place once, at the cap as below it', () => {
+    // An infinite hour count is refused by the document's shape and by the number rule, at the
+    // same path: one problem.
+    const hours = (n: number) =>
+      admissionProblems(
+        minimal({
+          freshness: {
+            byAssetType: Object.fromEntries(Array.from({ length: n }, (_, i) => [`t${i}`, 1 / 0])),
+          },
+        }),
+      ).problems;
+    expect(hours(100)).toHaveLength(100);
+    expect(hours(100)).not.toContainEqual(MORE_PROBLEMS_LEFT_OUT);
+    expect(hours(100)[0]).toEqual({
+      path: 'freshness.byAssetType.t0',
+      message: UNSTORABLE_NUMBER_MESSAGE,
+    });
+    expect(hours(101)).toHaveLength(MAX_ADMISSION_PROBLEMS + 1);
+    expect(hours(101).at(-1)).toEqual(MORE_PROBLEMS_LEFT_OUT);
+  });
+
+  it('keeps the wrong-type message for an infinite number where no number would do', () => {
+    const doc = minimal({
+      assetTypes: [{ name: 'virtual-system', label: JSON.parse('1e400') as number }],
+    });
+    const at = admissionProblems(doc).problems.filter((p) => p.path === 'assetTypes[0].label');
+    // The shape's own message stands; the number rule, which every number in the document
+    // meets or not, adds its own beside it.
+    expect(at.map((p) => p.message)).toEqual([
+      'Invalid input: expected string, received Infinity',
+      UNSTORABLE_NUMBER_MESSAGE,
+    ]);
   });
 });

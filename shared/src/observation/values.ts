@@ -9,6 +9,7 @@ import { matcherFor } from '../pattern/index.js';
 import type { FieldDefinition, FieldType, Normalization } from '../schema/definition.js';
 import { LIMITS } from '../schema/definition.js';
 import { artifactReferenceSchema } from './envelope.js';
+import { fixedIssueMessage } from './issues.js';
 
 const DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const DATETIME =
@@ -80,7 +81,11 @@ export function serializedBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value) ?? '', 'utf8');
 }
 
-/** DynamoDB number range: magnitude below 1e126 and, unless zero, at least 1e-130. */
+/**
+ * DynamoDB's own number range: magnitude below 1e126 and, unless zero, at least 1e-130. Still
+ * the rule for values already stored and for compiling a stored schema revision; what is
+ * admitted now must also be exact (isStorableNumber, in numbers.ts).
+ */
 export function numberProblem(n: number): string | undefined {
   if (!Number.isFinite(n)) return 'number is not finite';
   const mag = Math.abs(n);
@@ -91,12 +96,15 @@ export function numberProblem(n: number): string | undefined {
 }
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+/** The problem for an object key in FORBIDDEN_KEYS. */
+export const FORBIDDEN_KEY_MESSAGE =
+  'object keys __proto__, constructor and prototype are not allowed';
 
 /**
  * Walk a value as JSON data: refuse cycles, excessive nesting, non-plain objects
- * (Sets, Dates, class instances), keys that could confuse a prototype, and numbers
- * outside what JSON and DynamoDB can hold. Everything that passes serializes to
- * exactly what was validated. Returns a problem message or undefined.
+ * (Sets, Dates, class instances), keys that could confuse a prototype, and, unless
+ * `checkNumbers` is false, numbers outside what JSON and DynamoDB can hold. Everything that
+ * passes serializes to exactly what was validated. Returns a problem message or undefined.
  */
 /** A lone surrogate: half of a UTF-16 pair with no partner. Paired halves never match in `u` mode. */
 const LONE_SURROGATE = /\p{Surrogate}/u;
@@ -115,8 +123,9 @@ export function nestingProblem(
   depth = 0,
   seen: Set<object> = new Set(),
   limit: number = MAX_NESTING_DEPTH,
+  checkNumbers = true,
 ): string | undefined {
-  if (typeof value === 'number') return numberProblem(value);
+  if (typeof value === 'number') return checkNumbers ? numberProblem(value) : undefined;
   if (typeof value === 'bigint' || typeof value === 'function' || typeof value === 'symbol') {
     return `unsupported value type ${typeof value}`;
   }
@@ -128,7 +137,8 @@ export function nestingProblem(
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return 'objects must be plain key/value maps';
     for (const key of Object.keys(value)) {
-      if (FORBIDDEN_KEYS.has(key)) return `object key '${key}' is not allowed`;
+      // Fixed text: the key is the caller's, and is never repeated.
+      if (FORBIDDEN_KEYS.has(key)) return FORBIDDEN_KEY_MESSAGE;
       const p = stringProblem(key);
       if (p) return `object key: ${p}`;
     }
@@ -136,13 +146,21 @@ export function nestingProblem(
   seen.add(value);
   const children = Array.isArray(value) ? value : Object.values(value as Record<string, unknown>);
   for (const child of children) {
-    const p = nestingProblem(child, depth + 1, seen, limit);
+    const p = nestingProblem(child, depth + 1, seen, limit, checkNumbers);
     if (p) return p;
   }
   seen.delete(value);
   return undefined;
 }
 
+/*
+ * Every refusal names the rule a value broke, never the rule's settings (allowed values, a
+ * pattern, a length or numeric bound) and never the value itself, raw or normalized: a field's
+ * settings are hidden from a reader below its sensitivity (ADR-0012), and a collector that could
+ * read them back from errors, or see how its text was normalized, would learn them anyway. The
+ * same messages reach the processing and restore paths, so no value reaches their logs either.
+ * Limits that apply to every field (1 KB per value, 100 list entries) stay in the message.
+ */
 function scalarProblem(
   type: FieldType,
   value: unknown,
@@ -162,31 +180,25 @@ function scalarProblem(
       return typeof value === 'boolean' ? undefined : 'expected true or false';
     case 'date':
       if (typeof value !== 'string') return 'expected a date string YYYY-MM-DD';
-      return isValidDate(value) ? undefined : `'${clip(value)}' is not a valid date (YYYY-MM-DD)`;
+      return isValidDate(value) ? undefined : 'is not a valid date (YYYY-MM-DD)';
     case 'datetime':
       if (typeof value !== 'string') return 'expected an RFC 3339 timestamp';
-      return isValidDateTime(value)
-        ? undefined
-        : `'${clip(value)}' is not a valid RFC 3339 timestamp`;
+      return isValidDateTime(value) ? undefined : 'is not a valid RFC 3339 timestamp';
     case 'email':
       if (typeof value !== 'string') return 'expected an email address';
-      return EMAIL.test(value)
-        ? lengthAndPattern(value, field)
-        : `'${clip(value)}' is not an email address`;
+      return EMAIL.test(value) ? lengthAndPattern(value, field) : 'is not an email address';
     case 'uri':
       if (typeof value !== 'string') return 'expected a URI';
-      return isValidUri(value) ? lengthAndPattern(value, field) : `'${clip(value)}' is not a URI`;
+      return isValidUri(value) ? lengthAndPattern(value, field) : 'is not a URI';
     case 'ipAddress':
       if (typeof value !== 'string') return 'expected an IP address';
-      return isIP(value) ? undefined : `'${clip(value)}' is not an IPv4 or IPv6 address`;
+      return isIP(value) ? undefined : 'is not an IPv4 or IPv6 address';
     case 'hostname':
       if (typeof value !== 'string') return 'expected a hostname';
-      return isValidHostname(value) ? undefined : `'${clip(value)}' is not a valid hostname`;
+      return isValidHostname(value) ? undefined : 'is not a valid hostname';
     case 'enum':
       if (typeof value !== 'string') return 'expected one of the allowed values';
-      return field.allowedValues?.includes(value)
-        ? undefined
-        : `'${clip(value)}' is not one of: ${(field.allowedValues ?? []).slice(0, 10).join(', ')}${(field.allowedValues?.length ?? 0) > 10 ? ', ...' : ''}`;
+      return field.allowedValues?.includes(value) ? undefined : 'is not one of the allowed values';
     case 'artifact':
       return artifactProblem(value);
     case 'list':
@@ -195,40 +207,43 @@ function scalarProblem(
   }
 }
 
+/**
+ * The first problem with an artifact reference, as fixed text (issues.ts): the reference is a
+ * strict object with no keyed members, so its path holds only its own member names, and an
+ * unknown member is reported at `artifact` without its name.
+ */
 function artifactProblem(value: unknown): string | undefined {
-  const r = artifactReferenceSchema.safeParse(value);
+  const r = artifactReferenceSchema.safeParse(value, { reportInput: true });
   if (r.success) return undefined;
   const issue = r.error.issues[0];
-  const where = issue?.path.length
-    ? `artifact.${issue.path.map(String).join('.')}: `
-    : 'artifact: ';
-  return where + (issue?.message ?? 'invalid artifact reference');
+  if (!issue) return 'artifact: is not a valid artifact reference';
+  const where = issue.path.length ? `artifact.${issue.path.map(String).join('.')}: ` : 'artifact: ';
+  return where + fixedIssueMessage(issue);
 }
 
 function lengthAndPattern(value: string, field: FieldDefinition): string | undefined {
   const v = field.validation;
   if (!v) return undefined;
   if (v.minLength !== undefined && value.length < v.minLength)
-    return `shorter than minLength ${v.minLength}`;
+    return "is shorter than the field's minimum length";
   if (v.maxLength !== undefined && value.length > v.maxLength)
-    return `longer than maxLength ${v.maxLength}`;
+    return "is longer than the field's maximum length";
   // Matched by Muster's own linear-time engine, never by RegExp (see shared/src/pattern).
   if (v.pattern !== undefined && !matcherFor(v.pattern).test(value))
-    return `does not match pattern ${v.pattern}`;
+    return "does not match the field's pattern";
   return undefined;
 }
 
 function range(value: number, field: FieldDefinition): string | undefined {
   const v = field.validation;
   if (!v) return undefined;
-  if (v.minimum !== undefined && value < v.minimum) return `below minimum ${v.minimum}`;
-  if (v.maximum !== undefined && value > v.maximum) return `above maximum ${v.maximum}`;
+  if (v.minimum !== undefined && value < v.minimum) return "is below the field's minimum";
+  if (v.maximum !== undefined && value > v.maximum) return "is above the field's maximum";
   return undefined;
 }
 
-function clip(s: string): string {
-  return s.length > 40 ? s.slice(0, 37) + '...' : s;
-}
+/** A value over the per-value limit. Its size is not repeated: after normalization it would show how the value was normalized. */
+const TOO_LARGE = `value is more than ${LIMITS.maxValueBytes} bytes serialized (use an artifact for large content)`;
 
 /**
  * Check one attribute value against its field definition. `null` is handled by
@@ -238,10 +253,7 @@ function clip(s: string): string {
 export function valueProblem(field: FieldDefinition, value: unknown): string | undefined {
   const nesting = nestingProblem(value);
   if (nesting) return nesting;
-  const bytes = serializedBytes(value);
-  if (bytes > LIMITS.maxValueBytes) {
-    return `value is ${bytes} bytes serialized; the limit is ${LIMITS.maxValueBytes} (use an artifact for large content)`;
-  }
+  if (serializedBytes(value) > LIMITS.maxValueBytes) return TOO_LARGE;
   switch (field.type) {
     case 'list': {
       if (!Array.isArray(value)) return 'expected a list';
@@ -304,12 +316,7 @@ export function storedValue(
 ): { stored?: unknown; problem?: string } {
   const nesting = nestingProblem(raw);
   if (nesting) return { problem: nesting };
-  const rawBytes = serializedBytes(raw);
-  if (rawBytes > LIMITS.maxValueBytes) {
-    return {
-      problem: `value is ${rawBytes} bytes serialized; the limit is ${LIMITS.maxValueBytes} (use an artifact for large content)`,
-    };
-  }
+  if (serializedBytes(raw) > LIMITS.maxValueBytes) return { problem: TOO_LARGE };
   // Dates must be valid AS REPORTED: normalizing first would turn Feb 30 into Mar 2.
   const calendarType = field.type === 'list' ? field.items : field.type;
   if (calendarType === 'date' || calendarType === 'datetime') {
@@ -320,7 +327,7 @@ export function storedValue(
   const storedBytes = serializedBytes(stored);
   if (storedBytes > LIMITS.maxValueBytes) {
     return {
-      problem: `value is ${storedBytes} bytes serialized after normalization; the limit is ${LIMITS.maxValueBytes}`,
+      problem: `value is more than ${LIMITS.maxValueBytes} bytes serialized after normalization`,
     };
   }
   const problem = valueProblem(field, stored);

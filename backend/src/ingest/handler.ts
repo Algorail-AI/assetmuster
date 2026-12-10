@@ -80,6 +80,10 @@ function withClientRequestId(res: HttpResponse, clientRequestId: string | undefi
 export function createHandler(deps: HandlerDeps) {
   const baseLog = deps.log ?? createLogger({ service: 'ingest' });
   return async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
+    // The gateway's own receipt time, taken before anything is awaited. Read defensively: the
+    // service checks it and falls back to the function's clock.
+    const timeEpoch: unknown = (event.requestContext as { timeEpoch?: unknown } | undefined)
+      ?.timeEpoch;
     const requestId = requestIdFrom(event);
     const clientRequestId = clientRequestIdFrom(event);
     // Every line of the request carries both ids, and every request has at least one line: the
@@ -117,6 +121,7 @@ export function createHandler(deps: HandlerDeps) {
           body: parsed.value,
           rawBody,
           batch,
+          ...(typeof timeEpoch === 'number' ? { gatewayReceivedAtMs: timeEpoch } : {}),
         },
       );
       return answer(json(result.statusCode, result.body, requestId));

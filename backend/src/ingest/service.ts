@@ -6,7 +6,9 @@
  * (conditional, so a resubmit is a duplicate, never an overwrite; ADR-0017 section 2), then
  * the occurrence's version-2 S3 archive object written from the same values; on a duplicate
  * the archive is re-attempted from the stored item, which repairs an interrupted earlier
- * request. Processing is driven by the observations table's change stream, so there
+ * request. Each observation is checked on its own (the shared validator, then the stored size
+ * of its item), and a refusal is that observation's result: the rest of the batch goes on.
+ * Processing is driven by the observations table's change stream, so there
  * is no separate publish step that could fail after the item exists. Nothing is ever
  * updated or deleted here (INV-D1). No expiry is stamped either: the item carries an
  * `instance` and an `archivePending` shard, and the archiver sets `ttl` only after it
@@ -23,12 +25,16 @@ import { archiveShard } from '../archive/shard.js';
 import { newRecordId } from '../ids.js';
 import { hotUntilOf } from '../occurrence.js';
 import type { Logger } from '../logging.js';
+import { admissionItemBytes, MAX_ITEM_BYTES } from '../store/item-size.js';
+import { archivedObservationItem, observationItem } from '../store/observation-item.js';
 import type {
+  ArchiveHousekeeping,
   CollectorRecord,
   ControlStore,
   EvidenceStore,
   ObservationStore,
   SourceRecord,
+  StoredObservation,
 } from '../store/types.js';
 
 export interface IngestDeps {
@@ -79,6 +85,28 @@ export interface IngestRequest {
   body: unknown;
   rawBody: Buffer;
   batch: boolean;
+  /**
+   * When the API's gateway received the request, in milliseconds since 1970 (the HTTP API
+   * event's `requestContext.timeEpoch`, set by API Gateway). The 5-minute allowance for
+   * `observedAt` runs from it, so time spent before this function reads its clock (looking up
+   * the collector, parsing the body) does not lengthen the allowance. Missing in tests and local
+   * calls, where the function's clock is used.
+   */
+  gatewayReceivedAtMs?: number;
+}
+
+/**
+ * Where the 5-minute allowance for `observedAt` starts: the earlier of the gateway's receipt time
+ * and the function's clock. The clock alone when the gateway's time is missing, or is not a
+ * number of milliseconds that names a time in years 1 to 9999.
+ */
+export function observedAtWindowStart(now: Date, gatewayReceivedAtMs: unknown): Date {
+  if (typeof gatewayReceivedAtMs !== 'number' || !Number.isFinite(gatewayReceivedAtMs)) return now;
+  const gateway = new Date(gatewayReceivedAtMs);
+  if (Number.isNaN(gateway.getTime()) || !/^\d{4}-/.test(gateway.toISOString())) return now;
+  const year = gateway.getUTCFullYear();
+  if (year < 1 || year > 9999) return now;
+  return gateway.getTime() < now.getTime() ? gateway : now;
 }
 
 function fail(
@@ -104,7 +132,11 @@ function fail(
 }
 
 export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<IngestResult> {
-  const receivedAt = deps.now().toISOString();
+  const now = deps.now();
+  // Stored with every observation, and in the receipt: the function's own clock, as always.
+  const receivedAt = now.toISOString();
+  // Checked against, never stored.
+  const windowStart = observedAtWindowStart(now, req.gatewayReceivedAtMs).toISOString();
   const log = deps.log.child({
     requestId: req.requestId,
     clientRequestId: req.clientRequestId,
@@ -172,6 +204,7 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
     const item = items[index];
     const v = validateObservation(schema.compiled, registration, item, {
       receivedAt,
+      observedAtWindowStart: windowStart,
       schemaRevision: String(schema.version),
     });
     const observationId =
@@ -183,11 +216,48 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
       typeof observationId === 'string' && OBSERVATION_ID_PATTERN.test(observationId)
         ? observationId
         : undefined;
-    if (!v.ok || !v.observation) {
+    let problems: ObservationProblem[] | undefined = v.ok ? undefined : v.problems;
+    let admitted: { obs: NormalizedObservation; housekeeping: ArchiveHousekeeping } | undefined;
+    if (!problems && v.observation) {
+      const obs = v.observation;
+      if (obs.collectorId && obs.collectorId !== req.collector.collectorId) {
+        rejected++;
+        results.push({
+          index,
+          observationId: obs.observationId,
+          status: 'rejected',
+          problems: [
+            {
+              path: 'collectorId',
+              message: 'observation names another collector than the one that submitted it',
+            },
+          ],
+        });
+        continue;
+      }
+      obs.collectorId = req.collector.collectorId;
+      // No expiry here: the archiver sets it once the S3 copy is confirmed (ADR-0011). The hot
+      // window is frozen now, so a later retention change applies only to later observations.
+      const housekeeping: ArchiveHousekeeping = {
+        instance: (deps.newInstance ?? newRecordId)(),
+        archivePending: archiveShard(obs.observationId),
+        hotUntil: hotUntilOf(receivedAt, deps.observationHotDays),
+      };
+      // One of the per-observation checks, so it comes before the request's seen set: a refused
+      // item leaves its id free for a valid one later in the batch.
+      const size = storedSizeProblem(obs, housekeeping);
+      if (size) problems = [size];
+      else admitted = { obs, housekeeping };
+    }
+    if (!admitted) {
       // A resubmission of an observation that was already committed under earlier rules must
-      // still be able to repair its archive, so check the identity before rejecting.
-      if (idLabel && (await deps.observations.getObservation(sourceId, idLabel))) {
-        await repairArchive(deps, sourceId, idLabel);
+      // still be able to repair its archive, so check the identity before rejecting. The archive
+      // is written from this one read: a second could find the item expired, or another.
+      const committed = idLabel
+        ? await deps.observations.getObservation(sourceId, idLabel)
+        : undefined;
+      if (idLabel && committed) {
+        await archiveCommitted(deps, sourceId, idLabel, committed);
         duplicate++;
         results.push({ index, observationId: idLabel, status: 'duplicate' });
         continue;
@@ -197,27 +267,11 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
         index,
         ...(idLabel ? { observationId: idLabel } : {}),
         status: 'rejected',
-        problems: v.problems,
+        problems: problems ?? v.problems,
       });
       continue;
     }
-    const obs: NormalizedObservation = v.observation;
-    if (obs.collectorId && obs.collectorId !== req.collector.collectorId) {
-      rejected++;
-      results.push({
-        index,
-        observationId: obs.observationId,
-        status: 'rejected',
-        problems: [
-          {
-            path: 'collectorId',
-            message: `observation names collector '${obs.collectorId}' but was submitted by '${req.collector.collectorId}'`,
-          },
-        ],
-      });
-      continue;
-    }
-    obs.collectorId = req.collector.collectorId;
+    const { obs, housekeeping } = admitted;
     if (seenInRequest.has(obs.observationId)) {
       duplicate++;
       results.push({
@@ -229,21 +283,15 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
       continue;
     }
     seenInRequest.add(obs.observationId);
-    // No expiry here: the archiver sets it once the S3 copy is confirmed (ADR-0011). The hot
-    // window is frozen now, so a later retention change applies only to later observations.
     // The stored, fixed-width `receivedAt`, exactly as the item holds it: the archiver rebuilds
     // the archive object from the item and compares bytes.
     const occurrence = {
       observation: obs,
-      instance: (deps.newInstance ?? newRecordId)(),
+      instance: housekeeping.instance,
       receivedAt: obs.receivedAt,
-      hotUntil: hotUntilOf(receivedAt, deps.observationHotDays),
+      hotUntil: housekeeping.hotUntil,
     };
-    const put = await deps.observations.putObservation(obs, {
-      instance: occurrence.instance,
-      archivePending: archiveShard(obs.observationId),
-      hotUntil: occurrence.hotUntil,
-    });
+    const put = await deps.observations.putObservation(obs, housekeeping);
     if (put === 'duplicate') {
       // Repair path: archive whatever was committed earlier (write-once, so a no-op when present).
       await repairArchive(deps, sourceId, obs.observationId);
@@ -295,6 +343,35 @@ export async function ingest(deps: IngestDeps, req: IngestRequest): Promise<Inge
 }
 
 /**
+ * The refusal of an observation too large to store. Its size is not given: the count depends on
+ * how values were normalized, which the message would otherwise describe.
+ */
+export const TOO_LARGE_TO_STORE: ObservationProblem = {
+  path: '(envelope)',
+  message:
+    'observation is too large to store as one item (400 KB as DynamoDB counts it, with a margin); send fewer or smaller values, or move large content to an artifact',
+};
+
+/**
+ * Whether the observation, as the one item ingestion writes (with the collector's id stamped),
+ * and that item as the archiver later leaves it, both fit DynamoDB's item limit by an upper bound
+ * that never under-counts (store/item-size.ts). Only ingestion can check this: it alone knows the
+ * final item. The JSON size check in the shared validator does not bound it, since DynamoDB
+ * counts nested lists and numbers above their JSON size.
+ */
+export function storedSizeProblem(
+  observation: NormalizedObservation,
+  housekeeping: ArchiveHousekeeping,
+): ObservationProblem | undefined {
+  const item = observationItem(observation, housekeeping);
+  const bound = Math.max(
+    admissionItemBytes(item),
+    admissionItemBytes(archivedObservationItem(item)),
+  );
+  return bound > MAX_ITEM_BYTES ? TOO_LARGE_TO_STORE : undefined;
+}
+
+/**
  * True when `sourceId` is a registered source's id. Best effort, for a log line only: a read that
  * fails counts as not registered.
  */
@@ -319,6 +396,16 @@ async function repairArchive(
       `observation ${sourceId}/${observationId} reported duplicate but could not be read back`,
     );
   }
+  await archiveCommitted(deps, sourceId, observationId, committed);
+}
+
+/** Archive a committed observation from the copy of it already read (write-once, so a no-op when present). */
+async function archiveCommitted(
+  deps: IngestDeps,
+  sourceId: string,
+  observationId: string,
+  committed: StoredObservation,
+): Promise<void> {
   // Fresh deployments only (ADR-0017 section 0): every committed item carries both.
   if (committed.instance === undefined || committed.hotUntil === undefined) {
     throw new Error(

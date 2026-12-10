@@ -169,6 +169,41 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
 ) && ok "a duplicate never passes for an accepted observation" || bad "next_obs acceptance"
 (
   lib
+  SMOKE_EMAIL=smoke-owner-1@example.com
+  b=$(per_item_batch smoke-test-a smoke-1-each)
+  jq -e 'length == 3 and ([.[].observationId] == ["smoke-1-each-ok", "smoke-1-each-ahead", "smoke-1-each-inexact"])' \
+    <<<"$b" >/dev/null || exit 1
+  # Only the second is ahead, by an hour; each time is one the API reads.
+  jq -e --argjson now "$(date +%s)" '[.[].observedAt | fromdate - $now] |
+    (.[0] <= 5 and .[2] <= 5 and .[1] >= 3500 and .[1] <= 3700)' <<<"$b" >/dev/null || exit 2
+  # 2^53 exactly, as the request carries it: one more than the largest exact integer.
+  grep -q '"memoryGiB":9007199254740992[,}]' <<<"$b" || exit 3
+  jq -e '[.[0], .[1]] | all(.attributes.memoryGiB == 4)' <<<"$b" >/dev/null || exit 4
+) && ok "the per-observation batch holds one valid, one ahead of the clock, one inexact" ||
+  bad "per_item_batch (case $?)"
+(
+  lib
+  f="$TMPD/each-body"
+  good='{"accepted":1,"duplicate":0,"rejected":2,"results":[
+    {"index":0,"status":"accepted"},
+    {"index":1,"status":"rejected","problems":[{"path":"observedAt",
+      "message":"is more than 5 minutes after the request was received; check the collector'"'"'s clock"}]},
+    {"index":2,"status":"rejected","problems":[{"path":"attributes.memoryGiB",
+      "message":"number cannot be stored exactly: use zero or a magnitude from 1e-130 to 9,007,199,254,740,991 (send larger integers as strings)"}]}]}'
+  echo "$good" > "$f"; [[ $(per_item_verdict "$f") == ok ]] || exit 1
+  # Each way it can go wrong is named, never passed.
+  for edit in '.accepted = 3 | .rejected = 0' '.results[0].status = "rejected"' \
+    '.results[1].problems[0].path = "(envelope)"' '.results[1].problems += [.results[1].problems[0]]' \
+    '.results[2].problems[0].message = "Too big: expected int to be <=9007199254740991"' \
+    '.results[2].status = "duplicate"' 'del(.results[2].problems)'; do
+    jq "$edit" <<<"$good" > "$f"
+    v=$(per_item_verdict "$f"); [[ -n "$v" && "$v" != ok ]] || { echo "passed: $edit"; exit 2; }
+  done
+  echo 'not json' > "$f"; [[ $(per_item_verdict "$f") == "not a batch response" ]] || exit 3
+) && ok "the per-observation verdict passes only each refusal by its own rule" ||
+  bad "per_item_verdict (case $?)"
+(
+  lib
   TMP=$TMPD; SETTLE_SECONDS=0
   wrong_reason() { echo '{"error":"source is disabled"}' > "$TMP/body"; echo 403; }
   out=$(settle "reason" 403 "collector is disabled" -- wrong_reason)

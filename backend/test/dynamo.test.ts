@@ -3,7 +3,12 @@ import {
   TransactWriteCommand,
   type DynamoDBDocumentClient,
 } from '@aws-sdk/lib-dynamodb';
-import { compileSchema, DEFAULT_CLEARANCE } from '@muster/shared';
+import {
+  compileSchema,
+  DEFAULT_CLEARANCE,
+  UNSTORABLE_NUMBER_MESSAGE,
+  validateSchema,
+} from '@muster/shared';
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { ulid } from 'ulid';
 import { describe, expect, it } from 'vitest';
@@ -453,6 +458,16 @@ describe('DynamoControlStore caches schema revisions by version', () => {
     await store.getActiveSchema();
     expect(reads(gets, revision(2))).toBe(1);
     expect(reads(gets, pointer)).toBe(5);
+  });
+
+  it('compiler compatibility: serves the active revision without the admission rule', async () => {
+    // Compiler separation only, not what DynamoDB holds: numbers injected after decoding (the SDK gives 2^60 as a bigint).
+    const doc = { ...schemaDoc(), correlation: { threshold: 1e-131, rules: [] } };
+    doc.fields.push({ name: 'n', label: 'n', type: 'number', default: 2 ** 60 } as never);
+    expect(validateSchema(doc).map((p) => p.message)).toContain(UNSTORABLE_NUMBER_MESSAGE);
+    const { doc: client } = twoViews(new Map(schemaItems(1, doc)), new Map());
+    const active = (await new DynamoControlStore(client, 'control').getActiveSchema())!;
+    expect(active.compiled.fields.get('n')?.default).toBe(2 ** 60);
   });
 
   it('retries a failed revision read on the next request, and never caches it', async () => {

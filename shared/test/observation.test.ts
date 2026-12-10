@@ -11,6 +11,8 @@ import {
   type IngestionContext,
   type SourceRegistration,
 } from '../src/observation/validate.js';
+import { UNSTORABLE_NUMBER_MESSAGE } from '../src/observation/numbers.js';
+import { FORBIDDEN_KEY_MESSAGE } from '../src/observation/values.js';
 import { compileSchema, validateSchema, type CompiledSchema } from '../src/schema/compile.js';
 import { loadSchemaFile } from '../src/schema/load.js';
 
@@ -126,8 +128,8 @@ describe('validateObservation', () => {
   });
 
   it('enforces source registration: identity, enabled, asset types, fields', () => {
-    expect(v(schema, { ...cmdb, sourceId: 'other' }, base()).problems[0]?.message).toMatch(
-      /submitted as 'other'/,
+    expect(v(schema, { ...cmdb, sourceId: 'other' }, base()).problems[0]?.message).toBe(
+      'observation names another source than the one it was submitted for',
     );
     expect(v(schema, { ...cmdb, enabled: false }, base()).problems[0]?.message).toMatch(/disabled/);
     expect(
@@ -139,8 +141,13 @@ describe('validateObservation', () => {
 
   it('scope must be consistent with reported attributes', () => {
     const r = v(schema, cmdb, base({ scope: ['deviceName'] }));
-    expect(r.problems[0]?.path).toBe('scope');
-    expect(r.problems[0]?.message).toMatch(/subsystem/);
+    // At the attribute that is not in scope; the message itself names nothing.
+    expect(r.problems).toEqual([
+      {
+        path: 'attributes.subsystem',
+        message: 'is reported but not in scope; add it to scope or drop it',
+      },
+    ]);
   });
 
   it('freezes scope from the source allowed fields in snapshot mode', () => {
@@ -169,7 +176,10 @@ describe('validateObservation', () => {
 
   it('requires namespacing fields to be present for field-namespaced identifiers', () => {
     const r = v(schema, cmdb, base({ identifiers: { 'vm-id': 'abc' } }));
-    expect(r.problems[0]?.message).toMatch(/namespaced by 'hypervisor'/);
+    expect(r.problems[0]).toEqual({
+      path: 'identifiers.vm-id',
+      message: 'is namespaced by a field or identifier this observation does not supply',
+    });
   });
 
   it('checks artifact references and datetime normalization', () => {
@@ -217,7 +227,7 @@ describe('validateObservation: scopes, namespaces, normalization and limits', ()
       base({ scope: ['deviceName', 'subsystem'], attributes: { deviceName: 'a' } }),
     );
     expect(r.problems.map((p) => p.path)).toEqual(['scope[1]']);
-    expect(r.problems[0]?.message).toMatch(/not registered to report field 'subsystem'/);
+    expect(r.problems[0]?.message).toBe('this source is not registered to report this field');
   });
 
   it("identifier-backed namespaces carry the referenced identifier's full identity", () => {
@@ -433,11 +443,12 @@ describe('validateObservation: scopes, namespaces, normalization and limits', ()
   });
 
   it('records receivedAt and the registry version', () => {
+    // Received after it was observed (15:31:20Z): 16:40+01:00 is 15:40Z.
     const r = v(schema, { ...cmdb, registryVersion: 'v7' }, base(), {
-      receivedAt: '2026-09-07T15:40:00+01:00',
+      receivedAt: '2026-09-07T16:40:00+01:00',
       schemaRevision: 'rev-9',
     });
-    expect(r.observation?.receivedAt).toBe('2026-09-07T14:40:00.000000000Z');
+    expect(r.observation?.receivedAt).toBe('2026-09-07T15:40:00.000000000Z');
     expect(r.observation?.sourceRegistryVersion).toBe('v7');
     expect(
       v(schema, cmdb, base(), { receivedAt: 'nope', schemaRevision: 'x' }).problems[0]?.path,
@@ -654,7 +665,14 @@ describe('validateObservation: timestamps and calendar dates', () => {
     expect(
       v(schema, cmdb, base({ observedAt: '0001-01-01T00:00:00+01:00' })).problems[0]?.path,
     ).toBe('observedAt');
-    expect(v(schema, cmdb, base({ observedAt: '9999-12-31T22:59:59-01:00' })).ok).toBe(true);
+    // The last valid instant, received at that same instant: the 5-minute limit falls past
+    // year 9999, where no valid timestamp reaches it.
+    expect(
+      v(schema, cmdb, base({ observedAt: '9999-12-31T22:59:59-01:00' }), {
+        receivedAt: '9999-12-31T23:59:59Z',
+        schemaRevision: 'rev-1',
+      }).ok,
+    ).toBe(true);
   });
   it('rejects impossible calendar dates in datetime attributes instead of correcting them', () => {
     const r = v(
@@ -683,27 +701,566 @@ describe('validateObservation: timestamps and calendar dates', () => {
   });
 });
 
-describe('validateObservation: unstorable numbers, object shapes and key encoding', () => {
-  it('refuses numbers JSON or DynamoDB cannot hold exactly, at any depth', () => {
-    const cloud = { ...cmdb, sourceId: 'example-cloud-crawler' };
-    const obs = (tags: unknown) =>
-      v(schema, cloud, {
-        sourceId: 'example-cloud-crawler',
-        observationId: 'o',
-        observedAt: '2026-09-07T00:00:00Z',
-        assetType: 'cloud-resource',
-        attributes: { 'cloud.tags': tags },
+describe('validateObservation: numbers must be stored exactly', () => {
+  const s = compileSchema({
+    schemaVersion: '1.0',
+    assetTypes: [{ name: 'x', label: 'x' }],
+    identifierTypes: [{ name: 'h', label: 'h', strength: 'weak', namespace: { kind: 'global' } }],
+    fields: [
+      { name: 'n', label: 'n', type: 'number' },
+      { name: 'i', label: 'i', type: 'integer' },
+      { name: 'ns', label: 'ns', type: 'list', items: 'number' },
+      { name: 'o', label: 'o', type: 'object' },
+      { name: 'report', label: 'r', type: 'artifact' },
+      { name: 'atLeastOne', label: 'a', type: 'number', validation: { minimum: 1 } },
+    ],
+  });
+  const ref = (bytes: string) =>
+    `{"sha256":"${'a'.repeat(64)}","mediaType":"application/json","bytes":${bytes}}`;
+  // Literal JSON, parsed exactly as the API parses a request body.
+  const run = (part: string) =>
+    v(
+      s,
+      cmdb,
+      JSON.parse(
+        `{"sourceId":"example-cmdb","observationId":"o","observedAt":"2026-09-07T00:00:00Z","assetType":"x",${part}}`,
+      ),
+    );
+  const places = [
+    { at: 'attributes.n', part: (l: string) => `"attributes":{"n":${l}}` },
+    { at: 'attributes.i', part: (l: string) => `"attributes":{"i":${l}}` },
+    { at: 'attributes.ns', part: (l: string) => `"attributes":{"ns":[1,${l}]}` },
+    { at: 'attributes.o', part: (l: string) => `"attributes":{"o":{"a":[{"b":${l}}]}}` },
+    { at: 'attributes.report', part: (l: string) => `"attributes":{"report":${ref(l)}}` },
+    { at: 'artifacts[0].bytes', part: (l: string) => `"artifacts":[${ref(l)}]` },
+  ];
+  type Outcome = 'ok' | 'unstorable' | 'rule';
+  // [literal, outcome at each place, in the order above]. 'rule': refused by the place's own
+  // rule (an integer, a byte count of at least zero), never as unstorable.
+  const cases: [string, Outcome[]][] = [
+    ['9007199254740991', ['ok', 'ok', 'ok', 'ok', 'ok', 'ok']],
+    ['-9007199254740991', ['ok', 'ok', 'ok', 'ok', 'rule', 'rule']],
+    ['9007199254740990', ['ok', 'ok', 'ok', 'ok', 'ok', 'ok']],
+    ['-9007199254740990', ['ok', 'ok', 'ok', 'ok', 'rule', 'rule']],
+    ['9007199254740992', Array(6).fill('unstorable')],
+    ['-9007199254740992', Array(6).fill('unstorable')],
+    ['1e-130', ['ok', 'rule', 'ok', 'ok', 'rule', 'rule']],
+    ['-1e-130', ['ok', 'rule', 'ok', 'ok', 'rule', 'rule']],
+    ['1e-131', Array(6).fill('unstorable')],
+    ['-1e-131', Array(6).fill('unstorable')],
+    // Parses as zero, and is stored as zero.
+    ['1e-400', ['ok', 'ok', 'ok', 'ok', 'ok', 'ok']],
+    // Parses as Infinity: the same message as any other unstorable number, everywhere.
+    ['1e400', Array(6).fill('unstorable')],
+    ['-1e400', Array(6).fill('unstorable')],
+  ];
+
+  it('refuses a number that cannot be stored exactly where it is, at every place a number can be', () => {
+    for (const [literal, outcomes] of cases) {
+      places.forEach(({ at, part }, i) => {
+        const label = `${literal} at ${at}`;
+        const r = run(part(literal));
+        if (outcomes[i] === 'ok') {
+          expect(r.problems, label).toEqual([]);
+          return;
+        }
+        expect(
+          r.problems.map((p) => p.path),
+          label,
+        ).toEqual([at]);
+        if (outcomes[i] === 'unstorable')
+          expect(r.problems[0]?.message, label).toBe(UNSTORABLE_NUMBER_MESSAGE);
+        else expect(r.problems[0]?.message, label).not.toBe(UNSTORABLE_NUMBER_MESSAGE);
       });
-    expect(obs(JSON.parse('{"n":1e400}')).problems[0]?.message).toMatch(/not finite/);
-    expect(obs({ n: 1e300 }).problems[0]?.message).toMatch(/too large/);
-    expect(obs({ nested: { n: 1e-300 } }).problems[0]?.message).toMatch(/too small/);
-    expect(
-      v(schema, cmdb, base({ attributes: { deviceName: 'a', subsystem: 'b', memoryGiB: 1e300 } }))
-        .problems[0]?.message,
-    ).toMatch(/too large/);
-    expect(obs({ ok: 1.5, list: [1, 2, 3] }).problems).toEqual([]);
+    }
+    // Stored as given: the largest exact integer, and the smallest magnitude.
+    expect(run(places[0]!.part('9007199254740991')).observation?.attributes.n).toBe(
+      Number.MAX_SAFE_INTEGER,
+    );
+    expect(run(places[0]!.part('1e-130')).observation?.attributes.n).toBe(1e-130);
+    expect(run(places[0]!.part('1e-400')).observation?.attributes.n).toBe(0);
+    // 1e-130 is storable, and refused by the field's own minimum.
+    expect(run('"attributes":{"atLeastOne":1e-130}').problems).toEqual([
+      { path: 'attributes.atLeastOne', message: "is below the field's minimum" },
+    ]);
   });
 
+  it('reports an unstorable number at its field, beside the other problems, never as the whole envelope', () => {
+    const r = run('"attributes":{"n":1e-131,"i":"many","o":{"deep":[9007199254740993]}}');
+    expect(r.problems).toEqual([
+      { path: 'attributes.n', message: UNSTORABLE_NUMBER_MESSAGE },
+      { path: 'attributes.i', message: 'expected an integer' },
+      { path: 'attributes.o', message: UNSTORABLE_NUMBER_MESSAGE },
+    ]);
+    // What JSON.parse makes of a literal too large for a double: refused the same way.
+    expect(run('"attributes":{"n":1e400}').problems).toEqual([
+      { path: 'attributes.n', message: UNSTORABLE_NUMBER_MESSAGE },
+    ]);
+  });
+
+  it('keeps the wrong-type message for an infinite number where no number would do', () => {
+    // A member that holds text: no advice to send a number that can be stored.
+    const at = JSON.parse(
+      '{"sourceId":"example-cmdb","observationId":"o","observedAt":1e400,"assetType":"x"}',
+    ) as unknown;
+    expect(v(s, cmdb, at).problems).toEqual([{ path: 'observedAt', message: 'expected a string' }]);
+    expect(run('"collectorId":-1e400').problems).toEqual([
+      { path: 'collectorId', message: 'expected a string' },
+    ]);
+    expect(run('"identifiers":{"h":1e400}').problems).toEqual([
+      { path: 'identifiers.h', message: 'expected a string' },
+    ]);
+  });
+});
+
+describe('validateObservation: messages name the rule, never its settings or the value', () => {
+  // Every setting and every reported value carries a canary; none may come back in a message.
+  const s = compileSchema({
+    schemaVersion: '1.0',
+    assetTypes: [{ name: 'x', label: 'x' }],
+    identifierTypes: [
+      {
+        name: 'tagged',
+        label: 't',
+        strength: 'weak',
+        namespace: { kind: 'global' },
+        pattern: '^SETCANARYPATTERN[0-9]+$',
+      },
+      {
+        name: 'host',
+        label: 'h',
+        strength: 'weak',
+        namespace: { kind: 'global' },
+        normalization: 'hostname',
+      },
+      {
+        name: 'addr',
+        label: 'a',
+        strength: 'weak',
+        namespace: { kind: 'global' },
+        normalization: 'ip',
+      },
+      {
+        name: 'scoped',
+        label: 's',
+        strength: 'weak',
+        namespace: { kind: 'field', field: 'setcanaryVendor' },
+      },
+    ],
+    fields: [
+      { name: 'setcanaryVendor', label: 'v', type: 'string' },
+      {
+        name: 'kind',
+        label: 'k',
+        type: 'enum',
+        allowedValues: ['setcanary-allowed-one', 'setcanary-allowed-two'],
+      },
+      {
+        name: 'kinds',
+        label: 'k',
+        type: 'list',
+        items: 'enum',
+        allowedValues: ['setcanary-allowed-one'],
+      },
+      {
+        name: 'code',
+        label: 'c',
+        type: 'string',
+        normalization: 'lowercase',
+        validation: { pattern: '^SETCANARYPATTERN$', minLength: 13, maxLength: 17 },
+      },
+      { name: 'short', label: 's', type: 'string', validation: { maxLength: 3 } },
+      { name: 'long', label: 'l', type: 'string', validation: { minLength: 977 } },
+      {
+        name: 'size',
+        label: 's',
+        type: 'number',
+        validation: { minimum: 7777.25, maximum: 8888.75 },
+      },
+      { name: 'count', label: 'c', type: 'integer', validation: { minimum: 7777 } },
+      { name: 'day', label: 'd', type: 'date' },
+      { name: 'when', label: 'w', type: 'datetime' },
+      { name: 'mail', label: 'm', type: 'email' },
+      { name: 'site', label: 's', type: 'uri' },
+      { name: 'ip', label: 'i', type: 'ipAddress' },
+      { name: 'machine', label: 'm', type: 'hostname' },
+    ],
+  });
+  const CANARY = 'Value-Canary-7Qx';
+  const lower = CANARY.toLowerCase();
+
+  it('for attributes, identifiers (raw and normalized) and scope', () => {
+    const r = v(s, cmdb, {
+      sourceId: 'example-cmdb',
+      observationId: 'o',
+      observedAt: '2026-09-07T00:00:00Z',
+      assetType: 'x',
+      identifiers: {
+        tagged: CANARY,
+        host: ` ${CANARY} Bad! `,
+        addr: ` ${CANARY} `,
+        scoped: CANARY,
+        [`unknown-${lower}`]: CANARY,
+      },
+      attributes: {
+        kind: CANARY,
+        kinds: [CANARY],
+        code: `${CANARY}-AAAA`,
+        short: `${CANARY}`,
+        long: CANARY,
+        size: 9999.5,
+        count: 3,
+        day: `${CANARY}-02-30`,
+        when: CANARY,
+        mail: CANARY,
+        site: CANARY,
+        ip: CANARY,
+        machine: `${CANARY} Bad!`,
+      },
+      scope: [`canary${CANARY.replace(/-/g, '')}`, 'kind'],
+    });
+    expect(r.problems).toEqual([
+      { path: 'attributes.kind', message: 'is not one of the allowed values' },
+      { path: 'attributes.kinds', message: 'entry 0: is not one of the allowed values' },
+      { path: 'attributes.code', message: "is longer than the field's maximum length" },
+      { path: 'attributes.short', message: "is longer than the field's maximum length" },
+      { path: 'attributes.long', message: "is shorter than the field's minimum length" },
+      { path: 'attributes.size', message: "is above the field's maximum" },
+      { path: 'attributes.count', message: "is below the field's minimum" },
+      { path: 'attributes.day', message: 'is not a valid date (YYYY-MM-DD)' },
+      { path: 'attributes.when', message: 'is not a valid RFC 3339 timestamp' },
+      { path: 'attributes.mail', message: 'is not an email address' },
+      { path: 'attributes.site', message: 'is not a URI' },
+      { path: 'attributes.ip', message: 'is not an IPv4 or IPv6 address' },
+      { path: 'attributes.machine', message: 'is not a valid hostname' },
+      { path: 'identifiers.tagged', message: "does not match the identifier type's pattern" },
+      { path: 'identifiers.host', message: 'is not a valid hostname' },
+      { path: 'identifiers.addr', message: 'is not an IPv4 or IPv6 address' },
+      { path: `identifiers.unknown-${lower}`, message: 'unknown identifier type' },
+      {
+        path: 'identifiers.scoped',
+        message: 'is namespaced by a field or identifier this observation does not supply',
+      },
+      { path: 'scope[0]', message: 'unknown field' },
+    ]);
+    // A pattern refusal after normalization (lowercase), on its own.
+    const pattern = v(s, cmdb, {
+      sourceId: 'example-cmdb',
+      observationId: 'o',
+      observedAt: '2026-09-07T00:00:00Z',
+      assetType: 'x',
+      attributes: { code: 'SETCANARYPATTERN' },
+    });
+    expect(pattern.problems).toEqual([
+      { path: 'attributes.code', message: "does not match the field's pattern" },
+    ]);
+    const messages = [...r.problems, ...pattern.problems].map((p) => p.message).join('\n');
+    // No value, raw or normalized; no allowed value, pattern or bound.
+    expect(messages.toLowerCase()).not.toContain(lower);
+    expect(messages.toLowerCase()).not.toContain('setcanary');
+    for (const bound of ['7777', '8888', '9999', '13', '17', '977'])
+      expect(messages, bound).not.toContain(bound);
+  });
+
+  it('for the asset type, the source and the envelope', () => {
+    const r = v(
+      s,
+      { ...cmdb, sourceId: 'other', allowedAssetTypes: ['x'] },
+      {
+        sourceId: 'example-cmdb',
+        observationId: 'o',
+        observedAt: `${CANARY}T00:00:00Z`,
+        assetType: `unknown-${lower}`,
+      },
+    );
+    expect(r.problems).toEqual([
+      {
+        path: 'sourceId',
+        message: 'observation names another source than the one it was submitted for',
+      },
+      { path: 'observedAt', message: 'is not an RFC 3339 timestamp with a real calendar date' },
+      { path: 'assetType', message: 'unknown asset type' },
+    ]);
+    expect(JSON.stringify(r.problems).toLowerCase()).not.toContain(lower);
+  });
+
+  // Member and key names are the caller's text too: none may come back, in a message or a path.
+  const KEY = 'MemberCanary9Zq';
+  const ref = { sha256: 'a'.repeat(64), mediaType: 'application/json', bytes: 1 };
+  const obs = (more: Record<string, unknown>) =>
+    v(s, cmdb, {
+      sourceId: 'example-cmdb',
+      observationId: 'o',
+      observedAt: '2026-09-07T00:00:00Z',
+      assetType: 'x',
+      ...more,
+    });
+  const S2 = compileSchema({
+    ...s.document,
+    fields: [...s.document.fields, { name: 'report', label: 'r', type: 'artifact' }],
+  });
+  const noCanary = (problems: unknown) =>
+    expect(JSON.stringify(problems).toLowerCase()).not.toContain(KEY.toLowerCase());
+
+  it('for an unknown member of an artifact-typed attribute: at the attribute, unnamed', () => {
+    const r = v(S2, cmdb, {
+      sourceId: 'example-cmdb',
+      observationId: 'o',
+      observedAt: '2026-09-07T00:00:00Z',
+      assetType: 'x',
+      attributes: { report: { ...ref, [KEY]: 'x' } },
+    });
+    expect(r.problems).toEqual([
+      {
+        path: 'attributes.report',
+        message: 'artifact: has a member that is not part of the format',
+      },
+    ]);
+    noCanary(r.problems);
+  });
+
+  it("for an unknown member of the envelope's artifacts: at the artifact, unnamed", () => {
+    const r = obs({ artifacts: [ref, { ...ref, [KEY]: 'x' }] });
+    expect(r.problems).toEqual([
+      { path: 'artifacts[1]', message: 'has a member that is not part of the format' },
+    ]);
+    noCanary(r.problems);
+  });
+
+  it('for an unknown member of the envelope: at the envelope, unnamed', () => {
+    const r = obs({ [KEY]: 1, [`${KEY}Two`]: 2 });
+    expect(r.problems).toEqual([
+      { path: '(envelope)', message: 'has a member that is not part of the format' },
+    ]);
+    noCanary(r.problems);
+  });
+
+  it('for a key of attributes or identifiers that is not a well-formed name: at its parent, unnamed', () => {
+    const r = obs({
+      attributes: { [`Bad ${KEY}`]: 1, [`${KEY}!`]: 2 },
+      identifiers: { [`Bad ${KEY}`]: 'x' },
+    });
+    expect(r.problems).toEqual([
+      { path: 'identifiers', message: 'has a key that is not a well-formed name' },
+      { path: 'attributes', message: 'has a key that is not a well-formed name' },
+    ]);
+    noCanary(r.problems);
+    // A well-formed key keeps its place: it names a field or identifier type.
+    expect(obs({ identifiers: { tagged: 5 } }).problems).toEqual([
+      { path: 'identifiers.tagged', message: 'expected a string' },
+    ]);
+  });
+
+  it('for a key past the 64-character limit, or a reserved name: at its parent, unnamed', () => {
+    // Each fits the name pattern; only the whole naming rule tells it from a field or type name.
+    const field = `a${KEY}`.padEnd(65, 'x');
+    const type = `a${KEY.toLowerCase()}`.padEnd(65, 'x');
+    const r = obs({
+      attributes: { [field]: 1, toString: 2, [`a${KEY}.valueOf`]: 3 },
+      identifiers: { [type]: 'x' },
+    });
+    expect(r.problems).toEqual([
+      { path: 'attributes', message: 'has a key that is not a well-formed name' },
+      { path: 'identifiers', message: 'has a key that is not a well-formed name' },
+    ]);
+    noCanary(r.problems);
+    // Where the envelope's own format refuses the member's value, the same: the key is what is
+    // reported, since a problem with the value would describe a value the path does not name.
+    const empty = obs({ identifiers: { [type]: '' } });
+    expect(empty.problems).toEqual([
+      { path: 'identifiers', message: 'has a key that is not a well-formed name' },
+    ]);
+    noCanary(empty.problems);
+    // At 64 characters a name is well-formed, and names the place.
+    const at64 = `a${KEY}`.padEnd(64, 'x');
+    expect(obs({ attributes: { [at64]: 1 } }).problems).toEqual([
+      { path: `attributes.${at64}`, message: 'unknown field' },
+    ]);
+  });
+
+  it('for an attribute reported but not in scope: at the attribute, and the message names nothing', () => {
+    const r = obs({ attributes: { setcanaryVendor: 'acme' }, scope: ['kind'] });
+    expect(r.problems).toEqual([
+      {
+        path: 'attributes.setcanaryVendor',
+        message: 'is reported but not in scope; add it to scope or drop it',
+      },
+    ]);
+  });
+
+  it("for the envelope's own rules: fixed text, never a pattern or a value", () => {
+    const r = obs({
+      sourceId: `Not An Id ${KEY}`,
+      observationMode: KEY,
+      artifacts: [{ ...ref, sha256: KEY, bytes: -1, kind: '' }],
+    });
+    expect(r.problems).toEqual([
+      { path: 'sourceId', message: 'is not in the required format' },
+      { path: 'observationMode', message: 'is not one of the allowed values' },
+      { path: 'artifacts[0].kind', message: 'is empty' },
+      { path: 'artifacts[0].sha256', message: 'sha256 must be 64 lowercase hex characters' },
+      { path: 'artifacts[0].bytes', message: 'must be at least 0' },
+    ]);
+    noCanary(r.problems);
+    expect(JSON.stringify(r.problems)).not.toContain('^[a-z]');
+  });
+});
+
+describe('validateObservation: a refused or unknown asset type stops validation', () => {
+  // Invalid attributes, identifiers and scope, none of which may be reported beside the type.
+  const rest = {
+    identifiers: { hostname: 'bad name', 'unknown-type': 'x', 'vm-id': 'abc' },
+    attributes: {
+      cpuCount: 'many',
+      nonexistentField: 1,
+      environment: 'bogus',
+      'cloud.tags': 1e-131,
+    },
+    scope: ['nonexistentField', 'cpuCount'],
+  };
+
+  it('reports only the asset type problem for an unknown and for a disallowed type', () => {
+    expect(v(schema, cmdb, base({ ...rest, assetType: 'no-such-type' })).problems).toEqual([
+      { path: 'assetType', message: 'unknown asset type' },
+    ]);
+    expect(
+      v(schema, { ...cmdb, allowedAssetTypes: ['cloud-resource'] }, base(rest)).problems,
+    ).toEqual([
+      { path: 'assetType', message: 'this source is not registered to report this asset type' },
+    ]);
+    // The same observation for a type it may report has all of them.
+    expect(v(schema, cmdb, base(rest)).problems.length).toBeGreaterThan(5);
+  });
+
+  it('reports only the asset type problem when attributes, identifiers and scope are malformed too', () => {
+    // Not merely invalid for the schema: each member has the wrong shape, which the envelope's
+    // own format refuses. The asset type is checked first, so none of it is reported.
+    const malformed = {
+      identifiers: { hostname: 5, 'Not A Type': 'x' },
+      attributes: { 'Not A Field': 1 },
+      scope: 'not-a-list',
+    };
+    expect(v(schema, cmdb, base({ ...malformed, assetType: 'no-such-type' })).problems).toEqual([
+      { path: 'assetType', message: 'unknown asset type' },
+    ]);
+    expect(
+      v(schema, { ...cmdb, allowedAssetTypes: ['cloud-resource'] }, base(malformed)).problems,
+    ).toEqual([
+      { path: 'assetType', message: 'this source is not registered to report this asset type' },
+    ]);
+    // A malformed member of the envelope itself is still reported, and still none of those.
+    expect(
+      v(schema, cmdb, base({ ...malformed, assetType: 'no-such-type', observationId: '' }))
+        .problems,
+    ).toEqual([{ path: 'observationId', message: 'is not in the required format' }]);
+    // For a type the source may report, every member's shape is reported in one round.
+    expect(
+      v(schema, cmdb, base({ ...malformed, observationId: '' })).problems.map((p) => p.path),
+    ).toEqual(['observationId', 'scope', 'identifiers.hostname', 'identifiers', 'attributes']);
+  });
+
+  it('reports only the asset type problem when attributes, identifiers or scope would fail the nesting walk', () => {
+    let deep: unknown = 'leaf';
+    for (let i = 0; i < 50; i++) deep = { a: deep };
+    const cycle: Record<string, unknown> = {};
+    cycle.self = cycle;
+    for (const members of [
+      { attributes: { prototype: {} } },
+      { attributes: JSON.parse('{"__proto__":{"polluted":true}}') as unknown },
+      { attributes: { 'cloud.tags': deep } },
+      { attributes: { ['k\udc00']: 1 } },
+      { identifiers: { constructor: 'x' } },
+      { scope: [cycle] },
+    ]) {
+      const label = Object.keys(members)[0];
+      expect(
+        v(schema, cmdb, base({ ...members, assetType: 'no-such-type' })).problems,
+        label,
+      ).toEqual([{ path: 'assetType', message: 'unknown asset type' }]);
+      expect(
+        v(schema, { ...cmdb, allowedAssetTypes: ['cloud-resource'] }, base(members)).problems,
+        label,
+      ).toEqual([
+        { path: 'assetType', message: 'this source is not registered to report this asset type' },
+      ]);
+    }
+  });
+
+  it('walks those members once the type is allowed, and reports at the member in fixed text', () => {
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const attributes = JSON.parse(`{"cloud.tags":{"${key}":1}}`) as unknown;
+      expect(v(schema, cmdb, base({ attributes })).problems, key).toEqual([
+        { path: 'attributes', message: FORBIDDEN_KEY_MESSAGE },
+      ]);
+    }
+    // With the envelope's other members malformed too, both, in one round.
+    expect(
+      v(schema, cmdb, base({ observationId: '', identifiers: { prototype: 'x' } })).problems,
+    ).toEqual([
+      { path: 'observationId', message: 'is not in the required format' },
+      { path: 'identifiers', message: FORBIDDEN_KEY_MESSAGE },
+    ]);
+  });
+
+  it('keeps only what was found before the asset type: source, times and context', () => {
+    const r = v(
+      schema,
+      { ...cmdb, enabled: false },
+      base({ ...rest, assetType: 'no-such-type', observedAt: '2026-02-30T00:00:00Z' }),
+    );
+    expect(r.problems.map((p) => p.path)).toEqual(['sourceId', 'observedAt', 'assetType']);
+  });
+});
+
+describe('validateObservation: observedAt at most 5 minutes after receipt', () => {
+  const at = (observedAt: string, receivedAt: string) =>
+    v(schema, cmdb, base({ observedAt }), { receivedAt, schemaRevision: 'rev-1' });
+  const AHEAD = {
+    path: 'observedAt',
+    message: "is more than 5 minutes after the request was received; check the collector's clock",
+  };
+
+  it('accepts exactly 5 minutes ahead, and refuses one nanosecond more, offsets included', () => {
+    expect(at('2026-09-07T16:05:00Z', '2026-09-07T16:00:00Z').problems).toEqual([]);
+    expect(at('2026-09-07T17:05:00+01:00', '2026-09-07T16:00:00Z').problems).toEqual([]);
+    expect(at('2026-09-07T17:05:00.000000001+01:00', '2026-09-07T16:00:00Z').problems).toEqual([
+      AHEAD,
+    ]);
+    // At the precision Muster keeps, with a receipt time that has a fraction of its own.
+    expect(at('2026-09-07T16:05:00.123456789Z', '2026-09-07T15:00:00.123456789-01:00').ok).toBe(
+      true,
+    );
+    expect(at('2026-09-07T16:05:00.12345679Z', '2026-09-07T16:00:00.123456789Z').problems).toEqual([
+      AHEAD,
+    ]);
+    expect(at('2026-09-08T16:00:00Z', '2026-09-07T16:00:00Z').problems).toEqual([AHEAD]);
+  });
+
+  it('has no lower bound: a ten-year-old observation is accepted', () => {
+    expect(at('2016-09-07T16:00:00Z', '2026-09-07T16:00:00Z').problems).toEqual([]);
+  });
+
+  it('runs from the window start when one is given, and still stores receivedAt', () => {
+    // Received by the function 2 seconds after the gateway received the request.
+    const ctx = {
+      receivedAt: '2026-09-07T16:00:02Z',
+      observedAtWindowStart: '2026-09-07T16:00:00.000Z',
+      schemaRevision: 'rev-1',
+    };
+    const ok = v(schema, cmdb, base({ observedAt: '2026-09-07T17:05:00+01:00' }), ctx);
+    expect(ok.observation?.receivedAt).toBe('2026-09-07T16:00:02.000000000Z');
+    expect(
+      v(schema, cmdb, base({ observedAt: '2026-09-07T17:05:00.000000001+01:00' }), ctx).problems,
+    ).toEqual([AHEAD]);
+    expect(
+      v(schema, cmdb, base(), { ...ctx, observedAtWindowStart: 'not a time' }).problems,
+    ).toEqual([
+      { path: '(context)', message: 'observedAtWindowStart is not an RFC 3339 timestamp' },
+    ]);
+  });
+});
+
+describe('validateObservation: object shapes and key encoding', () => {
   it('refuses non-plain objects and prototype-shaped keys', () => {
     const cloud = { ...cmdb, sourceId: 'example-cloud-crawler' };
     const mk = (tags: unknown) => ({
@@ -777,7 +1334,9 @@ describe('validateObservation: identifier key length', () => {
         attributes: { vendor },
       });
     const bad = run('#'.repeat(150), '#'.repeat(256));
-    expect(bad.problems[0]?.message).toMatch(/identifier key would be \d+ bytes/);
+    expect(bad.problems[0]?.message).toBe(
+      'identifier key would be longer than 1024 bytes once encoded',
+    );
     const ok = run('acme', 'x'.repeat(256));
     expect(ok.problems).toEqual([]);
     const ident = ok.observation!.identifiers[0]!;
@@ -860,7 +1419,7 @@ describe('storedIdentifierProblem (ADR-0018 section 5)', () => {
         at(ids, 'ipv4').value = 'x';
         at(ids, 'ipv4').normalized = 'x';
       }),
-    ).toMatch(/ipv4: 'x' is not an IPv4 or IPv6 address/);
+    ).toBe('identifier ipv4 is not an IPv4 or IPv6 address');
     expect(check((ids) => (at(ids, 'vm-id').type = 'nope'))).toMatch(/nope is not in its schema/);
   });
 

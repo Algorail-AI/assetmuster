@@ -362,6 +362,27 @@ describe('validators', () => {
       ),
     ).toThrow(/receivedAt/);
   });
+
+  it('holds a stored observation to the rules it was stored under, not to newer admission rules', () => {
+    // Stored before ingestion refused clocks running ahead and numbers it cannot keep exactly:
+    // observed a day after it was received, with an integer above 2^53. Still evidence.
+    const compiled = compileSchema({
+      ...schemaDoc,
+      fields: [...schemaDoc.fields, { name: 'big', label: 'b', type: 'number' }],
+    });
+    const o = occ('s', 1, { plain: 'x', big: 2 ** 60 }).observation;
+    o.observedAt = '2026-10-18T10:01:00.000000000Z';
+    const item = {
+      observation: o,
+      receivedAt: o.receivedAt,
+      instance: occId.instance,
+      hotUntil: 5,
+    };
+    const id = { ...occId, observationId: o.observationId };
+    const read = validateStoredObservation(item, id, compiled, '1');
+    expect(read.observation.observedAt).toBe('2026-10-18T10:01:00.000000000Z');
+    expect(read.observation.attributes.big).toBe(2 ** 60);
+  });
 });
 
 describe('parked decision validation', () => {

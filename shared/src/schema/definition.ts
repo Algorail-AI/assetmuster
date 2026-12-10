@@ -33,6 +33,21 @@ export const RESERVED_NAMES = new Set([
 const notReserved = (v: string) => !RESERVED_NAMES.has(v);
 const RESERVED_MESSAGE = 'this name is reserved';
 
+/** Whether text is a well-formed field name: everything fieldSchema checks of a `name`. */
+export function isFieldName(name: string): boolean {
+  return (
+    name.length <= MAX_NAME_LENGTH && NAME_PATTERN.test(name) && name.split('.').every(notReserved)
+  );
+}
+
+/**
+ * Whether text is a well-formed asset type or identifier type name: everything assetTypeSchema
+ * and identifierTypeSchema check of a `name`.
+ */
+export function isTypeName(name: string): boolean {
+  return name.length <= MAX_NAME_LENGTH && KEBAB_PATTERN.test(name) && notReserved(name);
+}
+
 /** Limits from docs/design/data-model.md section 6.4 and 6.5. */
 export const LIMITS = {
   /** Fields per asset type (record size budget). */
