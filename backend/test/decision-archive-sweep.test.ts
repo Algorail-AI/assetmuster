@@ -8,7 +8,7 @@ import {
   type DecisionArchiveBudget,
   type DecisionArchiveDeps,
 } from '../src/processing/decision-archive-sweep.js';
-import { processTodo, type DecideDeps } from '../src/processing/decide.js';
+import { archiveDecision, processTodo, type DecideDeps } from '../src/processing/decide.js';
 import { createHandler } from '../src/processing/handler.js';
 import { SweepDeadline, type HardStop } from '../src/processing/hard-stop.js';
 import {
@@ -164,6 +164,22 @@ describe('the decision-archive sweep (ADR-0017 sections 10 and 12)', () => {
     const r2 = await runDecisionArchiveSweep(deps());
     expect(r2.outcomes).toEqual({ stopped: 1 });
     expect(emitted[1]!.ArchiveMismatches).toBe(1);
+  });
+
+  it('names the differing archive copy of a damaged occurrence only by reference', async () => {
+    const occ = await uncopied(10 * MIN);
+    const damaged = { ...occ, instance: 'CANARY-not-a-ulid' };
+    const key = decisionObjectKey(damaged);
+    w.store.decisionObjects.set(key, '{"tampered":true}');
+    const out = await archiveDecision(
+      { store: w.store, metrics: {}, now: w.now },
+      { ...w.decisionOf(occ)!, instance: damaged.instance },
+      rec.log,
+    );
+    expect(out).toBe('mismatch');
+    const line = rec.lines.find((l) => l.msg.includes('differs from the decision'));
+    expect(line?.fields).toMatchObject({ key: keyRef(key) });
+    expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
   });
 
   it('counts a key that is not a decision as corruption and skips it, naming it only by reference', async () => {

@@ -25,12 +25,19 @@ export function occurrenceLogFields(
   occ: OccurrenceId,
   key: { pk: string; sk: string },
 ): Record<string, string> {
-  return occ.sourceId.length <= 64 &&
+  return occurrenceIsWellFormed(occ)
+    ? { sourceId: occ.sourceId, observationId: occ.observationId, instance: occ.instance }
+    : { key: keyRef(key) };
+}
+
+/** Whether every part of an occurrence has the form ingest gives it. */
+export function occurrenceIsWellFormed(occ: OccurrenceId): boolean {
+  return (
+    occ.sourceId.length <= 64 &&
     SOURCE_ID_PATTERN.test(occ.sourceId) &&
     OBSERVATION_ID_PATTERN.test(occ.observationId) &&
     isUlid(occ.instance)
-    ? { sourceId: occ.sourceId, observationId: occ.observationId, instance: occ.instance }
-    : { key: keyRef(key) };
+  );
 }
 
 /** The same for an asset head's key: the asset id when it is a ULID, as Muster mints them. */

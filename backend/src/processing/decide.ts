@@ -11,9 +11,11 @@ import { failureFields } from '../error-log.js';
 import { newAssetId } from '../ids.js';
 import type { Logger } from '../logging.js';
 import { hotUntilOf } from '../occurrence.js';
+import { keyRef } from '../keys.js';
 import {
   decisionObjectKey,
   occurrenceIdentity,
+  occurrenceIsWellFormed,
   processingKeys,
   reviewKey,
   shardOf,
@@ -396,7 +398,11 @@ export async function archiveDecision(
       }
       if (parsed === undefined || r.body !== body) {
         count(deps.metrics, ProcessingMetric.archiveMismatches);
-        log.error('decision archive differs from the decision; it will not expire', { key });
+        // The object key holds the occurrence's parts: named as it is only when they are
+        // well formed, and otherwise by reference.
+        log.error('decision archive differs from the decision; it will not expire', {
+          key: occurrenceIsWellFormed(occ) ? key : keyRef(key),
+        });
         return 'mismatch';
       }
       break;

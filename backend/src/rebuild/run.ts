@@ -42,7 +42,7 @@
  * guard reads as generation 0, which the worker handles, and guard counters are housekeeping.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { canonicalJson } from '@muster/shared';
+import { canonicalJson, isValidDateTime } from '@muster/shared';
 import type { Logger } from '../logging.js';
 import { todoShard } from '../archive/shard.js';
 import { indexItems } from '../field-index.js';
@@ -1398,8 +1398,13 @@ const reviews: Runner = async (deps, run, s) => {
 function reviewRef(item: ReviewItem): string {
   const receivedAt = (item.occurrence as { receivedAt?: unknown } | null | undefined)?.receivedAt;
   try {
-    // A real arrival time only: a copied row can carry the same made-up text in both places.
-    if (typeof receivedAt === 'string' && RECEIVED_AT.test(receivedAt)) {
+    // A real arrival time only, a real calendar date included: a copied row can carry the same
+    // made-up text in both places.
+    if (
+      typeof receivedAt === 'string' &&
+      RECEIVED_AT.test(receivedAt) &&
+      isValidDateTime(receivedAt)
+    ) {
       const expected = reviewKey({ ...occurrenceOf(item.occurrence), receivedAt });
       if (expected.pk === item.pk && expected.sk === item.sk) return `review ${expected.reviewId}`;
     }

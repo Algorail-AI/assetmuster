@@ -369,20 +369,29 @@ describe('repair rebuild: acceptance', () => {
   });
 
   it('names a review by reference when its arrival time is not a real time, even if its key agrees', async () => {
-    const occ = {
-      sourceId: 'cmdb',
-      observationId: 'obs-9',
-      instance: '01JKNST0000000000000000009',
-      receivedAt: '2026-10-invalid',
-    };
-    const copied = reviewKey(occ);
-    store.reviews.set(`${copied.pk}|${copied.sk}`, { status: 'open', occurrence: occ });
+    const copied = [
+      // Not a time at all; and the form of one, on a day September does not have.
+      { observationId: 'obs-9', receivedAt: '2026-10-invalid' },
+      { observationId: 'obs-10', receivedAt: '2026-09-31T00:00:00.000Z' },
+    ].map(({ observationId, receivedAt }) => {
+      const occ = {
+        sourceId: 'cmdb',
+        observationId,
+        instance: '01JKNST0000000000000000009',
+        receivedAt,
+      };
+      const key = reviewKey(occ);
+      store.reviews.set(`${key.pk}|${key.sk}`, { status: 'open', occurrence: occ });
+      return key;
+    });
     const s = await rebuild();
     expect(s.done).toBe(true);
+    // September is walked first.
     expect(s.reports.map((r) => r.detail)).toEqual([
-      expect.stringContaining(`(${keyRef({ pk: copied.pk, sk: copied.sk })})`),
+      expect.stringContaining(`(${keyRef({ pk: copied[1]!.pk, sk: copied[1]!.sk })})`),
+      expect.stringContaining(`(${keyRef({ pk: copied[0]!.pk, sk: copied[0]!.sk })})`),
     ]);
-    expect(JSON.stringify(s)).not.toContain(copied.reviewId);
+    for (const key of copied) expect(JSON.stringify(s)).not.toContain(key.reviewId);
   });
 
   it('checks the month before schema revision 1 was activated, and nothing older', async () => {

@@ -21,6 +21,7 @@ import {
   type ProjectionSweepDeps,
 } from '../src/processing/projection-sweep.js';
 import type { ProcessingSweepBudget } from '../src/processing/sweep-run.js';
+import { ValidationFailure } from '../src/processing/validate.js';
 import { FakeCheckpoints } from './archive-fakes.js';
 import {
   FakeDecisionIndex,
@@ -246,6 +247,26 @@ describe('the projection sweep (ADR-0017 section 12)', () => {
     index.extra.push({ shard: 'Q00', key, receivedAt: '2026-10-17T11:00:00.000Z' });
     await runProjectionSweep(deps({ shards: ['Q00'] }));
     expect(rec.lines.some((l) => l.fields.key === keyRef(key))).toBe(true);
+    expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
+  });
+
+  it('logs only which kind of stop it was when a damaged head stops projection', async () => {
+    const key = processingKeys.head('CANARYhost8Qd');
+    index.extra.push({ shard: 'Q00', key, receivedAt: '2026-10-17T11:00:00.000Z' });
+    // Pending, so projection runs, and stops on a head that fails its check; the failure's text
+    // names the asset, as these stops do.
+    const store = Object.create(w.store) as typeof w.store;
+    store.projectionPending = async () => 'pending';
+    store.getHead = async (id: string) => {
+      throw new ValidationFailure(`the head of ${id} is damaged`);
+    };
+    const r = await runProjectionSweep(deps({ shards: ['Q00'], store }));
+    expect(r.outcomes).toEqual({ stopped: 1 });
+    const line = rec.lines.find((l) => l.msg === 'projection stopped for an operator');
+    expect(line?.fields).toMatchObject({ key: keyRef(key) });
+    expect(line?.fields.reason).toMatch(
+      /^(validation-failure|missing-marker|change-log-collision)$/,
+    );
     expect(JSON.stringify(rec.lines)).not.toContain('CANARY');
   });
 });

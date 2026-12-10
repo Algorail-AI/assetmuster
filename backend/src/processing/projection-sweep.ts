@@ -16,6 +16,7 @@
  * - Paused with the pipeline, like the to-do sweep and the re-merge pass.
  */
 import { failureFields } from '../error-log.js';
+import { isUlid } from '../ids.js';
 import { keyRef } from '../keys.js';
 import type { Logger } from '../logging.js';
 import type { ItemKey, SweepCheckpointStore } from '../store/types.js';
@@ -137,10 +138,20 @@ export async function runProjectionSweep(
               // counted here.
               if (err instanceof ValidationFailure)
                 count(tally, ProcessingMetric.validationFailures);
-              // These three carry fixed text and asset ids only.
+              // These three carry fixed text and asset ids only, so their text is logged when the
+              // asset id is well formed; for a damaged one, only which of the three it was.
               alog.error('projection stopped for an operator', {
                 outcome: 'stopped',
-                error: err.message,
+                ...(isUlid(assetId)
+                  ? { error: err.message }
+                  : {
+                      reason:
+                        err instanceof ValidationFailure
+                          ? 'validation-failure'
+                          : err instanceof MissingMarkerError
+                            ? 'missing-marker'
+                            : 'change-log-collision',
+                    }),
               });
               return 'stopped';
             }
