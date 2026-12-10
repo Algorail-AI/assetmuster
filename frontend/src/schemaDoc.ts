@@ -109,6 +109,23 @@ export function maskReason(f: FieldSummary | undefined): string {
 }
 
 /**
+ * Why one value is hidden, from the reason the API gave with it (ADR-0012): the field does not
+ * apply to the asset's type, or the value was recorded under an earlier definition of the field.
+ * Any other reason, or none, is the caller's clearance: `byField` is then the field's own text
+ * (maskReason).
+ */
+export function maskedValueReason(
+  reason: unknown,
+  byField: string | undefined,
+): string | undefined {
+  if (reason === 'not-applicable')
+    return 'Not a field of this asset type in the active schema: hidden from every role.';
+  if (reason === 'ambiguous')
+    return 'Recorded under an earlier definition of this field: hidden from every role.';
+  return byField;
+}
+
+/**
  * The schema's parts for display. `clearance` is the signed-in person's, as `GET /v1/schema`
  * reports it; it marks the fields the API masks for them.
  */

@@ -7,6 +7,7 @@
 import { useState } from 'react';
 import { useApp, useFailure } from '../App.js';
 import type { ChangeEntry, ChangeSide, FieldChange } from '../api.js';
+import { maskedValueReason } from '../schemaDoc.js';
 import { Chip, ErrorBox, Loading, Time, useLoad } from '../ui/parts.js';
 import { FieldValue } from './Inventory.js';
 
@@ -182,7 +183,8 @@ function Field({
   if ('masked' in c)
     return (
       <li>
-        {label} changed <span className="caption">(value hidden. {reason})</span>
+        {label} changed{' '}
+        <span className="caption">(value hidden. {maskedValueReason(c.reason, reason)})</span>
       </li>
     );
   return (

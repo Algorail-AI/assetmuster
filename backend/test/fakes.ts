@@ -1,6 +1,8 @@
 /** In-memory stand-ins for the store interfaces, so services are tested without AWS. */
-import { compileSchema, type NormalizedObservation } from '@muster/shared';
+import { compileSchema, type CompiledSchema, type NormalizedObservation } from '@muster/shared';
 import { newRecordIdAfter } from '../src/ids.js';
+import { Lineage } from '../src/read/lineage.js';
+import type { ReadSchema } from '../src/read/service.js';
 import { CollectorExistsError, ConcurrentUpdateError } from '../src/store/types.js';
 import type { Logger } from '../src/logging.js';
 import type {
@@ -200,6 +202,17 @@ export class FakeIdentity implements CollectorIdentity {
   async deleteClient(clientId: string) {
     this.deleted.push(clientId);
   }
+}
+
+/**
+ * `compiled` as the read paths get it when it is the only revision there has been: revision 1,
+ * every field applying to each type since revision 1, unbroken.
+ */
+export function readSchemaOf(compiled: CompiledSchema): ReadSchema {
+  const pairs = new Map<string, Map<string, number>>();
+  for (const [type, fields] of compiled.fieldsByAssetType)
+    pairs.set(type, new Map(fields.map((f) => [f.name, 1])));
+  return { revision: 1, compiled, lineage: new Lineage(1, pairs) };
 }
 
 export const silentLog: Logger = {

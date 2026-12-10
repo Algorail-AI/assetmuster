@@ -23,17 +23,17 @@
  *
  * Guards (ADR-0012): a filter or sort on a field above the
  * caller's clearance (service.ts `maskedFields`) is refused with 403, and every other problem with
- * 400, all before the index, a cursor or a record is read. Filter values
+ * 400, all before the index, a cursor or a record is read. Then a filter or sort on a field whose
+ * values may be withheld as ambiguous on the type (one removed and added again, or changed
+ * incompatibly: read/lineage.ts) is refused with 409, reason `ambiguous-history`, still before
+ * anything is read: the index walk, its cursor (which carries the last indexed value) and the
+ * order of a sorted listing would otherwise use values the rule withholds. Fields added later,
+ * types added later and widened applicability stay searchable. Filter values
  * reach the index only in their indexed form, as expression values. The cursor holds positions,
  * never keys: the server rebuilds each start key, inside the range the request may read.
  */
 import { createHash } from 'node:crypto';
-import {
-  storedValue,
-  type CompiledSchema,
-  type FieldDefinition,
-  type Sensitivity,
-} from '@muster/shared';
+import { storedValue, type FieldDefinition, type Sensitivity } from '@muster/shared';
 import {
   cutIndexValue,
   encodeIndexValue,
@@ -59,6 +59,7 @@ import {
   ReadDeadline,
   type Deadline,
   type ReadResult,
+  type ReadSchema,
   type ReadStore,
 } from './service.js';
 
@@ -176,16 +177,17 @@ async function searchWithin(
   started: number,
   deadline: Deadline,
 ): Promise<ReadResult> {
-  let schema: CompiledSchema | undefined;
+  let schema: ReadSchema | undefined;
   try {
     schema = await store.getActiveSchema(deadline);
   } catch (err) {
-    // The schema read ran into the hard stop: nothing was read, so try again.
+    // The schema read (or its older revisions) ran into the hard stop: nothing was read, so try
+    // again.
     if (err instanceof ReadDeadline) return tooSlow();
     throw err;
   }
   if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
-  const refused = typeProblem(schema, query.type);
+  const refused = typeProblem(schema.compiled, query.type);
   if (refused) return refused;
   const assetType = query.type!;
 
@@ -198,6 +200,8 @@ async function searchWithin(
   }
   const plan = planSearch(schema, assetType, query, clearance);
   if ('statusCode' in plan) return plan;
+  const ambiguous = ambiguousField(schema, plan, query);
+  if (ambiguous) return ambiguous;
 
   let positions: (Position | 'done')[] = plan.partitions.map(() => ({ range: 0 }));
   if (query.cursor !== undefined) {
@@ -208,26 +212,50 @@ async function searchWithin(
   return runSearch(store, schema, plan, positions, limit, clock, started, deadline);
 }
 
+/**
+ * A 409 for the first filter, then the sort, on a field whose values may be withheld as ambiguous
+ * on the searched type; undefined when there is none. The plan has passed every other check.
+ */
+function ambiguousField(
+  schema: ReadSchema,
+  plan: Plan,
+  query: SearchQuery,
+): ReadResult | undefined {
+  const masking = maskedFields(schema, plan.clearance);
+  const used: [string, FieldDefinition][] = plan.filters.map((f, i) => [`where[${i}]`, f.field]);
+  if (query.sort !== undefined) used.push(['sort', plan.walk]);
+  for (const [path, f] of used) {
+    if (!masking.ambiguousHistory(plan.assetType, f.name)) continue;
+    // The name is one the schema defines for this type and the caller may read.
+    const message = `'${f.name}' holds values recorded under an earlier definition of the field, so it cannot be searched or sorted on`;
+    return {
+      statusCode: 409,
+      body: { error: message, reason: 'ambiguous-history', problems: [{ path, message }] },
+    };
+  }
+  return undefined;
+}
+
 /** The plan for a request, or the refusal; reads nothing. */
 function planSearch(
-  schema: CompiledSchema,
+  schema: ReadSchema,
   assetType: string,
   query: SearchQuery,
   clearance: Sensitivity,
 ): Plan | ReadResult {
   if (query.where.length > MAX_FILTERS)
     return bad('where', `at most ${MAX_FILTERS} filters, all of which must match`);
-  const isMasked = maskedFields(schema, clearance);
+  const masking = maskedFields(schema, clearance);
   const applicable = new Map(
-    (schema.fieldsByAssetType.get(assetType) ?? []).map((f) => [f.name, f]),
+    (schema.compiled.fieldsByAssetType.get(assetType) ?? []).map((f) => [f.name, f]),
   );
-  const indexed = new Set(indexedFields(schema, assetType).map((f) => f.name));
+  const indexed = new Set(indexedFields(schema.compiled, assetType).map((f) => f.name));
   // Checked in this order, so the reply never says more about a field than its name.
   const field = (path: string, name: string): FieldDefinition | ReadResult => {
     const f = applicable.get(name);
     // The name is the caller's text: the reply names only the asset type, which the schema has.
     if (!f) return bad(path, `not a field of ${assetType}`);
-    if (isMasked(name)) return bad(path, `you may not search on '${name}'`, 403);
+    if (masking.field(assetType, name)) return bad(path, `you may not search on '${name}'`, 403);
     return f;
   };
 
@@ -414,7 +442,7 @@ interface Walk {
 
 async function runSearch(
   store: SearchStore,
-  schema: CompiledSchema,
+  schema: ReadSchema,
   plan: Plan,
   positions: (Position | 'done')[],
   limit: number,
@@ -481,7 +509,7 @@ async function runSearch(
   const failure = failed.find((e) => !(e instanceof ReadDeadline));
   if (failure !== undefined) throw failure;
   if (failed.length) return tooSlow();
-  const columns = displayColumns(schema, plan.assetType);
+  const columns = displayColumns(schema.compiled, plan.assetType);
   const found: unknown[] = [];
   const late = () => clock() - started >= SEARCH_TIME_BUDGET_MS;
   const putBack = (batch: { walk: Walk; entry: Walk['buffer'][number] }[], from: number) => {

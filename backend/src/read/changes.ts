@@ -6,7 +6,13 @@
  * Masking is the record's rule (service.ts `maskedFields`, ADR-0012), for the caller's clearance
  * and under the active schema at read time: a field masked now is masked in every entry, whatever
  * it was when the entry was written. A masked change keeps its field name, as the record does,
- * and nothing else.
+ * and the reason, and nothing else.
+ * - **The asset's type** comes from the entries' headers (part 0). An asset's type never changes,
+ *   so an entry without a header takes it from another entry on the page. When the headers on a
+ *   page disagree, or none has one, every field of the page is masked as `not-applicable`.
+ * - **Each side** of a change is judged on its own provenance, as the record's value would be.
+ *   An absent side (no value) is fine; a side that is present without provenance, or that the
+ *   rule withholds, withholds the whole change.
  *
  * An entry's parts are read together. A page holds whole entries only: at most `limit` of them,
  * and it stops early once about 1 MB of entries has been read, always after at least one. Reads
@@ -14,11 +20,20 @@
  * that moment, since a query can see some of a transaction's items before others) is read once
  * more before the page moves past it; still incomplete then, it is shown flagged `incomplete`.
  */
-import type { CompiledSchema, Sensitivity } from '@muster/shared';
+import type { Sensitivity } from '@muster/shared';
 import { isUlid } from '../ids.js';
 import { MAX_CHANGE_PARTS } from '../processing/change-log.js';
 import { estimateItemBytes } from '../store/item-size.js';
-import { maskedFields, type ReadResult, type ReadStore } from './service.js';
+import {
+  isObject,
+  maskedFields,
+  valueRevision,
+  type Masking,
+  type MaskReason,
+  type ReadResult,
+  type ReadSchema,
+  type ReadStore,
+} from './service.js';
 
 export type ChangeItem = Record<string, unknown> & { pk: string; sk: string };
 export type ChangeCursor = Record<string, unknown>;
@@ -91,16 +106,55 @@ function whole(parts: ChangeItem[]): boolean {
   );
 }
 
-/** One entry from its parts, masked. `incomplete` if a part is missing: never expected. */
-export function presentEntry(parts: ChangeItem[], schema: CompiledSchema, clearance: Sensitivity) {
-  const isMasked = maskedFields(schema, clearance);
+/**
+ * The asset's type for a page of entries: the one every header on the page names, or undefined
+ * when they disagree or none names one.
+ */
+export function pageAssetType(entries: ChangeItem[][]): string | undefined {
+  const named = new Set<unknown>();
+  for (const parts of entries)
+    for (const p of parts) if (p.part === 0 && p.assetType !== undefined) named.add(p.assetType);
+  const [only] = named;
+  return named.size === 1 && typeof only === 'string' ? only : undefined;
+}
+
+/** One field change as shown: whole, or masked with the reason its first withheld part gave. */
+function presentChange(change: unknown, masking: Masking, assetType: string | undefined) {
+  // A change that names no field cannot be judged or shown.
+  if (!isObject(change) || typeof change.field !== 'string') return [];
+  const name = change.field;
+  const withheld = (reason: MaskReason) => [{ field: name, masked: true, reason }];
+  const reason = masking.field(assetType, name);
+  if (reason) return withheld(reason);
+  for (const side of ['before', 'after'] as const) {
+    if (!Object.hasOwn(change, side) || change[side] === undefined) continue;
+    const s = change[side];
+    // Present without provenance: nothing says which definition it was recorded under.
+    if (!isObject(s) || !isObject(s.provenance)) return withheld('ambiguous');
+    const r = masking.value(assetType, name, () => valueRevision(s.provenance));
+    if (r) return withheld(r);
+  }
+  return [change];
+}
+
+/**
+ * One entry from its parts, masked as an asset of `assetType` (pageAssetType). `incomplete` if a
+ * part is missing: never expected.
+ */
+export function presentEntry(
+  parts: ChangeItem[],
+  schema: ReadSchema,
+  clearance: Sensitivity,
+  assetType: string | undefined,
+) {
+  const masking = maskedFields(schema, clearance);
   const sorted = [...parts].sort((a, b) => Number(a.part) - Number(b.part));
   const head = sorted[0]!;
   const out: Record<string, unknown> = {};
   for (const k of HEADER) if (head[k] !== undefined) out[k] = head[k];
   out.fields = sorted.flatMap((p) =>
-    (Array.isArray(p.fields) ? (p.fields as Record<string, unknown>[]) : []).map((f) =>
-      isMasked(String(f.field)) ? { field: String(f.field), masked: true } : f,
+    (Array.isArray(p.fields) ? (p.fields as unknown[]) : []).flatMap((f) =>
+      presentChange(f, masking, assetType),
     ),
   );
   if (!whole(sorted)) out.incomplete = true;
@@ -185,6 +239,7 @@ export async function getChanges(
     if (parts.length) entries[i] = parts;
   }
   const lastGen = Number(entries.at(-1)?.[0]?.mergeGen);
+  const assetType = pageAssetType(entries);
 
   if (entries.length === 0 && below === undefined) {
     // No history: an asset that exists but has not changed since history began, or none at all.
@@ -195,7 +250,7 @@ export async function getChanges(
     statusCode: 200,
     body: {
       assetId,
-      changes: entries.map((parts) => presentEntry(parts, schema, clearance)),
+      changes: entries.map((parts) => presentEntry(parts, schema, clearance, assetType)),
       ...(more && Number.isSafeInteger(lastGen)
         ? { nextCursor: encodeCursor(assetId, lastGen) }
         : {}),

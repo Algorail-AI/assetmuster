@@ -6,7 +6,11 @@
  * Fields masked for the caller (above their clearance, or unknown to the schema; see service.ts
  * and ADR-0012) are never exported. The default column set leaves them out, and asking for one by
  * name is refused with 403, as a filter on a field the caller cannot read is. Fields marked
- * `exportable: false` are refused too.
+ * `exportable: false` are refused too. Within a column the caller may export, a value the
+ * masking rule withholds (recorded under an earlier definition of a re-added field, or held by a
+ * record whose own type the field does not apply to) is an empty cell, in the default columns and
+ * in named ones alike: the export reads records, not a field's index, so it masks cells rather
+ * than refusing the column.
  *
  * Phase 1 exports are synchronous, so a file must fit one gateway response: at most
  * EXPORT_MAX_ROWS assets, MAX_BODY_BYTES of body and EXPORT_TIME_BUDGET_MS of work. Rows are
@@ -15,8 +19,9 @@
  * Phase 3 (web-ui.md §3).
  *
  * One deadline, EXPORT_HARD_STOP_MS from the start, bounds everything an export does: every
- * storage call (the schema read, the type listing, the record reads and their retries) is given
- * it, rows are rendered and compressed in steps that check it, and at it the compressor is
+ * storage call (the schema read and the older revisions its lineage needs, the type listing, the
+ * record reads and their retries) is given it, rows are rendered and compressed in steps that
+ * check it, and at it the compressor is
  * destroyed and every pending wait on it settles at once, so nothing runs on after the response.
  * Three outcomes are distinct: the work budget spent is 413 (narrow the export); a storage call
  * that timed out before the hard stop is 503 `storage-timeout`; the hard stop is 503
@@ -38,9 +43,12 @@ import { failureCategory } from '../error-log.js';
 import type { HttpResponse } from '../http.js';
 import { SCHEMA_UNAVAILABLE_MESSAGE, SchemaUnavailable } from '../store/schema-revisions.js';
 import {
+  fieldMask,
+  isObject,
   maskedFields,
   ReadDeadline,
   typeProblem,
+  valueRevision,
   type Deadline,
   type ReadResult,
   type ReadStore,
@@ -88,9 +96,8 @@ export function exportableFields(
   assetType: string,
   clearance: Sensitivity,
 ): FieldDefinition[] {
-  const isMasked = maskedFields(schema, clearance);
   return (schema.fieldsByAssetType.get(assetType) ?? []).filter(
-    (f) => f.exportable && !isMasked(f.name),
+    (f) => f.exportable && !fieldMask(schema, clearance, assetType, f.name),
   );
 }
 
@@ -377,7 +384,6 @@ function chooseColumns(
   if (raw === undefined) return defaultExportColumns(schema, assetType, clearance);
   if (raw === '') return [];
   const names = raw.split(',');
-  const isMasked = maskedFields(schema, clearance);
   const applicable = new Set((schema.fieldsByAssetType.get(assetType) ?? []).map((f) => f.name));
   const seen = new Set<string>();
   for (const name of names) {
@@ -385,7 +391,8 @@ function chooseColumns(
     // The name is the caller's text: the reply names only the asset type, which the schema has.
     if (!applicable.has(name))
       return bad('columns', `not a field of ${assetType}`, 'column-unknown');
-    if (isMasked(name)) return bad('columns', `you may not export '${name}'`, 'column-masked', 403);
+    if (fieldMask(schema, clearance, assetType, name))
+      return bad('columns', `you may not export '${name}'`, 'column-masked', 403);
     if (!schema.fields.get(name)!.exportable)
       return bad(
         'columns',
@@ -572,17 +579,20 @@ async function exportWithin(
       run.failedAt ??= clock();
       throw err;
     });
-  const schema = await timed(store.getActiveSchema(deadline));
-  if (schema) run.schema = schema;
+  // The schema read includes the older revisions its lineage needs, under the same deadline.
+  const active = await timed(store.getActiveSchema(deadline));
+  if (active) run.schema = active.compiled;
   // A schema read that ended past either limit decides the outcome before what it found does:
   // no schema at the hard stop is a 503, never a 404.
   const afterSchema = overtime();
   if (afterSchema) return afterSchema;
-  if (!schema)
+  if (!active)
     return {
       refused: { statusCode: 404, body: { error: 'no active schema' } },
       reason: 'no-schema',
     };
+  const schema = active.compiled;
+  const masking = maskedFields(active, options.clearance);
   const refused = typeProblem(schema, query.type);
   if (refused) return { refused, reason: query.type ? 'type-unknown' : 'type-missing' };
   const assetType = query.type!;
@@ -628,12 +638,17 @@ async function exportWithin(
       if (late) return late;
       // A listed asset whose record is moments behind still gets its row, with empty values.
       const r = records.get(assetId);
-      const attributes = (r?.attributes ?? {}) as Record<string, { value?: unknown } | undefined>;
-      const cells = [
-        csvCell(assetId),
-        csvCell(assetType),
-        ...columns.map((c) => cellOf(attributes[c]?.value)),
-      ];
+      const attributes = isObject(r?.attributes) ? r.attributes : {};
+      // A value the rule withholds, for the record's own type and the value's own revision, is
+      // an empty cell.
+      const cell = (c: string) => {
+        if (!Object.hasOwn(attributes, c)) return '';
+        const entry = attributes[c];
+        const provenance = isObject(entry) ? entry.provenance : undefined;
+        if (masking.value(r?.assetType, c, () => valueRevision(provenance))) return '';
+        return cellOf(isObject(entry) ? entry.value : undefined);
+      };
+      const cells = [csvCell(assetId), csvCell(assetType), ...columns.map(cell)];
       if (system === 'true')
         cells.push(
           cellOf(typeof r?.lastObservedAt === 'string' ? r.lastObservedAt : undefined),

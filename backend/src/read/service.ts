@@ -2,13 +2,31 @@
  * The inventory read API (ADR-0015; data-model access patterns A1 and A2): list assets of a type
  * with an opaque cursor, and read one asset with provenance.
  *
- * Masking (ADR-0012): a field above the caller's clearance comes back as `{"masked": true}`, with
- * no value and no provenance. The caller's clearance is computed from their roles (clearance.ts)
- * before any route runs; masking follows the active schema at read time. A field the active
- * schema does not define is masked for every caller, so an unknown field fails closed.
+ * Masking (ADR-0012): one rule for every read path (`maskedFields`). A field's value, and its
+ * provenance, which always goes with it, is shown only if all of these hold:
+ * - the asset's type is in the active schema;
+ * - the field is defined and applies to that type;
+ * - the caller's clearance covers the field;
+ * - the value is not ambiguous: when the field's name was removed and added again on that type,
+ *   or changed incompatibly (read/lineage.ts), only a value recorded under a revision from the
+ *   start of its current definition to the active one is shown.
+ * Otherwise it comes back as `{"masked": true, "reason": ...}`, with no value and no provenance,
+ * the reason being the first rule it failed: `not-applicable`, `clearance` or `ambiguous`. The
+ * caller's clearance is computed from their roles (clearance.ts) before any route runs; masking
+ * follows the active schema at read time, so an unknown field or type fails closed.
  */
 import { isCleared, type CompiledSchema, type Sensitivity } from '@muster/shared';
 import { isUlid } from '../ids.js';
+import type { Lineage } from './lineage.js';
+
+/** The active schema as the read paths use it. */
+export interface ReadSchema {
+  /** The active revision's number. */
+  revision: number;
+  compiled: CompiledSchema;
+  /** Since when each asset type and field has meant what it means under `revision`. */
+  lineage: Lineage;
+}
 
 export interface ReadStore {
   /**
@@ -29,8 +47,11 @@ export interface ReadStore {
     assetIds: string[],
     deadline?: Deadline,
   ): Promise<Map<string, Record<string, unknown>>>;
-  /** The active schema, compiled. With a deadline, as getCurrent. */
-  getActiveSchema(deadline?: Deadline): Promise<CompiledSchema | undefined>;
+  /**
+   * The active schema, compiled, with its revision and lineage. With a deadline, as getCurrent;
+   * the older revisions the lineage needs are read under it too.
+   */
+  getActiveSchema(deadline?: Deadline): Promise<ReadSchema | undefined>;
 }
 
 /**
@@ -61,33 +82,125 @@ export const MAX_PAGE = 100;
 /** The list returns at most this many display fields per asset: enough for the table's columns. */
 export const LIST_FIELDS = 8;
 
-export const MASKED = { masked: true } as const;
+/** Why a value is withheld: the first rule of the masking rule (module comment) it failed. */
+export type MaskReason = 'not-applicable' | 'clearance' | 'ambiguous';
+
+const MASKS: Record<MaskReason, Readonly<{ masked: true; reason: MaskReason }>> = {
+  'not-applicable': Object.freeze({ masked: true, reason: 'not-applicable' }),
+  clearance: Object.freeze({ masked: true, reason: 'clearance' }),
+  ambiguous: Object.freeze({ masked: true, reason: 'ambiguous' }),
+};
+
+/** A withheld value as the API returns it: `{"masked": true, "reason": ...}`. */
+export const masked = (reason: MaskReason) => MASKS[reason];
+
+export const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /**
- * The one masking rule, for every read path: a field is masked when the active schema does not
- * define it, or when its sensitivity is above the caller's clearance.
+ * The field-level part of the rule, which does not depend on a value: the asset type is in the
+ * active schema, the field is defined and applies to it, and the caller's clearance covers it.
+ * Column choices (an export's, a search's) use it to refuse a field before anything is read.
  */
-export function maskedFields(
+export function fieldMask(
   schema: CompiledSchema,
   clearance: Sensitivity,
-): (field: string) => boolean {
-  return (field) => {
-    const def = schema.fields.get(field);
-    return !def || !isCleared(def.sensitivity, clearance);
+  assetType: unknown,
+  field: string,
+): MaskReason | undefined {
+  if (typeof assetType !== 'string' || !schema.assetTypes.has(assetType)) return 'not-applicable';
+  const def = schema.fields.get(field);
+  if (!def || !schema.fieldApplies(def, assetType)) return 'not-applicable';
+  if (!isCleared(def.sensitivity, clearance)) return 'clearance';
+  return undefined;
+}
+
+/** A revision as stored in provenance and observations: a positive whole number, as canonical text. */
+const CANONICAL_REVISION = /^[1-9][0-9]{0,14}$/;
+
+/**
+ * The revision `value` names, when it is one exactly as Muster writes it: text holding a positive
+ * whole number with no sign, space, leading zero, point or exponent. Anything else, a number
+ * included, is undefined: nothing is converted.
+ */
+export function canonicalRevision(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !CANONICAL_REVISION.test(value)) return undefined;
+  const n = Number.parseInt(value, 10);
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
+/**
+ * The revision a merged value was recorded under, from its provenance: the frozen revision of the
+ * observation it came from. Only a genuine default (marked `default`, naming no observation) uses
+ * its merge's revision. Never one for the other: a value without its own is unknown.
+ */
+export function valueRevision(provenance: unknown): unknown {
+  if (!isObject(provenance)) return undefined;
+  const has = (k: string) => Object.hasOwn(provenance, k);
+  if (has('default') && provenance.default === true) {
+    if (has('observationId') || has('sourceId') || has('instance')) return undefined;
+    return has('schemaRevision') ? provenance.schemaRevision : undefined;
+  }
+  return has('frozenSchemaRevision') ? provenance.frozenSchemaRevision : undefined;
+}
+
+/** The one masking rule (module comment), for one caller under the active schema. */
+export interface Masking {
+  /** The field-level part (fieldMask): why every value of the field is withheld, if it is. */
+  field(assetType: unknown, field: string): MaskReason | undefined;
+  /**
+   * Why this value is withheld, if it is. `revision` gives the revision it was recorded under
+   * as stored (valueRevision, or a report's own); it is asked only when the field's history makes
+   * it matter.
+   */
+  value(assetType: unknown, field: string, revision: () => unknown): MaskReason | undefined;
+  /**
+   * True when values of the field may be withheld as ambiguous on this type: a filter or sort on
+   * it is refused (search.ts), since the index walk would read and order by them.
+   */
+  ambiguousHistory(assetType: string, field: string): boolean;
+}
+
+export function maskedFields(schema: ReadSchema, clearance: Sensitivity): Masking {
+  const { compiled, lineage, revision: active } = schema;
+  const field = (assetType: unknown, name: string) =>
+    fieldMask(compiled, clearance, assetType, name);
+  return {
+    field,
+    value(assetType, name, revision) {
+      const reason = field(assetType, name);
+      if (reason) return reason;
+      const line = lineage.of(assetType as string, name);
+      // Applies under the active schema but has no lineage: never expected, so withheld.
+      if (!line) return 'ambiguous';
+      // Never applied before its current run: every value is under its current definition.
+      if (!line.broken) return undefined;
+      const r = canonicalRevision(revision());
+      return r !== undefined && r >= line.since && r <= active ? undefined : 'ambiguous';
+    },
+    ambiguousHistory(assetType, name) {
+      const line = lineage.of(assetType, name);
+      return !line || line.broken;
+    },
   };
 }
 
-/** The asset as the API presents it: every attribute, masked above the caller's clearance. */
+/** An attribute's provenance, as a merged record stores it with the value. */
+const provenanceOf = (entry: unknown) => (isObject(entry) ? entry.provenance : undefined);
+
+/** The asset as the API presents it: every attribute, masked by the rule. */
 export function presentAsset(
   record: Record<string, unknown>,
-  schema: CompiledSchema,
+  schema: ReadSchema,
   clearance: Sensitivity,
 ) {
-  const isMasked = maskedFields(schema, clearance);
-  const attributes = (record.attributes ?? {}) as Record<string, unknown>;
+  const masking = maskedFields(schema, clearance);
+  const attributes = isObject(record.attributes) ? record.attributes : {};
   const out: Record<string, unknown> = {};
-  for (const [name, value] of Object.entries(attributes))
-    out[name] = isMasked(name) ? MASKED : value;
+  for (const [name, entry] of Object.entries(attributes)) {
+    const reason = masking.value(record.assetType, name, () => valueRevision(provenanceOf(entry)));
+    out[name] = reason ? masked(reason) : entry;
+  }
   const rest: Record<string, unknown> = { ...record };
   delete rest.pk;
   delete rest.sk;
@@ -108,19 +221,24 @@ export function displayColumns(schema: CompiledSchema, assetType: string): strin
     .map((f) => f.name);
 }
 
-/** A current record as a list row: the named columns' values without provenance, masked. */
+/**
+ * A current record as a list row: the named columns' values without provenance, masked by the
+ * rule for the record's own type and each value's own revision.
+ */
 export function assetSummary(
   r: Record<string, unknown>,
-  schema: CompiledSchema,
+  schema: ReadSchema,
   columns: string[],
   clearance: Sensitivity,
 ) {
-  const isMasked = maskedFields(schema, clearance);
-  const attributes = (r.attributes ?? {}) as Record<string, { value?: unknown }>;
+  const masking = maskedFields(schema, clearance);
+  const attributes = isObject(r.attributes) ? r.attributes : {};
   const summary: Record<string, unknown> = {};
   for (const c of columns) {
-    if (!(c in attributes)) continue;
-    summary[c] = isMasked(c) ? MASKED : { value: attributes[c]?.value };
+    if (!Object.hasOwn(attributes, c)) continue;
+    const entry = attributes[c];
+    const reason = masking.value(r.assetType, c, () => valueRevision(provenanceOf(entry)));
+    summary[c] = reason ? masked(reason) : { value: isObject(entry) ? entry.value : undefined };
   }
   return {
     assetId: String(r.assetId),
@@ -183,7 +301,7 @@ export async function listAssets(
 ): Promise<ReadResult> {
   const schema = await store.getActiveSchema();
   if (!schema) return { statusCode: 404, body: { error: 'no active schema' } };
-  const refused = typeProblem(schema, query.type);
+  const refused = typeProblem(schema.compiled, query.type);
   if (refused) return refused;
   const assetType = query.type!;
   let limit = DEFAULT_PAGE;
@@ -214,7 +332,7 @@ export async function listAssets(
 
   const page = await store.listType(assetType, startAfter, limit);
   const records = await store.getCurrent(page.assetIds);
-  const columns = displayColumns(schema, assetType);
+  const columns = displayColumns(schema.compiled, assetType);
   const assets = page.assetIds.map((assetId) => {
     const r = records.get(assetId);
     // Listed but not merged yet (the decision committed; projection is moments behind).

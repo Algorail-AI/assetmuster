@@ -427,6 +427,36 @@ fields. Identifier types cannot be retired in this version.
 it cannot re-type or re-identify data. A clean break needs a separately specified, audited
 migration. That is out of scope.
 
+**Reads across revisions: lineage (2026-12, security batch 2).** Activation does not refuse
+incompatible changes yet (section 13), and even once it does, revisions activated before then stay
+in the history. The read path therefore never assumes a field's name meant the same thing in every
+revision. For the active revision R, each asset type T and field f that applies to T under R has
+a lineage (`backend/src/read/lineage.ts`):
+
+- **since**: the earliest revision from which, in every revision up to R, T exists, f is defined
+  and applies to T, and f's stored shape is compatible with the one before: the same type, list
+  item type and normalization, or `integer` to `number` (scalar or list items).
+- **unbroken** when the pair never applied before `since` (f introduced, T added, or `appliesTo`
+  widened to T at `since`); **broken** when it applied before under a definition that ended
+  (removed and added again, its type removed and added again, or changed incompatibly).
+- A revision that is missing, mislabelled or does not compile is unknown history: every pair is
+  broken from the revision after it.
+
+ADR-0012's masking rule uses it: a value of a broken pair is shown only if the revision it was
+recorded under (the observation's `frozenSchemaRevision` in its provenance, or a genuine default's
+`schemaRevision`) lies between `since` and R. The lineage is computed once per function instance
+and active revision, walking forward from revision 1 with individual strongly consistent reads of
+the revision items, eight at a time, under the request's deadline; a failed read is not recorded
+and is read again by the next request, and a new activation reads only the new revisions. Only the
+running result is kept: at most 100,000 pairs. A longer history is not trimmed, since forgetting a
+removed name would make it look unbroken: every pair is then treated as broken, and the function
+logs a warning naming the limit.
+
+**Trust assumption.** The same as for resolution (section 4): revision items are immutable, and
+the revision in a value's provenance is the one processing froze from the observation. The read
+path checks that the revision is written as Muster writes it and lies in range; it does not
+re-validate a stored value against an older definition.
+
 ### 6. Projection: fold, then merge, each fenced by generations
 
 The head carries:

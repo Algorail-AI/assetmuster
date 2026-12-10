@@ -11,20 +11,26 @@
  * held-back one from another); this code asks only for the review item's own occurrence, and
  * masks what it returns. That is the same line the asset routes hold for current records.
  *
- * Masking is the asset page's (ADR-0012): report fields above the caller's clearance, and fields
- * the active schema does not define, come back as `{"masked": true}`. Identifiers are shown, because they
- * are why the report was held back; the schema gives identifier types no sensitivity. A
- * namespace taken from a masked field's value is masked with it.
+ * Masking is the asset page's rule (service.ts `maskedFields`, ADR-0012), with the report's own
+ * asset type and its own schema revision deciding every attribute: a field that does not apply
+ * to the type, one above the caller's clearance, and a value the revision makes ambiguous come
+ * back as `{"masked": true, "reason": ...}`. A revision that is not one as Muster writes it is
+ * left out of the reply rather than copied into it. Identifiers are shown, because they are why
+ * the report was held back; the schema gives identifier types no sensitivity. A namespace taken
+ * from an attribute's value is masked whenever that attribute would be.
  */
 import type { NormalizedObservation, Sensitivity } from '@muster/shared';
 import type { ParkedSummary } from '../processing/model.js';
 import {
   DEFAULT_PAGE,
-  MASKED,
   MAX_PAGE,
   assetSummary,
+  canonicalRevision,
   displayColumns,
+  isObject,
+  masked,
   maskedFields,
+  type MaskReason,
   type ReadResult,
   type ReadStore,
 } from './service.js';
@@ -204,24 +210,31 @@ function badCursor(): ReadResult {
   };
 }
 
-function presentReport(hot: StoredReport, isMasked: (field: string) => boolean) {
+/** Why the report's value of `field` is withheld, if it is: decided by the report's own revision. */
+type ReportMask = (field: string) => MaskReason | undefined;
+
+function presentReport(hot: StoredReport, withheld: ReportMask) {
   const o = hot.observation;
   const attributes: Record<string, unknown> = {};
-  for (const [name, value] of Object.entries(o.attributes ?? {}))
-    attributes[name] = isMasked(name) ? MASKED : { value };
+  for (const [name, value] of Object.entries(isObject(o.attributes) ? o.attributes : {})) {
+    const reason = withheld(name);
+    attributes[name] = reason ? masked(reason) : { value };
+  }
   const identifiers = (o.identifiers ?? []).map((i) => ({
     type: i.type,
     strength: i.strength,
     value: i.value,
     ...(i.normalized !== i.value ? { normalized: i.normalized } : {}),
-    ...(i.namespace ? { namespace: namespaceShown(i.namespace, isMasked) } : {}),
+    ...(i.namespace ? { namespace: namespaceShown(i.namespace, withheld) } : {}),
   }));
   return {
     observedAt: o.observedAt,
     ...(hot.receivedAt ? { receivedAt: hot.receivedAt } : {}),
     assetType: o.assetType,
     observationMode: o.observationMode,
-    schemaRevision: o.schemaRevision,
+    ...(canonicalRevision(o.schemaRevision) !== undefined
+      ? { schemaRevision: o.schemaRevision }
+      : {}),
     identifiers,
     attributes,
     artifactCount: Array.isArray(o.artifacts) ? o.artifacts.length : 0,
@@ -229,15 +242,17 @@ function presentReport(hot: StoredReport, isMasked: (field: string) => boolean) 
 }
 
 /**
- * `attr:<field>#<value>` carries another field's value, so it is masked when that field is.
- * `src:` names a source, and `id:` an identifier of the same report, which is shown anyway;
- * namespace chains are refused by the schema, so an `id:` namespace never wraps an `attr:` one.
+ * `attr:<field>#<value>` carries another field's value, so it is masked when that field's value
+ * would be. `src:` names a source, and `id:` an identifier of the same report, which is shown
+ * anyway; namespace chains are refused by the schema, so an `id:` namespace never wraps an
+ * `attr:` one.
  */
-function namespaceShown(namespace: string, isMasked: (field: string) => boolean) {
+function namespaceShown(namespace: string, withheld: ReportMask) {
   if (!namespace.startsWith('attr:')) return namespace;
   const end = namespace.indexOf('#');
   const field = namespace.slice(5, end < 0 ? undefined : end);
-  return isMasked(field) ? MASKED : namespace;
+  const reason = withheld(field);
+  return reason ? masked(reason) : namespace;
 }
 
 export async function getReview(
@@ -258,13 +273,20 @@ export async function getReview(
     store.getReport(occ.sourceId, occ.observationId),
     store.getCurrent(ids),
   ]);
-  const isMasked = maskedFields(schema, clearance);
+  const masking = maskedFields(schema, clearance);
   // Another instance at the same key is a different occurrence (ADR-0017 section 1): not this one.
-  const report = hot && hot.instance === occ.instance ? presentReport(hot, isMasked) : undefined;
+  const report =
+    hot && hot.instance === occ.instance
+      ? presentReport(hot, (field) =>
+          masking.value(hot.observation.assetType, field, () => hot.observation.schemaRevision),
+        )
+      : undefined;
   const candidates = ids.map((assetId) => {
     const r = records.get(assetId);
     if (!r) return { assetId, pending: true };
-    return assetSummary(r, schema, displayColumns(schema, String(r.assetType)), clearance);
+    const columns =
+      typeof r.assetType === 'string' ? displayColumns(schema.compiled, r.assetType) : [];
+    return assetSummary(r, schema, columns, clearance);
   });
   return {
     statusCode: 200,

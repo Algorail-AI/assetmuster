@@ -282,4 +282,8 @@ Recorded so nobody resolves these by accident.
 - ~~Is masking (ADR-0012) wanted at all for version 1?~~ Settled 2026-11-04: yes, ADR-0012 is
   accepted with three sensitivity levels and per-role ceilings in deployment configuration, built
   in #78. The screens learn the person's clearance from `GET /v1/schema` and show a masked or
-  disabled field with the reason.
+  disabled field with the reason. Since security batch 2 a masked value also carries the API's own
+  reason: the asset page, the inventory list, history and the review screen (including a masked
+  namespace's tooltip) say "not a field of this asset type" or "recorded under an earlier
+  definition of this field, hidden from every role" when the API gives that reason, and fall back
+  to the clearance text otherwise.

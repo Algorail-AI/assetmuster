@@ -14,7 +14,7 @@ import {
   type StoredReview,
 } from '../src/read/review.js';
 import type { SearchStore } from '../src/read/search.js';
-import { silentLog } from './fakes.js';
+import { readSchemaOf, silentLog } from './fakes.js';
 
 const schema = compileSchema({
   schemaVersion: '1.0',
@@ -102,7 +102,7 @@ function observation(over: Partial<NormalizedObservation> = {}): NormalizedObser
     },
     artifacts: [],
     schemaVersion: '1.0',
-    schemaRevision: 'rev-1',
+    schemaRevision: '1',
     sourceRegistryVersion: 'reg-1',
     ...over,
   };
@@ -172,7 +172,7 @@ function fakeStore(
       return new Map(ids.filter((i) => all[i]).map((i) => [i, all[i]!]));
     },
     async getActiveSchema() {
-      return schema;
+      return readSchemaOf(schema);
     },
   };
 }
@@ -313,19 +313,24 @@ describe('getReview', () => {
       receivedAt: '2026-10-25T08:00:00.000Z',
       assetType: 'server',
       observationMode: 'snapshot',
-      schemaRevision: 'rev-1',
+      schemaRevision: '1',
       identifiers: [
         { type: 'vm-id', strength: 'strong', value: 'VM-1', normalized: 'vm-1' },
         { type: 'serial', strength: 'strong', value: 'S1', namespace: 'attr:vendor#acme' },
         // Namespaced by a confidential field's value: the namespace is masked with it.
-        { type: 'tag', strength: 'strong', value: 'T1', namespace: { masked: true } },
+        {
+          type: 'tag',
+          strength: 'strong',
+          value: 'T1',
+          namespace: { masked: true, reason: 'clearance' },
+        },
       ],
       attributes: {
         hostname: { value: 'web-01' },
-        owner: { masked: true },
+        owner: { masked: true, reason: 'clearance' },
         site: { value: null },
         // Not in the active schema: masked, so an unknown field fails closed.
-        retiredField: { masked: true },
+        retiredField: { masked: true, reason: 'not-applicable' },
       },
       artifactCount: 0,
     });
@@ -335,7 +340,7 @@ describe('getReview', () => {
         assetType: 'server',
         lastObservedAt: '2026-10-24T10:00:00.000000000Z',
         sourceCount: 1,
-        attributes: { hostname: { value: 'h1' }, owner: { masked: true } },
+        attributes: { hostname: { value: 'h1' }, owner: { masked: true, reason: 'clearance' } },
       },
       expect.objectContaining({ assetId: asset(2) }),
     ]);

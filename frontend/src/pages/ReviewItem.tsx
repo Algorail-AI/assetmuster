@@ -4,12 +4,21 @@
  * assets it might belong to. The decision controls (attach, create, defer) come in Phase 3.
  */
 import { useApp, useFailure } from '../App.js';
-import type { ReviewDetail } from '../api.js';
+import type { Masked, ReviewDetail } from '../api.js';
 import { href } from '../router.js';
 import { maskReason, summarize, type SchemaSummary } from '../schemaDoc.js';
 import { Chip, ErrorBox, Loading, Time, useLoad } from '../ui/parts.js';
 import { FieldValue } from './Inventory.js';
 import { REASON_DETAIL, reasonShort } from './ReviewQueue.js';
+
+/** Why a namespace taken from a field's value is hidden, from the reason the API gave. */
+export function namespaceMaskReason(namespace: Masked): string {
+  if (namespace.reason === 'not-applicable')
+    return 'Taken from a field that is not a field of this asset type in the active schema.';
+  if (namespace.reason === 'ambiguous')
+    return 'Taken from a field recorded under an earlier definition of that field.';
+  return 'Taken from a field above your clearance.';
+}
 
 export function ReviewItemPage({ itemId }: { itemId: string }) {
   const { api } = useApp();
@@ -143,11 +152,7 @@ function ItemBody({ detail, schema }: { detail: ReviewDetail; schema: SchemaSumm
                       {i.namespace === undefined ? (
                         <span className="muted">everything</span>
                       ) : typeof i.namespace === 'object' ? (
-                        <Chip
-                          tone="off"
-                          icon="barred"
-                          title="Taken from a field above your clearance."
-                        >
+                        <Chip tone="off" icon="barred" title={namespaceMaskReason(i.namespace)}>
                           Masked
                         </Chip>
                       ) : (

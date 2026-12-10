@@ -3,7 +3,13 @@ import { Api, ApiError, SessionExpired } from '../src/api.js';
 import { canSee, identityFrom, isAdministrator, primaryRole } from '../src/auth/roles.js';
 import { loadConfig, parseConfig } from '../src/config.js';
 import { href, parseRoute } from '../src/router.js';
-import { aboveClearance, diffSchemas, maskReason, summarize } from '../src/schemaDoc.js';
+import {
+  aboveClearance,
+  diffSchemas,
+  maskedValueReason,
+  maskReason,
+  summarize,
+} from '../src/schemaDoc.js';
 import { relativeAge } from '../src/ui/parts.js';
 import { parseSchemaFile } from '../src/pages/SchemaActivate.js';
 import {
@@ -349,6 +355,18 @@ describe('schema summary', () => {
     expect(maskReason(fields[2])).toBe('Confidential: above your clearance.');
     expect(maskReason(fields[3])).toBe('Restricted: above your clearance.');
     expect(maskReason(undefined)).toBe('Not in the active schema: hidden from every role.');
+  });
+
+  it('explains a withheld value by the reason the API gave, else by the field’s clearance', () => {
+    const byField = 'Confidential: above your clearance.';
+    expect(maskedValueReason('not-applicable', byField)).toBe(
+      'Not a field of this asset type in the active schema: hidden from every role.',
+    );
+    expect(maskedValueReason('ambiguous', byField)).toBe(
+      'Recorded under an earlier definition of this field: hidden from every role.',
+    );
+    for (const other of ['clearance', undefined, 'something-new', 3])
+      expect(maskedValueReason(other, byField)).toBe(byField);
   });
 
   it('survives anything', () => {
