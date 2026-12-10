@@ -18,7 +18,8 @@
     },
     "observedAt": {
       "type": "string",
-      "maxLength": 40
+      "maxLength": 40,
+      "description": "When the collector saw the data: an RFC 3339 timestamp with a time zone and a real calendar date, at most 5 minutes after the request is received (no lower bound). Kept to the nanosecond, in UTC."
     },
     "assetType": {
       "type": "string",

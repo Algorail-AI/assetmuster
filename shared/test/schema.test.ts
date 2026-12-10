@@ -1,6 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { compileSchema, validateSchema, SchemaError } from '../src/schema/compile.js';
+import {
+  admissionProblems,
+  compileSchema,
+  compileSchemaForAdmission,
+  validateSchema,
+  SchemaError,
+} from '../src/schema/compile.js';
+import { UNSTORABLE_NUMBER_MESSAGE } from '../src/observation/numbers.js';
 import { inventorySchemaJsonSchema, LIMITS } from '../src/schema/definition.js';
 import { valueProblem } from '../src/observation/values.js';
 import { loadSchemaFile, parseConfigText } from '../src/schema/load.js';
@@ -217,7 +224,7 @@ describe('schema compile: patterns, defaults, namespaces and names', () => {
   it('validates defaults like reported values', () => {
     const cases: [Record<string, unknown>, RegExp][] = [
       [{ type: 'integer', default: 'hello' }, /expected an integer/],
-      [{ type: 'integer', validation: { minimum: 5 }, default: 1 }, /below minimum/],
+      [{ type: 'integer', validation: { minimum: 5 }, default: 1 }, /below the field's minimum/],
       [{ type: 'enum', allowedValues: ['1'], default: 1 }, /allowed values/],
       [{ type: 'string', default: 'x'.repeat(2000) }, /1024/],
     ];
@@ -496,5 +503,122 @@ describe('ADR-0017 schema rules', () => {
     expect(
       validateSchema(doc({ schemaVersion: `1.${'0'.repeat(70)}` })).map((p) => p.path),
     ).toContain('schemaVersion');
+  });
+});
+
+describe('schema admission: every number must be stored exactly', () => {
+  // The document as PUT /v1/schema receives it: JSON text, one number replaced by a literal.
+  const BASE = {
+    default: '0',
+    minimum: '-9007199254740991',
+    maximum: '9007199254740991',
+    freshnessHours: '24',
+    defaultHours: '24',
+    fraction: '0.75',
+    byType: '48',
+    threshold: '0',
+    confidence: '1',
+  };
+  type Place = keyof typeof BASE;
+  const text = (n: Record<Place, string>) => `{
+    "schemaVersion": "1.0",
+    "assetTypes": [{ "name": "server", "label": "Server" }],
+    "identifierTypes": [{ "name": "k", "label": "k", "strength": "strong", "namespace": { "kind": "global" } }],
+    "fields": [
+      { "name": "d", "label": "d", "type": "number", "default": ${n.default} },
+      { "name": "b", "label": "b", "type": "number", "freshnessHours": ${n.freshnessHours},
+        "validation": { "minimum": ${n.minimum}, "maximum": ${n.maximum} } }
+    ],
+    "freshness": { "defaultHours": ${n.defaultHours}, "expiringAfterFraction": ${n.fraction},
+      "byAssetType": { "server": ${n.byType} } },
+    "correlation": { "threshold": ${n.threshold},
+      "rules": [{ "name": "r", "identifiers": ["k"], "confidence": ${n.confidence} }] }
+  }`;
+  const docWith = (place: Place, literal: string) =>
+    JSON.parse(text({ ...BASE, [place]: literal })) as unknown;
+  const PATHS: Record<Place, string> = {
+    default: 'fields[0].default',
+    minimum: 'fields[1].validation.minimum',
+    maximum: 'fields[1].validation.maximum',
+    freshnessHours: 'fields[1].freshnessHours',
+    defaultHours: 'freshness.defaultHours',
+    fraction: 'freshness.expiringAfterFraction',
+    byType: 'freshness.byAssetType.server',
+    threshold: 'correlation.threshold',
+    confidence: 'correlation.rules[0].confidence',
+  };
+  const places = Object.keys(BASE) as Place[];
+  type Outcome = 'ok' | 'unstorable' | 'rule';
+  // In the order of `places`. 'rule': refused by the setting's own bounds, never as unstorable
+  // (hours are positive and at most 8,784; the fraction 0.1 to 0.99; confidence 0 to 1).
+  const cases: [string, Outcome[]][] = [
+    ['9007199254740991', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
+    ['-9007199254740991', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
+    ['9007199254740990', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
+    ['9007199254740992', Array(9).fill('unstorable')],
+    ['-9007199254740992', Array(9).fill('unstorable')],
+    ['1e-130', ['ok', 'ok', 'ok', 'ok', 'ok', 'rule', 'ok', 'ok', 'ok']],
+    ['-1e-130', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'rule', 'rule']],
+    ['1e-131', Array(9).fill('unstorable')],
+    ['-1e-131', Array(9).fill('unstorable')],
+    // Parses as zero.
+    ['1e-400', ['ok', 'ok', 'ok', 'rule', 'rule', 'rule', 'rule', 'ok', 'ok']],
+  ];
+
+  it('refuses a number that cannot be stored exactly, wherever it is in the document', () => {
+    expect(validateSchema(JSON.parse(text(BASE)))).toEqual([]);
+    for (const [literal, outcomes] of cases) {
+      places.forEach((place, i) => {
+        const label = `${literal} as ${place}`;
+        const problems = validateSchema(docWith(place, literal));
+        if (outcomes[i] === 'ok') {
+          expect(problems, label).toEqual([]);
+          return;
+        }
+        const here = problems.filter((p) => p.path === PATHS[place]);
+        expect(here, label).not.toEqual([]);
+        if (outcomes[i] === 'unstorable')
+          expect(here, label).toContainEqual({
+            path: PATHS[place],
+            message: UNSTORABLE_NUMBER_MESSAGE,
+          });
+        else
+          expect(
+            here.map((p) => p.message),
+            label,
+          ).not.toContain(UNSTORABLE_NUMBER_MESSAGE);
+      });
+    }
+  });
+
+  it('applies on admission only: a stored revision holding such numbers still compiles', () => {
+    // Activated before numbers had to be exact. Processing, the read paths and the lineage walk
+    // compile stored revisions with compileSchema, which must keep accepting it.
+    const stored = docWith('default', String(2 ** 60)) as { fields: { default?: unknown }[] };
+    const more = JSON.parse(
+      text({ ...BASE, default: String(2 ** 60), maximum: '1e20', threshold: '1e-131' }),
+    );
+    for (const doc of [stored, more]) {
+      expect(validateSchema(doc).map((p) => p.message)).toContain(UNSTORABLE_NUMBER_MESSAGE);
+      expect(() => compileSchemaForAdmission(doc)).toThrow(SchemaError);
+      const compiled = compileSchema(doc);
+      expect(compiled.fields.get('d')?.default).toBe(2 ** 60);
+    }
+    expect(compileSchema(more).document.correlation.threshold).toBe(1e-131);
+  });
+
+  it('is what the admission paths share: problems from the document shape, its rules and its numbers together', () => {
+    // 1e-131 is below the fraction's own minimum too: both problems, though the shape fails.
+    const shape = admissionProblems(docWith('fraction', '1e-131'));
+    expect(shape.document).toBeUndefined();
+    expect(shape.problems.map((p) => p.path)).toEqual([
+      'freshness.expiringAfterFraction',
+      'freshness.expiringAfterFraction',
+    ]);
+    const rules = admissionProblems(docWith('confidence', '1e-131'));
+    expect(rules.document).toBeDefined();
+    expect(rules.problems).toEqual([
+      { path: 'correlation.rules[0].confidence', message: UNSTORABLE_NUMBER_MESSAGE },
+    ]);
   });
 });

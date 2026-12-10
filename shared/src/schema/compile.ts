@@ -4,6 +4,7 @@
  * validators and (later) the merge engine read.
  */
 import { z } from 'zod';
+import { isStorableNumber, UNSTORABLE_NUMBER_MESSAGE } from '../observation/numbers.js';
 import { normalizeScalar, storedValue } from '../observation/values.js';
 import {
   inventorySchemaDocument,
@@ -265,6 +266,64 @@ export function checkSchemaRules(doc: InventorySchemaDocument): SchemaProblem[] 
   return problems;
 }
 
+/**
+ * Rules a document must meet to be admitted (activated through `PUT /v1/schema`, or passed by the
+ * CLI's `validate` and `json` commands), on top of compileSchema's: every number in it, defaults,
+ * validation bounds and freshness and correlation settings alike, can be stored exactly
+ * (isStorableNumber). Kept out of compileSchema on purpose: processing, the read paths and the
+ * lineage walk compile revisions that are already stored and active, and a rule added later must
+ * not make one of those stop compiling (it would stop processing and mask every field after it).
+ * It walks the raw document, so a number is refused as unstorable even where the document's
+ * shape is refused too. Iterative and cycle-safe, so it is safe on any value.
+ */
+export function checkAdmissionRules(raw: unknown): SchemaProblem[] {
+  const problems: SchemaProblem[] = [];
+  const stack: { value: unknown; path: string }[] = [{ value: raw, path: '' }];
+  const seen = new Set<object>();
+  while (stack.length) {
+    const { value, path } = stack.pop()!;
+    if (typeof value === 'number') {
+      if (!isStorableNumber(value))
+        problems.push({ path: path || '(document)', message: UNSTORABLE_NUMBER_MESSAGE });
+    } else if (typeof value === 'object' && value !== null && !seen.has(value)) {
+      seen.add(value);
+      const entries = Array.isArray(value)
+        ? value.map((v, i) => [`[${i}]`, v] as const)
+        : Object.entries(value).map(([k, v]) => [path ? `.${k}` : k, v] as const);
+      // Reversed onto the stack, so problems come out in document order.
+      for (let i = entries.length - 1; i >= 0; i--)
+        stack.push({ value: entries[i]![1], path: path + entries[i]![0] });
+    }
+  }
+  return problems;
+}
+
+/**
+ * Everything that keeps a raw document from being admitted, in one pass: the structural problems
+ * when it does not parse, otherwise the cross-reference rules; and the admission rules either way.
+ */
+export function admissionProblems(raw: unknown): {
+  document?: InventorySchemaDocument;
+  problems: SchemaProblem[];
+} {
+  const parsed = parseSchemaDocument(raw);
+  const rules = parsed.document ? checkSchemaRules(parsed.document) : parsed.problems;
+  const problems = [...rules, ...checkAdmissionRules(raw)];
+  return parsed.document ? { document: parsed.document, problems } : { problems };
+}
+
+/** compileSchema for a document being admitted: also refuses what checkAdmissionRules refuses. */
+export function compileSchemaForAdmission(raw: unknown): CompiledSchema {
+  const { problems } = admissionProblems(raw);
+  if (problems.length) throw new SchemaError(problems);
+  return compileSchema(raw);
+}
+
+/**
+ * Compile a schema document. This is also how stored, already-activated revisions are read back
+ * (processing, the read paths, the lineage walk), so it must never gain a rule that a revision
+ * accepted earlier could fail: put such a rule in checkAdmissionRules instead.
+ */
 export function compileSchema(raw: unknown): CompiledSchema {
   const parsed = parseSchemaDocument(raw);
   if (!parsed.document) throw new SchemaError(parsed.problems);
@@ -295,10 +354,10 @@ export function compileSchema(raw: unknown): CompiledSchema {
   };
 }
 
-/** Convenience for callers that want problems, not exceptions. */
+/** Convenience for callers that want problems, not exceptions: would this document be admitted? */
 export function validateSchema(raw: unknown): SchemaProblem[] {
   try {
-    compileSchema(raw);
+    compileSchemaForAdmission(raw);
     return [];
   } catch (err) {
     if (err instanceof SchemaError) return err.problems;

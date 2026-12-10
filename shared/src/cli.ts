@@ -20,7 +20,7 @@ import { resolve } from 'node:path';
 const BASE = process.env.INIT_CWD ?? process.cwd();
 const at = (p: string) => resolve(BASE, p);
 import { inventorySchemaJsonSchema } from './schema/definition.js';
-import { parseSchemaDocument, checkSchemaRules, compileSchema } from './schema/compile.js';
+import { admissionProblems, compileSchema } from './schema/compile.js';
 import { parseConfigText } from './schema/load.js';
 import { observationEnvelopeJsonSchema } from './observation/envelope.js';
 import { validateObservation, type SourceRegistration } from './observation/validate.js';
@@ -58,8 +58,9 @@ function cmdValidate(args: string[]): number {
     process.stdout.write(`${path}: cannot parse: ${(err as Error).message}\n`);
     return 1;
   }
-  const parsed = parseSchemaDocument(raw);
-  const problems = parsed.document ? checkSchemaRules(parsed.document) : parsed.problems;
+  // The same rules activation applies (PUT /v1/schema), admission rules included.
+  const parsed = admissionProblems(raw);
+  const problems = parsed.problems;
   if (problems.length) {
     process.stdout.write(
       `${path}: INVALID (${problems.length} problem${problems.length === 1 ? '' : 's'})\n`,
@@ -114,6 +115,8 @@ function cmdValidateObservations(args: string[]): number {
     // A local check has no registry; say so explicitly rather than pretending.
     registryVersion: 'local-cli',
   });
+  // "Received" now, by this machine's clock: an observedAt more than 5 minutes ahead of it is
+  // refused, as the API refuses one ahead of its own receipt time.
   const context = { receivedAt: new Date().toISOString(), schemaRevision: 'local-cli' };
   let failures = 0;
   for (const file of files) {
@@ -157,8 +160,7 @@ function cmdJson(args: string[]): number {
     process.stderr.write(`${path}: cannot parse: ${(err as Error).message}\n`);
     return 1;
   }
-  const parsed = parseSchemaDocument(raw);
-  const problems = parsed.document ? checkSchemaRules(parsed.document) : parsed.problems;
+  const { problems } = admissionProblems(raw);
   if (problems.length) {
     process.stderr.write(`${path}: INVALID\n`);
     for (const p of problems) process.stderr.write(`  ${p.path}: ${p.message}\n`);

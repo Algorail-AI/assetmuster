@@ -18,6 +18,7 @@ import {
 } from '../src/store/dynamo.js';
 import { todoShard } from '../src/archive/shard.js';
 import { S3ArchiveEvidence } from '../src/store/evidence.js';
+import { observationItem } from '../src/store/observation-item.js';
 import { observation } from './archive-fakes.js';
 
 type Cmd = GetCommand | PutCommand | QueryCommand | ScanCommand | UpdateCommand;
@@ -76,6 +77,8 @@ describe('DynamoObservationStore (ADR-0017 ingest shape)', () => {
       hotUntil: 1_800_000_000,
       observation: o,
     });
+    // Exactly the item ingestion's size check measured: one builder for both.
+    expect(obsPut.Item).toEqual(observationItem(o, housekeeping));
     const todo = items[1]!.Put!;
     expect(todo.ConditionExpression).toBe('attribute_not_exists(pk)');
     expect(todo.Item).toEqual({

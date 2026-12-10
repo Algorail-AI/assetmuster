@@ -12,6 +12,7 @@ import type { NormalizedObservation } from '@muster/shared';
 import { newRecordId, newRecordIdAfter } from '../ids.js';
 import { todoShard } from '../archive/shard.js';
 import { controlKeys, observationKeys } from '../keys.js';
+import { observationItem } from './observation-item.js';
 import {
   activeRevision,
   isSchemaVersion,
@@ -457,19 +458,8 @@ export class DynamoObservationStore implements ObservationStore {
             {
               Put: {
                 TableName: this.table,
-                Item: {
-                  ...observationKeys.observation(sourceId, observationId),
-                  sourceId,
-                  observationId,
-                  observedAt: observation.observedAt,
-                  receivedAt,
-                  assetType: observation.assetType,
-                  // Housekeeping, not evidence. No `ttl`: only confirmed archival sets it (ADR-0011).
-                  instance: housekeeping.instance,
-                  archivePending: housekeeping.archivePending,
-                  hotUntil: housekeeping.hotUntil,
-                  observation,
-                },
+                // The one builder ingestion's size check measures (store/observation-item.ts).
+                Item: observationItem(observation, housekeeping),
                 ConditionExpression: 'attribute_not_exists(pk)',
               },
             },

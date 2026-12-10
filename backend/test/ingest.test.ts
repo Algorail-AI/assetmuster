@@ -1,13 +1,16 @@
 import { readFileSync } from 'node:fs';
-import { parseConfigText } from '@muster/shared';
+import { MAX_OBSERVATION_BYTES, parseConfigText, UNSTORABLE_NUMBER_MESSAGE } from '@muster/shared';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { archiveShard } from '../src/archive/shard.js';
 import { createHandler as createIngestHandler } from '../src/ingest/handler.js';
-import { ingest, type IngestDeps } from '../src/ingest/service.js';
+import { ingest, TOO_LARGE_TO_STORE, type IngestDeps } from '../src/ingest/service.js';
 import { createLogger } from '../src/logging.js';
 import { occurrenceArchiveBody } from '../src/occurrence.js';
+import { admissionItemBytes, MAX_ITEM_BYTES } from '../src/store/item-size.js';
+import { archivedObservationItem, observationItem } from '../src/store/observation-item.js';
 import type { CollectorRecord, SourceRecord } from '../src/store/types.js';
+import { referenceItemBytes } from './dynamo-item-size.js';
 import { FakeControlStore, FakeEvidenceStore, FakeObservationStore, silentLog } from './fakes.js';
 
 const SCHEMA = parseConfigText(
@@ -300,7 +303,9 @@ describe('ingest', () => {
     });
     const r = await ingest(deps, req(OBS('valid/virtual-system-snapshot.json')));
     expect(r.statusCode).toBe(400);
-    expect(r.body.results[0]?.problems?.[0]?.message).toMatch(/not registered to report field/);
+    expect(r.body.results[0]?.problems?.[0]?.message).toBe(
+      'this source is not registered to report this field',
+    );
   });
 
   it('surfaces storage failures rather than reporting success; a retry commits and archives', async () => {
@@ -417,6 +422,211 @@ describe('ingest', () => {
     await expect(ingest(deps, req(OBS('valid/virtual-system-snapshot.json')))).rejects.toThrow(
       /predates ADR-0017/,
     );
+  });
+});
+
+describe('ingest: each observation refused on its own', () => {
+  it('refuses a clock running ahead and a number it cannot keep exactly, and stores the rest', async () => {
+    const valid = OBS('valid/virtual-system-snapshot.json');
+    const body = [
+      // Exactly 5 minutes after receipt (2026-09-09T12:00:00Z): accepted.
+      { ...valid, observedAt: '2026-09-09T13:05:00+01:00' },
+      { ...valid, observationId: 'ahead-1', observedAt: '2026-09-09T12:05:00.000000001Z' },
+      {
+        ...valid,
+        observationId: 'inexact-1',
+        attributes: { ...(valid.attributes as object), memoryGiB: 9007199254740992 },
+      },
+    ];
+    const r = await ingest(deps, req(body, true));
+    expect(r.statusCode).toBe(200);
+    expect(r.body).toMatchObject({ accepted: 1, duplicate: 0, rejected: 2 });
+    expect(r.body.results).toEqual([
+      { index: 0, observationId: valid.observationId, status: 'accepted' },
+      {
+        index: 1,
+        observationId: 'ahead-1',
+        status: 'rejected',
+        problems: [
+          {
+            path: 'observedAt',
+            message:
+              "is more than 5 minutes after the request was received; check the collector's clock",
+          },
+        ],
+      },
+      {
+        index: 2,
+        observationId: 'inexact-1',
+        status: 'rejected',
+        problems: [{ path: 'attributes.memoryGiB', message: UNSTORABLE_NUMBER_MESSAGE }],
+      },
+    ]);
+    expect([...observations.items.keys()]).toEqual([`example-cmdb ${valid.observationId}`]);
+    expect(evidence.observations.map((o) => o.observationId)).toEqual([valid.observationId]);
+  });
+});
+
+describe('ingest: the stored-size bound', () => {
+  // 249 object fields and a string to pad with: enough to reach DynamoDB's item limit while the
+  // observation's JSON stays under the shared validator's 300 KiB.
+  const FIELDS = Array.from({ length: 249 }, (_, i) => `f${String(i).padStart(3, '0')}`);
+  const BIG_SCHEMA = {
+    schemaVersion: '1.0',
+    assetTypes: [{ name: 'blob', label: 'Blob' }],
+    identifierTypes: [{ name: 'k', label: 'k', strength: 'strong', namespace: { kind: 'global' } }],
+    fields: [
+      { name: 'pad', label: 'p', type: 'string' },
+      ...FIELDS.map((name) => ({ name, label: name, type: 'object' })),
+    ],
+  };
+  // Short negative numbers nested in lists: DynamoDB counts each about 1.8 times its JSON.
+  const nested = (n: number) => ({ a: Array.from({ length: n }, () => [[[-1]]]) });
+  const attributes = (perField: number | ((i: number) => number), pad: string) => ({
+    pad,
+    ...Object.fromEntries(
+      FIELDS.map((f, i) => [f, nested(typeof perField === 'number' ? perField : perField(i))]),
+    ),
+  });
+  // Ids of one length, so every item's keys and shard label weigh the same.
+  const blob = (id: string, attrs: Record<string, unknown>) => ({
+    sourceId: 'example-cmdb',
+    observationId: id,
+    observedAt: '2026-09-09T11:00:00Z',
+    assetType: 'blob',
+    identifiers: { k: 'blob-k' },
+    attributes: attrs,
+  });
+  type Stored = ReturnType<FakeObservationStore['items']['get']> & {};
+  const housekeepingOf = (s: Stored) => ({
+    instance: s.instance,
+    archivePending: s.archivePending,
+    hotUntil: s.hotUntil,
+  });
+  const itemOf = (s: Stored) => observationItem(s.observation, housekeepingOf(s));
+  const boundOf = (s: Stored) => admissionItemBytes(archivedObservationItem(itemOf(s)));
+  const stored = (id: string) => observations.items.get(`example-cmdb ${id}`);
+
+  beforeEach(async () => {
+    await control.putSchema(BIG_SCHEMA, '2026-02-01T00:00:00.000Z');
+  });
+
+  /** Ingest one observation and return its stored item's bound. */
+  const probe = async (id: string, attrs: Record<string, unknown>) => {
+    const r = await ingest(deps, req(blob(id, attrs)));
+    expect(r.body.accepted, JSON.stringify(r.body.results)).toBe(1);
+    return boundOf(stored(id)!);
+  };
+
+  /** Attributes whose stored item's bound is exactly DynamoDB's limit, found by measuring. */
+  const atTheLimit = async () => {
+    const first = await probe('blob-0000', attributes(90, 'a'));
+    // About 17 bytes an entry: spread what is left over the fields, then measure again.
+    const entries = Math.floor((MAX_ITEM_BYTES - first - 300) / 17);
+    const counts = (i: number) =>
+      90 + Math.floor(entries / FIELDS.length) + (i < entries % FIELDS.length ? 1 : 0);
+    const second = await probe('blob-000a', attributes(counts, 'a'));
+    expect(MAX_ITEM_BYTES - second).toBeGreaterThan(0);
+    expect(MAX_ITEM_BYTES - second).toBeLessThan(1000);
+    return (extra: number) => attributes(counts, 'a'.repeat(1 + MAX_ITEM_BYTES - second + extra));
+  };
+
+  it('stores an item at the limit and refuses one byte more, counting the archived form and the collector', async () => {
+    const at = await atTheLimit();
+    const fits = await ingest(deps, req(blob('blob-0001', at(0))));
+    expect(fits.body.accepted).toBe(1);
+    const s = stored('blob-0001')!;
+    // The collector's id is part of the item measured; the archiver's mark is the larger form.
+    expect(s.observation.collectorId).toBe(collector.collectorId);
+    expect(boundOf(s)).toBe(MAX_ITEM_BYTES);
+    expect(admissionItemBytes(itemOf(s))).toBeLessThan(MAX_ITEM_BYTES);
+    // DynamoDB's own count, as written and as the archiver leaves it, is within the limit.
+    expect(referenceItemBytes(itemOf(s))).toBeLessThanOrEqual(admissionItemBytes(itemOf(s)));
+    const archived = { ...itemOf(s), ttl: s.hotUntil, archivedAt: new Date().toISOString() };
+    delete (archived as { archivePending?: unknown }).archivePending;
+    expect(referenceItemBytes(archived)).toBeLessThanOrEqual(MAX_ITEM_BYTES);
+    // Under the shared validator's JSON limit: only this bound refuses the next one.
+    expect(Buffer.byteLength(JSON.stringify(s.observation))).toBeLessThan(MAX_OBSERVATION_BYTES);
+
+    const raw = evidence.raw.length;
+    const over = await ingest(deps, req(blob('blob-0002', at(1))));
+    expect(over.statusCode).toBe(400);
+    expect(over.body.results).toEqual([
+      { index: 0, observationId: 'blob-0002', status: 'rejected', problems: [TOO_LARGE_TO_STORE] },
+    ]);
+    expect(stored('blob-0002')).toBeUndefined();
+    expect(evidence.raw).toHaveLength(raw + 1); // the request itself is still kept
+    expect(evidence.observations.map((o) => o.observationId)).not.toContain('blob-0002');
+  });
+
+  it('never counts less than DynamoDB would, for an item just within its limit by its own count', async () => {
+    // A small one stored, to take the item ingestion builds; then its attributes replaced.
+    expect((await ingest(deps, req(blob('blob-0005', attributes(1, 'a'))))).body.accepted).toBe(1);
+    const s = stored('blob-0005')!;
+    const itemWith = (attrs: Record<string, unknown>) =>
+      observationItem({ ...s.observation, attributes: attrs } as never, housekeepingOf(s));
+    const archivedNow = (item: Record<string, unknown>) => {
+      const a: Record<string, unknown> = {
+        ...item,
+        ttl: s.hotUntil,
+        archivedAt: new Date().toISOString(),
+      };
+      delete a.archivePending;
+      return a;
+    };
+    // Grown to between 395 and 400 KB by DynamoDB's count, archived: one more entry, one
+    // more [[[-1]]], is 16 bytes by that count.
+    const base = referenceItemBytes(archivedNow(itemWith(attributes(95, 'a'))));
+    const entries = Math.ceil((395 * 1024 + 100 - base) / 16);
+    const attrs = attributes(
+      (i) => 95 + Math.floor(entries / FIELDS.length) + (i < entries % FIELDS.length ? 1 : 0),
+      'a',
+    );
+    const item = itemWith(attrs);
+    const reference = referenceItemBytes(archivedNow(item));
+    expect(reference).toBeGreaterThanOrEqual(395 * 1024);
+    expect(reference).toBeLessThanOrEqual(400 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(item.observation))).toBeLessThan(MAX_OBSERVATION_BYTES);
+    // The bound is at least DynamoDB's count, as written and as archived.
+    expect(admissionItemBytes(item)).toBeGreaterThanOrEqual(referenceItemBytes(item));
+    expect(admissionItemBytes(archivedObservationItem(item))).toBeGreaterThanOrEqual(reference);
+    // And generous: DynamoDB would take this one, but ingestion refuses it.
+    const r = await ingest(deps, req(blob('blob-0006', attrs)));
+    expect(r.body.results[0]).toMatchObject({ status: 'rejected', problems: [TOO_LARGE_TO_STORE] });
+  });
+
+  it('refuses an item DynamoDB would refuse, and stores the rest of the batch, a valid one of the same id included', async () => {
+    const big = attributes(112, 'a');
+    const body = [blob('blob-0003', big), blob('blob-0003', attributes(1, 'a'))];
+    const r = await ingest(deps, req(body, true));
+    expect(r.statusCode).toBe(200);
+    expect(r.body.results).toEqual([
+      { index: 0, observationId: 'blob-0003', status: 'rejected', problems: [TOO_LARGE_TO_STORE] },
+      { index: 1, observationId: 'blob-0003', status: 'accepted' },
+    ]);
+    // By DynamoDB's own count the refused one is over the limit, though its JSON is not.
+    const s = stored('blob-0003')!;
+    const refused = observationItem(
+      { ...s.observation, attributes: big } as never,
+      housekeepingOf(s),
+    );
+    expect(referenceItemBytes(refused)).toBeGreaterThan(MAX_ITEM_BYTES);
+    expect(Buffer.byteLength(JSON.stringify(refused.observation))).toBeLessThan(
+      MAX_OBSERVATION_BYTES,
+    );
+    expect(evidence.observations.map((o) => o.observationId)).toEqual(['blob-0003']);
+    expect(evidence.observations[0]!.attributes).toEqual(s.observation.attributes);
+  });
+
+  it('answers a retry of a committed observation as a duplicate, and repairs its archive, though it is now too large', async () => {
+    evidence.failArchiveNext = true;
+    await expect(ingest(deps, req(blob('blob-0004', attributes(1, 'a'))))).rejects.toThrow(/S3/);
+    expect(evidence.observations).toHaveLength(0);
+    const r = await ingest(deps, req(blob('blob-0004', attributes(112, 'a'))));
+    expect(r.statusCode).toBe(202);
+    expect(r.body.results).toEqual([{ index: 0, observationId: 'blob-0004', status: 'duplicate' }]);
+    // Archived from the committed item, never from the resubmission.
+    expect(evidence.observations).toEqual([stored('blob-0004')!.observation]);
   });
 });
 

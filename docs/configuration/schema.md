@@ -131,8 +131,8 @@ fields:
 | Type | Accepts | Notes |
 |---|---|---|
 | `string` | text | `validation.pattern`, `minLength`, `maxLength` apply |
-| `number` | finite number storable by DynamoDB (magnitude below 1e126; at least 1e-130 unless zero) | `minimum`, `maximum` apply; checked inside lists and objects too |
-| `integer` | whole number | same |
+| `number` | a number DynamoDB stores exactly: zero, or a magnitude from 1e-130 to 9,007,199,254,740,991 | `minimum`, `maximum` apply; the storable range is checked inside lists and objects too. Larger integers are sent as strings; a decimal with more than about 17 significant digits is rounded when parsed; `1e-400` parses as zero |
+| `integer` | whole number, in the same range | same |
 | `boolean` | `true` or `false` | |
 | `date` | `YYYY-MM-DD` | must be a real calendar date |
 | `datetime` | RFC 3339 timestamp with zone | stored in UTC |
@@ -160,11 +160,19 @@ not adjustable in the schema.
 | List entries | 100 | |
 | Nesting depth of a value | 8 | |
 | Name of an asset type, identifier type, or field | 64 characters | keys stay small |
-| One accepted observation, serialized | 300 KB | fits one DynamoDB item with headroom |
+| One accepted observation, serialized | 300 KB | a first, simple bound on its size |
+| One accepted observation, as the DynamoDB item ingestion writes and the archiver later updates | 400 KB, counted generously | DynamoDB's item limit. Nested lists and numbers count above their JSON size, so this can refuse an observation under 300 KB. The count never comes out under DynamoDB's own, and so can refuse a few observations close to the limit that DynamoDB would accept |
+| `observedAt` | at most 5 minutes after receipt | a collector's fast clock cannot put its reports ahead of later ones; no lower bound |
 | The whole schema document, as a DynamoDB item | 300 KB | stored whole in one control-table item; DynamoDB counts nested lists and numbers a little above their JSON size |
+| Every number in the schema document (defaults, validation bounds, freshness and correlation settings) | zero, or a magnitude from 1e-130 to 9,007,199,254,740,991 | stored exactly |
 
 A field name may not also be a prefix of another field (`os` and `os.release` cannot both
 exist), because attributes are a flat map.
+
+The checks on numbers and on `observedAt` are made when something new comes in: a schema being
+activated (and the CLI's `validate` and `json` commands), a source being registered, an
+observation being submitted. A schema revision already active, and observations already stored,
+are not checked against them again, so they keep working as they did.
 
 ### `sensitivity`: who may read a field
 
@@ -253,9 +261,15 @@ pnpm muster-config validate-observations --schema config/example-schema.yaml \
 ```
 
 The output names every problem with a path (`attributes.cpuCount: expected an integer`) and is
-the same text a collector gets back from the API. Without `--source`, each envelope's own
-`sourceId` is trusted with no field or asset-type restrictions; pass `--source <id>` to check
-that a file's observations really come from one source. Run these from the repository root.
+the same text a collector gets back from the API. A message names the rule a value broke
+(`attributes.environment: is not one of the allowed values`), never the field's settings or the
+value, so it is safe to log; the schema says what the settings are. Without `--source`, each
+envelope's own `sourceId` is trusted with no field or asset-type restrictions; pass `--source
+<id>` to check that a file's observations really come from one source. The local check differs
+from the API in a few ways (it cannot apply the stored-size limit, the source's registration or
+the checks on a whole request, and it uses this machine's clock for `observedAt`); the
+[collector guide](../collectors/guide.md#3-build-observations) lists them. Run these from the
+repository root.
 
 ### What "normalized" means for stored values
 

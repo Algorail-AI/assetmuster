@@ -393,6 +393,28 @@ observation() { # observation SOURCE OBSERVATION-ID [jq-edit]
                   memoryGiB: 4, environment: "test", pointOfContactEmail: $e }}' | jq -c "${3:-.}"
 }
 
+# per_item_batch SOURCE ID-PREFIX: a batch of three. A valid observation; one observed an hour
+# from now (the API allows 5 minutes ahead of when it receives the request); and one whose
+# memoryGiB is 2^53, which DynamoDB cannot keep exactly. Only the first may be stored.
+per_item_batch() {
+  jq -cs . <(observation "$1" "$2-ok") \
+    <(observation "$1" "$2-ahead" '.observedAt = (now + 3600 | floor | todate)') \
+    <(observation "$1" "$2-inexact" '.attributes.memoryGiB = 9007199254740992')
+}
+
+# per_item_verdict BODY-FILE: "ok" when the batch's response refused each of the last two on its
+# own, naming the rule that refused it, and accepted the first; otherwise what went wrong.
+per_item_verdict() {
+  jq -r 'def one(p; m): (.problems // []) | length == 1 and .[0].path == p and (.[0].message | test(m));
+    if .accepted != 1 or .rejected != 2 then "accepted \(.accepted), rejected \(.rejected)"
+    elif .results[0].status != "accepted" then "the valid observation was not accepted"
+    elif (.results[1] | .status != "rejected" or (one("observedAt"; "5 minutes after") | not))
+    then "the observation from the future was not refused for its time"
+    elif (.results[2] | .status != "rejected" or (one("attributes.memoryGiB"; "cannot be stored exactly") | not))
+    then "the inexact number was not refused as one"
+    else "ok" end' "$1" 2>/dev/null || echo "not a batch response"
+}
+
 # tamper JWT: same structure, one signature character changed, so the token is well formed
 # and fresh but its signature cannot verify.
 tamper() {
@@ -2050,6 +2072,14 @@ jq -cs . <(observation "$SRC_A" "smoke-$RUN-b1") <(observation "$SRC_A" "smoke-$
 check "mixed batch is partly accepted (200)" 200 "$(ingest /v1/observations/batch "$TMP/batch.json" "$TOKEN")" "$(body)"
 jq -e '.accepted == 1 and .rejected == 1' "$TMP/body" >/dev/null
 expect $? "batch reports 1 accepted, 1 rejected"
+
+per_item_batch "$SRC_A" "smoke-$RUN-each" > "$TMP/each.json"
+check "batch with a clock ahead and an inexact number is partly accepted (200)" 200 \
+  "$(ingest /v1/observations/batch "$TMP/each.json" "$TOKEN")" "$(body)"
+check "each of the two is refused on its own, by its rule" ok "$(per_item_verdict "$TMP/body")" "$(body)"
+# The stored-size bound's near-limit pair needs an asset type with about 250 object fields, which
+# the example schema does not have and a smoke run must not activate on a shared deployment.
+echo "     (the stored-size bound is tested offline in backend/test/ingest.test.ts)"
 
 jq -cn --arg s "$SRC_A" '[range(501) | {sourceId: $s}]' > "$TMP/big.json"
 check "batch of 501 is too large (413)" 413 "$(ingest /v1/observations/batch "$TMP/big.json" "$TOKEN")" "$(body)"

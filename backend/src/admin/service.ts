@@ -4,10 +4,12 @@
  * (data-model.md 3.1). Every change is logged as an audit event.
  */
 import {
-  compileSchema,
+  compileSchemaForAdmission,
   isCleared,
+  isStorableNumber,
   SchemaError,
   SOURCE_ID_PATTERN,
+  UNSTORABLE_NUMBER_MESSAGE,
   type CompiledSchema,
   type SchemaProblem,
   type Sensitivity,
@@ -45,8 +47,11 @@ export const sourceInputSchema = z
     description: z.string().max(2000).optional(),
     owner: z.string().max(200).optional(),
     expectedAssetCoverage: z.string().max(2000).optional(),
+    // Storable first and alone, so 1e-131 (positive, but below what DynamoDB stores) is refused
+    // as that. Only a registration being written is checked: stored ones are never parsed again.
     expectedUpdateFrequencyHours: z
       .number()
+      .refine(isStorableNumber, { message: UNSTORABLE_NUMBER_MESSAGE, abort: true })
       .positive()
       .max(24 * 366)
       .optional(),
@@ -247,8 +252,10 @@ export async function putSchema(
   body: unknown,
   actor?: string,
 ): Promise<AdminResult> {
+  // Admission rules included (every number storable exactly): this is a new document. Stored
+  // revisions are compiled without them, so one activated earlier keeps working.
   try {
-    compileSchema(body);
+    compileSchemaForAdmission(body);
   } catch (err) {
     if (err instanceof SchemaError)
       return { statusCode: 400, body: { error: 'schema is invalid', problems: err.problems } };

@@ -1,14 +1,21 @@
 /**
  * Validate an observation against a compiled schema and a source's registration.
- * Produces every problem it can find so a collector author fixes them in one round,
- * and a normalized observation (frozen interpretation, data-model.md 3.1) when clean.
+ * Produces every problem it can find so a collector author fixes them in one round (up to an
+ * asset type it may not report, after which it stops), and a normalized observation (frozen
+ * interpretation, data-model.md 3.1) when clean. These are admission rules: stored evidence is
+ * never validated again here, so a later rule never changes what an old observation means.
  */
 import { isIP } from 'node:net';
 import { normalize } from '../normalize/index.js';
 import { matcherFor } from '../pattern/index.js';
 import type { CompiledSchema } from '../schema/compile.js';
 import { LIMITS, type IdentifierTypeDefinition, type Normalization } from '../schema/definition.js';
-import { observationEnvelopeSchema, type ObservationEnvelope } from './envelope.js';
+import {
+  MAX_OBSERVED_AHEAD_SECONDS,
+  observationEnvelopeSchema,
+  type ObservationEnvelope,
+} from './envelope.js';
+import { unstorableNumberProblem } from './numbers.js';
 import {
   isValidDateTime,
   isValidHostname,
@@ -115,6 +122,11 @@ function formatZodPath(path: PropertyKey[]): string {
   return out || '(envelope)';
 }
 
+/*
+ * Problem messages name the rule that was broken, never its settings (a pattern, an identifier
+ * type's namespace) and never the value, raw or normalized; the path says where. See values.ts.
+ */
+
 /** After normalization under a rule, does the value have the shape that rule implies? */
 function formatProblemAfterNormalization(
   rule: Normalization,
@@ -122,16 +134,32 @@ function formatProblemAfterNormalization(
 ): string | undefined {
   switch (rule) {
     case 'ip':
-      return isIP(normalized) ? undefined : `'${normalized}' is not an IPv4 or IPv6 address`;
+      return isIP(normalized) ? undefined : 'is not an IPv4 or IPv6 address';
     case 'mac':
-      return isValidMac(normalized) ? undefined : `'${normalized}' is not a MAC address`;
+      return isValidMac(normalized) ? undefined : 'is not a MAC address';
     case 'hostname':
-      return isValidHostname(normalized) ? undefined : `'${normalized}' is not a valid hostname`;
+      return isValidHostname(normalized) ? undefined : 'is not a valid hostname';
     case 'uri':
-      return isValidUri(normalized) ? undefined : `'${normalized}' is not a URI`;
+      return isValidUri(normalized) ? undefined : 'is not a URI';
     default:
       return undefined;
   }
+}
+
+/** An identifier whose namespace comes from a value the observation does not carry. */
+const NAMESPACE_MISSING = 'is namespaced by a field or identifier this observation does not supply';
+
+/**
+ * The latest `observedAt` a request received at `receivedAt` (a valid RFC 3339 timestamp)
+ * accepts, in the canonical stored form, so the two compare as text at full precision. Undefined
+ * when the limit falls past year 9999, where no valid timestamp can reach it.
+ */
+function latestObservedAt(receivedAt: string): string | undefined {
+  const canonical = toUtcTimestamp(receivedAt);
+  const seconds = Date.parse(`${canonical.slice(0, 19)}Z`);
+  const limit = new Date(seconds + MAX_OBSERVED_AHEAD_SECONDS * 1000).toISOString();
+  if (!/^\d{4}-/.test(limit)) return undefined;
+  return limit.slice(0, 19) + canonical.slice(19);
 }
 
 /**
@@ -163,10 +191,7 @@ function namespaceFor(
       const ref = type.namespace.field;
       if (schema.identifierTypes.has(ref)) {
         const other = resolved.get(ref);
-        if (!other)
-          return {
-            problem: `identifier '${type.name}' is namespaced by identifier '${ref}', which this observation does not supply`,
-          };
+        if (!other) return { problem: NAMESPACE_MISSING };
         return {
           namespace: `id:${other.type}#${encodeKeyComponent(other.namespace)}#${encodeKeyComponent(other.normalized)}`,
         };
@@ -175,14 +200,12 @@ function namespaceFor(
       if (typeof stored === 'string' && stored.length > 0) {
         if (Buffer.byteLength(stored, 'utf8') > LIMITS.maxIndexableValueBytes) {
           return {
-            problem: `attribute '${ref}' is too long to serve as a namespace (limit ${LIMITS.maxIndexableValueBytes} bytes)`,
+            problem: `is namespaced by a value too long to serve as a namespace (limit ${LIMITS.maxIndexableValueBytes} bytes)`,
           };
         }
         return { namespace: `attr:${ref}#${encodeKeyComponent(stored)}` };
       }
-      return {
-        problem: `identifier '${type.name}' is namespaced by '${ref}', which this observation does not supply`,
-      };
+      return { problem: NAMESPACE_MISSING };
     }
   }
 }
@@ -232,9 +255,9 @@ export function storedIdentifierFault(
     if (normalize(type.normalization, id.value) !== id.normalized)
       return fault('normalized', `identifier ${id.type} is not stored as its value normalized`);
     const format = formatProblemAfterNormalization(type.normalization, id.normalized);
-    if (format) return fault('format', `identifier ${id.type}: ${format}`);
+    if (format) return fault('format', `identifier ${id.type} ${format}`);
     const { namespace, problem } = namespaceFor(type, schema, sourceId, byType, attributes);
-    if (problem) return fault('namespace', problem);
+    if (problem) return fault('namespace', `identifier ${id.type} ${problem}`);
     if (namespace !== id.namespace)
       return fault(
         'namespace',
@@ -254,8 +277,10 @@ export function validateObservation(
   const bad = (path: string, message: string) => problems.push({ path, message });
 
   // Guard the envelope as a whole before anything walks it; attribute values get the
-  // documented per-value depth limit separately inside storedValue().
-  const nesting = nestingProblem(raw, 0, new Set(), MAX_ENVELOPE_DEPTH);
+  // documented per-value depth limit separately inside storedValue(). Numbers are left to the
+  // checks that own them (each attribute's, an artifact's byte count), so a refused number is
+  // reported where it is, not as the whole envelope.
+  const nesting = nestingProblem(raw, 0, new Set(), MAX_ENVELOPE_DEPTH, false);
   if (nesting) return { ok: false, problems: [{ path: '(envelope)', message: nesting }] };
   const parsed = observationEnvelopeSchema.safeParse(raw);
   if (!parsed.success) {
@@ -266,24 +291,35 @@ export function validateObservation(
 
   // Source and envelope-level checks.
   if (env.sourceId !== source.sourceId)
-    bad(
-      'sourceId',
-      `observation names source '${env.sourceId}' but was submitted as '${source.sourceId}'`,
-    );
-  if (!source.enabled) bad('sourceId', `source '${source.sourceId}' is disabled`);
+    bad('sourceId', 'observation names another source than the one it was submitted for');
+  if (!source.enabled) bad('sourceId', 'source is disabled');
   if (!source.registryVersion) bad('(context)', 'source registration has no registry version');
-  if (!isValidDateTime(env.observedAt))
-    bad('observedAt', `'${env.observedAt}' is not an RFC 3339 timestamp with a real calendar date`);
-  if (!isValidDateTime(context.receivedAt))
-    bad('(context)', `receivedAt '${context.receivedAt}' is not an RFC 3339 timestamp`);
+  const observedAtValid = isValidDateTime(env.observedAt);
+  const receivedAtValid = isValidDateTime(context.receivedAt);
+  if (!observedAtValid) bad('observedAt', 'is not an RFC 3339 timestamp with a real calendar date');
+  if (!receivedAtValid) bad('(context)', 'receivedAt is not an RFC 3339 timestamp');
+  if (observedAtValid && receivedAtValid) {
+    // Newer observations win when views merge, so a fast clock would win every comparison.
+    // Compared as canonical UTC instants at the nanosecond precision Muster keeps. No lower
+    // bound: late history is welcome. Only admission checks this; stored evidence never is.
+    const latest = latestObservedAt(context.receivedAt);
+    if (latest !== undefined && toUtcTimestamp(env.observedAt) > latest)
+      bad(
+        'observedAt',
+        `is more than ${MAX_OBSERVED_AHEAD_SECONDS / 60} minutes after the request was received; check the collector's clock`,
+      );
+  }
   if (!context.schemaRevision) bad('(context)', 'ingestion context has no schema revision');
-  const assetTypeKnown = schema.assetTypes.has(env.assetType);
-  if (!assetTypeKnown) bad('assetType', `unknown asset type '${env.assetType}'`);
-  else if (source.allowedAssetTypes.length && !source.allowedAssetTypes.includes(env.assetType)) {
-    bad(
-      'assetType',
-      `source '${source.sourceId}' is not registered to report asset type '${env.assetType}'`,
-    );
+  // The asset type decides which fields and identifiers apply, so after an unknown or refused
+  // one nothing is checked further: the problems would describe a type the source may not see.
+  // Only what was found before it (the envelope's shape, source, times and context) stays.
+  if (!schema.assetTypes.has(env.assetType)) {
+    bad('assetType', 'unknown asset type');
+    return { ok: false, problems };
+  }
+  if (source.allowedAssetTypes.length && !source.allowedAssetTypes.includes(env.assetType)) {
+    bad('assetType', 'this source is not registered to report this asset type');
+    return { ok: false, problems };
   }
   const mode = env.observationMode ?? source.defaultObservationMode;
   const fieldAllowed = (name: string) =>
@@ -295,15 +331,15 @@ export function validateObservation(
     const field = schema.fields.get(name);
     const at = `attributes.${name}`;
     if (!field) {
-      bad(at, `unknown field '${name}'`);
+      bad(at, 'unknown field');
       continue;
     }
-    if (assetTypeKnown && !schema.fieldApplies(field, env.assetType)) {
-      bad(at, `field '${name}' does not apply to asset type '${env.assetType}'`);
+    if (!schema.fieldApplies(field, env.assetType)) {
+      bad(at, 'field does not apply to this asset type');
       continue;
     }
     if (!fieldAllowed(name)) {
-      bad(at, `source '${source.sourceId}' is not registered to report field '${name}'`);
+      bad(at, 'this source is not registered to report this field');
       continue;
     }
     if (value === null) {
@@ -311,6 +347,13 @@ export function validateObservation(
       continue;
     }
     if (value === undefined) continue;
+    // Every number in the value, at any depth, must be stored exactly (numbers.ts). The envelope
+    // walk above has bounded the value's depth and refused cycles.
+    const unstorable = unstorableNumberProblem(value);
+    if (unstorable) {
+      bad(at, unstorable);
+      continue;
+    }
     const { stored, problem } = storedValue(field, value);
     if (problem) {
       bad(at, problem);
@@ -333,7 +376,7 @@ export function validateObservation(
     const type = schema.identifierTypes.get(typeName);
     const at = `identifiers.${typeName}`;
     if (!type) {
-      bad(at, `unknown identifier type '${typeName}'`);
+      bad(at, 'unknown identifier type');
       continue;
     }
     if (Buffer.byteLength(value, 'utf8') > LIMITS.maxIdentifierBytes) {
@@ -341,7 +384,7 @@ export function validateObservation(
       continue;
     }
     if (type.pattern && !matcherFor(type.pattern).test(value)) {
-      bad(at, `'${value}' does not match the pattern for '${typeName}'`);
+      bad(at, "does not match the identifier type's pattern");
       continue;
     }
     const normalized = normalize(type.normalization, value);
@@ -385,11 +428,11 @@ export function validateObservation(
         continue;
       }
       const full: NormalizedIdentifier = { ...ident, namespace: namespace ?? '' };
-      const keyBytes = Buffer.byteLength(identifierKey(full), 'utf8');
-      if (keyBytes > MAX_KEY_BYTES) {
+      // The length is not repeated: it would show how the value was normalized.
+      if (Buffer.byteLength(identifierKey(full), 'utf8') > MAX_KEY_BYTES) {
         bad(
           `identifiers.${ident.type}`,
-          `identifier key would be ${keyBytes} bytes once encoded; the limit is ${MAX_KEY_BYTES}`,
+          `identifier key would be longer than ${MAX_KEY_BYTES} bytes once encoded`,
         );
         continue;
       }
@@ -404,15 +447,13 @@ export function validateObservation(
     scope = env.scope;
     env.scope.forEach((name, i) => {
       const field = schema.fields.get(name);
-      if (!field) bad(`scope[${i}]`, `unknown field '${name}'`);
-      else if (assetTypeKnown && !schema.fieldApplies(field, env.assetType))
-        bad(`scope[${i}]`, `field '${name}' does not apply to asset type '${env.assetType}'`);
+      if (!field) bad(`scope[${i}]`, 'unknown field');
+      else if (!schema.fieldApplies(field, env.assetType))
+        bad(`scope[${i}]`, 'field does not apply to this asset type');
       else if (!fieldAllowed(name))
-        bad(
-          `scope[${i}]`,
-          `source '${source.sourceId}' is not registered to report field '${name}'`,
-        );
+        bad(`scope[${i}]`, 'this source is not registered to report this field');
     });
+    // Named: an accepted attribute's name is a field of this type that the source may report.
     for (const name of Object.keys(attributes)) {
       if (!scope.includes(name))
         bad(
@@ -422,9 +463,7 @@ export function validateObservation(
     }
   } else if (mode === 'snapshot') {
     // Freeze the expansion: the source's allowed fields at ingestion, or every applicable field.
-    const applicable = assetTypeKnown
-      ? (schema.fieldsByAssetType.get(env.assetType) ?? []).map((f) => f.name)
-      : [];
+    const applicable = (schema.fieldsByAssetType.get(env.assetType) ?? []).map((f) => f.name);
     scope = source.allowedFields.length
       ? source.allowedFields.filter((n) => applicable.includes(n))
       : applicable;
@@ -450,15 +489,15 @@ export function validateObservation(
   };
   if (env.collectorId) observation.collectorId = env.collectorId;
 
-  // The whole stored observation must fit comfortably in one item.
-  const total = serializedBytes(observation);
-  if (total > MAX_OBSERVATION_BYTES) {
+  // The whole stored observation must fit comfortably in one item. Ingestion also bounds the
+  // item as DynamoDB measures it (backend/src/ingest/service.ts), which only it can build.
+  if (serializedBytes(observation) > MAX_OBSERVATION_BYTES) {
     return {
       ok: false,
       problems: [
         {
           path: '(envelope)',
-          message: `observation serializes to ${total} bytes; the limit is ${MAX_OBSERVATION_BYTES}`,
+          message: `observation serializes to more than ${MAX_OBSERVATION_BYTES} bytes once normalized`,
         },
       ],
     };

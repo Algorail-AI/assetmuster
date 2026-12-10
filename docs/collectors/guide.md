@@ -50,12 +50,27 @@ the fields that matter most:
 |---|---|
 | `sourceId` | The registered source id. Every observation in one request must use the same one. |
 | `collectorId` | Optional. If present it must be your own registered collector id; Muster records the authenticated collector regardless. |
-| `observationId` | Your own unique id for this report within your source. Resubmitting the same id is harmless (a duplicate, never an overwrite), so make it stable: a record id plus a poll timestamp works well. |
-| `observedAt` | When you actually saw the data, RFC 3339 with a time zone. |
+| `observationId` | Your own unique id for this report within your source. Resubmitting the same id while Muster still holds the observation is harmless (a duplicate, never an overwrite; section 6 says for how long), so make it stable: a record id plus a poll timestamp works well. |
+| `observedAt` | When you actually saw the data, RFC 3339 with a time zone. At most 5 minutes after Muster receives the request: a later time is rejected, with a message to check the collector's clock. There is no lower bound, so late history is accepted. Kept to the nanosecond, in UTC. |
 | `assetType` | One of the schema's asset types. |
 | `observationMode` | `snapshot` (fields you did not send are no longer reported by you) or `patch` (unsent fields are unchanged). Omit to use the source's default. See the schema guide. |
 | `identifiers` | What you know that helps tell this asset from others: hostname, serial, cloud id. Use the schema's identifier types. At most 24 per observation. |
 | `attributes` | The inventory fields, by the schema's field names. Send `null` to say "this is empty." |
+
+**Numbers.** Muster accepts a number only if it can store it exactly: zero, or a magnitude from
+1e-130 to 9,007,199,254,740,991. That holds for every attribute value, list entry and nested
+value, and for an artifact's `bytes`. An observation with any other number is rejected, with the
+problem reported at its field. Send larger integers (64-bit ids, for example) as strings. A
+decimal with more than about 17 significant digits is rounded when Muster parses it, without an
+error: the raw copy (section 7) keeps the exact text, but the stored value is the rounded one, so
+send a value that must stay exact as a string too. A literal too small to represent, such as
+`1e-400`, parses as zero and is stored as zero.
+
+**Size.** Each value is at most 1 KB serialized, and an observation at most 300 KB serialized
+after normalization. As stored, an observation must also fit in one DynamoDB item (400 KB).
+DynamoDB counts nested lists and numbers above their JSON size, and Muster counts generously, so
+an observation close to that limit can be rejected even though it would just fit. Put large
+content in an artifact.
 
 Validate locally before you ship:
 
@@ -63,7 +78,19 @@ Validate locally before you ship:
 pnpm muster-config validate-observations --schema your-schema.yaml your-observations.json
 ```
 
-The errors you see there are the same ones the API returns.
+The messages are the API's own. Like the API's, they name the rule a value broke ("is not one of
+the allowed values", "is below the field's minimum"), never the field's settings and never the
+value itself: the schema has the settings. The local check differs from the API in four ways:
+
+- It checks each observation on its own, so it does not make the checks only the API makes on a
+  whole request: an empty batch, more than one source in a batch, more than 500 observations, a
+  body over 6 MB.
+- It does not apply the stored-size limit above: only ingestion builds the final item.
+- Its source is unrestricted: it does not apply your source's registration (the asset types and
+  fields it may report) or check the collector's own permissions (whether it is enabled, and the
+  sources it may submit for). `--source` only fixes the source id.
+- It checks `observedAt` against this machine's clock, not against when Muster receives the
+  request.
 
 **How often to report.** Once a day per asset, unless your source's registration says otherwise
 (`expectedUpdateFrequencyHours`). That meets Muster's default freshness requirement of one update
@@ -106,6 +133,10 @@ rejections, a list of problems with a path into your observation. A refusal has 
 A batch returns 200 when at least one observation was accepted or a duplicate, and 400 when
 nothing was usable. Treat `duplicate` as success.
 
+A status alone does not say what was kept. A `400` that rejects every observation of a request
+comes after its raw copy and its receipt were stored (section 7), and a `500` can come after the
+raw copy and some of its observations were. What counts is each observation's own result.
+
 If you send an `X-Request-Id` header of 1 to 128 letters, digits, `.`, `_`, `:` or `-`, every
 response from the submission routes carries it back as `clientRequestId`, refusals included,
 and every request leaves at least one log line carrying it next to Muster's `requestId`, so you
@@ -114,20 +145,48 @@ returned nor logged. Put nothing confidential in it: a counter, a timestamp or a
 enough. A request the gateway refuses before Muster's function runs (a token it cannot verify,
 or its rate limit) gets the gateway's own answer, without either id.
 
-## 6. Retry and back off
+## 6. Resend until acknowledged
 
-- 401 or 403: fix credentials or registration; do not retry blindly.
-- 400: fix the observation; retrying the same body gives the same answer.
-- 413: split the batch.
-- 429, 5xx, or a network error: retry with exponential backoff and jitter (start at one second,
-  double, cap at a minute, give up after a bounded number of tries and alert). Because
-  `observationId` makes submission idempotent, a retry after an uncertain outcome is safe.
-- 503 with a `Retry-After` header: Muster is paused for maintenance. Nothing in the request was
-  kept. Keep the observations, wait at least `Retry-After` seconds, and send them again. A pause
-  can last hours (a recovery after losing tables pauses ingestion until the observations are
-  back), so do not give up on these: queue and keep retrying at the advertised interval.
+An observation is acknowledged only by a `2xx` response whose result for it is `accepted` or
+`duplicate`. Until then the collector keeps it:
+
+- **Delivery uncertain** (a network error, a timeout, `401`, `403`, `429`, a `5xx`, or a response
+  with no result for that observation): resend it unchanged, with the same `observationId`,
+  until it is acknowledged. Back off exponentially with jitter (start at one second, double, cap
+  at a minute). After repeated failures, alert, but do not discard it. A `401` or `403` usually
+  needs a new token, or a fix to the credentials or the registration, first.
+- **`rejected`**: correct the observation (its problems say what is wrong), then send it. The
+  same body gets the same answer.
+- **A request refused as a whole, without results** (`400` for a malformed request, `413` for one
+  too large): correct or split the request before sending it again, never unchanged.
+- **`503` with a `Retry-After` header**: Muster is paused for maintenance. Nothing in the request
+  was kept. Wait at least `Retry-After` seconds and send the observations again. A pause can last
+  hours (a recovery after losing tables pauses ingestion until the observations are back), so do
+  not give up on these: keep retrying at the advertised interval.
+
+**How long a resend is a duplicate.** Muster recognises an `observationId` as a duplicate while
+it still holds the stored item for it: at least `retention.observationHotDays` after it was
+received (400 days by default), and longer, until the item has been archived and actually
+removed. Within that window a resend is answered `duplicate` and changes nothing. After it, the
+same `observationId` is stored as a new observation, and both are kept as evidence.
 
 ## 7. What Muster keeps
 
-The exact bytes of every request are kept as evidence, so a collector never needs to prove what
-it sent. Do not include secrets or anything you would not want retained.
+- **The request's exact bytes**, under `raw/` in the evidence bucket, for every request that
+  passed the checks made on the whole request: Muster is not paused; the token is valid, with the
+  ingest scope, for a registered collector that is enabled; the body is JSON of at most 6 MB (for
+  a batch, an array of 1 to 500 observations); every observation names the same source; the
+  collector may submit for it; the source is registered and enabled; and a schema is active.
+  Observations the request carries that are then rejected are in it too. The copy is kept
+  indefinitely, moved to a colder storage class after `retention.rawArchiveAfterDays` (90 days by
+  default), except objects under 128 KB, which S3 keeps in standard storage. With the evidence
+  copy enabled (`evidenceCopy`), S3 replicates them as well, with no guarantee about any one
+  object at the moment a response is sent.
+- **Each accepted observation**, normalized: an item in DynamoDB (section 6 says for how long) and
+  an archive object in S3, kept indefinitely.
+- **A receipt for each request** whose observations were read: its counts of accepted, duplicate
+  and rejected observations.
+
+A request refused by one of the checks on the whole request is not kept, and neither are the
+problems reported for a rejected observation. Never send secrets, or anything you would not want
+retained: a rejected value is still kept in the raw copy.
