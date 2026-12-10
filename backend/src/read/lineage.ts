@@ -126,6 +126,11 @@ export class LineageWalk {
   private readonly onUnusable: (revision: number, reason: UnusableRevision) => void;
   /** The last revision applied. */
   private at = 0;
+  /**
+   * The highest revision ever applied, kept when the walk starts over: revisions never change,
+   * so an unusable one is reported once per instance, however often it is walked again.
+   */
+  private examinedThrough = 0;
   /** A revision before `at` was unknown history. */
   private gap = false;
   /** The revision at which the pair limit was passed. */
@@ -233,12 +238,14 @@ export class LineageWalk {
   }
 
   private apply(n: number, revision: LineageRevision): void {
+    const firstTime = n > this.examinedThrough;
+    if (firstTime) this.examinedThrough = n;
     this.at = n;
     // Nothing shows what an unknown revision held: every run ends here, and every later one is
     // broken, a pair never seen before included.
     if ('unusable' in revision) {
       this.gap = true;
-      this.onUnusable(n, revision.unusable);
+      if (firstTime) this.onUnusable(n, revision.unusable);
       return;
     }
     for (const assetType of revision.assetTypes.keys()) {

@@ -287,6 +287,19 @@ describe('the lineage walk', () => {
     expect(seen).toEqual([[2, 'mislabelled']]);
   });
 
+  it('reports an unusable revision once even when the walk starts over below it', async () => {
+    const one = revision([f('hostname')]);
+    const seen: number[] = [];
+    const w = new LineageWalk({ onUnusable: (n) => void seen.push(n) });
+    const read = async (n: number): Promise<LineageRevision> =>
+      n === 2 ? { unusable: 'missing' } : one;
+    await w.lineage(4, one, read, forever);
+    // The pointer moves back to 3: the walk starts over and applies revision 2 again.
+    const back = await w.lineage(3, one, read, forever);
+    expect(back.of('server', 'hostname')).toEqual({ since: 3, broken: true });
+    expect(seen).toEqual([2]);
+  });
+
   it('starts over when the active revision is older than what it walked', async () => {
     const one = revision([f('hostname')]);
     const two = revision([f('hostname'), f('rack')]);
