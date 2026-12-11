@@ -207,8 +207,8 @@ which say which installation it belongs to.
 With `web.hosting` on, the web stack also sets up the distribution's access-log delivery in the
 partition's global region, and removes it when the stack is deleted. After the deploy that moves
 a deployment to it (standard logging, version 2, which leaves sign-in codes out of the logs), run
-`scripts/check-web-logs.sh`, and again with `--legacy` a day later
-([web-interface.md](web-interface.md), "Checking the access logs").
+`scripts/check-web-logs.sh`, and again with `--legacy` a day later, within
+`logging.retentionDays` ([web-interface.md](web-interface.md), "Checking the access logs").
 
 ### The deployed-state check
 

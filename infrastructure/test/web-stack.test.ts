@@ -233,7 +233,7 @@ describe('web.hosting configuration', () => {
       // A name the general region pattern does not accept is refused before it.
       else
         expect(parse).toThrow(
-          /needs CloudFront, which is not available|does not look like an AWS region/,
+          /supported in the commercial AWS partition only|does not look like an AWS region/,
         );
     },
   );
@@ -248,7 +248,9 @@ describe('web.hosting configuration', () => {
     ])
       expect(parseConfig({ ...base, region, web: { hosting: true } }).web.hosting).toBe(true);
     for (const region of ['us-gov-west-1', 'cn-north-1', 'us-iso-east-1'])
-      expect(() => parseConfig({ ...base, region, web: { hosting: true } })).toThrow(/CloudFront/);
+      expect(() => parseConfig({ ...base, region, web: { hosting: true } })).toThrow(
+        /commercial AWS partition only/,
+      );
   });
 
   it('refuses a region this version of aws-cdk-lib does not know', () => {

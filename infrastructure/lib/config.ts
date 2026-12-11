@@ -49,9 +49,9 @@ export interface DeploymentConfig {
     logoutUrls: string[];
     /**
      * Host the web interface in this account: a private S3 bucket behind a CloudFront
-     * distribution, with the built files and a generated config.json. Off by default. CloudFront
-     * is not offered in GovCloud or the China regions, so hosting is refused there; serve
-     * frontend/dist from your own web server instead. After the first deployment, add the
+     * distribution, with the built files and a generated config.json. Off by default. Only in
+     * the commercial AWS partition; elsewhere hosting is refused: serve frontend/dist from your
+     * own web server instead. After the first deployment, add the
      * distribution's address (stack output WebUrl) to allowedOrigins, callbackUrls and
      * logoutUrls, and deploy again: sign-in and the API accept a browser only from listed
      * addresses (ADR-0016).
@@ -982,7 +982,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       );
     if (partition !== 'aws')
       fail(
-        'web.hosting needs CloudFront, which is not available in GovCloud, China, the European Sovereign Cloud or isolated regions',
+        'web.hosting is supported in the commercial AWS partition only, not in GovCloud, China, the European Sovereign Cloud or isolated regions',
       );
   }
   // A run is its confirmation budget plus up to two minutes measuring the backlog, plus slack.

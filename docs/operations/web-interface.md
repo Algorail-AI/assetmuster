@@ -48,18 +48,34 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
   - The delivery is set up by a small function in the web stack, which runs only while
     CloudFormation deploys. CloudFront's log delivery must be set up in the partition's global
     region (US East, N. Virginia, for the commercial partition), whatever the deployment region.
-    The function may touch only the delivery named for this installation
-    (`<namePrefix>-<environment>-web`): for this distribution, into this bucket's
-    `cloudfront-v2/` prefix, and tagged with this stack's ID. It refuses to take over a delivery
-    of that name that another stack, or a person, made.
+    Its delivery source and destination are named for the installation and this instance of the
+    web stack, `<namePrefix>-<environment>-web-<first 8 characters of the stack's ID>`, and
+    they and the delivery carry a `muster:stack-id` tag with the stack's ID.
+  - **What IAM allows the function.** It may create or change only that source, and only for
+    this distribution; only that destination, and only into this bucket's `cloudfront-v2/`
+    prefix; and a delivery only with this stack's tag. It may change or delete only a source,
+    destination or delivery that carries the tag. It can put the tag on a delivery only as it
+    creates one, so it cannot claim a delivery that exists.
+  - **What its code adds.** It refuses anything under its names that carries no tag or another
+    stack's. It also refuses a request whose stack, names, distribution or bucket differ from
+    those it was deployed with, or whose field list holds any field outside the kept ones, before
+    it calls AWS. If a first deploy fails part way, it removes what it made and names anything
+    it had to leave.
+  - **What it cannot tell apart.** Anyone allowed to invoke the function (`lambda:InvokeFunction`
+    on it) can ask it to delete this stack's delivery, as CloudFormation does when the stack is
+    deleted. That stops access logging until the next deploy; it can never add a sign-in code to
+    a log. Keep that permission to administrators.
 
 The configuration checks `web.hosting` against aws-cdk-lib's own list of regions:
-- CloudFront is not offered in GovCloud, China, the European Sovereign Cloud or the isolated
-  regions, so hosting is refused there.
+- Muster hosts the web interface in the commercial AWS partition only: its CloudFront setup and
+  log delivery are built and tested there. Hosting is refused in GovCloud, China, the European
+  Sovereign Cloud and the isolated regions.
 - A region that the installed aws-cdk-lib does not know is refused too. Upgrade aws-cdk-lib, or
   choose a known region.
 - AWS's opt-in regions (those launched since 2019, such as `eu-south-1`) are allowed. Legacy
-  logging could not write to a bucket in them; version 2 can.
+  logging cannot write to a bucket in one; standard logging (version 2) can, by
+  [AWS's account](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging-legacy-s3.html).
+  `scripts/check-web-logs.sh` proves it end to end for any deployment.
 
 Where hosting is refused, serve `frontend/dist` from a web server of your own.
 Write a `config.json` beside `index.html` with the same keys this stack writes: `apiUrl`,
@@ -107,17 +123,23 @@ scripts/check-web-logs.sh infrastructure/config/<env>.json
   setting has reached every edge location.
 - It then loads the site once with a made-up `?code=…&state=…`, a referrer and a cookie, and
   notes CloudFront's request ID from the answer.
-- It waits, 30 minutes at most (`--wait-minutes` changes that), for the record with that ID
-  under `cloudfront-v2/`. It fails if the record does not arrive, if any made-up value or a
-  left-out field appears, or if a kept field is missing.
-- Run it again with `--legacy` at least 24 hours later. CloudFront can deliver late legacy files
-  for hours after legacy logging stops. This lists the legacy files written since the probe, and
-  fails if any of them holds it.
+- It waits, 30 minutes at most (`--wait-minutes` changes that), for the record whose
+  `x-edge-request-id` is that ID under `cloudfront-v2/`. It fails if the record does not arrive,
+  if any made-up value appears anywhere in its file, or if the file's fields are not exactly the
+  kept ones.
+- It saves the probe, with the account, region, distribution and bucket it went to, under
+  `~/.local/state/muster`.
+- Run it again with `--legacy` between 24 hours and `logging.retentionDays` days later.
+  CloudFront can deliver late legacy files for hours after legacy logging stops. This lists the
+  legacy files written since the probe, and fails if any of them holds it. It refuses a probe
+  sent to another account, region, distribution or bucket. After `logging.retentionDays`, a file
+  that recorded the probe may have expired, so it reports the result as inconclusive (exit code
+  3): send a new probe.
 
 If no record arrives, the delivery may have failed after the deploy: a missing record means a
 lost log, not lost evidence. Look at the delivery with
-`aws logs describe-deliveries --region us-east-1` (the partition's global region), and at the
-`/muster/<environment>/weblogdelivery` log group.
+`aws logs describe-deliveries --region us-east-1` (the partition's global region; its source is
+`<namePrefix>-<environment>-web-…`), and at the `/muster/<environment>/weblogdelivery` log group.
 
 **Older logs.** Legacy files under `cloudfront/` that hold sign-in codes expire with the
 bucket's lifecycle rule, after `logging.retentionDays`. To be rid of them sooner, delete the

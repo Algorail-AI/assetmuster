@@ -83,7 +83,8 @@ echo "#Fields: $STUB_FIELDS"
 values=()
 for f in $STUB_FIELDS; do
   case "$f" in
-    x-edge-request-id) values+=("$STUB_REQ_ID") ;;
+    x-edge-request-id) values+=("${STUB_RECORD_ID-$STUB_REQ_ID}") ;;
+    'cs(User-Agent)') values+=("${STUB_AGENT:--}") ;;
     cs-uri-stem) values+=(/) ;;
     cs-uri-query) values+=("${STUB_QUERY:--}") ;;
     *) values+=(-) ;;
@@ -96,8 +97,10 @@ if [[ -n "${STUB_LEAK:-}" ]]; then
 fi
 EOF
 
-jq -n '{environment: "dev", namePrefix: "muster", account: "111111111111", region: "eu-west-1", web: {hosting: true}}' > "$TMPD/dev.json"
+jq -n '{environment: "dev", namePrefix: "muster", account: "111111111111", region: "eu-west-1", logging: {retentionDays: 90}, web: {hosting: true}}' > "$TMPD/dev.json"
 jq '.web.hosting = false' "$TMPD/dev.json" > "$TMPD/nohost.json"
+jq '.account = "222222222222"' "$TMPD/dev.json" > "$TMPD/otheraccount.json"
+jq '.logging.retentionDays = 2' "$TMPD/dev.json" > "$TMPD/short.json"
 RECORD="cloudfront-v2/E1EXAMPLE/2026/12/11/22/E1EXAMPLE.2026-12-11-22.abcd1234.gz"
 
 run() { # run ARGS... ; sets rc, out. Each run starts with an empty bucket and a fresh clock.
@@ -115,8 +118,10 @@ grep -q 'CURL.*/?code=muster-probe-code-[0-9a-f]\{24\}&state=muster-probe-state-
   grep -q 'CURL.*Referer: https://probe.example.com/muster-probe-referer-' "$AWS_LOG" &&
   grep -q 'CURL.*Cookie: muster_probe=muster-probe-cookie-' "$AWS_LOG" &&
   ok "the probe sends a code and state, a referrer and a cookie" || bad "the probe's request: $(grep CURL "$AWS_LOG")"
-jq -e --arg id "$STUB_REQ_ID" '.requestId == $id and (.values | length) == 4 and (.at | type) == "number"' \
-  "$TMPD/state/muster/web-log-probe-muster-dev.json" > /dev/null && ok "the probe is saved for --legacy" || bad "the saved probe"
+jq -e --arg id "$STUB_REQ_ID" '.requestId == $id and (.values | length) == 4 and (.at | type) == "number"
+  and .account == "111111111111" and .region == "eu-west-1" and .distribution == "E1EXAMPLE"
+  and .bucket == "muster-dev-web-logs"' \
+  "$TMPD/state/muster/web-log-probe-muster-dev.json" > /dev/null && ok "the probe is saved for --legacy, with where it was sent" || bad "the saved probe"
 [[ $(stat -c %a "$TMPD/state/muster") == 700 ]] && ok "the probe's folder is private" || bad "state folder mode"
 
 STUB_FIELDS=$KEPT run "$TMPD/dev.json" --wait-minutes 1
@@ -140,6 +145,20 @@ STUB_FIELDS="$KEPT cs(Referer)" STUB_RECORD=$RECORD run "$TMPD/dev.json"
 expect "a record carrying the referrer fails" 1 "carry cs\(Referer\)"
 STUB_FIELDS="${KEPT/ c-country/}" STUB_RECORD=$RECORD run "$TMPD/dev.json"
 expect "a record lacking a kept field fails" 1 "lack c-country"
+STUB_FIELDS="$KEPT cs-new-field" STUB_RECORD=$RECORD run "$TMPD/dev.json"
+expect "a record with a field CloudFront may add later fails" 1 "not kept ones: cs-new-field"
+STUB_FIELDS="$KEPT date" STUB_RECORD=$RECORD run "$TMPD/dev.json"
+expect "a record naming a field twice fails" 1 "name date more than once"
+
+# A request ID can begin with a hyphen (about one in 64): it is text, never an option.
+STUB_REQ_ID="-${STUB_REQ_ID#?}" STUB_FIELDS=$KEPT STUB_RECORD=$RECORD run "$TMPD/dev.json"
+expect "a request ID beginning with a hyphen is found" 0 "PASS: request -"
+# Only the request ID column counts: the ID elsewhere in a record is not the probe's record.
+STUB_RECORD_ID=SomeOtherRequestId0123456789== STUB_AGENT="$STUB_REQ_ID" STUB_FIELDS=$KEPT STUB_RECORD=$RECORD \
+  run "$TMPD/dev.json" --wait-minutes 1
+expect "the request ID outside its column is not the record" 1 "no record of request"
+run "$TMPD/otheraccount.json"
+expect "credentials for another account than the configuration's are refused" 2 "another account than"
 
 # A gzip file, as CloudFront delivers.
 cat > "$TMPD/make-gz.sh" <<EOF
@@ -164,17 +183,18 @@ expect "a zero wait is refused" 2 "--wait-minutes needs"
 STATE="$TMPD/state/muster/web-log-probe-muster-dev.json"
 save_probe() { # save_probe HOURS-AGO
   local at=$(($("$REAL_DATE" -u +%s) - $1 * 3600))
-  jq -n --argjson at "$at" --arg id "$STUB_REQ_ID" \
-    '{at: $at, requestId: $id, values: ["muster-probe-code-1", "muster-probe-state-1", "muster-probe-referer-1", "muster-probe-cookie-1"]}' > "$STATE"
+  jq -n --argjson at "$at" --arg id "$STUB_REQ_ID" --arg d "${2:-E1EXAMPLE}" \
+    '{at: $at, requestId: $id, values: ["muster-probe-code-1", "muster-probe-state-1", "muster-probe-referer-1", "muster-probe-cookie-1"],
+      account: "111111111111", region: "eu-west-1", distribution: $d, bucket: "muster-dev-web-logs"}' > "$STATE"
   LEGACY_DAY=$("$REAL_DATE" -u -d "@$at" +%Y-%m-%d)
 }
 legacy_file() { # legacy_file CONTENT
   mkdir -p "$STUB_S3/cloudfront"
   printf '%s\n' "$1" | gzip -c > "$STUB_S3/cloudfront/E1EXAMPLE.$LEGACY_DAY-10.abcd.gz"
 }
-run_legacy() { # like run, but keeps the bucket the test filled
+run_legacy() { # run_legacy [CONFIG]: like run, but keeps the bucket the test filled
   : > "$AWS_LOG"; "$REAL_DATE" -u +%s > "$CLOCK"
-  out=$("$CHECK" "$TMPD/dev.json" --legacy 2>&1 </dev/null); rc=$?
+  out=$("$CHECK" "${1:-$TMPD/dev.json}" --legacy 2>&1 </dev/null); rc=$?
 }
 
 save_probe 2; rm -rf "${STUB_S3:?}"/*
@@ -192,6 +212,16 @@ expect "--legacy fails when a legacy file holds the request ID" 1 "holds the pro
 save_probe 25; rm -rf "${STUB_S3:?}"/*; legacy_file "/?code=muster-probe-code-1"
 run_legacy
 expect "--legacy fails when a legacy file holds the code" 1 "holds the probe"
+
+save_probe 25 E9OTHER; rm -rf "${STUB_S3:?}"/*
+run_legacy
+expect "--legacy for a probe sent to another distribution is refused" 2 "another distribution"
+save_probe 49; rm -rf "${STUB_S3:?}"/*
+run_legacy "$TMPD/short.json"
+expect "--legacy after the bucket may have expired the files is inconclusive" 3 "INCONCLUSIVE: .* keeps files 2 days"
+save_probe 47; rm -rf "${STUB_S3:?}"/*
+run_legacy "$TMPD/short.json"
+expect "--legacy inside the retention passes" 0 "PASS"
 
 rm -f "$STATE"
 run_legacy

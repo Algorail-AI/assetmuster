@@ -1,7 +1,9 @@
 /**
  * Lambda entry point for the web access-log delivery's custom resource (web-stack.ts), called by
  * CDK's custom resource provider. The delivery lives in the partition's global region, which the
- * web stack names in MUSTER_DELIVERY_REGION; its IAM grants are written for that region too.
+ * web stack names in MUSTER_DELIVERY_REGION; its IAM grants are written for that region too. The
+ * stack also tells the handler which stack, names and endpoints it serves (MUSTER_WEB_LOG_*), and
+ * the handler refuses a request for any other before calling CloudWatch Logs.
  */
 import {
   CloudWatchLogsClient,
@@ -20,11 +22,14 @@ import {
 } from '@aws-sdk/client-cloudwatch-logs';
 import { createLogger } from '../logging.js';
 import {
+  deploymentFrom,
+  differences,
   ensure,
   parseProps,
   remove,
   type Delivery,
   type DeliveryPorts,
+  type Deployment,
   type Destination,
 } from './delivery.js';
 
@@ -188,12 +193,25 @@ interface ProviderEvent {
 export async function handleEvent(
   event: ProviderEvent,
   ports: DeliveryPorts,
+  deployed: Deployment,
+  note: (message: string, fields: Record<string, unknown>) => void = () => {},
 ): Promise<{ PhysicalResourceId: string; Data?: Record<string, string> }> {
   const props = parseProps(event.ResourceProperties);
+  const off = differences(props, deployed);
   if (event.RequestType === 'Delete') {
-    await remove(ports, props);
+    // A delete for something this handler was not deployed for is not its to carry out. Left
+    // alone, not failed: CloudFormation also sends one for a name a stack used before.
+    if (off.length > 0) note('delete left alone: not this deployment', { differs: off });
+    else await remove(ports, props);
     return { PhysicalResourceId: event.PhysicalResourceId ?? props.name };
   }
+  // Checked before any call, so a mistyped or forged request deletes nothing on its way to an
+  // IAM refusal. A stack whose distribution or log bucket is replaced deploys the handler with
+  // the new values first, so its own requests match.
+  if (off.length > 0)
+    throw new Error(
+      `web log delivery: the request's ${off.join(', ')} differ from what this handler was deployed for; refusing`,
+    );
   // The physical ID is the name, which rule 0 of the deployed-state check pins: it never
   // changes, so CloudFormation never replaces (and later deletes) the delivery on an update.
   const id = await ensure(ports, props, event.RequestType === 'Create');
@@ -204,7 +222,9 @@ export async function handler(event: ProviderEvent) {
   const log = createLogger({ component: 'web-log-delivery' });
   const ports = cloudWatchPorts(new CloudWatchLogsClient({ region: deliveryRegion() }));
   try {
-    const r = await handleEvent(event, ports);
+    const r = await handleEvent(event, ports, deploymentFrom(process.env), (m, f) =>
+      log.warn(m, { requestType: event.RequestType, ...f }),
+    );
     log.info('done', { requestType: event.RequestType, physicalResourceId: r.PhysicalResourceId });
     return r;
   } catch (err) {

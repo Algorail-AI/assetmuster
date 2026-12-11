@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  deploymentFrom,
   ensure,
   OWNER_TAG,
   parseProps,
@@ -7,6 +8,7 @@ import {
   type Delivery,
   type DeliveryConfig,
   type DeliveryPorts,
+  type Deployment,
   type Destination,
   type Source,
   type WebLogProps,
@@ -14,15 +16,16 @@ import {
 import { cloudWatchPorts, deliveryRegion, handleEvent } from '../src/web-logs/delivery-handler.js';
 
 const ACCOUNT = '111111111111';
-const STACK = `arn:aws:cloudformation:eu-west-1:${ACCOUNT}:stack/muster-test-web/1a2b`;
-const OTHER = `arn:aws:cloudformation:eu-west-1:${ACCOUNT}:stack/other-web/9z`;
+const STACK = `arn:aws:cloudformation:eu-west-1:${ACCOUNT}:stack/muster-test-web/1a2b3c4d-0000-4000-8000-000000000001`;
+const OTHER = `arn:aws:cloudformation:eu-west-1:${ACCOUNT}:stack/other-web/9f8e7d6c-0000-4000-8000-000000000002`;
+const NAME = 'muster-test-web-1a2b3c4d';
 const DIST = `arn:aws:cloudfront::${ACCOUNT}:distribution/E1EXAMPLE`;
 const DIST2 = `arn:aws:cloudfront::${ACCOUNT}:distribution/E2EXAMPLE`;
 const DEST = 'arn:aws:s3:::muster-test-web-logs/cloudfront-v2';
 const DEST2 = 'arn:aws:s3:::muster-test-web-logs2/cloudfront-v2';
 
 const props = (over: Partial<WebLogProps> = {}): WebLogProps => ({
-  name: 'muster-test-web',
+  name: NAME,
   distributionArn: DIST,
   destinationArn: DEST,
   recordFields: ['date', 'time', 'cs-uri-stem', 'x-edge-request-id'],
@@ -46,14 +49,20 @@ class FakeLogs implements DeliveryPorts {
   destinations = new Map<string, Destination>();
   list = new Map<string, Delivery & { config: DeliveryConfig }>();
   calls: string[] = [];
-  /** Throw on the next call of this method (then clear). */
-  failNext?: keyof DeliveryPorts;
+  private failing: (keyof DeliveryPorts)[] = [];
+  /** Run after the next createDelivery has made its delivery, in place of its answer. */
+  afterCreate?: () => void;
   private n = 0;
 
+  /** Throw on the next call of each of these methods. */
+  fail(...names: (keyof DeliveryPorts)[]) {
+    this.failing.push(...names);
+  }
   private step(name: keyof DeliveryPorts) {
     this.calls.push(name);
-    if (this.failNext === name) {
-      this.failNext = undefined;
+    const i = this.failing.indexOf(name);
+    if (i >= 0) {
+      this.failing.splice(i, 1);
       throw new Error(`injected failure in ${name}`);
     }
   }
@@ -124,6 +133,9 @@ class FakeLogs implements DeliveryPorts {
       tags,
       config,
     });
+    const after = this.afterCreate;
+    this.afterCreate = undefined;
+    after?.();
     return id;
   }
   async updateDelivery(id: string, config: DeliveryConfig) {
@@ -152,8 +164,8 @@ class FakeLogs implements DeliveryPorts {
 
   /** Something another stack, or a person, made under the same names. */
   seedSource(tags: Record<string, string>, resourceArn = DIST) {
-    this.sources.set('muster-test-web', {
-      name: 'muster-test-web',
+    this.sources.set(NAME, {
+      name: NAME,
       arn: `arn:aws:logs:us-east-1:${ACCOUNT}:delivery-source:muster-test-web`,
       resourceArns: [resourceArn],
       tags,
@@ -178,14 +190,14 @@ describe('web access-log delivery', () => {
   it('creates the source, destination and delivery, each tagged with the stack', async () => {
     const f = new FakeLogs();
     const id = await ensure(f, props(), true);
-    expect(f.sources.get('muster-test-web')).toMatchObject({ resourceArns: [DIST], tags: mine });
-    expect(f.destinations.get('muster-test-web')).toMatchObject({
+    expect(f.sources.get(NAME)).toMatchObject({ resourceArns: [DIST], tags: mine });
+    expect(f.destinations.get(NAME)).toMatchObject({
       destinationResourceArn: DEST,
       outputFormat: 'w3c',
       tags: mine,
     });
     expect(f.list.get(id)).toMatchObject({
-      deliverySourceName: 'muster-test-web',
+      deliverySourceName: NAME,
       tags: mine,
       config: {
         recordFields: props().recordFields,
@@ -207,26 +219,54 @@ describe('web access-log delivery', () => {
 
   it('removes what a failed create made, then reports the failure', async () => {
     const f = new FakeLogs();
-    f.failNext = 'createDelivery';
+    f.fail('createDelivery');
     await expect(ensure(f, props(), true)).rejects.toThrow(/injected failure in createDelivery/);
     expect(f.sources.size).toBe(0);
     expect(f.destinations.size).toBe(0);
     expect(f.list.size).toBe(0);
     // A failed create half way, at the destination.
-    f.failNext = 'putDestination';
+    f.fail('putDestination');
     await expect(ensure(f, props(), true)).rejects.toThrow(/putDestination/);
     expect(f.sources.size).toBe(0);
+  });
+
+  it('cleans up a delivery whose create succeeded but lost its answer', async () => {
+    const f = new FakeLogs();
+    f.afterCreate = () => {
+      throw new Error('connection reset');
+    };
+    await expect(ensure(f, props(), true)).rejects.toThrow(/^connection reset$/);
+    expect(f.sources.size + f.destinations.size + f.list.size).toBe(0);
+  });
+
+  it('names what a failed create had to leave behind', async () => {
+    // Something else began writing into the new destination before the create failed.
+    const f = new FakeLogs();
+    f.afterCreate = () => {
+      f.seedDelivery('someone-else', f.destinations.get(NAME)!.arn, {});
+      throw new Error('throttled');
+    };
+    await expect(ensure(f, props(), true)).rejects.toThrow(
+      /^throttled; left behind: delivery destination muster-test-web-1a2b3c4d$/,
+    );
+    expect(f.sources.size).toBe(0);
+
+    const g = new FakeLogs();
+    g.fail('createDelivery', 'deleteSource');
+    await expect(ensure(g, props(), true)).rejects.toThrow(
+      /injected failure in createDelivery; left behind: \(the cleanup failed too: injected failure in deleteSource\)/,
+    );
   });
 
   it('leaves a failed update for the rollback, which puts it back', async () => {
     const f = new FakeLogs();
     await ensure(f, props(), true);
-    f.failNext = 'createDelivery';
+    f.fail('createDelivery');
     await expect(ensure(f, props({ distributionArn: DIST2 }), false)).rejects.toThrow();
     // Nothing was removed as a failed create would be; the rollback's update restores it.
-    expect(f.sources.get('muster-test-web')?.resourceArns).toEqual([DIST2]);
+    expect(f.sources.get(NAME)?.resourceArns).toEqual([DIST2]);
     const id = await ensure(f, props(), false);
-    expect(f.sources.get('muster-test-web')?.resourceArns).toEqual([DIST]);
+    expect(f.sources.get(NAME)?.resourceArns).toEqual([DIST]);
     expect([...f.list.keys()]).toEqual([id]);
   });
 
@@ -234,10 +274,10 @@ describe('web access-log delivery', () => {
     const f = new FakeLogs();
     await ensure(f, props(), true);
     const moved = await ensure(f, props({ distributionArn: DIST2 }), false);
-    expect(f.sources.get('muster-test-web')).toMatchObject({ resourceArns: [DIST2], tags: mine });
+    expect(f.sources.get(NAME)).toMatchObject({ resourceArns: [DIST2], tags: mine });
     expect([...f.list.keys()]).toEqual([moved]);
     const back = await ensure(f, props(), false);
-    expect(f.sources.get('muster-test-web')).toMatchObject({ resourceArns: [DIST], tags: mine });
+    expect(f.sources.get(NAME)).toMatchObject({ resourceArns: [DIST], tags: mine });
     expect([...f.list.keys()]).toEqual([back]);
   });
 
@@ -245,7 +285,7 @@ describe('web access-log delivery', () => {
     const f = new FakeLogs();
     await ensure(f, props(), true);
     const id = await ensure(f, props({ destinationArn: DEST2 }), false);
-    expect(f.destinations.get('muster-test-web')).toMatchObject({
+    expect(f.destinations.get(NAME)).toMatchObject({
       destinationResourceArn: DEST2,
       tags: mine,
     });
@@ -270,12 +310,12 @@ describe('web access-log delivery', () => {
     f.seedSource(tags);
     await expect(ensure(f, props(), true)).rejects.toThrow(/delivery source .* not this stack's/);
     expect(writes(f)).toEqual([]);
-    expect(f.sources.get('muster-test-web')?.tags).toEqual(tags);
+    expect(f.sources.get(NAME)?.tags).toEqual(tags);
   });
 
   it('refuses a delivery destination of another stack', async () => {
     const f = new FakeLogs();
-    await f.putDestination('muster-test-web', DEST, 'w3c', { [OWNER_TAG]: OTHER });
+    await f.putDestination(NAME, DEST, 'w3c', { [OWNER_TAG]: OTHER });
     f.calls = [];
     await expect(ensure(f, props(), true)).rejects.toThrow(
       /delivery destination .* not this stack's/,
@@ -289,7 +329,7 @@ describe('web access-log delivery', () => {
   ])('refuses to repoint an %s delivery on its source', async (_, tags) => {
     const f = new FakeLogs();
     f.seedSource(mine);
-    f.seedDelivery('muster-test-web', 'arn:aws:logs:us-east-1:1:delivery-destination:x', tags);
+    f.seedDelivery(NAME, 'arn:aws:logs:us-east-1:1:delivery-destination:x', tags);
     await expect(ensure(f, props({ distributionArn: DIST2 }), false)).rejects.toThrow(
       /not this stack's.*refusing to repoint/,
     );
@@ -299,7 +339,7 @@ describe('web access-log delivery', () => {
   it('refuses when another delivery writes into its destination', async () => {
     const f = new FakeLogs();
     await ensure(f, props(), true);
-    const into = f.destinations.get('muster-test-web')!.arn;
+    const into = f.destinations.get(NAME)!.arn;
     f.seedDelivery('someone-else', into, {});
     f.calls = [];
     await expect(ensure(f, props(), false)).rejects.toThrow(/not this stack's/);
@@ -319,11 +359,11 @@ describe('web access-log delivery', () => {
   it('on delete, keeps what it does not own and what another delivery still uses', async () => {
     const f = new FakeLogs();
     await ensure(f, props(), true);
-    const into = f.destinations.get('muster-test-web')!.arn;
+    const into = f.destinations.get(NAME)!.arn;
     const foreign = f.seedDelivery('someone-else', into, {});
     await remove(f, props());
     expect(f.sources.size).toBe(0);
-    expect(f.destinations.has('muster-test-web')).toBe(true);
+    expect(f.destinations.has(NAME)).toBe(true);
     expect([...f.list.keys()]).toEqual([foreign]);
 
     const g = new FakeLogs();
@@ -333,10 +373,17 @@ describe('web access-log delivery', () => {
   });
 });
 
+const deployed: Deployment = {
+  name: NAME,
+  stackId: STACK,
+  distributionArn: DIST,
+  destinationArn: DEST,
+};
+
 describe('the custom resource handler', () => {
   const raw = {
     ServiceToken: 'arn:aws:lambda:eu-west-1:111111111111:function:x',
-    Name: 'muster-test-web',
+    Name: NAME,
     DistributionArn: DIST,
     DestinationArn: DEST,
     RecordFields: ['date', 'cs(User-Agent)'],
@@ -346,32 +393,103 @@ describe('the custom resource handler', () => {
 
   it('keeps the name as the physical ID, and deletes by it', async () => {
     const f = new FakeLogs();
-    const made = await handleEvent({ RequestType: 'Create', ResourceProperties: raw }, f);
-    expect(made.PhysicalResourceId).toBe('muster-test-web');
+    const made = await handleEvent({ RequestType: 'Create', ResourceProperties: raw }, f, deployed);
+    expect(made.PhysicalResourceId).toBe(NAME);
     expect(made.Data?.DeliveryId).toMatch(/^d\d+$/);
     const updated = await handleEvent(
-      { RequestType: 'Update', PhysicalResourceId: 'muster-test-web', ResourceProperties: raw },
+      { RequestType: 'Update', PhysicalResourceId: NAME, ResourceProperties: raw },
       f,
+      deployed,
     );
-    expect(updated.PhysicalResourceId).toBe('muster-test-web');
+    expect(updated.PhysicalResourceId).toBe(NAME);
     const gone = await handleEvent(
-      { RequestType: 'Delete', PhysicalResourceId: 'muster-test-web', ResourceProperties: raw },
+      { RequestType: 'Delete', PhysicalResourceId: NAME, ResourceProperties: raw },
       f,
+      deployed,
     );
-    expect(gone.PhysicalResourceId).toBe('muster-test-web');
+    expect(gone.PhysicalResourceId).toBe(NAME);
     expect(f.list.size + f.sources.size + f.destinations.size).toBe(0);
   });
 
   it.each([
     ['a missing name', { Name: undefined }],
-    ['a name for another kind of resource', { Name: 'muster-test-api' }],
+    ['a name for another kind of resource', { Name: 'muster-test-api-1a2b3c4d' }],
+    ['a name without the stack instance', { Name: 'muster-test-web' }],
     ['a distribution that is not one', { DistributionArn: 'arn:aws:s3:::bucket' }],
     ['a destination outside a prefix', { DestinationArn: 'arn:aws:s3:::muster-test-web-logs' }],
     ['no fields', { RecordFields: [] }],
     ['a field that is not a name', { RecordFields: ['date;rm'] }],
+    ['the query string', { RecordFields: ['date', 'cs-uri-query'] }],
+    ['the referrer', { RecordFields: ['cs(Referer)'] }],
+    ['cookies', { RecordFields: ['date', 'cs(Cookie)'] }],
+    ['a field CloudFront may add later', { RecordFields: ['date', 'cs-new-field'] }],
+    ['a field twice', { RecordFields: ['date', 'time', 'date'] }],
     ['a stack ID that is not one', { StackId: 'muster' }],
   ])('refuses %s', (_, over) => {
     expect(() => parseProps({ ...raw, ...over })).toThrow(/web log delivery/);
+  });
+
+  it.each([
+    ['Create', 'the query string', { RecordFields: ['date', 'cs-uri-query'] }],
+    ['Update', 'the query string', { RecordFields: ['date', 'cs-uri-query'] }],
+    ['Update', 'another stack', { StackId: OTHER }],
+    ['Update', 'another name', { Name: 'muster-test-web-9f8e7d6c' }],
+    ['Update', 'a mistyped distribution', { DistributionArn: DIST2 }],
+    ['Update', 'a mistyped bucket', { DestinationArn: DEST2 }],
+    ['Delete', 'the query string', { RecordFields: ['cs-uri-query'] }],
+  ] as const)('refuses a %s with %s before calling CloudWatch Logs', async (type, _, over) => {
+    const f = new FakeLogs();
+    const id = await ensure(f, props(), true);
+    f.calls = [];
+    await expect(
+      handleEvent(
+        { RequestType: type, PhysicalResourceId: NAME, ResourceProperties: { ...raw, ...over } },
+        f,
+        deployed,
+      ),
+    ).rejects.toThrow(/web log delivery/);
+    expect(f.calls).toEqual([]);
+    expect([...f.list.keys()]).toEqual([id]);
+  });
+
+  it('leaves alone a delete for something it was not deployed for', async () => {
+    const f = new FakeLogs();
+    await ensure(f, props(), true);
+    f.calls = [];
+    const notes: unknown[] = [];
+    for (const over of [{ Name: 'muster-test-web-9f8e7d6c' }, { StackId: OTHER }]) {
+      const r = await handleEvent(
+        {
+          RequestType: 'Delete',
+          PhysicalResourceId: 'old',
+          ResourceProperties: { ...raw, ...over },
+        },
+        f,
+        deployed,
+        (m, fields) => notes.push([m, fields]),
+      );
+      expect(r.PhysicalResourceId).toBe('old');
+    }
+    expect(f.calls).toEqual([]);
+    expect(f.list.size).toBe(1);
+    expect(notes).toEqual([
+      ['delete left alone: not this deployment', { differs: ['name'] }],
+      ['delete left alone: not this deployment', { differs: ['stackId'] }],
+    ]);
+  });
+
+  it('reads its deployment from its environment, and needs all of it', () => {
+    const env = {
+      MUSTER_WEB_LOG_NAME: NAME,
+      MUSTER_WEB_LOG_STACK_ID: STACK,
+      MUSTER_WEB_LOG_DISTRIBUTION_ARN: DIST,
+      MUSTER_WEB_LOG_DESTINATION_ARN: DEST,
+    };
+    expect(deploymentFrom(env)).toEqual(deployed);
+    for (const key of Object.keys(env)) {
+      expect(() => deploymentFrom({ ...env, [key]: undefined })).toThrow(key);
+      expect(() => deploymentFrom({ ...env, [key]: 'x' })).toThrow(key);
+    }
   });
 
   it('needs the delivery region named, and well formed', () => {
@@ -483,7 +601,7 @@ class AwsLikeLogs {
 
 describe('the CloudWatch Logs calls', () => {
   const raw = {
-    Name: 'muster-test-web',
+    Name: NAME,
     DistributionArn: DIST,
     DestinationArn: DEST,
     RecordFields: ['date', 'cs(User-Agent)'],
@@ -494,23 +612,36 @@ describe('the CloudWatch Logs calls', () => {
   it('read ownership from the tags, which the get and describe answers leave out', async () => {
     const aws = new AwsLikeLogs();
     const ports = cloudWatchPorts(aws as never);
-    const made = await handleEvent({ RequestType: 'Create', ResourceProperties: raw }, ports);
+    const made = await handleEvent(
+      { RequestType: 'Create', ResourceProperties: raw },
+      ports,
+      deployed,
+    );
     // The next deploy's update, and a create retried after a lost answer, find their own work.
     const updated = await handleEvent(
-      { RequestType: 'Update', PhysicalResourceId: 'muster-test-web', ResourceProperties: raw },
+      { RequestType: 'Update', PhysicalResourceId: NAME, ResourceProperties: raw },
       ports,
+      deployed,
     );
     expect(updated.Data?.DeliveryId).toBe(made.Data?.DeliveryId);
-    const retried = await handleEvent({ RequestType: 'Create', ResourceProperties: raw }, ports);
+    const retried = await handleEvent(
+      { RequestType: 'Create', ResourceProperties: raw },
+      ports,
+      deployed,
+    );
     expect(retried.Data?.DeliveryId).toBe(made.Data?.DeliveryId);
     expect(aws.deliveries.size).toBe(1);
-    // Another stack's update is still refused.
+    // A source someone else tagged under this name is still refused, read through the tags.
+    const sourceArn = aws.sources.get(NAME)!.arn;
+    aws.tags.set(sourceArn, { [OWNER_TAG]: OTHER });
     await expect(
-      handleEvent({ RequestType: 'Update', ResourceProperties: { ...raw, StackId: OTHER } }, ports),
-    ).rejects.toThrow(/not this stack's/);
+      handleEvent({ RequestType: 'Update', ResourceProperties: raw }, ports, deployed),
+    ).rejects.toThrow(/delivery source .* not this stack's/);
+    aws.tags.set(sourceArn, { [OWNER_TAG]: STACK });
     await handleEvent(
-      { RequestType: 'Delete', PhysicalResourceId: 'muster-test-web', ResourceProperties: raw },
+      { RequestType: 'Delete', PhysicalResourceId: NAME, ResourceProperties: raw },
       ports,
+      deployed,
     );
     expect(aws.sources.size + aws.destinations.size + aws.deliveries.size).toBe(0);
   });

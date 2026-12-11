@@ -6,16 +6,20 @@
  * own CloudFormation cannot reach, so a custom resource in the web stack keeps it (this module
  * is its logic; delivery-handler.ts is the Lambda entry).
  *
- * Ownership. The source and destination are named for the installation and tagged with the web
- * stack's ID, and so is the delivery. Nothing that exists under those names without this stack's
- * tag is overwritten, and no delivery without it is repointed or deleted: two stacks can never
- * take each other's logging over, and a retry after a lost answer finds its own work and goes on.
+ * Ownership. The source and destination are named for the installation and this instance of the
+ * web stack (`<prefix>-<environment>-web-<first 8 characters of the stack's ID>`), and they and
+ * the delivery are tagged with the stack's ID. Nothing that exists under those names without this
+ * stack's tag is overwritten, and no delivery without it is repointed or deleted: two stacks can
+ * never take each other's logging over, and a retry after a lost answer finds its own work and
+ * goes on. The handler is deployed knowing its stack, names and endpoints (deploymentFrom), and
+ * refuses a request for any other, so a forged or mistyped request changes nothing.
  */
+import { WEB_LOG_FIELDS } from '@muster/shared';
 
 export const OWNER_TAG = 'muster:stack-id';
 
 export interface WebLogProps {
-  /** `<namePrefix>-<environment>-web`: the source's and the destination's name. */
+  /** `<namePrefix>-<environment>-web-<8 hex>`: the source's and the destination's name. */
   name: string;
   /** The distribution whose access logs are delivered. */
   distributionArn: string;
@@ -86,6 +90,13 @@ export interface DeliveryPorts {
 export const OUTPUT_FORMAT = 'w3c';
 export const FIELD_DELIMITER = '\t';
 
+const SHAPE = {
+  name: /^[a-z][a-z0-9-]{1,48}-web-[0-9a-f]{8}$/,
+  distributionArn: /^arn:aws[a-z-]*:cloudfront::\d{12}:distribution\/[A-Z0-9]+$/,
+  destinationArn: /^arn:aws[a-z-]*:s3:::[a-z0-9.-]{3,63}\/[a-z0-9-]+$/,
+  stackId: /^arn:aws[a-z-]*:cloudformation:[a-z0-9-]+:\d{12}:stack\/[A-Za-z0-9-]+\/[0-9a-f-]{36}$/,
+};
+
 function text(raw: Record<string, unknown>, key: string, shape: RegExp): string {
   const v = raw[key];
   if (typeof v !== 'string' || !shape.test(v))
@@ -93,32 +104,62 @@ function text(raw: Record<string, unknown>, key: string, shape: RegExp): string 
   return v;
 }
 
-/** The custom resource's properties, checked: CloudFormation passes every value as text. */
+const ALLOWED = new Set<string>(WEB_LOG_FIELDS);
+
+/**
+ * The custom resource's properties, checked: CloudFormation passes every value as text. Every
+ * field must be one of WEB_LOG_FIELDS, so no request can add the query string, the referrer or
+ * cookies back.
+ */
 export function parseProps(raw: Record<string, unknown> | undefined): WebLogProps {
   if (!raw) throw new Error('web log delivery: no properties');
   const fields = raw.RecordFields;
-  if (
-    !Array.isArray(fields) ||
-    fields.length === 0 ||
-    !fields.every((f) => typeof f === 'string' && /^[a-z][a-z0-9()-]*$/i.test(f))
-  )
+  if (!Array.isArray(fields) || fields.length === 0)
     throw new Error('web log delivery: RecordFields is missing or malformed');
+  for (const f of fields)
+    if (typeof f !== 'string' || !ALLOWED.has(f))
+      throw new Error(
+        `web log delivery: RecordFields holds ${JSON.stringify(f).slice(0, 40)}, which is not an allowed field`,
+      );
+  if (new Set(fields).size !== fields.length)
+    throw new Error('web log delivery: RecordFields names a field twice');
   return {
-    name: text(raw, 'Name', /^[a-z0-9][a-z0-9-]{0,58}-web$/),
-    distributionArn: text(
-      raw,
-      'DistributionArn',
-      /^arn:aws[a-z-]*:cloudfront::\d{12}:distribution\/[A-Z0-9]+$/,
-    ),
-    destinationArn: text(
-      raw,
-      'DestinationArn',
-      /^arn:aws[a-z-]*:s3:::[a-z0-9.-]{3,63}\/[a-z0-9-]+$/,
-    ),
+    name: text(raw, 'Name', SHAPE.name),
+    distributionArn: text(raw, 'DistributionArn', SHAPE.distributionArn),
+    destinationArn: text(raw, 'DestinationArn', SHAPE.destinationArn),
     recordFields: fields as string[],
     suffixPath: text(raw, 'SuffixPath', /^[A-Za-z0-9{}/_-]+$/),
-    stackId: text(raw, 'StackId', /^arn:aws[a-z-]*:cloudformation:[a-z0-9-]+:\d{12}:stack\/\S+$/),
+    stackId: text(raw, 'StackId', SHAPE.stackId),
   };
+}
+
+/** What the handler was deployed for: its stack, its names and the two endpoints. */
+export type Deployment = Pick<
+  WebLogProps,
+  'name' | 'stackId' | 'distributionArn' | 'destinationArn'
+>;
+
+/** The handler's deployment, from the environment the web stack gives it. */
+export function deploymentFrom(env: Record<string, string | undefined>): Deployment {
+  const get = (key: string, shape: RegExp) => {
+    const v = env[key];
+    if (v === undefined || !shape.test(v))
+      throw new Error(`web log delivery: ${key} is missing or malformed`);
+    return v;
+  };
+  return {
+    name: get('MUSTER_WEB_LOG_NAME', SHAPE.name),
+    stackId: get('MUSTER_WEB_LOG_STACK_ID', SHAPE.stackId),
+    distributionArn: get('MUSTER_WEB_LOG_DISTRIBUTION_ARN', SHAPE.distributionArn),
+    destinationArn: get('MUSTER_WEB_LOG_DESTINATION_ARN', SHAPE.destinationArn),
+  };
+}
+
+/** Which of the request's names, stack or endpoints differ from the deployment's. */
+export function differences(props: WebLogProps, deployed: Deployment): string[] {
+  return (['name', 'stackId', 'distributionArn', 'destinationArn'] as const).filter(
+    (k) => props[k] !== deployed[k],
+  );
 }
 
 const owned = (tags: Record<string, string>, props: WebLogProps) =>
@@ -130,7 +171,7 @@ function whose(tags: Record<string, string>): string {
 
 /**
  * Create or update the delivery. Returns the delivery's ID. On a failed create, removes what this
- * attempt made before failing: CloudFormation sends no delete for a resource whose create failed.
+ * stack owns before failing: CloudFormation sends no delete for a resource whose create failed.
  */
 export async function ensure(
   ports: DeliveryPorts,
@@ -143,7 +184,6 @@ export async function ensure(
     fieldDelimiter: FIELD_DELIMITER,
     suffixPath: props.suffixPath,
   };
-  const undo: (() => Promise<void>)[] = [];
   try {
     // 1. Whatever holds these names must already be this stack's.
     const source = await ports.getSource(props.name);
@@ -186,10 +226,7 @@ export async function ensure(
     }
 
     // 4. The source and the destination, created with the owner tag.
-    if (!source || sourceMoved) {
-      await ports.putSource(props.name, props.distributionArn, tags);
-      if (!source) undo.push(() => ports.deleteSource(props.name));
-    }
+    if (!source || sourceMoved) await ports.putSource(props.name, props.distributionArn, tags);
     let into = destination?.arn;
     if (into === undefined) {
       const made = await ports.putDestination(
@@ -198,7 +235,6 @@ export async function ensure(
         OUTPUT_FORMAT,
         tags,
       );
-      undo.push(() => ports.deleteDestination(props.name));
       into = made.arn;
     }
 
@@ -212,18 +248,37 @@ export async function ensure(
       await ports.updateDelivery(mine.id, config);
       return mine.id;
     }
-    const id = await ports.createDelivery(props.name, into, config, tags);
-    undo.push(() => ports.deleteDelivery(id));
-    return id;
+    return await ports.createDelivery(props.name, into, config, tags);
   } catch (err) {
-    if (creating)
-      for (const step of undo.reverse())
-        await step().catch(() => {
-          // The original failure is the one to report; anything left carries the owner tag,
-          // so the next attempt finds it as its own.
-        });
-    throw err;
+    if (!creating) throw err;
+    // Clean up from what is there now, not from what this attempt believes it made: a call can
+    // succeed and lose its answer. Only this stack's things are removed.
+    let left: string[];
+    try {
+      await remove(ports, props);
+      left = await leftover(ports, props);
+    } catch (cleanup) {
+      left = [`(the cleanup failed too: ${message(cleanup)})`];
+    }
+    if (left.length === 0) throw err;
+    throw new Error(`${message(err)}; left behind: ${left.join(', ')}`, { cause: err });
   }
+}
+
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** What of this stack's is still there: after a cleanup, what something else still uses. */
+export async function leftover(ports: DeliveryPorts, props: WebLogProps): Promise<string[]> {
+  const source = await ports.getSource(props.name);
+  const destination = await ports.getDestination(props.name);
+  const all = await ports.deliveries(props.name, destination?.arn);
+  return [
+    ...all.filter((d) => owned(d.tags, props)).map((d) => `delivery ${d.id}`),
+    ...(destination && owned(destination.tags, props)
+      ? [`delivery destination ${props.name}`]
+      : []),
+    ...(source && owned(source.tags, props) ? [`delivery source ${props.name}`] : []),
+  ];
 }
 
 /**

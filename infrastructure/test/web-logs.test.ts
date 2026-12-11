@@ -32,7 +32,10 @@ const base = {
   logging: { retentionDays: 90 },
 };
 
-/** A template value as text: joins flattened, references as ${LogicalId} or ${AWS::Pseudo}. */
+/**
+ * A template value as text: joins flattened, references as ${LogicalId} or ${AWS::Pseudo},
+ * splits and selects as split(sep,value) and select(index,list).
+ */
 function render(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(render);
   if (v && typeof v === 'object') {
@@ -41,12 +44,50 @@ function render(v: unknown): unknown {
       const [sep, parts] = o['Fn::Join'] as [string, unknown[]];
       return parts.map(render).join(sep);
     }
+    if ('Fn::Split' in o) {
+      const [sep, value] = o['Fn::Split'] as [string, unknown];
+      return `split(${sep},${String(render(value))})`;
+    }
+    if ('Fn::Select' in o) {
+      const [i, list] = o['Fn::Select'] as [string | number, unknown];
+      return `select(${i},${String(render(list))})`;
+    }
     if ('Ref' in o) return `\${${String(o.Ref)}}`;
     if ('Fn::GetAtt' in o) return `\${${(o['Fn::GetAtt'] as string[]).join('.')}}`;
     return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, render(x)]));
   }
   return v;
 }
+
+/** A template value worked out as CloudFormation would, for the given references. */
+function evaluate(v: unknown, refs: Record<string, string>): unknown {
+  if (Array.isArray(v)) return v.map((x) => evaluate(x, refs));
+  if (v && typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    if ('Fn::Join' in o) {
+      const [sep, parts] = o['Fn::Join'] as [string, unknown[]];
+      return parts.map((x) => evaluate(x, refs)).join(sep);
+    }
+    if ('Fn::Split' in o) {
+      const [sep, value] = o['Fn::Split'] as [string, unknown];
+      return String(evaluate(value, refs)).split(sep);
+    }
+    if ('Fn::Select' in o) {
+      const [i, list] = o['Fn::Select'] as [string | number, unknown];
+      return (evaluate(list, refs) as string[])[Number(i)];
+    }
+    if ('Ref' in o) {
+      const r = refs[String(o.Ref)];
+      if (r === undefined) throw new Error(`no value for ${String(o.Ref)}`);
+      return r;
+    }
+  }
+  return v;
+}
+
+/** The first 8 characters of the stack ID's UUID, as the template writes them. */
+const INSTANCE = 'select(0,split(-,select(2,split(/,${AWS::StackId}))))';
+const NAME = `muster-test-web-${INSTANCE}`;
 
 const asList = (v: unknown) => (Array.isArray(v) ? v : [v]);
 
@@ -137,7 +178,7 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
   it('names the installation, this distribution, the bucket prefix and the stack', () => {
     const [, r] = custom();
     expect(render(r.Properties)).toMatchObject({
-      Name: 'muster-test-web',
+      Name: NAME,
       DistributionArn: dist(),
       DestinationArn: `\${${logsBucket()}.Arn}/${WEB_LOG_PREFIX}`,
       SuffixPath: '{DistributionId}/{yyyy}/{MM}/{dd}/{HH}',
@@ -145,14 +186,63 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
     });
   });
 
+  it('names the source and destination for this stack instance, within the 60 characters allowed', () => {
+    const [, r] = custom();
+    const stackId = (name: string) =>
+      `arn:aws:cloudformation:eu-west-1:111111111111:stack/${name}/4453cf90-ca4a-11f1-8381-0efff4fe56f5`;
+    expect(evaluate(r.Properties.Name, { 'AWS::StackId': stackId('muster-test-web') })).toBe(
+      'muster-test-web-4453cf90',
+    );
+    // The longest prefix and environment the configuration allows.
+    const longest = `${'p'.repeat(20)}-${'e'.repeat(16)}`;
+    const name = evaluate(
+      JSON.parse(JSON.stringify(r.Properties.Name).replace('muster-test', longest)),
+      { 'AWS::StackId': stackId(`${longest}-web`) },
+    ) as string;
+    expect(name).toBe(`${longest}-web-4453cf90`);
+    expect(name.length).toBeLessThanOrEqual(60);
+    // The handler's own check of the name's shape.
+    expect(name).toMatch(/^[a-z][a-z0-9-]{1,48}-web-[0-9a-f]{8}$/);
+  });
+
+  const handlerFunction = (s: Stack) => {
+    const all = Template.fromStack(s).toJSON().Resources as typeof resources;
+    return Object.entries(all).find(
+      ([k, r]) =>
+        r.Type === 'AWS::Lambda::Function' &&
+        k.startsWith('WebLogDelivery') &&
+        !k.includes('Provider'),
+    )![1];
+  };
+
+  it('tells the handler its region, stack, names and endpoints: the same as the properties', () => {
+    const [, r] = custom();
+    const props = render(r.Properties) as Record<string, string>;
+    expect(render(handlerFunction(stack).Properties.Environment)).toEqual({
+      Variables: {
+        MUSTER_DELIVERY_REGION: deliveryRegion('eu-west-1'),
+        MUSTER_WEB_LOG_NAME: props.Name,
+        MUSTER_WEB_LOG_STACK_ID: props.StackId,
+        MUSTER_WEB_LOG_DISTRIBUTION_ARN: props.DistributionArn,
+        MUSTER_WEB_LOG_DESTINATION_ARN: props.DestinationArn,
+      },
+    });
+  });
+
+  it('sends the handler to FIPS endpoints when the deployment asks', () => {
+    const built = buildApp(
+      parseConfig({ ...base, region: 'eu-west-1', fipsEndpoints: true, web: { hosting: true } }),
+      undefined,
+      { webAssetsPath: assets },
+    );
+    const vars = handlerFunction(built.web!).Properties.Environment as {
+      Variables: Record<string, unknown>;
+    };
+    expect(vars.Variables.AWS_USE_FIPS_ENDPOINT).toBe('true');
+  }, 120_000);
+
   it('sets the delivery up in the partition global region the SDK names, handler and grants alike', () => {
     const region = deliveryRegion('eu-west-1');
-    const [, fn] = byType('AWS::Lambda::Function').find(
-      ([k]) => k.startsWith('WebLogDelivery') && !k.includes('Provider'),
-    )!;
-    expect(render(fn.Properties.Environment)).toEqual({
-      Variables: { MUSTER_DELIVERY_REGION: region },
-    });
     const logsArns = handlerStatements()
       .flatMap((s) => asList(s.Resource))
       .filter((a) => a.includes(':logs:') && !a.includes('log-group'));
@@ -185,18 +275,22 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
             's3:x-amz-acl': 'bucket-owner-full-control',
             'aws:SourceAccount': '${AWS::AccountId}',
           },
-          ArnEquals: { 'aws:SourceArn': logsArn('delivery-source', 'muster-test-web') },
+          ArnEquals: { 'aws:SourceArn': logsArn('delivery-source', NAME) },
         },
       },
     ]);
   });
 
   it('lets the handler touch only its own source, destination and tagged deliveries', () => {
-    const source = logsArn('delivery-source', 'muster-test-web');
-    const destination = logsArn('delivery-destination', 'muster-test-web');
+    const source = logsArn('delivery-source', NAME);
+    const destination = logsArn('delivery-destination', NAME);
     const anyDelivery = logsArn('delivery', '*');
     const own = { [`aws:ResourceTag/${OWNER_TAG}`]: '${AWS::StackId}' };
     const req = { [`aws:RequestTag/${OWNER_TAG}`]: '${AWS::StackId}' };
+    const taggedAsOwn = {
+      StringEquals: req,
+      'ForAllValues:StringEquals': { 'aws:TagKeys': OWNER_TAG },
+    };
     expect(norm(handlerStatements())).toEqual(
       norm([
         {
@@ -204,6 +298,7 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
           Action: 'logs:PutDeliverySource',
           Resource: source,
           Condition: {
+            ...taggedAsOwn,
             'ForAllValues:ArnEquals': { 'logs:LogGeneratingResourceArns': dist() },
             Null: { 'logs:LogGeneratingResourceArns': 'false' },
           },
@@ -213,6 +308,7 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
           Action: 'logs:PutDeliveryDestination',
           Resource: destination,
           Condition: {
+            ...taggedAsOwn,
             ArnEquals: {
               'logs:DeliveryDestinationResourceArn': `\${${logsBucket()}.Arn}/${WEB_LOG_PREFIX}`,
             },
@@ -220,27 +316,44 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
         },
         {
           Effect: 'Allow',
-          Action: [
-            'logs:GetDeliverySource',
-            'logs:GetDeliveryDestination',
-            'logs:DeleteDeliverySource',
-            'logs:DeleteDeliveryDestination',
-          ],
+          Action: ['logs:GetDeliverySource', 'logs:GetDeliveryDestination'],
           Resource: [source, destination],
         },
         {
           Effect: 'Allow',
-          Action: ['logs:CreateDelivery', 'logs:TagResource'],
-          Resource: [anyDelivery, source, destination],
-          Condition: {
-            StringEquals: req,
-            'ForAllValues:StringEquals': { 'aws:TagKeys': OWNER_TAG },
-          },
+          Action: ['logs:DeleteDeliverySource', 'logs:DeleteDeliveryDestination'],
+          Resource: [source, destination],
+          Condition: { StringEquals: own },
+        },
+        // ${*} is IAM's literal asterisk: the name a delivery being created is checked under.
+        {
+          Effect: 'Allow',
+          Action: 'logs:TagResource',
+          Resource: [logsArn('delivery', '${*}'), source, destination],
+          Condition: taggedAsOwn,
         },
         {
           Effect: 'Allow',
-          Action: ['logs:UpdateDeliveryConfiguration', 'logs:DeleteDelivery'],
+          Action: 'logs:CreateDelivery',
+          Resource: anyDelivery,
+          Condition: taggedAsOwn,
+        },
+        {
+          Effect: 'Allow',
+          Action: 'logs:CreateDelivery',
+          Resource: [source, destination],
+          Condition: { ...taggedAsOwn, StringEquals: { ...req, ...own } },
+        },
+        {
+          Effect: 'Allow',
+          Action: 'logs:UpdateDeliveryConfiguration',
           Resource: [anyDelivery, source, destination],
+          Condition: { StringEquals: own },
+        },
+        {
+          Effect: 'Allow',
+          Action: 'logs:DeleteDelivery',
+          Resource: anyDelivery,
           Condition: { StringEquals: own },
         },
         { Effect: 'Allow', Action: 'logs:DescribeDeliveries', Resource: '*' },

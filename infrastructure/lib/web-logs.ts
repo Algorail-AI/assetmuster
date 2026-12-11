@@ -1,9 +1,11 @@
 import { partition } from '@aws-sdk/core/client';
+import { WEB_LOG_FIELDS } from '@muster/shared';
 import {
   ArnFormat,
   Aws,
   CustomResource,
   Duration,
+  Fn,
   RemovalPolicy,
   Stack,
   Token,
@@ -19,54 +21,9 @@ import type { Construct } from 'constructs';
 import type { DeploymentConfig } from './config.js';
 import { musterFunction, retentionFor } from './function.js';
 
-/**
- * The fields each web access-log record keeps (CloudFront standard logging, version 2). Left
- * out: the query string, which carries the sign-in callback's one-time code and state; the
- * referrer and cookies; and four field-level-encryption and range fields Muster never uses.
- * AWS's template for this log type marks no field mandatory (checked on the dev account).
- * scripts/check-web-logs.sh holds the same list; a test keeps the two equal.
- */
-export const WEB_LOG_FIELDS = [
-  'date',
-  'time',
-  'x-edge-location',
-  'c-country',
-  'c-ip',
-  'c-port',
-  'x-forwarded-for',
-  'cs(User-Agent)',
-  'cs-method',
-  'cs(Host)',
-  'x-host-header',
-  'cs-uri-stem',
-  'cs-protocol',
-  'cs-protocol-version',
-  'cs-bytes',
-  'ssl-protocol',
-  'ssl-cipher',
-  'sc-status',
-  'sc-bytes',
-  'sc-content-type',
-  'sc-content-len',
-  'x-edge-result-type',
-  'x-edge-response-result-type',
-  'x-edge-detailed-result-type',
-  'x-edge-request-id',
-  'cache-behavior-path-pattern',
-  'time-taken',
-  'time-to-first-byte',
-] as const;
-
-/** Fields CloudFront offers that the records must never carry. */
-export const WEB_LOG_LEFT_OUT = [
-  'cs-uri-query',
-  'cs(Referer)',
-  'cs(Cookie)',
-  'fle-status',
-  'fle-encrypted-fields',
-  'sc-range-start',
-  'sc-range-end',
-] as const;
+// The fields each record keeps, and those it must never carry: shared with the handler, which
+// refuses any other field.
+export { WEB_LOG_FIELDS, WEB_LOG_LEFT_OUT } from '@muster/shared';
 
 /** The log bucket's prefix for these records, beside the legacy `cloudfront/` and `site-bucket/`. */
 export const WEB_LOG_PREFIX = 'cloudfront-v2';
@@ -89,11 +46,15 @@ export function deliveryRegion(region: string): string {
 
 /**
  * The distribution's access logs, delivered by CloudFront standard logging (version 2) into
- * `<log bucket>/cloudfront-v2/` with the field list above. CloudFormation cannot create the
- * delivery in another region, so a custom resource does (backend/src/web-logs). Its role may
- * touch only the source and destination named for this installation, the source only for this
- * distribution and the destination only into this bucket and prefix, and only deliveries that
- * carry this stack's tag.
+ * `<log bucket>/cloudfront-v2/` with the shared field list. CloudFormation cannot create the
+ * delivery in another region, so a custom resource does (backend/src/web-logs).
+ *
+ * The source and destination are named for this instance of the stack, so no other stack's
+ * share a name, and the handler's role may touch only them: the source only for this
+ * distribution, the destination only into this bucket and prefix, each made only with this
+ * stack's tag and deleted only while it carries it. A delivery's ID is generated, so for
+ * deliveries the tag does the binding: one is created only with this stack's tag, which may be
+ * written only as it is created, and updated or deleted only while it carries it.
  */
 export function webAccessLogs(
   scope: Construct,
@@ -104,7 +65,11 @@ export function webAccessLogs(
   const stack = Stack.of(scope);
   if (config.region === undefined) throw new Error('web access logs need the deployment region');
   const region = deliveryRegion(config.region);
-  const name = `${config.namePrefix}-${config.environment}-web`;
+  // The stack ID ends in a UUID; its first 8 characters tell this stack instance from any other
+  // of the same name, so a stack made again later never meets its predecessor's leftovers, and a
+  // retained bucket's grant names a source no later stack will have.
+  const instance = Fn.select(0, Fn.split('-', Fn.select(2, Fn.split('/', Aws.STACK_ID))));
+  const name = `${config.namePrefix}-${config.environment}-web-${instance}`;
   const logsArn = (resource: string, resourceName: string) =>
     stack.formatArn({
       service: 'logs',
@@ -116,10 +81,20 @@ export function webAccessLogs(
   const sourceArn = logsArn('delivery-source', name);
   const destinationArn = logsArn('delivery-destination', name);
   const anyDelivery = logsArn('delivery', '*');
+  // A delivery being created has no ID yet: CloudWatch Logs checks the tagging that comes with
+  // the create against the literal name `delivery:*`, which IAM's ${*} matches and nothing else
+  // does (measured on the dev account, December 2026). So tags go on as a delivery is made, and
+  // never onto one that exists.
+  const newDelivery = logsArn('delivery', '${*}');
   const into = `${bucket.bucketArn}/${WEB_LOG_PREFIX}`;
   const ownedBy = (key: 'aws:RequestTag' | 'aws:ResourceTag') => ({
     StringEquals: { [`${key}/${OWNER_TAG}`]: Aws.STACK_ID },
   });
+  // A request that writes tags must write this stack's, and no other key.
+  const taggedAsOwn = {
+    ...ownedBy('aws:RequestTag'),
+    'ForAllValues:StringEquals': { 'aws:TagKeys': [OWNER_TAG] },
+  };
 
   // CloudWatch Logs' delivery service may write only under the prefix, only for this account's
   // delivery source of that name, handing the objects to the bucket owner. Declared here so
@@ -146,7 +121,15 @@ export function webAccessLogs(
     'WebLogDelivery',
     'web-logs/delivery-handler.ts',
     config,
-    { MUSTER_DELIVERY_REGION: region },
+    {
+      MUSTER_DELIVERY_REGION: region,
+      // What the handler serves: it refuses a request for anything else.
+      MUSTER_WEB_LOG_NAME: name,
+      MUSTER_WEB_LOG_STACK_ID: Aws.STACK_ID,
+      MUSTER_WEB_LOG_DISTRIBUTION_ARN: distribution.distributionArn,
+      MUSTER_WEB_LOG_DESTINATION_ARN: into,
+      ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
+    },
     { timeout: Duration.minutes(2) },
   );
   const grant = (s: iam.PolicyStatementProps) => fn.addToRolePolicy(new iam.PolicyStatement(s));
@@ -154,6 +137,7 @@ export function webAccessLogs(
     actions: ['logs:PutDeliverySource'],
     resources: [sourceArn],
     conditions: {
+      ...taggedAsOwn,
       'ForAllValues:ArnEquals': {
         'logs:LogGeneratingResourceArns': [distribution.distributionArn],
       },
@@ -163,31 +147,49 @@ export function webAccessLogs(
   grant({
     actions: ['logs:PutDeliveryDestination'],
     resources: [destinationArn],
-    conditions: { ArnEquals: { 'logs:DeliveryDestinationResourceArn': into } },
-  });
-  grant({
-    actions: [
-      'logs:GetDeliverySource',
-      'logs:GetDeliveryDestination',
-      'logs:DeleteDeliverySource',
-      'logs:DeleteDeliveryDestination',
-    ],
-    resources: [sourceArn, destinationArn],
-  });
-  // Creating a resource with tags is a tagging call too: only with this stack's tag, and no
-  // other key.
-  grant({
-    actions: ['logs:CreateDelivery', 'logs:TagResource'],
-    resources: [anyDelivery, sourceArn, destinationArn],
     conditions: {
-      ...ownedBy('aws:RequestTag'),
-      'ForAllValues:StringEquals': { 'aws:TagKeys': [OWNER_TAG] },
+      ...taggedAsOwn,
+      ArnEquals: { 'logs:DeliveryDestinationResourceArn': into },
     },
   });
-  // Delivery IDs are generated, so the tag, not the name, binds these to this stack's delivery.
   grant({
-    actions: ['logs:UpdateDeliveryConfiguration', 'logs:DeleteDelivery'],
+    actions: ['logs:GetDeliverySource', 'logs:GetDeliveryDestination'],
+    resources: [sourceArn, destinationArn],
+  });
+  grant({
+    actions: ['logs:DeleteDeliverySource', 'logs:DeleteDeliveryDestination'],
+    resources: [sourceArn, destinationArn],
+    conditions: ownedBy('aws:ResourceTag'),
+  });
+  // Creating anything with tags is a tagging call too.
+  grant({
+    actions: ['logs:TagResource'],
+    resources: [newDelivery, sourceArn, destinationArn],
+    conditions: taggedAsOwn,
+  });
+  // A delivery is made only with this stack's tag, and only between this stack's source and
+  // destination, which must carry it already.
+  grant({ actions: ['logs:CreateDelivery'], resources: [anyDelivery], conditions: taggedAsOwn });
+  grant({
+    actions: ['logs:CreateDelivery'],
+    resources: [sourceArn, destinationArn],
+    conditions: {
+      ...taggedAsOwn,
+      StringEquals: {
+        ...taggedAsOwn.StringEquals,
+        ...ownedBy('aws:ResourceTag').StringEquals,
+      },
+    },
+  });
+  // Changing a delivery is checked against it, its source and its destination: all this stack's.
+  grant({
+    actions: ['logs:UpdateDeliveryConfiguration'],
     resources: [anyDelivery, sourceArn, destinationArn],
+    conditions: ownedBy('aws:ResourceTag'),
+  });
+  grant({
+    actions: ['logs:DeleteDelivery'],
+    resources: [anyDelivery],
     conditions: ownedBy('aws:ResourceTag'),
   });
   // DescribeDeliveries supports no resource restriction; it lists, and changes nothing. The get
@@ -254,6 +256,11 @@ export function webAccessLogs(
     id: `AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:logs:${region}:${account}:delivery:*]`,
     reason:
       "Delivery IDs are generated by CloudWatch Logs, so no name can be written: creating one needs this stack's muster:stack-id tag in the request, updating or deleting one needs it on the delivery, and reading tags (to tell this stack's delivery from another's) changes nothing.",
+  });
+  handlerRole.acknowledge({
+    id: `AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:logs:${region}:${account}:delivery:<*>]`,
+    reason:
+      "Not a wildcard: ${*} is IAM's literal asterisk, the name CloudWatch Logs checks the tagging of a delivery being created against. It admits no existing delivery.",
   });
 
   const delivery = new CustomResource(scope, 'WebLogDeliveryResource', {
