@@ -23,13 +23,16 @@ case " $* " in
   *" sts get-caller-identity "*) jq -n --arg a "$(cat "$F/caller")" '$a' ;;
   *" cloudformation describe-stacks "*)
     name=$(arg --stack-name "$@")
+    [[ -e $F/deny && -e $F/newcli ]] && { printf '\naws: [ERROR]: An error occurred (AccessDenied) when calling the DescribeStacks operation\n' >&2; exit 254; }
     [[ -e $F/deny ]] && { echo "An error occurred (AccessDenied) when calling the DescribeStacks operation" >&2; exit 254; }
     if [[ -f $F/deployed/$name.desc.json ]]; then
       [[ -e $F/malformed ]] && { echo '{"Stacks": [{}]}'; exit 0; }
       jq '{Stacks: [.]}' "$F/deployed/$name.desc.json"
     else
       [[ -e $F/oddmissing ]] && { echo "An error occurred (AccessDenied): Stack with id $name does not exist in this view" >&2; exit 254; }
-      printf '\nAn error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id %s does not exist\n' "$name" >&2; exit 254
+      # AWS CLI 2.38 and later prefix "aws: [ERROR]: "; earlier versions print the message bare.
+      [[ -e $F/newcli ]] && p='aws: [ERROR]: ' || p=''
+      printf '\n%sAn error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id %s does not exist\n' "$p" "$name" >&2; exit 254
     fi ;;
   *" cloudformation get-template "*)
     [[ -e $F/notemplate ]] && { echo "An error occurred (Throttling)" >&2; exit 254; }
@@ -169,6 +172,9 @@ check deploy --all; cannot "a stack name other than the stack's ID" "has a name 
 # ---- What CloudFormation says: only "does not exist" means new; anything else stops the check.
 fixture muster qa; for s in evidence-copy storage ingestion archive processing web; do gone "$s"; done
 check deploy --all; passes "a first deploy (no stack exists) passes"
+fixture muster qa; for s in evidence-copy storage ingestion archive processing web; do gone "$s"; done; touch "$F/newcli"
+check deploy --all; passes "a first deploy passes with AWS CLI 2.38's error format too"
+fixture muster qa; touch "$F/deny" "$F/newcli"; check deploy --all; cannot "access denied, in AWS CLI 2.38's format" "cannot read muster-qa-evidence-copy from CloudFormation: aws: [ERROR]: An error occurred (AccessDenied)"
 fixture muster qa; touch "$F/deny"; check deploy --all; cannot "access denied" "cannot read muster-qa-evidence-copy from CloudFormation"
 fixture muster qa; touch "$F/malformed"; check deploy --all; cannot "a malformed answer" "cannot read muster-qa-evidence-copy's description"
 fixture muster qa; touch "$F/notemplate"; check deploy --all; cannot "a template that cannot be read" "cannot read muster-qa-evidence-copy's deployed template"
