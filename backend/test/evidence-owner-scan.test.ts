@@ -59,7 +59,12 @@ describe('every S3 call names the bucket owner', () => {
         expect(c.args, `${c.file} ${c.command}`).toMatch(/\.\.\.(from|into)\b/);
         continue;
       }
-      expect(c.args, `${c.file} ${c.command}`).toMatch(/\bat\(/);
+      // The whole of at(): spread first into the input, or the input itself, and never an
+      // owner of the command's own.
+      expect(c.args, `${c.file} ${c.command}`).toMatch(/^\s*(\{\s*\.\.\.at\(|at\([^()]*\)\s*$)/);
+      expect(c.args, `${c.file} ${c.command}`).not.toMatch(
+        /ExpectedBucketOwner|\bBucket:|at\([^()]*\)\./,
+      );
     }
   });
 

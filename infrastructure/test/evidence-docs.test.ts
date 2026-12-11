@@ -113,20 +113,28 @@ describe('the data model says what is actually stored and copied', () => {
 
   it('promises nothing that is not built, and says what the copy leaves out', () => {
     const guide = readFileSync(GUIDE, 'utf8');
-    // Phrases that once promised more than is built.
+    // Phrases that once promised more than is built, matched across line breaks.
+    const flat = (t: string) => t.replace(/\s+/g, ' ');
     for (const [text, name] of [
-      [doc, 'data-model.md'],
-      [guide, 'deployment.md'],
+      [flat(doc), 'data-model.md'],
+      [flat(guide), 'deployment.md'],
     ] as const)
       for (const promise of [
         /audit cop(y|ies)/i,
         /\*\*artifact\*\* in S3/,
         /content in S3/,
         /copies all of it/,
+        /copied in full/,
         /live manual overrides/,
         /All evidence is written to S3/,
+        /Every observation, assignment, and manual override event is written to S3/,
       ])
         expect(text, `${name}: ${promise}`).not.toMatch(promise);
+    // The retention table's assignment and override archives in S3 are planned.
+    for (const row of ['| Assignment history', '| Manual override events']) {
+      const line = doc.split('\n').find((l) => l.startsWith(row));
+      expect(line, row).toMatch(/\bplanned\b/i);
+    }
     // The copy holds only files encrypted with S3's own keys: both documents say what that
     // leaves out.
     for (const [text, name] of [

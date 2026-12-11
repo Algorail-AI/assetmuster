@@ -1556,7 +1556,7 @@ Turn it on in the configuration:
 | `bucketName` | `<namePrefix>-<environment>-evidence-copy-<account>-<region>` | Required when that default is longer than 63 characters. |
 | `lockDays` | no lock | Lock each copy with S3 Object Lock for this many days, counted from when the copy is made (1 to 36,500). Refused unless `removalPolicy` is `retain`: dev and test never lock files. The lock covers only copies made after it was set: copies made before, by the backfill or by replication, stay deletable until you lock them by hand, with an S3 Batch Operations job that sets Object Lock retention on them. Set the lock before the backfill to avoid that. |
 | `lockMode` | `governance` | With `governance`, someone holding `s3:BypassGovernanceRetention` can still delete a locked copy. Every administrator of the copy's account holds it, so in the deployment's own account governance stops mistakes but not an administrator. With `compliance`, nobody can delete it, not even the account's root user, until the days run out. Only closing the AWS account removes it sooner. Choose `compliance` only when you mean it: everything written to the evidence bucket, junk included, then stays in the copy, and is paid for, for `lockDays`. |
-| `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). Give each role's full ARN, exactly, never a wildcard. For a role you sign in to through IAM Identity Center, that is the `AWSReservedSSO_…` role's ARN, path included (`role/aws-reserved/sso.amazonaws.com/…`), as `aws iam get-role` shows it; not the session ARN `aws sts get-caller-identity` prints. That ARN changes if the permission set is removed from the account and assigned again; update `restoreReaders` and redeploy the copy then. S3 does not check that a listed role exists, so prove each one: run `scripts/evidence-copy-backfill.sh <config> --verify-only` as that role. |
+| `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). Give each role's full ARN, exactly, never a wildcard. For a role you sign in to through IAM Identity Center, that is the `AWSReservedSSO_…` role's ARN, path included (`role/aws-reserved/sso.amazonaws.com/…`), as `aws iam get-role` shows it; not the session ARN `aws sts get-caller-identity` prints. That ARN changes if the permission set is removed from the account and assigned again; update `restoreReaders` and redeploy the copy then. S3 does not check that a listed role exists, so prove each one: as that role, list the copy, naming the copy's account as its owner: `aws s3api list-objects-v2 --region COPY-REGION --bucket COPY-BUCKET --expected-bucket-owner COPY-ACCOUNT --max-items 1`. (`--verify-only` compares both buckets, so it runs as the deployment's account; a reader in another account cannot run it yet, #166.) |
 
 For production, keep the copy in another account and region. `check-config` warns a deployment
 with `removalPolicy: retain` whose copy shares its account or its region, or has no lock.
@@ -1567,11 +1567,18 @@ yet (ADR-0020); a follow-up adds them (#162). Copies are kept forever, like the 
 no expiry setting.
 
 **What the copy holds:** every file encrypted with S3's own keys. Without the customer-managed
-key, the evidence bucket refuses an upload that names any other encryption, so that is every file
-uploaded since. Not in the copy: a file uploaded with KMS encryption before that rule existed,
-including a multipart upload started before and finished after; and a file whose encryption
-someone with `s3:UpdateObjectEncryption` later changed to KMS (no Muster role holds it). Run
-`scripts/evidence-copy-backfill.sh <config> --verify-only` after upgrading to find any such file.
+key, the evidence bucket refuses an upload that names any other encryption, so that is every
+upload started since. Not in the copy: a file uploaded with KMS encryption before that rule
+existed, including a multipart upload started before and finished after. A file someone later
+switches to KMS with `s3:UpdateObjectEncryption` (no Muster role holds it, #167) keeps the copy
+already made, but S3 does not copy the change, and a later backfill cannot copy it again.
+
+To find such files after upgrading, as the deployment's account:
+1. List unfinished multipart uploads, and let each finish or abort it:
+   `aws s3api list-multipart-uploads --region REGION --bucket EVIDENCE-BUCKET --expected-bucket-owner ACCOUNT`.
+2. Run `scripts/evidence-copy-backfill.sh <config> --verify-only`. It reports every evidence file
+   missing from the copy, or there at another size. It compares names and sizes only, so it does
+   not see a change of encryption on a file the copy already holds.
 
 ### What it costs
 
@@ -1766,13 +1773,16 @@ aws s3api head-bucket --bucket "$SCRATCH" 2>&1 | grep -q '(404)' &&
 
 EVIDENCE=$(aws cloudformation describe-stacks --region "$REGION" --stack-name muster-prod-storage \
   --query "Stacks[0].Outputs[?OutputKey=='EvidenceBucketName'].OutputValue" --output text)
-LISTS=$(mktemp -d)
 list() {  # each bucket only as the deployment account's: never a look-alike of the same name
   aws s3api list-objects-v2 --bucket "$1" --expected-bucket-owner "$ACCOUNT" \
     --query 'Contents[].[Key,Size]' --output text > "$2" && sort -o "$2" "$2"
 }
-list "$EVIDENCE" "$LISTS/evidence" && list "$CREATED" "$LISTS/copied" &&
-  diff "$LISTS/evidence" "$LISTS/copied" && echo "MATCH: every file, at the same size"
+(  # in a subshell, so its temporary folder goes with it
+  LISTS=$(mktemp -d) || exit 1
+  trap 'rm -rf "$LISTS"' EXIT
+  list "$EVIDENCE" "$LISTS/evidence" && list "$CREATED" "$LISTS/copied" &&
+    diff "$LISTS/evidence" "$LISTS/copied" && echo "MATCH: every file, at the same size"
+)
 ```
 
 Only after `MATCH`, delete the scratch bucket and its files:

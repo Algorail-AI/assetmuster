@@ -17,6 +17,11 @@ mkdir -p "$TMPD/bin"
 cat > "$TMPD/bin/aws" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$AWS_LOG"
+# Every S3 call on a bucket must name the deployment's account as the bucket's owner. One that does
+# not is kept here, in whichever scenario it happens, and fails the suite at the end.
+if [[ "$*" == s3api*--bucket* && "$*" != *"--expected-bucket-owner 123456789012"* ]]; then
+  echo "$*" >> "$OWNERLESS_LOG"
+fi
 # STUB_DENY: calls whose arguments contain it fail with STUB_DENY_CODE (AccessDeniedException, as a
 # policy not yet in effect would), the first STUB_DENY_TIMES of them or all.
 if [[ -n "${STUB_DENY:-}" && "$*" == *"$STUB_DENY"* ]]; then
@@ -75,6 +80,7 @@ case "$*" in
   *RebuildFunctionName*) echo "${STUB_REBUILD_ROLE:+muster-dev-rebuild}" ;;
   *RebuildTargetTable*) echo "${STUB_REBUILD_ROLE:+muster-dev-inventory-g2}" ;;
   *RestoreStage*) echo "${STUB_RESTORE_STAGE:-None}" ;;
+  *EvidenceCopyCheckRoleName*) echo "${STUB_COPYCHECK_ROLE:-None}" ;;
   *RestoreObservationsTable*) echo "${STUB_RESTORE_OBS:-muster-dev-observations-g2}" ;;
   *RestoreControlTable*) echo "muster-dev-control-g2" ;;
   *) exit 0 ;;
@@ -82,6 +88,7 @@ esac
 EOF
 chmod +x "$TMPD/bin/aws"
 export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" DENY_COUNT="$TMPD/deny.count"
+export OWNERLESS_LOG="$TMPD/ownerless.log"; : > "$OWNERLESS_LOG"
 cfg() { printf '{"namePrefix":"muster","environment":"%s","region":"example-region-1","account":"123456789012"}\n' "$1" > "$TMPD/cfg.json"; }
 
 bash -n "$SCRIPT" && ok "parses" || bad "syntax error"
@@ -536,5 +543,16 @@ done
 fresh
 out=$(MUSTER_IAM_WAIT_SECONDS=08 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
 [[ "$out" != *"whole number"* && "$out" == *"passed,"* ]] && ok "a wait of 08 is eight seconds" || bad "wait 08"
+
+# The copy checker's and the restore runner's probes too: whatever their verdicts against these
+# stand-ins, every S3 call they make is checked for its owner above.
+fresh
+MUSTER_IAM_WAIT_SECONDS=0 STUB_COPYCHECK_ROLE=muster-dev-evidencecopycheckrole STUB_REBUILD_ROLE=muster-dev-rebuildrole \
+  STUB_RESTORE_STAGE=observations bash "$SCRIPT" "$TMPD/cfg.json" > /dev/null 2>&1
+grep -q 's3api get-bucket-replication' "$AWS_LOG" && grep -q 's3api head-object' "$AWS_LOG" &&
+  ok "the copy checker's probes run against the stand-ins" || bad "copy checker probes did not run"
+
+[[ -s "$OWNERLESS_LOG" ]] && bad "an S3 call without the bucket's owner, of $(wc -l < "$OWNERLESS_LOG"): $(head -1 "$OWNERLESS_LOG")" ||
+  ok "no scenario made an S3 call without the bucket's owner"
 
 [[ $fails -eq 0 ]] && echo "PASS verify-archiver-iam" || { echo "FAIL verify-archiver-iam ($fails)"; exit 1; }

@@ -83,9 +83,9 @@ function evidenceAllows(withKey: boolean, config: Record<string, unknown> = base
     for (const doc of policyDocuments(template.Resources)) {
       for (const s of doc.statements) {
         const resource = JSON.stringify(s.Resource ?? '');
-        const names =
-          resource.includes(exportName) ||
-          (stack === storage && new RegExp(`"${bucketId}"`).test(resource));
+        // By its own resource, the named export, or any export CDK generates for it: those
+        // carry the bucket's logical ID in their names.
+        const names = resource.includes(exportName) || resource.includes(bucketId);
         if (s.Effect === 'Allow' && names)
           found.push({
             stack: stack.stackName,

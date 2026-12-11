@@ -195,11 +195,12 @@ decision, not a cost optimization.
 | Archived observation in S3 | Retained indefinitely | Permanent evidence; input to rebuilds beyond the hot window. Objects of 128 KB or more move to the cold tier; smaller ones stay in Standard, because S3 does not transition them by default and the cold tiers bill a 128 KB minimum per object |
 | Raw request payload in S3 | Retained indefinitely; cold tier after `retention.rawArchiveAfterDays` (90), except objects under 128 KB, which stay in Standard | Exact bytes received, for disputes and forensics: every request that passed the checks on the whole request (collector, source, size, one source), observations later rejected included. A request refused by those checks, and the problems reported for a rejected observation, are not kept |
 | Change log in the inventory table | Indefinite; copied by a repair rebuild, not carried by an evidence restore yet (#102) | Answers "why did we believe X in January" without reading observations |
-| Assignment history (DynamoDB and S3 archive) | Indefinite | Answers "which asset did this observation belong to, and who changed it" |
-| Manual override events (DynamoDB item plus S3 archive of every change) | Indefinite | Steward decisions are evidence, not projection |
+| Assignment history in DynamoDB | Indefinite; rebuilt from the decisions in S3 (`decisions/auto/`). An S3 archive of its own is planned | Answers "which asset did this observation belong to, and who changed it" |
+| Manual override events (DynamoDB item plus S3 archive of every change) | Planned, with manual overrides (5.2) | Steward decisions are evidence, not projection |
 
-Every observation, assignment, and manual override event is written to S3 when it is created,
-before it is ever eligible to expire from DynamoDB. The archive copy of an observation is written
+Every observation is written to S3 when it is created, before it is ever eligible to expire from
+DynamoDB, and so is processing's decision about it (6.2). Assignment and manual override events in
+S3 are planned. The archive copy of an observation is written
 from the committed DynamoDB item, so both copies always hold the same content; if the archive
 write is interrupted, the next submission of the same observation (a duplicate) repairs it from
 the item.
@@ -372,11 +373,11 @@ conditions.
 |---|---|---|
 | `raw/<sourceId>/<yyyy>/<mm>/<dd>/<requestId>.json` | Exact request bytes of every request that passed the checks on the whole request, rejected observations included, written before any observation is validated (3.4) | Retained; cold tier after `retention.rawArchiveAfterDays` (90) for objects of 128 KB or more |
 | `observations/<received date>/<sourceId>/<observationId>/<instance>.json` (each element percent-encoded as one path component, so `/` in an id cannot add segments) | One occurrence's version-2 archive object (ADR-0017 section 1): canonical JSON (RFC 8785) of `{format: 2, instance, receivedAt, hotUntil, observation}`, written at ingestion | Retained; cold tier for objects of 128 KB or more |
-| `decisions/auto/<sourceId>/<observationId>/<instance>.json` | The decision processing made for one occurrence (ADR-0017 section 10). The worker commits the decision to the observations table, then writes this file, then updates the projections; a write that fails is repaired by the decision archive sweep, so a missing file means the sweep has not reached it yet | Retained |
+| `decisions/auto/<sourceId>/<observationId>/<instance>.json` | The decision processing made for one occurrence (ADR-0017 section 10). The worker commits the decision to the observations table, then writes this file, then updates the projections; a write that fails is finished later by the decision archive sweep, and an alarm fires when the oldest decision still waiting for its file gets too old | Retained |
 | `assignments/<sourceId>/<observationId>/<assignedAt>.json` | Assignment record, written when created or superseded: planned. Today an assignment lives only in the tables and is rebuilt from the decisions | Retained |
 | `manual/<assetId>/<field>/<ts>.json` | Manual override event: planned, with manual overrides (5.2) | Retained |
 | `artifacts/<assetId>/<sha256>` | Large evidence referenced from DynamoDB: planned. Today an artifact's bytes stay with the collector, and Muster keeps only the reference | Retained; deduplicated by hash |
-| `exports/<jobId>/...` | Generated export files: planned. When built they go to a bucket of their own, because this one is copied in full and kept forever (ADR-0020) | Expire per export config |
+| `exports/<jobId>/...` | Generated export files: planned. When built they go to a bucket of their own, because everything in this one is copied and kept forever (ADR-0020) | Expire per export config |
 | `audit/<yyyy>/<mm>/<dd>/...` | Audit event stream copy: planned. Today the audit records are log lines in CloudWatch Logs, not files here (6.3) | Per deployment config |
 
 Everything in the evidence bucket is encrypted at rest: with the customer-managed key when the
@@ -598,11 +599,12 @@ checker and two alarms watch the copy. `scripts/evidence-copy-back.sh` refills a
 bucket from it, taking each file's first version and never overwriting.
 
 The copy holds only files encrypted with S3's own keys. A deployment without the customer-managed
-key refuses an upload that names any other encryption, so every file uploaded since is copied. The
-configuration refuses the copy with the key for now, so a deployment with the key has no copy
+key refuses an upload that names any other encryption, so every upload started since is copied.
+The configuration refuses the copy with the key for now, so a deployment with the key has no copy
 (#162). Not in the copy: a file uploaded with KMS encryption before uploads were limited this way,
-including a multipart upload started before then and finished after; and a file whose encryption
-someone with `s3:UpdateObjectEncryption` later changed to KMS (no Muster role holds it).
+including a multipart upload started before then and finished after. A file someone later switches to KMS with `s3:UpdateObjectEncryption` (no Muster role holds it,
+#167) keeps the copy already made, but S3 does not copy the change, and a later backfill cannot
+copy that file again.
 
 The **minimum recovery set** is the evidence bucket's `raw/`, `observations/` and
 `decisions/auto/` areas plus the control table (sources, schema versions, source registry
