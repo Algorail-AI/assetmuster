@@ -120,7 +120,7 @@ grep -q 'CURL.*/?code=muster-probe-code-[0-9a-f]\{24\}&state=muster-probe-state-
   ok "the probe sends a code and state, a referrer and a cookie" || bad "the probe's request: $(grep CURL "$AWS_LOG")"
 jq -e --arg id "$STUB_REQ_ID" '.requestId == $id and (.values | length) == 4 and (.at | type) == "number"
   and .account == "111111111111" and .region == "eu-west-1" and .distribution == "E1EXAMPLE"
-  and .bucket == "muster-dev-web-logs"' \
+  and .bucket == "muster-dev-web-logs" and .retentionDays == 90' \
   "$TMPD/state/muster/web-log-probe-muster-dev.json" > /dev/null && ok "the probe is saved for --legacy, with where it was sent" || bad "the saved probe"
 [[ $(stat -c %a "$TMPD/state/muster") == 700 ]] && ok "the probe's folder is private" || bad "state folder mode"
 
@@ -157,6 +157,9 @@ expect "a request ID beginning with a hyphen is found" 0 "PASS: request -"
 STUB_RECORD_ID=SomeOtherRequestId0123456789== STUB_AGENT="$STUB_REQ_ID" STUB_FIELDS=$KEPT STUB_RECORD=$RECORD \
   run "$TMPD/dev.json" --wait-minutes 1
 expect "the request ID outside its column is not the record" 1 "no record of request"
+jq '.logging.retentionDays = 1' "$TMPD/dev.json" > "$TMPD/oneday.json"
+STUB_FIELDS=$KEPT STUB_RECORD=$RECORD run "$TMPD/oneday.json"
+expect "a one-day retention says --legacy cannot be conclusive" 0 "cannot give a conclusive answer"
 run "$TMPD/otheraccount.json"
 expect "credentials for another account than the configuration's are refused" 2 "another account than"
 
@@ -183,9 +186,9 @@ expect "a zero wait is refused" 2 "--wait-minutes needs"
 STATE="$TMPD/state/muster/web-log-probe-muster-dev.json"
 save_probe() { # save_probe HOURS-AGO
   local at=$(($("$REAL_DATE" -u +%s) - $1 * 3600))
-  jq -n --argjson at "$at" --arg id "$STUB_REQ_ID" --arg d "${2:-E1EXAMPLE}" \
+  jq -n --argjson at "$at" --arg id "$STUB_REQ_ID" --arg d "${2:-E1EXAMPLE}" --argjson r "${3:-90}" \
     '{at: $at, requestId: $id, values: ["muster-probe-code-1", "muster-probe-state-1", "muster-probe-referer-1", "muster-probe-cookie-1"],
-      account: "111111111111", region: "eu-west-1", distribution: $d, bucket: "muster-dev-web-logs"}' > "$STATE"
+      account: "111111111111", region: "eu-west-1", distribution: $d, bucket: "muster-dev-web-logs", retentionDays: $r}' > "$STATE"
   LEGACY_DAY=$("$REAL_DATE" -u -d "@$at" +%Y-%m-%d)
 }
 legacy_file() { # legacy_file CONTENT
@@ -218,7 +221,14 @@ run_legacy
 expect "--legacy for a probe sent to another distribution is refused" 2 "another distribution"
 save_probe 49; rm -rf "${STUB_S3:?}"/*
 run_legacy "$TMPD/short.json"
-expect "--legacy after the bucket may have expired the files is inconclusive" 3 "INCONCLUSIVE: .* keeps files 2 days"
+expect "--legacy after the bucket may have expired the files is inconclusive" 3 "INCONCLUSIVE: .* kept files only 2 days"
+# Retention raised after the probe: the shorter, then in force, decides.
+save_probe 49 E1EXAMPLE 2; rm -rf "${STUB_S3:?}"/*
+run_legacy
+expect "--legacy goes by the retention when the probe was sent, if shorter" 3 "kept files only 2 days"
+save_probe 25; jq 'del(.retentionDays)' "$STATE" > "$STATE.x" && mv "$STATE.x" "$STATE"; rm -rf "${STUB_S3:?}"/*
+run_legacy
+expect "--legacy for a probe saved without its retention is inconclusive" 3 "does not record the log bucket's retention"
 save_probe 47; rm -rf "${STUB_S3:?}"/*
 run_legacy "$TMPD/short.json"
 expect "--legacy inside the retention passes" 0 "PASS"

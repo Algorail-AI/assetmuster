@@ -13,7 +13,12 @@ import {
   type Source,
   type WebLogProps,
 } from '../src/web-logs/delivery.js';
-import { cloudWatchPorts, deliveryRegion, handleEvent } from '../src/web-logs/delivery-handler.js';
+import {
+  cloudWatchPorts,
+  deliveryRegion,
+  handleEvent,
+  type HandlerContext,
+} from '../src/web-logs/delivery-handler.js';
 
 const ACCOUNT = '111111111111';
 const STACK = `arn:aws:cloudformation:eu-west-1:${ACCOUNT}:stack/muster-test-web/1a2b3c4d-0000-4000-8000-000000000001`;
@@ -254,7 +259,38 @@ describe('web access-log delivery', () => {
     const g = new FakeLogs();
     g.fail('createDelivery', 'deleteSource');
     await expect(ensure(g, props(), true)).rejects.toThrow(
-      /injected failure in createDelivery; left behind: \(the cleanup failed too: injected failure in deleteSource\)/,
+      /^injected failure in createDelivery; left behind: \(the cleanup failed too: injected failure in deleteSource\), delivery source muster-test-web-1a2b3c4d$/,
+    );
+  });
+
+  it('keeps what an earlier attempt made when a retried create fails', async () => {
+    // The first create succeeded but CloudFormation never heard; its retry fails part way.
+    const f = new FakeLogs();
+    const id = await ensure(f, props(), true);
+    f.fail('updateDelivery');
+    await expect(ensure(f, props(), true)).rejects.toThrow(/^injected failure in updateDelivery$/);
+    expect([...f.list.keys()]).toEqual([id]);
+    expect(f.sources.size + f.destinations.size).toBe(2);
+  });
+
+  it('removes only the new part of a create that found some of its work done', async () => {
+    const f = new FakeLogs();
+    await f.putSource(NAME, DIST, mine);
+    f.fail('createDelivery');
+    await expect(ensure(f, props(), true)).rejects.toThrow(/^injected failure in createDelivery$/);
+    expect(f.sources.has(NAME)).toBe(true);
+    expect(f.destinations.size + f.list.size).toBe(0);
+  });
+
+  it('says what is left even when it cannot clean up or look', async () => {
+    // The create succeeds and loses its answer; then every read of the destination fails.
+    const f = new FakeLogs();
+    f.afterCreate = () => {
+      f.fail('getDestination', 'getDestination');
+      throw new Error('connection reset');
+    };
+    await expect(ensure(f, props(), true)).rejects.toThrow(
+      /^connection reset; left behind: \(the cleanup failed too: injected failure in getDestination\), \(what is left cannot be read: injected failure in getDestination\)$/,
     );
   });
 
@@ -373,6 +409,9 @@ describe('web access-log delivery', () => {
   });
 });
 
+/** CloudFormation in the middle of deleting the stack: a delete may be carried out. */
+const deleting: HandlerContext = { stackStatus: async () => 'DELETE_IN_PROGRESS' };
+
 const deployed: Deployment = {
   name: NAME,
   stackId: STACK,
@@ -393,19 +432,26 @@ describe('the custom resource handler', () => {
 
   it('keeps the name as the physical ID, and deletes by it', async () => {
     const f = new FakeLogs();
-    const made = await handleEvent({ RequestType: 'Create', ResourceProperties: raw }, f, deployed);
+    const made = await handleEvent(
+      { RequestType: 'Create', ResourceProperties: raw },
+      f,
+      deployed,
+      deleting,
+    );
     expect(made.PhysicalResourceId).toBe(NAME);
     expect(made.Data?.DeliveryId).toMatch(/^d\d+$/);
     const updated = await handleEvent(
       { RequestType: 'Update', PhysicalResourceId: NAME, ResourceProperties: raw },
       f,
       deployed,
+      deleting,
     );
     expect(updated.PhysicalResourceId).toBe(NAME);
     const gone = await handleEvent(
       { RequestType: 'Delete', PhysicalResourceId: NAME, ResourceProperties: raw },
       f,
       deployed,
+      deleting,
     );
     expect(gone.PhysicalResourceId).toBe(NAME);
     expect(f.list.size + f.sources.size + f.destinations.size).toBe(0);
@@ -445,6 +491,7 @@ describe('the custom resource handler', () => {
         { RequestType: type, PhysicalResourceId: NAME, ResourceProperties: { ...raw, ...over } },
         f,
         deployed,
+        deleting,
       ),
     ).rejects.toThrow(/web log delivery/);
     expect(f.calls).toEqual([]);
@@ -471,7 +518,7 @@ describe('the custom resource handler', () => {
         },
         f,
         deployed,
-        (m, fields) => notes.push([m, fields]),
+        { ...deleting, note: (m, fields) => notes.push([m, fields]) },
       );
       expect(r.PhysicalResourceId).toBe('old');
     }
@@ -487,7 +534,12 @@ describe('the custom resource handler', () => {
       ],
     ]);
     // No properties at all: nothing to go by, so nothing is deleted.
-    const r = await handleEvent({ RequestType: 'Delete', PhysicalResourceId: 'x' }, f, deployed);
+    const r = await handleEvent(
+      { RequestType: 'Delete', PhysicalResourceId: 'x' },
+      f,
+      deployed,
+      deleting,
+    );
     expect(r.PhysicalResourceId).toBe('x');
     expect(f.list.size).toBe(1);
   });
@@ -503,8 +555,51 @@ describe('the custom resource handler', () => {
       },
       f,
       deployed,
+      deleting,
     );
     expect(f.sources.size + f.destinations.size + f.list.size).toBe(0);
+  });
+
+  it.each([
+    'DELETE_IN_PROGRESS',
+    'ROLLBACK_IN_PROGRESS',
+    'UPDATE_ROLLBACK_IN_PROGRESS',
+    'IMPORT_ROLLBACK_IN_PROGRESS',
+    'UPDATE_COMPLETE_CLEANUP_IN_PROGRESS',
+    'UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS',
+  ])('carries out its own delete while the stack is %s', async (status) => {
+    const f = new FakeLogs();
+    await ensure(f, props(), true);
+    await handleEvent(
+      { RequestType: 'Delete', PhysicalResourceId: NAME, ResourceProperties: raw },
+      f,
+      deployed,
+      { stackStatus: async () => status },
+    );
+    expect(f.sources.size + f.destinations.size + f.list.size).toBe(0);
+  });
+
+  it.each([
+    'CREATE_COMPLETE',
+    'UPDATE_COMPLETE',
+    'UPDATE_ROLLBACK_COMPLETE',
+    'UPDATE_IN_PROGRESS',
+    'CREATE_IN_PROGRESS',
+    'DELETE_COMPLETE',
+  ])('refuses its own delete while the stack is %s: not from CloudFormation', async (status) => {
+    const f = new FakeLogs();
+    const id = await ensure(f, props(), true);
+    f.calls = [];
+    await expect(
+      handleEvent(
+        { RequestType: 'Delete', PhysicalResourceId: NAME, ResourceProperties: raw },
+        f,
+        deployed,
+        { stackStatus: async () => status },
+      ),
+    ).rejects.toThrow(`refusing a delete while the stack is ${status}`);
+    expect(f.calls).toEqual([]);
+    expect([...f.list.keys()]).toEqual([id]);
   });
 
   it('reads its deployment from its environment, and needs all of it', () => {
@@ -645,18 +740,21 @@ describe('the CloudWatch Logs calls', () => {
       { RequestType: 'Create', ResourceProperties: raw },
       ports,
       deployed,
+      deleting,
     );
     // The next deploy's update, and a create retried after a lost answer, find their own work.
     const updated = await handleEvent(
       { RequestType: 'Update', PhysicalResourceId: NAME, ResourceProperties: raw },
       ports,
       deployed,
+      deleting,
     );
     expect(updated.Data?.DeliveryId).toBe(made.Data?.DeliveryId);
     const retried = await handleEvent(
       { RequestType: 'Create', ResourceProperties: raw },
       ports,
       deployed,
+      deleting,
     );
     expect(retried.Data?.DeliveryId).toBe(made.Data?.DeliveryId);
     expect(aws.deliveries.size).toBe(1);
@@ -664,13 +762,14 @@ describe('the CloudWatch Logs calls', () => {
     const sourceArn = aws.sources.get(NAME)!.arn;
     aws.tags.set(sourceArn, { [OWNER_TAG]: OTHER });
     await expect(
-      handleEvent({ RequestType: 'Update', ResourceProperties: raw }, ports, deployed),
+      handleEvent({ RequestType: 'Update', ResourceProperties: raw }, ports, deployed, deleting),
     ).rejects.toThrow(/delivery source .* not this stack's/);
     aws.tags.set(sourceArn, { [OWNER_TAG]: STACK });
     await handleEvent(
       { RequestType: 'Delete', PhysicalResourceId: NAME, ResourceProperties: raw },
       ports,
       deployed,
+      deleting,
     );
     expect(aws.sources.size + aws.destinations.size + aws.deliveries.size).toBe(0);
   });

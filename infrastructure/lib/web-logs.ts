@@ -95,6 +95,11 @@ export function webAccessLogs(
     ...ownedBy('aws:RequestTag'),
     'ForAllValues:StringEquals': { 'aws:TagKeys': [OWNER_TAG] },
   };
+  // A named source or destination that exists must already be this stack's: one being created
+  // has no tags yet. (A delivery has no name to be taken over by: see newDelivery.)
+  const notAnother = {
+    StringEqualsIfExists: { [`aws:ResourceTag/${OWNER_TAG}`]: Aws.STACK_ID },
+  };
 
   // CloudWatch Logs' delivery service may write only under the prefix, only for this account's
   // delivery source of that name, handing the objects to the bucket owner. Declared here so
@@ -138,6 +143,7 @@ export function webAccessLogs(
     resources: [sourceArn],
     conditions: {
       ...taggedAsOwn,
+      ...notAnother,
       'ForAllValues:ArnEquals': {
         'logs:LogGeneratingResourceArns': [distribution.distributionArn],
       },
@@ -149,6 +155,7 @@ export function webAccessLogs(
     resources: [destinationArn],
     conditions: {
       ...taggedAsOwn,
+      ...notAnother,
       ArnEquals: { 'logs:DeliveryDestinationResourceArn': into },
     },
   });
@@ -162,10 +169,11 @@ export function webAccessLogs(
     conditions: ownedBy('aws:ResourceTag'),
   });
   // Creating anything with tags is a tagging call too.
+  grant({ actions: ['logs:TagResource'], resources: [newDelivery], conditions: taggedAsOwn });
   grant({
     actions: ['logs:TagResource'],
-    resources: [newDelivery, sourceArn, destinationArn],
-    conditions: taggedAsOwn,
+    resources: [sourceArn, destinationArn],
+    conditions: { ...taggedAsOwn, ...notAnother },
   });
   // A delivery is made only with this stack's tag, and only between this stack's source and
   // destination, which must carry it already.
@@ -205,6 +213,9 @@ export function webAccessLogs(
     actions: ['cloudfront:AllowVendedLogDeliveryForResource'],
     resources: [distribution.distributionArn],
   });
+  // The handler carries out a delete only while CloudFormation is deleting, rolling back or
+  // cleaning up this stack: it reads the stack's status, and nothing else.
+  grant({ actions: ['cloudformation:DescribeStacks'], resources: [Aws.STACK_ID] });
 
   // CDK's provider framework calls the handler and answers CloudFormation. It gets a role and log
   // group of its own, with nothing but its logs and the right to invoke the handler.
@@ -263,6 +274,9 @@ export function webAccessLogs(
       "Not a wildcard: ${*} is IAM's literal asterisk, the name CloudWatch Logs checks the tagging of a delivery being created against. It admits no existing delivery.",
   });
 
+  // Never rename this construct. A new logical ID makes CloudFormation create the new resource,
+  // which takes the stack's existing delivery over, and then delete the old one, which would
+  // remove that delivery from under it (test: web-logs.test.ts pins the ID).
   const delivery = new CustomResource(scope, 'WebLogDeliveryResource', {
     serviceToken: provider.serviceToken,
     resourceType: 'Custom::MusterWebLogDelivery',

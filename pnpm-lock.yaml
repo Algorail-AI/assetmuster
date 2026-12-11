@@ -41,6 +41,9 @@ importers:
 
   backend:
     dependencies:
+      '@aws-sdk/client-cloudformation':
+        specifier: ^3.1187.0
+        version: 3.1187.0
       '@aws-sdk/client-cloudwatch-logs':
         specifier: ^3.1187.0
         version: 3.1187.0
@@ -168,6 +171,10 @@ packages:
 
   '@aws-sdk/checksums@3.1002.8':
     resolution: {integrity: sha512-ZyhZXsDqSDjJaOeg5w22mjeJK0bb9W2zWURxyDBCBxO1IoaAmKfZtbldEsjZn4TdCYojcfTP2Ei/4gBmma9RzA==}
+    engines: {node: '>=20.0.0'}
+
+  '@aws-sdk/client-cloudformation@3.1187.0':
+    resolution: {integrity: sha512-rbsFWjWHttRc7ISWF6NnlRI6iQ7ujKzJpyPIP2+BpDaiNQ9Gc5l03hfgeElkMHhT9XcWWYNxhR4su5OXsytQEw==}
     engines: {node: '>=20.0.0'}
 
   '@aws-sdk/client-cloudwatch-logs@3.1187.0':
@@ -1592,6 +1599,17 @@ snapshots:
       '@aws-sdk/core': 3.981.3
       '@aws-sdk/types': 3.975.2
       '@smithy/core': 3.42.0
+      '@smithy/types': 4.21.0
+      tslib: 2.8.1
+
+  '@aws-sdk/client-cloudformation@3.1187.0':
+    dependencies:
+      '@aws-sdk/core': 3.981.3
+      '@aws-sdk/credential-provider-node': 3.972.101
+      '@aws-sdk/types': 3.975.2
+      '@smithy/core': 3.42.0
+      '@smithy/fetch-http-handler': 5.8.1
+      '@smithy/node-http-handler': 4.14.2
       '@smithy/types': 4.21.0
       tslib: 2.8.1
 

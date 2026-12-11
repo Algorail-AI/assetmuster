@@ -20,8 +20,9 @@
 # bucket it was sent to, is saved under ~/.local/state/muster (or $XDG_STATE_HOME/muster).
 #
 # --legacy, at least 24 hours after the saved probe (CloudFront delivers late legacy files within
-# hours) and before the log bucket's lifecycle can have expired a file written since it
-# (logging.retentionDays): lists the legacy cloudfront/ files written since the probe and fails
+# hours) and before the log bucket's lifecycle can have expired a file written since it (the
+# shorter of logging.retentionDays when the probe was sent and now; at least 2 days are needed
+# for a conclusive answer): lists the legacy cloudfront/ files written since the probe and fails
 # if any holds its request ID or a synthetic value. Legacy logging is best effort, so this
 # supports the first form's check of the distribution's setting rather than replacing it.
 #
@@ -149,10 +150,14 @@ if [[ $LEGACY -eq 1 ]]; then
   if ((now - PROBE_AT < LEGACY_WAIT_SECONDS)); then
     die "the probe was $(((now - PROBE_AT) / 3600)) hours ago; run --legacy at least 24 hours after it"
   fi
-  # A file written after the probe is kept at least logging.retentionDays: past that, an empty
-  # listing proves nothing.
-  if ((now - PROBE_AT >= RETENTION_DAYS * 86400)); then
-    inconclusive "the probe was $(((now - PROBE_AT) / 3600)) hours ago and the log bucket keeps files $RETENTION_DAYS days, so a legacy file that recorded it may have expired: send a new probe and run --legacy between 24 hours and $RETENTION_DAYS days after it"
+  # A file written after the probe is kept at least the shortest retention in force since: past
+  # that, an empty listing proves nothing. A probe saved without its retention proves nothing.
+  SAVED_RETENTION=$(jq -r '.retentionDays // empty' "$STATE")
+  [[ "$SAVED_RETENTION" =~ ^[1-9][0-9]{0,3}$ ]] ||
+    inconclusive "the saved probe does not record the log bucket's retention when it was sent: send a new probe"
+  KEPT_DAYS=$((SAVED_RETENTION < RETENTION_DAYS ? SAVED_RETENTION : RETENTION_DAYS))
+  if ((now - PROBE_AT >= KEPT_DAYS * 86400)); then
+    inconclusive "the probe was $(((now - PROBE_AT) / 3600)) hours ago and the log bucket has kept files only $KEPT_DAYS days since, so a legacy file that recorded it may have expired: with logging.retentionDays at 2 or more, send a new probe and run --legacy between 24 hours and that many days after it"
   fi
   # Legacy file names carry the distribution and the hour: one listing a day since the probe.
   checked=0
@@ -195,9 +200,9 @@ REQ_ID=$(tr -d '\r' < "$headers" | awk 'tolower($1) == "x-amz-cf-id:" { print $2
 mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || die "cannot create $STATE_DIR"
 jq -n --argjson at "$PROBE_AT" --arg id "$REQ_ID" --arg c "$CODE" --arg s "$STATE_VALUE" \
   --arg r "$REFERER" --arg k "$COOKIE" --arg account "$ACCOUNT" --arg region "$REGION" \
-  --arg distribution "$DIST" --arg bucket "$LOG_BUCKET" \
+  --arg distribution "$DIST" --arg bucket "$LOG_BUCKET" --argjson retention "$RETENTION_DAYS" \
   '{at: $at, requestId: $id, values: [$c, $s, $r, $k], account: $account, region: $region,
-    distribution: $distribution, bucket: $bucket}' \
+    distribution: $distribution, bucket: $bucket, retentionDays: $retention}' \
   > "$STATE" || die "cannot save the probe to $STATE"
 echo "check-web-logs: probe sent (request $REQ_ID); waiting up to $WAIT_MINUTES minutes for its record"
 
@@ -255,4 +260,8 @@ values=$(REC="$record" awk -F '\t' 'BEGIN { $0 = ENVIRON["REC"]; print NF }')
 [[ "$values" -eq ${#fields[@]} ]] ||
   fail "the probe's record has $values values for ${#fields[@]} fields"
 echo "check-web-logs: PASS: request $REQ_ID was logged in s3://$LOG_BUCKET/$found with the kept fields only, and none of the probe's values"
-echo "check-web-logs: run '$0 $CONFIG --legacy' between 24 hours and $RETENTION_DAYS days from now to confirm no legacy log recorded it"
+if ((RETENTION_DAYS < 2)); then
+  echo "check-web-logs: logging.retentionDays is $RETENTION_DAYS, so --legacy cannot give a conclusive answer for this probe: legacy files may expire before they can be checked"
+else
+  echo "check-web-logs: run '$0 $CONFIG --legacy' between 24 hours and $RETENTION_DAYS days from now to confirm no legacy log recorded it"
+fi

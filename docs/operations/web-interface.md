@@ -55,16 +55,18 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
     this distribution; only that destination, and only into this bucket's `cloudfront-v2/`
     prefix; and a delivery only with this stack's tag. It may change or delete only a source,
     destination or delivery that carries the tag. It can put the tag on a delivery only as it
-    creates one, so it cannot claim a delivery that exists.
+    creates one, and on the source or destination only if they carry no other stack's, so it
+    cannot claim another stack's. It may read its own stack's status.
   - **What its code adds.** It refuses anything under its names that carries no tag or another
     stack's. It also refuses a request whose stack, names, distribution or bucket differ from
     those it was deployed with, or whose field list holds any field outside the kept ones, before
     it calls AWS. A delete request for another stack, name or endpoint is left alone. If a first deploy fails part way, it removes what it made and names anything
     it had to leave.
-  - **What it cannot tell apart.** Anyone allowed to invoke the function (`lambda:InvokeFunction`
-    on it) can ask it to delete this stack's delivery, as CloudFormation does when the stack is
-    deleted. That stops access logging until the next deploy; it can never add a sign-in code to
-    a log. Keep that permission to administrators.
+  - **Deletes.** It carries out a delete only while CloudFormation is deleting, rolling back or
+    cleaning up the stack, and refuses one at any other time, so a request from anyone else
+    allowed to invoke it (`lambda:InvokeFunction`) cannot switch logging off. One sent during
+    such a CloudFormation operation could; keep that permission to administrators. A request
+    can never add a sign-in code to a log.
 
 The configuration checks `web.hosting` against aws-cdk-lib's own list of regions:
 - Muster hosts the web interface in the commercial AWS partition only: its CloudFront setup and
@@ -132,9 +134,10 @@ scripts/check-web-logs.sh infrastructure/config/<env>.json
 - Run it again with `--legacy` between 24 hours and `logging.retentionDays` days later.
   CloudFront can deliver late legacy files for hours after legacy logging stops. This lists the
   legacy files written since the probe, and fails if any of them holds it. It refuses a probe
-  sent to another account, region, distribution or bucket. After `logging.retentionDays`, a file
-  that recorded the probe may have expired, so it reports the result as inconclusive (exit code
-  3): send a new probe.
+  sent to another account, region, distribution or bucket. Once a file that recorded the probe
+  may have expired (after `logging.retentionDays` as it was when the probe was sent, or as it is
+  now, whichever is shorter), it reports the result as inconclusive (exit code 3): send a new
+  probe. A conclusive answer needs `logging.retentionDays` of at least 2 when the probe is sent.
 
 If no record arrives, the delivery may have failed after the deploy: a missing record means a
 lost log, not lost evidence. Look at the delivery with

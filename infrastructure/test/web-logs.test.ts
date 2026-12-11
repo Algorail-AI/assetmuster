@@ -291,6 +291,9 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
       StringEquals: req,
       'ForAllValues:StringEquals': { 'aws:TagKeys': OWNER_TAG },
     };
+    const notAnother = {
+      StringEqualsIfExists: { [`aws:ResourceTag/${OWNER_TAG}`]: '${AWS::StackId}' },
+    };
     expect(norm(handlerStatements())).toEqual(
       norm([
         {
@@ -299,6 +302,7 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
           Resource: source,
           Condition: {
             ...taggedAsOwn,
+            ...notAnother,
             'ForAllValues:ArnEquals': { 'logs:LogGeneratingResourceArns': dist() },
             Null: { 'logs:LogGeneratingResourceArns': 'false' },
           },
@@ -309,6 +313,7 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
           Resource: destination,
           Condition: {
             ...taggedAsOwn,
+            ...notAnother,
             ArnEquals: {
               'logs:DeliveryDestinationResourceArn': `\${${logsBucket()}.Arn}/${WEB_LOG_PREFIX}`,
             },
@@ -329,8 +334,14 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
         {
           Effect: 'Allow',
           Action: 'logs:TagResource',
-          Resource: [logsArn('delivery', '${*}'), source, destination],
+          Resource: logsArn('delivery', '${*}'),
           Condition: taggedAsOwn,
+        },
+        {
+          Effect: 'Allow',
+          Action: 'logs:TagResource',
+          Resource: [source, destination],
+          Condition: { ...taggedAsOwn, ...notAnother },
         },
         {
           Effect: 'Allow',
@@ -368,8 +379,16 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
           Action: 'cloudfront:AllowVendedLogDeliveryForResource',
           Resource: dist(),
         },
+        // Its own stack's status, to tell CloudFormation's deletes from anyone else's.
+        { Effect: 'Allow', Action: 'cloudformation:DescribeStacks', Resource: '${AWS::StackId}' },
       ]),
     );
+  });
+
+  it('keeps the custom resource under one logical ID for good', () => {
+    // A new ID would create a second resource that takes the delivery over, then delete the old
+    // one, and with it the delivery. Renaming the construct must fail here first.
+    expect(custom()[0]).toBe('WebLogDeliveryResource');
   });
 
   it('waits for the bucket policy and the handler grants before it runs', () => {

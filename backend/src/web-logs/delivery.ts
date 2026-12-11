@@ -191,9 +191,17 @@ function whose(tags: Record<string, string>): string {
   return tags[OWNER_TAG] === undefined ? 'no owner tag' : `${OWNER_TAG} ${tags[OWNER_TAG]}`;
 }
 
+/** What of this stack's existed when a create began: a failed create removes only the rest. */
+interface Before {
+  source: boolean;
+  destination: boolean;
+  deliveries: Set<string>;
+}
+
 /**
- * Create or update the delivery. Returns the delivery's ID. On a failed create, removes what this
- * stack owns before failing: CloudFormation sends no delete for a resource whose create failed.
+ * Create or update the delivery. Returns the delivery's ID. On a failed create, removes what the
+ * attempt made before failing (CloudFormation sends no delete for a resource whose create
+ * failed), and keeps what was there before it: an earlier attempt's work, which may be serving.
  */
 export async function ensure(
   ports: DeliveryPorts,
@@ -206,6 +214,7 @@ export async function ensure(
     fieldDelimiter: FIELD_DELIMITER,
     suffixPath: props.suffixPath,
   };
+  let before: Before | undefined;
   try {
     // 1. Whatever holds these names must already be this stack's.
     const source = await ports.getSource(props.name);
@@ -226,6 +235,12 @@ export async function ensure(
         throw new Error(
           `delivery ${d.id} (from ${d.deliverySourceName} to ${d.deliveryDestinationArn}) is not this stack's (${whose(d.tags)}): refusing to repoint the logging it uses`,
         );
+
+    before = {
+      source: source !== undefined,
+      destination: destination !== undefined,
+      deliveries: new Set(existing.map((d) => d.id)),
+    };
 
     // 3. A source or destination in use cannot be repointed. If the distribution, the bucket
     // or the format changed, delete this stack's deliveries first, then re-make what moved.
@@ -272,16 +287,10 @@ export async function ensure(
     }
     return await ports.createDelivery(props.name, into, config, tags);
   } catch (err) {
-    if (!creating) throw err;
-    // Clean up from what is there now, not from what this attempt believes it made: a call can
-    // succeed and lose its answer. Only this stack's things are removed.
-    let left: string[];
-    try {
-      await remove(ports, props);
-      left = await leftover(ports, props);
-    } catch (cleanup) {
-      left = [`(the cleanup failed too: ${message(cleanup)})`];
-    }
+    // An update's failure is CloudFormation's to roll back; before the first write there is
+    // nothing of this attempt's to remove.
+    if (!creating || before === undefined) throw err;
+    const left = await undoCreate(ports, props, before);
     if (left.length === 0) throw err;
     throw new Error(`${message(err)}; left behind: ${left.join(', ')}`, { cause: err });
   }
@@ -289,17 +298,64 @@ export async function ensure(
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-/** What of this stack's is still there: after a cleanup, what something else still uses. */
-export async function leftover(ports: DeliveryPorts, props: Owner): Promise<string[]> {
+/**
+ * Remove what a failed create made, from what is there now rather than what the attempt believes
+ * it made (a call can succeed and lose its answer). Returns what of the attempt's is still there,
+ * read afresh even when the cleanup failed.
+ */
+async function undoCreate(ports: DeliveryPorts, props: WebLogProps, before: Before) {
+  const problems: string[] = [];
+  try {
+    const destination = await ports.getDestination(props.name);
+    const all = await ports.deliveries(props.name, destination?.arn);
+    const made = all.filter((d) => owned(d.tags, props) && !before.deliveries.has(d.id));
+    for (const d of made) await ports.deleteDelivery(d.id);
+    const kept = all.filter((d) => !made.includes(d));
+    if (
+      destination &&
+      owned(destination.tags, props) &&
+      !before.destination &&
+      !kept.some((d) => d.deliveryDestinationArn === destination.arn)
+    )
+      await ports.deleteDestination(props.name);
+    const source = await ports.getSource(props.name);
+    if (
+      source &&
+      owned(source.tags, props) &&
+      !before.source &&
+      !kept.some((d) => d.deliverySourceName === props.name)
+    )
+      await ports.deleteSource(props.name);
+  } catch (cleanup) {
+    problems.push(`(the cleanup failed too: ${message(cleanup)})`);
+  }
+  try {
+    problems.push(...(await leftover(ports, props, before)));
+  } catch (read) {
+    problems.push(`(what is left cannot be read: ${message(read)})`);
+  }
+  return problems;
+}
+
+/** What of this stack's is there, other than what existed before an attempt began. */
+export async function leftover(
+  ports: DeliveryPorts,
+  props: Owner,
+  before?: Before,
+): Promise<string[]> {
   const source = await ports.getSource(props.name);
   const destination = await ports.getDestination(props.name);
   const all = await ports.deliveries(props.name, destination?.arn);
   return [
-    ...all.filter((d) => owned(d.tags, props)).map((d) => `delivery ${d.id}`),
-    ...(destination && owned(destination.tags, props)
+    ...all
+      .filter((d) => owned(d.tags, props) && !before?.deliveries.has(d.id))
+      .map((d) => `delivery ${d.id}`),
+    ...(destination && owned(destination.tags, props) && !before?.destination
       ? [`delivery destination ${props.name}`]
       : []),
-    ...(source && owned(source.tags, props) ? [`delivery source ${props.name}`] : []),
+    ...(source && owned(source.tags, props) && !before?.source
+      ? [`delivery source ${props.name}`]
+      : []),
   ];
 }
 
