@@ -11,7 +11,7 @@ import {
   type Source,
   type WebLogProps,
 } from '../src/web-logs/delivery.js';
-import { deliveryRegion, handleEvent } from '../src/web-logs/delivery-handler.js';
+import { cloudWatchPorts, deliveryRegion, handleEvent } from '../src/web-logs/delivery-handler.js';
 
 const ACCOUNT = '111111111111';
 const STACK = `arn:aws:cloudformation:eu-west-1:${ACCOUNT}:stack/muster-test-web/1a2b`;
@@ -380,5 +380,138 @@ describe('the custom resource handler', () => {
       expect(() => deliveryRegion({ MUSTER_DELIVERY_REGION: bad })).toThrow(
         /MUSTER_DELIVERY_REGION/,
       );
+  });
+});
+
+/**
+ * CloudWatch Logs as it answers: the get and describe calls carry no tags, and only
+ * ListTagsForResource returns them (seen on the dev account). Commands are told apart by name.
+ */
+class AwsLikeLogs {
+  sources = new Map<string, { name: string; arn: string; resourceArns: string[] }>();
+  destinations = new Map<
+    string,
+    {
+      name: string;
+      arn: string;
+      outputFormat: string;
+      deliveryDestinationConfiguration: { destinationResourceArn: string };
+    }
+  >();
+  deliveries = new Map<
+    string,
+    { id: string; arn: string; deliverySourceName: string; deliveryDestinationArn: string }
+  >();
+  tags = new Map<string, Record<string, string>>();
+  private n = 0;
+
+  async send(command: { constructor: { name: string }; input: Record<string, unknown> }) {
+    const i = command.input as unknown as {
+      name: string;
+      id: string;
+      resourceArn: string;
+      outputFormat: string;
+      deliveryDestinationConfiguration: { destinationResourceArn: string };
+      deliverySourceName: string;
+      deliveryDestinationArn: string;
+      tags?: Record<string, string>;
+    };
+    const missing = () =>
+      Object.assign(new Error('missing'), { name: 'ResourceNotFoundException' });
+    switch (command.constructor.name) {
+      case 'GetDeliverySourceCommand': {
+        const s = this.sources.get(i.name);
+        if (!s) throw missing();
+        return { deliverySource: { ...s } };
+      }
+      case 'GetDeliveryDestinationCommand': {
+        const d = this.destinations.get(i.name);
+        if (!d) throw missing();
+        return { deliveryDestination: { ...d } };
+      }
+      case 'DescribeDeliveriesCommand':
+        return { deliveries: [...this.deliveries.values()].map((d) => ({ ...d })) };
+      case 'ListTagsForResourceCommand':
+        return { tags: this.tags.get(i.resourceArn) ?? {} };
+      case 'PutDeliverySourceCommand': {
+        const arn = `arn:aws:logs:us-east-1:${ACCOUNT}:delivery-source:${i.name}`;
+        this.sources.set(i.name, { name: i.name, arn, resourceArns: [i.resourceArn] });
+        if (i.tags && !this.tags.has(arn)) this.tags.set(arn, i.tags);
+        return {};
+      }
+      case 'PutDeliveryDestinationCommand': {
+        const arn = `arn:aws:logs:us-east-1:${ACCOUNT}:delivery-destination:${i.name}`;
+        const d = {
+          name: i.name,
+          arn,
+          outputFormat: i.outputFormat,
+          deliveryDestinationConfiguration: i.deliveryDestinationConfiguration,
+        };
+        this.destinations.set(i.name, d);
+        if (i.tags && !this.tags.has(arn)) this.tags.set(arn, i.tags);
+        return { deliveryDestination: { ...d } };
+      }
+      case 'CreateDeliveryCommand': {
+        const id = `live${++this.n}`;
+        const arn = `arn:aws:logs:us-east-1:${ACCOUNT}:delivery:${id}`;
+        this.deliveries.set(id, {
+          id,
+          arn,
+          deliverySourceName: i.deliverySourceName,
+          deliveryDestinationArn: i.deliveryDestinationArn,
+        });
+        if (i.tags) this.tags.set(arn, i.tags);
+        return { delivery: { ...this.deliveries.get(id) } };
+      }
+      case 'UpdateDeliveryConfigurationCommand':
+        if (!this.deliveries.has(i.id)) throw missing();
+        return {};
+      case 'DeleteDeliveryCommand':
+        if (!this.deliveries.delete(i.id)) throw missing();
+        return {};
+      case 'DeleteDeliverySourceCommand':
+        if (!this.sources.delete(i.name)) throw missing();
+        return {};
+      case 'DeleteDeliveryDestinationCommand':
+        if (!this.destinations.delete(i.name)) throw missing();
+        return {};
+      default:
+        throw new Error(`unexpected ${command.constructor.name}`);
+    }
+  }
+}
+
+describe('the CloudWatch Logs calls', () => {
+  const raw = {
+    Name: 'muster-test-web',
+    DistributionArn: DIST,
+    DestinationArn: DEST,
+    RecordFields: ['date', 'cs(User-Agent)'],
+    SuffixPath: '{DistributionId}/{yyyy}/{MM}/{dd}/{HH}',
+    StackId: STACK,
+  };
+
+  it('read ownership from the tags, which the get and describe answers leave out', async () => {
+    const aws = new AwsLikeLogs();
+    const ports = cloudWatchPorts(aws as never);
+    const made = await handleEvent({ RequestType: 'Create', ResourceProperties: raw }, ports);
+    // The next deploy's update, and a create retried after a lost answer, find their own work.
+    const updated = await handleEvent(
+      { RequestType: 'Update', PhysicalResourceId: 'muster-test-web', ResourceProperties: raw },
+      ports,
+    );
+    expect(updated.Data?.DeliveryId).toBe(made.Data?.DeliveryId);
+    const retried = await handleEvent({ RequestType: 'Create', ResourceProperties: raw }, ports);
+    expect(retried.Data?.DeliveryId).toBe(made.Data?.DeliveryId);
+    expect(aws.deliveries.size).toBe(1);
+    // Another stack's update is still refused.
+    await expect(
+      handleEvent({ RequestType: 'Update', ResourceProperties: { ...raw, StackId: OTHER } }, ports),
+    ).rejects.toThrow(/not this stack's/);
+    await handleEvent(
+      { RequestType: 'Delete', PhysicalResourceId: 'muster-test-web', ResourceProperties: raw },
+      ports,
+    );
+    expect(aws.sources.size + aws.destinations.size + aws.deliveries.size).toBe(0);
   });
 });

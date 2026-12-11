@@ -12,6 +12,7 @@ import {
   DescribeDeliveriesCommand,
   GetDeliveryDestinationCommand,
   GetDeliverySourceCommand,
+  ListTagsForResourceCommand,
   PutDeliveryDestinationCommand,
   PutDeliverySourceCommand,
   UpdateDeliveryConfigurationCommand,
@@ -57,28 +58,37 @@ async function gone(p: Promise<unknown>): Promise<void> {
   }
 }
 
-function delivery(d: SdkDelivery): Delivery {
-  return {
+export function cloudWatchPorts(logs: CloudWatchLogsClient): DeliveryPorts {
+  // The get and describe calls answer without tags (seen on CloudWatch Logs, December 2026), so
+  // every ownership check reads them here. A resource without an ARN has no tags to read.
+  const tagsOf = async (arn: string | undefined): Promise<Record<string, string>> => {
+    if (!arn) return {};
+    const r = await orUndefined(logs.send(new ListTagsForResourceCommand({ resourceArn: arn })));
+    return r?.tags ?? {};
+  };
+  const delivery = async (d: SdkDelivery): Promise<Delivery> => ({
     id: d.id ?? '',
     deliverySourceName: d.deliverySourceName ?? '',
     deliveryDestinationArn: d.deliveryDestinationArn ?? '',
-    tags: d.tags ?? {},
-  };
-}
-
-export function cloudWatchPorts(logs: CloudWatchLogsClient): DeliveryPorts {
+    tags: await tagsOf(d.arn),
+  });
   return {
     async getSource(name) {
       const r = await orUndefined(logs.send(new GetDeliverySourceCommand({ name })));
       const s = r?.deliverySource;
       return s
-        ? { name, arn: s.arn ?? '', resourceArns: s.resourceArns ?? [], tags: s.tags ?? {} }
+        ? {
+            name,
+            arn: s.arn ?? '',
+            resourceArns: s.resourceArns ?? [],
+            tags: await tagsOf(s.arn),
+          }
         : undefined;
     },
     async getDestination(name) {
       const r = await orUndefined(logs.send(new GetDeliveryDestinationCommand({ name })));
       const d = r?.deliveryDestination;
-      return d ? destination(name, d) : undefined;
+      return d ? destination(name, d, await tagsOf(d.arn)) : undefined;
     },
     async deliveries(sourceName, destinationArn) {
       // DescribeDeliveries can filter by source but not by destination, so read every page.
@@ -91,7 +101,7 @@ export function cloudWatchPorts(logs: CloudWatchLogsClient): DeliveryPorts {
             d.deliverySourceName === sourceName ||
             (destinationArn !== undefined && d.deliveryDestinationArn === destinationArn)
           )
-            out.push(delivery(d));
+            out.push(await delivery(d));
         nextToken = r.nextToken;
       } while (nextToken);
       return out;
@@ -112,7 +122,7 @@ export function cloudWatchPorts(logs: CloudWatchLogsClient): DeliveryPorts {
       );
       if (!r.deliveryDestination?.arn)
         throw new Error(`PutDeliveryDestination for ${name} returned no ARN`);
-      return destination(name, r.deliveryDestination);
+      return destination(name, r.deliveryDestination, tags);
     },
     async createDelivery(sourceName, destinationArn, config, tags) {
       const r = await logs.send(
@@ -156,15 +166,15 @@ function destination(
     arn?: string;
     outputFormat?: string;
     deliveryDestinationConfiguration?: { destinationResourceArn?: string };
-    tags?: Record<string, string>;
   },
+  tags: Record<string, string>,
 ): Destination {
   return {
     name,
     arn: d.arn ?? '',
     destinationResourceArn: d.deliveryDestinationConfiguration?.destinationResourceArn ?? '',
     outputFormat: d.outputFormat ?? '',
-    tags: d.tags ?? {},
+    tags,
   };
 }
 

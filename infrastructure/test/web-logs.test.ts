@@ -244,6 +244,12 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
           Condition: { StringEquals: own },
         },
         { Effect: 'Allow', Action: 'logs:DescribeDeliveries', Resource: '*' },
+        // The get and describe answers carry no tags: ownership is read here, changing nothing.
+        {
+          Effect: 'Allow',
+          Action: 'logs:ListTagsForResource',
+          Resource: [anyDelivery, source, destination],
+        },
         {
           Effect: 'Allow',
           Action: 'cloudfront:AllowVendedLogDeliveryForResource',
