@@ -489,7 +489,27 @@ const BUCKET_NAME = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 function evidenceCopy(raw: Record<string, unknown>): EvidenceCopyConfig | undefined {
   if (raw.evidenceCopy === undefined) return undefined;
   const v = section(raw.evidenceCopy, 'evidenceCopy', EVIDENCE_COPY_KEYS);
-  if (!requireBoolean(v.enabled, 'evidenceCopy.enabled')) return undefined;
+  if (!requireBoolean(v.enabled, 'evidenceCopy.enabled')) {
+    // Off, but what is written must still be a setting of the right form: no misspelling or
+    // wrong shape waits, unseen, for the day the copy is turned on.
+    if (v.account !== undefined && !/^[0-9]{12}$/.test(String(v.account)))
+      fail('evidenceCopy.account must be a 12-digit string');
+    if (v.region !== undefined && !REGION.test(String(v.region)))
+      fail('evidenceCopy.region does not look like an AWS region name');
+    if (v.bucketName !== undefined && !BUCKET_NAME.test(String(v.bucketName)))
+      fail(
+        'evidenceCopy.bucketName must be 3 to 63 lowercase letters, digits or hyphens, starting and ending with a letter or digit',
+      );
+    if (v.lockDays !== undefined) requireRange(v.lockDays, 'evidenceCopy.lockDays', 1, 36_500);
+    if (v.lockMode !== undefined && v.lockMode !== 'governance' && v.lockMode !== 'compliance')
+      fail("evidenceCopy.lockMode must be 'governance' or 'compliance'");
+    if (
+      v.restoreReaders !== undefined &&
+      (!Array.isArray(v.restoreReaders) || v.restoreReaders.length > 10)
+    )
+      fail('evidenceCopy.restoreReaders must be a list of at most 10 IAM role ARNs');
+    return undefined;
+  }
 
   const enc = section(raw.encryption, 'encryption', ['customerManagedKey']);
   if (enc.customerManagedKey === true)
@@ -915,7 +935,10 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   }
   checkRestore(config);
   // ADR-0011's one-time conversion was removed with ADR-0017, which requires a fresh deployment.
-  if (arc.legacyConversion === true) {
+  if (
+    arc.legacyConversion !== undefined &&
+    requireBoolean(arc.legacyConversion, 'archive.legacyConversion')
+  ) {
     fail(
       'archive.legacyConversion was removed: ADR-0017 requires a fresh deployment, so there is nothing to convert',
     );
@@ -974,6 +997,68 @@ function clearance(value: unknown): ClearanceMap {
   }
 }
 
+/**
+ * The first key set twice in one object of a JSON text, by its path, or undefined. JSON.parse
+ * keeps the last, so a second, forgotten `adminApi` would quietly replace the first. The text
+ * has already parsed, so this only tracks strings, nesting and commas.
+ */
+export function duplicateKey(text: string): string | undefined {
+  type Frame = {
+    obj: boolean;
+    keys: Set<string>;
+    path: string;
+    key: string;
+    index: number;
+    expectKey: boolean;
+  };
+  const stack: Frame[] = [];
+  const childPath = (f: Frame | undefined): string =>
+    f === undefined
+      ? ''
+      : f.obj
+        ? f.path
+          ? `${f.path}.${f.key}`
+          : f.key
+        : `${f.path}[${f.index}]`;
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      const str = JSON.parse(text.slice(i, j + 1)) as string;
+      i = j + 1;
+      const top = stack[stack.length - 1];
+      if (top?.obj && top.expectKey) {
+        if (top.keys.has(str)) return top.path ? `${top.path}.${str}` : str;
+        top.keys.add(str);
+        top.key = str;
+        top.expectKey = false;
+      }
+      continue;
+    }
+    if (c === '{' || c === '[') {
+      const path = childPath(stack[stack.length - 1]);
+      stack.push({
+        obj: c === '{',
+        keys: new Set(),
+        path,
+        key: '',
+        index: 0,
+        expectKey: c === '{',
+      });
+    } else if (c === '}' || c === ']') {
+      stack.pop();
+    } else if (c === ',') {
+      const top = stack[stack.length - 1];
+      if (top?.obj) top.expectKey = true;
+      else if (top) top.index += 1;
+    }
+    i += 1;
+  }
+  return undefined;
+}
+
 /** Load and validate the config file at `path` (relative paths resolve from the CDK app directory). */
 export function loadConfig(path: string): DeploymentConfig {
   let text: string;
@@ -988,5 +1073,7 @@ export function loadConfig(path: string): DeploymentConfig {
   } catch (err) {
     fail(`${path} is not valid JSON: ${(err as Error).message}`);
   }
+  const twice = duplicateKey(text);
+  if (twice !== undefined) fail(`${twice} is set twice in ${path}: only one may be written`);
   return parseConfig(raw);
 }

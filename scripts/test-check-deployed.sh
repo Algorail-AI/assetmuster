@@ -28,7 +28,8 @@ case " $* " in
       [[ -e $F/malformed ]] && { echo '{"Stacks": [{}]}'; exit 0; }
       jq '{Stacks: [.]}' "$F/deployed/$name.desc.json"
     else
-      echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id $name does not exist" >&2; exit 254
+      [[ -e $F/oddmissing ]] && { echo "An error occurred (AccessDenied): Stack with id $name does not exist in this view" >&2; exit 254; }
+      printf '\nAn error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id %s does not exist\n' "$name" >&2; exit 254
     fi ;;
   *" cloudformation get-template "*)
     [[ -e $F/notemplate ]] && { echo "An error occurred (Throttling)" >&2; exit 254; }
@@ -59,7 +60,15 @@ fixture() {
     def n($t): "\($p)-\($e)-\($t)";'
   jq -n --arg p "$p" --arg e "$e" "$lib"' {Resources: {
       Observations: table(n("observations")), InventoryG1: table(n("inventory-g1")), Control: table(n("control")),
-      Evidence: ({Type: "AWS::S3::Bucket", Properties: {}} + kept), EvidencePolicy: ({Type: "AWS::S3::BucketPolicy", Properties: {}} + kept),
+      AccessLogs: ({Type: "AWS::S3::Bucket", Properties: {}} + kept),
+      Evidence: ({Type: "AWS::S3::Bucket", Properties: {ReplicationConfiguration: {Role: {"Fn::GetAtt": ["CopyRole", "Arn"]},
+        Rules: [{Id: "evidence-copy", Priority: 1, Status: "Enabled", Filter: {Prefix: ""}, DeleteMarkerReplication: {Status: "Disabled"},
+          Destination: {Bucket: {"Fn::Join": ["", ["arn:", {Ref: "AWS::Partition"}, ":s3:::\(n("evidence-copy"))"]]}, Metrics: {Status: "Enabled"}}}]}}} + kept),
+      CopyRole: {Type: "AWS::IAM::Role", Properties: {}},
+      CopyRolePolicy: {Type: "AWS::IAM::Policy", Properties: {Roles: [{Ref: "CopyRole"}], PolicyDocument: {Statement: [
+        {Sid: "CopyToDestination", Effect: "Allow", Action: ["s3:ReplicateObject", "s3:ReplicateTags"], Resource: "*",
+         Condition: {StringEquals: {"aws:ResourceAccount": "123456789012"}}}]}}},
+      EvidencePolicy: ({Type: "AWS::S3::BucketPolicy", Properties: {}} + kept),
       DataKey: ({Type: "AWS::KMS::Key", Properties: {}} + kept)},
     Outputs: {ObservationsTableName: {Value: {Ref: "Observations"}}, InventoryTableName: {Value: {Ref: "InventoryG1"}},
       ControlTableName: {Value: {Ref: "Control"}}, EvidenceCopyBucketName: {Value: n("evidence-copy")}, EvidenceCopyRegion: {Value: "us-west-2"}}}' > "$A/$p-$e-storage.template.json"
@@ -83,6 +92,7 @@ fixture() {
           properties: {templateFile: "\($p)-\(.[0]).template.json"}, dependencies: ([.[2][] | "\($p)-\(.)"] + ["\($p)-\(.[0]).assets"])}})
       | from_entries + {"x.assets": {type: "cdk:asset-manifest"}})}' > "$A/manifest.json"
   local i=0 short region
+  P=$p E=$e
   for short in evidence-copy storage ingestion archive processing web; do
     name="$p-$e-$short" region=us-east-1; [[ $short == evidence-copy ]] && region=us-west-2
     i=$((i + 1))
@@ -90,16 +100,22 @@ fixture() {
     jq -n --arg n "$name" --arg r "$region" --arg i "$i" --arg p "$p" --arg e "$e" --slurpfile t "$A/$name.template.json" \
       '{StackName: $n, StackId: "arn:aws:cloudformation:\($r):123456789012:stack/\($n)/00000000-0000-0000-0000-00000000000\($i)",
         StackStatus: "UPDATE_COMPLETE", CreationTime: "2026-11-01T00:00:00.000000+00:00", LastUpdatedTime: "2026-12-01T00:00:00.000000+00:00",
-        Tags: [{Key: "muster:environment", Value: $e}, {Key: "muster:prefix", Value: $p}],
-        Outputs: [{OutputKey: "ControlTableName", OutputValue: "\($p)-\($e)-control"}]
-          + [($t[0].Outputs // {}) | to_entries[] | select(.value.Value | type == "string") | {OutputKey: .key, OutputValue: .value.Value}]}' > "$D/$name.desc.json"
+        Tags: [{Key: "muster:environment", Value: $e}, {Key: "muster:prefix", Value: $p}], Outputs: []}' > "$D/$name.desc.json"
+    resync "$short"
   done
-  P=$p E=$e
 }
 # new|dep|desc SHORT JQ: change one stack's synthesized template, deployed template or description.
 edit() { local f=$1 tmp="$TMP/edit.json"; shift; jq "$@" "$f" > "$tmp" && mv "$tmp" "$f"; }
 new() { local s=$1; shift; edit "$A/$P-$E-$s.template.json" "$@"; }
-dep() { local s=$1; shift; edit "$D/$P-$E-$s.template.json" "$@"; }
+# resync SHORT: the description's outputs, as CloudFormation resolves the deployed template's.
+resync() {
+  [[ -f $D/$P-$E-$1.desc.json ]] || return 0
+  edit "$D/$P-$E-$1.desc.json" --slurpfile t "$D/$P-$E-$1.template.json" '.Outputs = [($t[0].Outputs // {}) | to_entries[]
+    | {OutputKey: .key, OutputValue: (.value.Value | if type == "string" then .
+        elif type == "object" and (.Ref | type) == "string" then ($t[0].Resources[.Ref].Properties.TableName // null) else null end)}
+    | select(.OutputValue != null)]'
+}
+dep() { local s=$1; shift; edit "$D/$P-$E-$s.template.json" "$@" && resync "$s"; }
 desc() { local s=$1; shift; edit "$D/$P-$E-$s.desc.json" "$@"; }
 both() { new "$@"; dep "$@"; }
 cfg() { edit "$F/config.json" "$@"; }
@@ -123,7 +139,8 @@ fixture muster qa
 check deploy --all; passes "a deployment that matches what is deployed passes"
 [[ $(grep -c 'describe-stacks' "$F/log") -eq 6 && $(grep -c 'get-template' "$F/log") -eq 6 ]] &&
   grep -q 'describe-stacks --region us-west-2 --stack-name muster-qa-evidence-copy' "$F/log" &&
-  ok "every stack is read in its own region" || bad "calls: $(cat "$F/log")"
+  grep -q -- '--output json sts get-caller-identity --region us-west-2 ' "$F/log" &&
+  ok "every stack is read in its own region, and the account in a stack's region" || bad "calls: $(cat "$F/log")"
 check deploy muster-qa-web --exclusively; passes "a deploy of one stack passes when nothing differs"
 ! grep -qE 'dynamodb' "$F/log" && ok "only a switch reads DynamoDB" || bad "dynamodb read: $(grep dynamodb "$F/log")"
 
@@ -201,11 +218,11 @@ check deploy --all; refuses "a stale file that drops the live table" "the live i
 fixture muster qa
 both storage '.Resources.InventoryG2 = (.Resources.InventoryG1 | .Properties.TableName = "muster-qa-inventory-g2")'
 dep storage '.Outputs.InventoryTableName.Value.Ref = "InventoryG2"'
-for command in deploy "destroy"; do
-  check $command --all
-  if [[ $command == deploy ]]; then refuses "the stale swap" "would make muster-qa-inventory-g1 the live inventory table in place of muster-qa-inventory-g2"
-  else passes "destroy compares no generations (what it deletes is checked below)"; fi
+for policy in retain destroy; do
+  cfg --arg p "$policy" '.removalPolicy = $p'
+  check deploy --all; refuses "the stale swap (removalPolicy $policy)" "would make muster-qa-inventory-g1 the live inventory table in place of muster-qa-inventory-g2"
 done
+check destroy --all; passes "destroy compares no generations (what it deletes is checked below)"
 for fam in Observations Control; do
   fixture muster qa
   new storage --arg f "$fam" '.Resources[$f + "G2"] = (.Resources[$f] | .Properties.TableName += "-g2") | .Outputs[$f + "TableName"].Value.Ref = $f + "G2"'
@@ -270,13 +287,60 @@ switch_fixture; check deploy muster-qa-ingestion muster-qa-archive muster-qa-pro
 passes "a switch naming every consumer (storage comes with them)"
 switch_fixture; gone archive; unsynth archive; check deploy --all "${SW[@]}"; passes "a switch where a consumer was never deployed"
 # Resuming a switch that stopped part way: storage switched, processing updated by the switch itself.
-switch_fixture; dep storage '.Outputs.InventoryTableName.Value.Ref = "InventoryG2"'
-dep processing '.Resources.Worker.Properties.Environment.Variables.MUSTER_INVENTORY_TABLE = "muster-qa-inventory-g2"'
-desc processing '.LastUpdatedTime = "2026-12-05T12:00:00Z"'
-check deploy --all "${SW[@]}"; passes "the same switch run again after it stopped part way"
+resume_fixture() {
+  switch_fixture; dep storage '.Outputs.InventoryTableName.Value.Ref = "InventoryG2"'; desc storage '.LastUpdatedTime = "2026-12-05T11:00:00Z"'
+  dep processing '.Resources.Worker.Properties.Environment.Variables.MUSTER_INVENTORY_TABLE = "muster-qa-inventory-g2"'
+  desc processing '.LastUpdatedTime = "2026-12-05T11:05:00Z"'
+}
+resume_fixture; check deploy --all "${SW[@]}"; passes "the same switch run again after it stopped part way"
 dep processing '.Resources.Worker.Properties.Environment.Variables.MUSTER_INVENTORY_TABLE = "muster-qa-inventory-g1"'
 check deploy --all "${SW[@]}"; refuses "a resume where processing changed but still uses the old table" "changed after run r1 started"
-switch_fixture; dep storage '.Outputs.InventoryTableName.Value.Ref = "InventoryG2"'; check deploy --all --switch inventory:2:3 --rebuild-run r1
+resume_fixture; desc processing '.LastUpdatedTime = "2026-12-05T10:50:00Z"'; check deploy --all "${SW[@]}"
+refuses "a resume where processing changed before storage switched" "changed after run r1 started"
+resume_fixture; desc storage '.LastUpdatedTime = "2026-12-05T09:00:00Z"'; check deploy --all "${SW[@]}"
+refuses "a resume whose storage switch is older than the run" "changed after run r1 started"
+resume_fixture; both storage 'del(.Resources.InventoryG1)'; check deploy --all "${SW[@]}" --allow storage/InventoryG1:remove
+refuses "a resume from a generation the storage stack no longer holds" "muster-qa-inventory-g1 is not in the deployed storage stack, so this is not the switch from it"
+# Processing moved to the new table before a first switch: the exception is for a resume only.
+switch_fixture; dep processing '.Resources.Worker.Properties.Environment.Variables.MUSTER_INVENTORY_TABLE = "muster-qa-inventory-g2"'
+desc processing '.LastUpdatedTime = "2026-12-05T11:05:00Z"'; desc storage '.LastUpdatedTime = "2026-12-05T11:00:00Z"'
+check deploy --all "${SW[@]}"; refuses "a first switch with processing changed since the run started, even onto the new table" "changed after run r1 started"
+# A switch must take storage along, and keep its old generation out of a rebuild's way.
+switch_fixture; check deploy muster-qa-ingestion muster-qa-archive muster-qa-processing --exclusively "${SW[@]}"
+refuses "a switch that leaves storage out" "muster-qa-storage must be deployed with the switch"
+switch_fixture; new processing '.Resources.Runner = {Type: "AWS::Lambda::Function", Properties: {Environment: {Variables: {
+  MUSTER_REBUILD_TARGET_TABLE: "muster-qa-inventory-g1", MUSTER_REBUILD_LIVE_TABLE: "muster-qa-inventory-g2"}}}}'
+check deploy --all "${SW[@]}"
+refuses "a switch that makes the old generation the next rebuild's target" "would make muster-qa-inventory-g1, which already holds an inventory generation, a rebuild's target"
+# Times that cannot be read stop the switch; none can make a rule vanish.
+switch_fixture; edit "$F/run.json" '.startedAt.S = "yesterday"'; check deploy --all "${SW[@]}"; refuses "a run start that cannot be read" "cannot read when run r1 started"
+switch_fixture; edit "$F/run.json" '.startedAt.S = "yesterday" | .stopped = {M: {}}'; rm "$F/tables/muster-qa-inventory-g2"
+check deploy --all "${SW[@]}"; refuses "a stopped run with an unreadable start and no target" "run r1 stopped" "muster-qa-inventory-g2 does not exist"
+switch_fixture; echo '"last week"' > "$F/tables/muster-qa-inventory-g2"; check deploy --all "${SW[@]}"; refuses "a creation time that cannot be read" "cannot read when muster-qa-inventory-g2 was created"
+switch_fixture; desc processing '.LastUpdatedTime = "soon"'; check deploy --all "${SW[@]}"; refuses "a processing change time that cannot be read" "cannot read when muster-qa-processing last changed"
+# The deployed outputs, which name the control table the run is read from, must be the template's.
+switch_fixture; desc storage '.Outputs |= map(if .OutputKey == "ControlTableName" then .OutputValue = "muster-qa-control-g7" else . end)'
+check deploy --all "${SW[@]}"; refuses "a storage stack whose outputs do not match its template" "the deployed storage stack's ControlTableName output (muster-qa-control-g7) does not match its template (muster-qa-control)"
+fixture muster qa; desc storage '.Outputs |= map(select(.OutputKey != "InventoryTableName"))'
+check deploy --all; refuses "a storage stack missing an output" "the deployed storage stack's InventoryTableName output (missing) does not match its template"
+# A rebuild's target is a fresh table, or the deployed runner's own (a run resumed).
+runner() { jq -n --arg t "$1" '{Type: "AWS::Lambda::Function", Properties: {Environment: {Variables: {MUSTER_REBUILD_TARGET_TABLE: $t, MUSTER_REBUILD_LIVE_TABLE: "muster-qa-inventory-g1"}}}}'; }
+fixture muster qa; new processing --argjson r "$(runner muster-qa-inventory-g1)" '.Resources.Runner = $r'
+check deploy --all; refuses "a rebuild into the live table" "would make muster-qa-inventory-g1, which already holds an inventory generation, a rebuild's target"
+fixture muster qa; dep storage '.Resources.InventoryG0 = (.Resources.InventoryG1 | .Properties.TableName = "muster-qa-inventory-g0")'
+both storage '.Resources.InventoryG0 = (.Resources.InventoryG1 | .Properties.TableName = "muster-qa-inventory-g0")'
+new processing --argjson r "$(runner muster-qa-inventory-g0)" '.Resources.Runner = $r'
+check deploy --all; refuses "a rebuild into a retained generation" "would make muster-qa-inventory-g0, which already holds"
+fixture muster qa; new storage '.Resources.InventoryG3 = (.Resources.InventoryG1 | .Properties.TableName = "muster-qa-inventory-g3")'
+new processing --argjson r "$(runner muster-qa-inventory-g3)" '.Resources.Runner = $r'
+check deploy --all; passes "a rebuild into a fresh generation"
+both storage '.Resources.InventoryG3 = (.Resources.InventoryG1 | .Properties.TableName = "muster-qa-inventory-g3")'
+dep processing --argjson r "$(runner muster-qa-inventory-g3)" '.Resources.Runner = $r'
+check deploy --all; passes "the same rebuild deployed again, to resume its run"
+fixture muster qa; new processing --argjson r "$(runner muster-qa-inventory-g3)" '.Resources.Runner = $r'
+check deploy muster-qa-web --exclusively; passes "a runner in a stack the deploy leaves alone is not judged"
+switch_fixture; dep storage '.Outputs.InventoryTableName.Value.Ref = "InventoryG2"'; desc storage '.LastUpdatedTime = "2026-12-05T11:00:00Z"'
+check deploy --all --switch inventory:2:3 --rebuild-run r1
 refuses "a --switch for the wrong generations after a switch" "does not match this deploy"
 
 # ---- Unpausing: only once every consumer uses the live tables.
@@ -287,13 +351,43 @@ check deploy --all; passes "unpausing after every consumer moved"
 dep ingestion '.Resources.Api.Properties.Environment.Variables.MUSTER_INVENTORY_TABLE = "muster-qa-inventory-g1"'
 check deploy --all; refuses "unpausing while a consumer still uses the old table" "processing would resume while muster-qa-ingestion still uses muster-qa-inventory-g1, not the live inventory table muster-qa-inventory-g2"
 check deploy muster-qa-web --exclusively; passes "a deploy that does not include processing does not unpause it"
+# An older commit's processing stack has no Paused output: it runs, so deploying it unpauses.
+new processing 'del(.Outputs.Paused)'
+check deploy --all; refuses "a processing template without a Paused output over a paused stack" "processing would resume while muster-qa-ingestion still uses muster-qa-inventory-g1"
+# A deployed consumer this deployment no longer holds still counts.
+unpause_fixture() {
+  switch_fixture; dep storage '.Outputs.InventoryTableName.Value.Ref = "InventoryG2"'
+  for s in processing ingestion; do dep "$s" '.Resources[] |= (if .Type == "AWS::Lambda::Function" then .Properties.Environment.Variables.MUSTER_INVENTORY_TABLE = "muster-qa-inventory-g2" else . end)'; done
+  new processing '.Outputs.Paused.Value = "false"'
+}
+unpause_fixture; dep archive '.Resources.Archiver.Properties.Environment.Variables.MUSTER_INVENTORY_TABLE = "muster-qa-inventory-g1"'; unsynth archive
+check deploy --all; refuses "unpausing while a consumer outside the deployment uses the old table" "processing would resume while muster-qa-archive still uses muster-qa-inventory-g1"
+unpause_fixture; dep ingestion '.Resources.Api.Properties.Environment.Variables.MUSTER_INVENTORY_TABLE = "somewhere-else"'
+check deploy --all; refuses "unpausing while a consumer uses a table of another name" "muster-qa-ingestion still uses somewhere-else"
+# Older consumers imported their tables: resolved through the storage stack's exports.
+unpause_fixture; dep storage '.Outputs.ExportControl = {Value: {Ref: "Control"}, Export: {Name: "muster-qa-storage:ExportsOutputRefControl"}}'
+dep archive '.Resources.Archiver.Properties.Environment.Variables.MUSTER_CONTROL_TABLE = {"Fn::ImportValue": "muster-qa-storage:ExportsOutputRefControl"}'
+check deploy --all; passes "unpausing with a consumer that imports its table from the storage stack"
+dep archive '.Resources.Archiver.Properties.Environment.Variables.MUSTER_CONTROL_TABLE = {"Fn::ImportValue": "muster-qa-storage:SomethingElse"}'
+check deploy --all; refuses "unpausing with a consumer whose table cannot be read" "cannot read which control table muster-qa-archive uses"
+# Discarding a rebuild and unpausing in one deploy: the deployed runner's target is not a live table.
+fixture muster qa; both processing '.Outputs.Paused.Value = "true"'
+both storage '.Resources.InventoryG2 = (.Resources.InventoryG1 | .Properties.TableName = "muster-qa-inventory-g2")'
+dep processing --argjson r "$(runner muster-qa-inventory-g2)" '.Resources.Runner = $r'
+new storage 'del(.Resources.InventoryG2)'; new processing '.Outputs.Paused.Value = "false"'
+check deploy --all --allow storage/InventoryG2:remove; passes "discarding a rebuild and unpausing in the same deploy"
 
 # ---- Rules 2 and 3: removals, renames and deletability, each by name.
-fixture muster qa; new storage 'del(.Resources.Evidence)'
-check deploy --all; refuses "removing a bucket" "muster-qa-storage would remove its AWS::S3::Bucket Evidence; if that is intended, name it with --allow storage/Evidence:remove"
-check deploy --all --allow storage/Evidence:remove; passes "removing a bucket, named"
-check deploy --all --allow storage/Evidence:remove --allow storage/Evidence:deletable
-refuses "an override that matches nothing, beside one that does" "--allow storage/Evidence:deletable matches nothing this deploy would do"
+fixture muster qa; new storage 'del(.Resources.AccessLogs)'
+check deploy --all; refuses "removing a bucket" "muster-qa-storage would remove its AWS::S3::Bucket AccessLogs; if that is intended, name it with --allow storage/AccessLogs:remove"
+check deploy --all --allow storage/AccessLogs:remove
+[[ $rc -eq 0 && $(<"$TMP/out") == *"allowed by --allow storage/AccessLogs:remove: muster-qa-storage would remove its AWS::S3::Bucket AccessLogs"* ]] &&
+  ok "removing a bucket, named: the change it allows is printed" || bad "named removal ($rc): $(<"$TMP/out")"
+check deploy --all --allow storage/AccessLogs:remove --allow storage/AccessLogs:deletable
+refuses "an override that matches nothing, beside one that does" "--allow storage/AccessLogs:deletable matches nothing this deploy would do"
+check deploy muster-qa-web --exclusively; passes "a removal in a stack the deploy leaves alone is not judged"
+check deploy muster-qa-web --exclusively --allow storage/AccessLogs:remove
+refuses "an override for a stack the deploy leaves alone" "--allow storage/AccessLogs:remove matches nothing"
 fixture muster qa; new storage 'del(.Resources.DataKey)'; check deploy --all --allow storage/DataKey:remove
 refuses "removing the KMS key, even with --allow" "would lose its KMS key DataKey" "--allow storage/DataKey:remove matches nothing"
 fixture muster qa; new storage '.Resources.Evidence.DeletionPolicy = "Delete"'
@@ -304,6 +398,8 @@ check deploy --all; refuses "a missing UpdateReplacePolicy counts as Delete (a b
 fixture muster qa; new processing 'del(.Resources.WorkerLogs.DeletionPolicy)'
 check deploy --all; refuses "a retained log group made deletable" "muster-qa-processing would make its AWS::Logs::LogGroup WorkerLogs (/muster/qa/worker) deletable"
 fixture muster qa; new storage '.Resources.Evidence.DeletionPolicy = "RetainExceptOnCreate"'; check deploy --all; passes "RetainExceptOnCreate still retains"
+fixture muster qa; new storage '.Resources.AccessLogs.DeletionPolicy = "Snapshot"'
+check deploy --all; refuses "Snapshot does not retain: the resource is deleted after it" "would make its AWS::S3::Bucket AccessLogs deletable"
 fixture muster qa; dep storage '.Resources.Evidence.DeletionPolicy = "Delete" | .Resources.Evidence.UpdateReplacePolicy = "Delete"'
 check deploy --all; passes "making a resource retained needs no override"
 fixture muster qa; new web '.Resources.Site.Properties.BucketName = "muster-qa-site"'
@@ -317,19 +413,32 @@ check deploy --all --allow evidence-copy/Copy:deletable
 refuses "a deletable copy bucket, even with --allow" "a copy bucket is never made deletable" "matches nothing"
 fixture muster qa; new web 'del(.Resources.Distribution)'; check deploy --all; passes "removing a stateless resource needs no override"
 # Where evidence replicates: a main-account deploy that points at another copy bucket.
-fixture muster qa; new storage '.Outputs.EvidenceCopyBucketName.Value = "muster-qa-elsewhere"'
+elsewhere='.Outputs.EvidenceCopyBucketName.Value = "muster-qa-elsewhere"
+  | .Resources.Evidence.Properties.ReplicationConfiguration.Rules[0].Destination.Bucket["Fn::Join"][1][2] = ":s3:::muster-qa-elsewhere"'
+norepl='del(.Outputs.EvidenceCopyBucketName, .Outputs.EvidenceCopyRegion, .Resources.Evidence.Properties.ReplicationConfiguration, .Resources.CopyRolePolicy, .Resources.CopyRole)'
+fixture muster qa; new storage "$elsewhere"
 check deploy muster-qa-storage --exclusively
-refuses "replication pointed at another bucket" "would replicate evidence to muster-qa-elsewhere (us-west-2) instead of muster-qa-evidence-copy (us-west-2)" "--allow storage/EvidenceCopy:redirect"
-check deploy --all --allow storage/EvidenceCopy:redirect; passes "the same, named"
+refuses "replication pointed at another bucket" "would replicate evidence to muster-qa-elsewhere (us-west-2, account 123456789012) instead of muster-qa-evidence-copy (us-west-2, account 123456789012)" "--allow storage/EvidenceCopy:redirect"
+check deploy --all --allow storage/EvidenceCopy:redirect
+[[ $rc -eq 0 && $(<"$TMP/out") == *"allowed by --allow storage/EvidenceCopy:redirect: this deploy would replicate evidence to muster-qa-elsewhere"* ]] &&
+  ok "the same, named: where evidence will go is printed" || bad "named redirect ($rc): $(<"$TMP/out")"
+check deploy muster-qa-web --exclusively; passes "a redirect in a stack the deploy leaves alone is not judged"
 fixture muster qa; new storage '.Outputs.EvidenceCopyRegion.Value = "eu-west-1"'; check deploy --all; refuses "replication moved to another region" "instead of"
-fixture muster qa; new storage 'del(.Outputs.EvidenceCopyBucketName, .Outputs.EvidenceCopyRegion)'
-check deploy --all; refuses "replication turned off" "would stop replicating evidence to muster-qa-evidence-copy (us-west-2)"
-fixture muster qa; dep storage 'del(.Outputs.EvidenceCopyBucketName, .Outputs.EvidenceCopyRegion)'; check deploy --all; passes "replication turned on"
+fixture muster qa; new storage '.Resources.CopyRolePolicy.Properties.PolicyDocument.Statement[0].Condition.StringEquals["aws:ResourceAccount"] = "210987654321"'
+check deploy --all; refuses "the copy moved to another account under the same bucket name" "account 210987654321) instead of muster-qa-evidence-copy (us-west-2, account 123456789012)"
+fixture muster qa; new storage '.Resources.Evidence.Properties.ReplicationConfiguration.Rules[0].Destination.Account = "210987654321"'
+check deploy --all; refuses "a replication rule given another destination account" "instead of"
+fixture muster qa; new storage "$norepl"
+check deploy --all; refuses "replication turned off" "would stop replicating evidence to muster-qa-evidence-copy (us-west-2, account 123456789012)"
+check deploy --all --allow storage/EvidenceCopy:redirect; passes "replication turned off, named"
+fixture muster qa; dep storage "$norepl"; check deploy --all; passes "replication turned on"
 
 # ---- IAM administration routes, read from the templates.
 fixture muster qa; new ingestion '.Resources.IamRead = {Type: "AWS::ApiGatewayV2::Route", Properties: {RouteKey: "GET /iam/v1/sources", AuthorizationType: "AWS_IAM"}}'
 check deploy --all; refuses "IAM routes turned on over a deployment without them" "would serve IAM-authorized administration routes, which the deployed muster-qa-ingestion does not" "--allow ingestion/IamRoutes:enable"
 check deploy --all --allow ingestion/IamRoutes:enable; passes "the same, named"
+check deploy muster-qa-web --exclusively; passes "IAM routes in a stack the deploy leaves alone are not judged"
+check deploy muster-qa-web --exclusively --allow ingestion/IamRoutes:enable; refuses "an IAM override for a deploy that leaves ingestion alone" "matches nothing"
 dep ingestion '.Resources.IamRead = {Type: "AWS::ApiGatewayV2::Route", Properties: {RouteKey: "GET /iam/v1/sources", AuthorizationType: "AWS_IAM"}}'
 new ingestion '.Resources.IamWrite = {Type: "AWS::ApiGatewayV2::Route", Properties: {RouteKey: "POST /iam/v1/sources", AuthorizationType: "AWS_IAM"}}'
 check deploy --all; passes "another IAM route where IAM routes are already served"
@@ -341,6 +450,8 @@ fixture muster qa; new ingestion '.Resources.Old = {Type: "AWS::ApiGateway::Meth
 check deploy --all; refuses "a REST API method with IAM authorization" "would serve IAM-authorized administration routes"
 fixture muster qa; new ingestion '.Resources.Read.Properties.AuthorizationType = {"Fn::If": ["c", "AWS_IAM", "JWT"]}'
 check deploy --all --allow ingestion/IamRoutes:enable; refuses "routes whose authorization cannot be read" "cannot read how muster-qa-ingestion's API routes are authorized"
+fixture muster qa; new ingestion '.Resources.Api2 = {Type: "AWS::ApiGatewayV2::Api", Properties: {Body: {openapi: "3.0.1"}}}'
+check deploy --all; refuses "an API defined by an embedded document" "cannot read how muster-qa-ingestion's API routes are authorized"
 
 # ---- destroy: what a retain configuration keeps must already be kept, and what goes is listed.
 fixture muster qa; check destroy --all
@@ -348,6 +459,8 @@ fixture muster qa; check destroy --all
 fixture muster qa; dep storage '.Resources.InventoryG1.DeletionPolicy = "Delete"'
 check destroy --all; refuses "destroy with a retain file over a deletable table" "destroying muster-qa-storage would delete its AWS::DynamoDB::Table InventoryG1 (muster-qa-inventory-g1), which this configuration keeps"
 check destroy --all --allow storage/InventoryG1:deletable; refuses "no --allow lifts a destroy refusal" "which this configuration keeps" "matches nothing this destroy would do"
+fixture muster qa; dep storage '.Resources.AccessLogs.DeletionPolicy = "Delete"'; check destroy --all
+refuses "destroy with a retain file over a deletable bucket" "destroying muster-qa-storage would delete its AWS::S3::Bucket AccessLogs, which this configuration keeps"
 fixture muster qa; dep storage '.Resources.EvidencePolicy.DeletionPolicy = "Delete"'; check destroy --all
 refuses "destroy with a retain file over a deletable bucket policy" "would delete its AWS::S3::BucketPolicy EvidencePolicy"
 fixture muster qa; dep processing '.Resources.WorkerLogs.DeletionPolicy = "Delete"'; check destroy muster-qa-processing
@@ -360,9 +473,11 @@ check destroy muster-qa-evidence-copy; refuses "destroying a stack takes what de
 check destroy muster-qa-evidence-copy --exclusively; passes "unless --exclusively"
 fixture muster qa; cfg '.removalPolicy = "destroy"'
 for s in evidence-copy storage ingestion archive processing web; do both "$s" '.Resources[] |= del(.DeletionPolicy, .UpdateReplacePolicy)'; done
+both storage '.Resources.Global = {Type: "AWS::DynamoDB::GlobalTable", Properties: {TableName: "muster-qa-global"}}'
 check destroy --all
 out=$(<"$TMP/out")
 [[ $rc -eq 0 && $out == *"this destroy deletes:"* && $out == *"muster-qa-storage: Table InventoryG1 (muster-qa-inventory-g1)"* &&
+  $out == *"muster-qa-storage: GlobalTable Global (muster-qa-global)"* &&
   $out == *"muster-qa-evidence-copy: Bucket Copy (muster-qa-evidence-copy)"* && $out == *"muster-qa-processing: LogGroup WorkerLogs (/muster/qa/worker)"* ]] &&
   ok "a destroy lists every table, bucket and log group it deletes" || bad "destroy listing ($rc): $out"
 check destroy --all --switch inventory:1:2 --rebuild-run r1; cannot "--switch on destroy" "--switch is for deploy"
@@ -376,5 +491,29 @@ check deploy --all --allow 'storage/Evidence:drop'; cannot "an unknown operation
 check deploy --all --adopt muster-qa-web; cannot "--adopt with a stack name" "--adopt takes a stack ID"
 check deploy --all --frobnicate; cannot "an unknown option" "unknown option --frobnicate"
 check deploy 'muster-qa-web;x'; cannot "a stack name with a ;" "not a stack name"
+check deploy --all --switch inventory:01:2 --rebuild-run r1; cannot "a generation with a leading zero" "without leading zeros"
+check deploy --all --switch inventory:2:2 --rebuild-run r1; cannot "a switch that names one generation twice" "names generation 2 twice"
+fixture muster qa; edit "$A/manifest.json" '.artifacts["muster-qa-extra"] = .artifacts["muster-qa-web"]'
+cp "$A/muster-qa-web.template.json" "$A/muster-qa-extra.template.json"
+edit "$A/manifest.json" '.artifacts["muster-qa-extra"].properties.templateFile = "muster-qa-extra.template.json"'
+check deploy --all; cannot "a stack this check does not know" "muster-qa-extra is not a stack of muster-qa this check knows"
+fixture muster qa; edit "$A/manifest.json" '.artifacts["muster-other-storage"] = .artifacts["muster-qa-storage"] | del(.artifacts["muster-qa-storage"])'
+check deploy --all; cannot "another installation's stack in the deployment" "muster-other-storage is not a stack of muster-qa"
+fixture muster qa; edit "$A/manifest.json" '.artifacts["muster-qa-web"].environment = "aws://123456789012/unknown-region"'
+check deploy --all; cannot "an unresolved region" "has no account and region (aws://123456789012/unknown-region)"
+fixture muster qa; edit "$A/manifest.json" '.artifacts.nested = {type: "cdk:cloud-assembly", properties: {directoryName: "x"}}'
+check deploy --all; cannot "a nested assembly" "cannot read the stacks"
+fixture muster qa; new web '.Resources.Child = {Type: "AWS::CloudFormation::Stack", Properties: {TemplateURL: "x"}}'
+check deploy --all; cannot "a nested stack" "holds a nested stack"
+fixture muster qa; desc web '.StackId = "arn:aws:cloudformation:us-east-1:123456789012:stack/muster-qa-storage/00000000-0000-0000-0000-000000000002"'
+check deploy --all; cannot "a description of another stack" "cannot read muster-qa-web's description"
+fixture muster qa; desc web '.StackName = "muster-qa-storage"'
+check deploy --all; cannot "a description under another name" "cannot read muster-qa-web's description"
+fixture muster qa; gone web; touch "$F/oddmissing"
+check deploy --all; cannot "an error that only mentions a missing stack" "cannot read muster-qa-web from CloudFormation"
+# Text from deployed state reaches the terminal without control characters.
+switch_fixture; edit "$F/run.json" --arg p $'views\e[31mRED' '.phase.S = $p'; check deploy --all "${SW[@]}"
+[[ $rc -eq 1 && $(<"$TMP/out") == *"phase views?[31mRED"* && $(<"$TMP/out") != *$'\e'* ]] &&
+  ok "control characters in deployed state are printed harmlessly" || bad "control characters ($rc): $(<"$TMP/out" | od -c | head -3)"
 
 [[ $fails -eq 0 ]] && echo "PASS check-deployed" || { echo "FAIL check-deployed: $fails"; exit 1; }

@@ -44,7 +44,9 @@ cp infrastructure/config/dev.example.json infrastructure/config/prod.json
 
 Edit `account`, `region`, `namePrefix`, and `environment`. For anything beyond development set
 `removalPolicy` to `retain` and consider `encryption.customerManagedKey: true`. Set
-`fipsEndpoints: true` where FIPS-validated service endpoints are required (GovCloud). The `web`
+`fipsEndpoints: true` where FIPS-validated service endpoints are required (GovCloud); it sets
+the endpoints Muster's own functions use. Your own commands, `deploy.sh` and its check among
+them, use FIPS endpoints when you set `AWS_USE_FIPS_ENDPOINT=true` in your environment. The `web`
 and `adminApi` settings are described under [People sign-in](#people-sign-in), `clearance` under
 [Field clearance](#field-clearance), and `evidenceCopy` under [Evidence copy](#evidence-copy).
 The file is gitignored; the reference for every setting is `infrastructure/lib/config.ts`.
@@ -87,7 +89,8 @@ is relative to `infrastructure/`.
 
 A setting Muster does not know, at any level, is refused with its path, so a misspelling cannot
 quietly fall back to a default: `inventory.tableGenration is not a setting`. So is a section that
-is not an object. `$comment` is allowed at the top level only. `adminApi`, when present, is an
+is not an object, a key written twice in one object, and a malformed setting of a section that is
+turned off. `$comment` is allowed at the top level only. `adminApi`, when present, is an
 object, such as `{"iamRoutes": false}`; `"adminApi": false` is refused. `namePrefix` may not
 begin with `aws` or `ssm`: SSM reserves both for parameter names, and Muster's parameters are
 named `/<namePrefix>/...`.
@@ -206,17 +209,24 @@ which say which installation it belongs to.
 Before CloudFormation sees a `deploy` or `destroy`, `deploy.sh` compares what it is about to do
 with what is deployed, and refuses a change that could lose data or widen access unless you name
 that change (INV-DEP3, `scripts/check-deployed.sh`). It runs on both paths, disposable and
-checked, and only reads. `diff` and `bootstrap` do not run it.
+checked, and only reads. A disposable deploy runs your working folder's copy of it; any other runs
+the copy in `main`'s latest commit, whatever commit it deploys. `diff` and `bootstrap` do not run
+it.
 
 **What it needs.** The AWS CLI version 2 and `jq`, and read permissions for whoever deploys:
 `cloudformation:DescribeStacks` and `cloudformation:GetTemplate` on the deployment's stacks, and
 for an inventory switch `dynamodb:GetItem` on the control table and `dynamodb:DescribeTable` on
 the new inventory table. It uses the deploy's own profile and AWS settings,
-`AWS_USE_FIPS_ENDPOINT` included. It reads every stack of the deployment, whichever ones the
-command names, in a few seconds.
+`AWS_USE_FIPS_ENDPOINT` included, from the folder CDK runs in. A CDK settings file that names a
+profile of its own (`"profile"` in `cdk.json` or `~/.cdk.json`) is refused, because the check
+would not read with it: pass `--profile` instead. It reads every stack of the deployment,
+whichever ones the command names, in a few seconds, and stops on any it does not know (only
+Muster's six stacks, with no nested stack). A stack that cannot be read stops it too: only
+CloudFormation's own "does not exist" makes a stack new.
 
 **What it refuses.** Each refusal is printed with its reason and, where there is one, the exact
-option that allows it. After a refusal nothing is deployed.
+option that allows it. After a refusal nothing is deployed. Every change an override allows is
+printed too, so you see what you allowed.
 
 - **Another installation's stacks.** A deployed stack whose tags name another prefix or
   environment is never touched. (Prefix `muster` with environment `qa-dev`, and prefix
@@ -237,31 +247,40 @@ option that allows it. After a refusal nothing is deployed.
   was never run, deleted with `delete-stack`.
 - **The live tables moving.** The live observations, control and inventory tables must stay
   live, and every retained generation must stay. A stale configuration file is the usual cause.
-  Adding a generation, as a rebuild does, is fine. This is judged from the storage template even
+  Adding a generation, as a rebuild does, is fine, but a rebuild's target must be a fresh one:
+  never the live table or a retained generation. This is judged from the storage template even
   when the deploy names another stack alone, so a deploy of the ingestion stack cannot quietly
-  point it at other tables. Making a rebuilt inventory generation live needs `--switch` (see
+  point it at other tables. The deployed storage stack's table outputs must also match its
+  template. Making a rebuilt inventory generation live needs `--switch` (see
   [Rebuilding the inventory](#rebuilding-the-inventory)); only `scripts/restore.sh` switches the
   observations or control table.
 - **Removing a table, bucket, KMS key or user pool** from a stack:
   `--allow <stack>/<logical ID>:remove`. A KMS key is never removed.
 - **Making a kept resource deletable**, of any kind, log groups and bucket policies included: a
-  deletion or replacement policy going from `Retain` to `Delete` (none counts as `Delete`) needs
+  deletion or replacement policy going from `Retain` to `Delete` (none, and `Snapshot`, which
+  deletes the resource after the snapshot, count as `Delete`) needs
   `--allow <stack>/<logical ID>:deletable`. A copy bucket is never made deletable.
 - **Renaming a bucket**, which replaces it with an empty one: `--allow <stack>/<logical ID>:rename`.
   A copy bucket is never renamed: the new copy would start without the old one's versions.
 - **Replicating evidence elsewhere**, or no longer replicating it:
-  `--allow storage/EvidenceCopy:redirect` (see [Moving the copy](#moving-the-copy)).
+  `--allow storage/EvidenceCopy:redirect` (see [Moving the copy](#moving-the-copy)). "Where" is
+  the copy's bucket, its region and its account, read from the replication rule and the
+  replication role's permissions as well as the stack's outputs, so moving the copy to another
+  account under the same bucket name counts.
 - **Serving the IAM administration routes** where the deployed API does not:
   `--allow ingestion/IamRoutes:enable`. Both sides are read from the templates, so an older
   commit, whose administration routes were themselves IAM-signed, is judged by what it would
   deploy.
 - **Unpausing processing** while a stack that uses the tables still uses others than the live
-  ones, as after a switch that stopped part way.
+  ones, as after a switch that stopped part way, or while a setting naming its tables cannot be
+  read. A processing stack from an older commit, which has no pause setting, counts as running.
 
 `<stack>` is the stack's last part (`storage`, `ingestion`, `archive`, `processing`, `web`,
 `evidence-copy`) or its full name, and `<logical ID>` is the resource's ID in the template, which
-the refusal prints. Name an override only for the change you mean: one that matches nothing
-refuses the deploy, so an override left in a command cannot allow something later.
+the refusal prints. An override applies only to the stacks the command deploys: a change in a
+stack it leaves alone is not judged, and an override for one matches nothing. Name an override
+only for the change you mean: one that matches nothing refuses the deploy, so an override left in
+a command cannot allow something later.
 
 **`destroy`** is checked for the account, the stacks' states and their tags. It lists every table,
 bucket and log group it deletes before CDK asks. With `removalPolicy: retain` it refuses when a
@@ -269,9 +288,10 @@ stack it destroys holds something the configuration keeps but the deployed stack
 (one deployed earlier under `destroy`, say), or a resource that empties buckets. Destroying a
 stack destroys the stacks that depend on it too, unless you add `--exclusively`.
 
-**An older commit** (`--commit`) is checked against the stacks as they are, and its configuration
-is first read with the rules of `main`'s latest commit, so an older, looser reader cannot accept
-a file that today's refuses.
+**An older commit** (`--commit`) is checked against the stacks as they are, by `main`'s latest
+check, and its configuration is first read with the rules of `main`'s latest commit, for a
+`deploy`, a `destroy` or a `run`, so an older, looser reader cannot accept a file that today's
+refuses.
 
 **Limits.** This is a guard in Muster's script, not a lock in AWS. It does not see CloudFormation
 or CDK run by hand, a second deploy that starts after its check (CDK's approval prompt included),
@@ -1625,7 +1645,8 @@ To move the copy to another region or account:
    The old copy bucket stays, with every version, until you retire it. A new bucket name in the
    same account and region is refused: the copy stack would replace its bucket, and the copy
    would start without the old versions.
-2. Run `scripts/evidence-copy-backfill.sh --all --verify`. `--all` re-sends files already copied
+2. Run `scripts/evidence-copy-backfill.sh <config> --all --verify`, with the configuration you
+   deployed in step 1. `--all` re-sends files already copied
    to the old copy.
 3. Retire the old copy only after `--verify` passes, and after its lock has run out.
 

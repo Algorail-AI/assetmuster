@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   controlTableName,
@@ -577,6 +580,56 @@ describe('deployment config', () => {
     expect(() => parseConfig({ ...valid, archive: { legacyConversion: true } })).toThrow(
       'archive.legacyConversion was removed',
     );
+    for (const bad of [{ $comment: 'x' }, 'true', 1, null])
+      expect(
+        () => parseConfig({ ...valid, archive: { legacyConversion: bad } }),
+        JSON.stringify(bad),
+      ).toThrow('archive.legacyConversion');
+  });
+
+  it('checks the settings of a disabled evidence copy too', () => {
+    expect(
+      parseConfig({ ...valid, evidenceCopy: { enabled: false, region: 'us-west-2' } }).evidenceCopy,
+    ).toBeUndefined();
+    const bad: [Record<string, unknown>, string][] = [
+      [{ account: 'x' }, 'evidenceCopy.account must be a 12-digit string'],
+      [{ region: { name: 'us-west-2' } }, 'evidenceCopy.region does not look like'],
+      [{ bucketName: 'Not A Bucket' }, 'evidenceCopy.bucketName must be'],
+      [{ lockDays: 'forever' }, 'evidenceCopy.lockDays'],
+      [{ lockMode: 'strict' }, 'evidenceCopy.lockMode must be'],
+      [
+        { restoreReaders: 'arn:aws:iam::123456789012:role/r' },
+        'evidenceCopy.restoreReaders must be',
+      ],
+    ];
+    for (const [setting, message] of bad)
+      expect(
+        () => parseConfig({ ...valid, evidenceCopy: { enabled: false, ...setting } }),
+        message,
+      ).toThrow(message);
+  });
+
+  it('refuses a configuration file that sets a key twice', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'muster-config-'));
+    try {
+      const file = join(dir, 'twice.json');
+      const body = JSON.stringify(valid).slice(1, -1);
+      writeFileSync(file, `{"adminApi": {"iamRoutes": false}, ${body}, "adminApi": {}}`);
+      expect(() => loadConfig(file)).toThrow('adminApi is set twice in');
+      writeFileSync(
+        file,
+        `{${body}, "adminApi": {"iamRoutes": false, "testSignIn": false, "iamRoutes": true}}`,
+      );
+      expect(() => loadConfig(file)).toThrow('adminApi.iamRoutes is set twice in');
+      // The same key in two different objects, and keys that only look alike, are fine.
+      writeFileSync(
+        file,
+        `{${body}, "adminApi": {"iamRoutes": false}, "$comment": "adminApi \\"x\\" iamRoutes", "web": {"allowedOrigins": [], "callbackUrls": [], "logoutUrls": []}}`,
+      );
+      expect(loadConfig(file).adminApi.iamRoutes).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('takes adminApi only as an object; leaving it out keeps the defaults', () => {

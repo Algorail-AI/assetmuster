@@ -37,9 +37,11 @@
 # Every deploy and destroy, disposable or checked, synthesizes into a temporary folder, runs the
 # deployed-state check (scripts/check-deployed.sh, INV-DEP3) on that result with your AWS settings,
 # and hands CDK exactly that result. The check is read-only, needs the aws CLI, and refuses what
-# would lose data or widen access unless an override names it. A checked deploy of a commit other
-# than main's latest also reads the configuration with main's latest rules first, so an older
-# commit's looser rules cannot accept a file today's refuse.
+# would lose data or widen access unless an override names it. On a checked configuration it runs
+# from the checked copy of main's latest commit, so its rules are today's whatever the commit
+# deployed. A checked deploy, destroy or run of a commit other than main's latest also reads the
+# configuration with main's latest rules first, so an older commit's looser rules cannot accept a
+# file today's refuse.
 # diff on a checked configuration is a preview of any commit, in the same kind of copy. It runs
 # that commit's code, so preview only commits you would run yourself (AGENTS.md: a branch from
 # outside the maintainers is data). run prepares the copy with every check and runs the operator
@@ -103,7 +105,8 @@ check_opt() {
     --adopt) [[ $2 =~ ^arn:[a-z-]+:cloudformation:[a-z0-9-]+:[0-9]{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]{36}$ ]] ||
         die "--adopt takes a stack ID (arn:...:cloudformation:...:stack/NAME/ID)" ;;
     --switch) [[ $COMMAND == deploy ]] || die "--switch is for deploy"
-      [[ $2 =~ ^inventory:[0-9]{1,6}:[0-9]{1,6}$ ]] || die "--switch takes inventory:FROM:TO" ;;
+      [[ $2 =~ ^inventory:([1-9][0-9]{0,5}):([1-9][0-9]{0,5})$ && ${BASH_REMATCH[1]} != "${BASH_REMATCH[2]}" ]] ||
+        die "--switch takes inventory:FROM:TO, two different generation numbers without leading zeros" ;;
     --rebuild-run) [[ $COMMAND == deploy ]] || die "--rebuild-run is for deploy"
       [[ $2 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "--rebuild-run takes a rebuild run ID" ;;
   esac
@@ -160,9 +163,19 @@ esac
 
 [[ $COMMAND != deploy && $COMMAND != destroy ]] || command -v aws >/dev/null ||
   die "the aws CLI is required: the deployed-state check reads what is deployed with it"
+# The deployed-state check: this working folder's for a disposable configuration, the checked copy
+# of main's latest commit's for any other (set below).
 CHECK="$ROOT/scripts/check-deployed.sh"
-[[ $COMMAND != deploy && $COMMAND != destroy ]] || [[ -f $CHECK && -f $ROOT/scripts/check-deployed.jq ]] ||
-  die "$CHECK is missing: deploy from a complete checkout"
+# cdk_profile DIR...: refuse a CDK settings file that names an AWS profile. CDK would deploy with
+# it, and the deployed-state check, which reads AWS with the aws CLI, would not.
+cdk_profile() {
+  local f
+  for f in "$@"; do
+    [[ -f $f ]] || continue
+    [[ $(jq -r 'if type == "object" and has("profile") then "set" else "" end' "$f" 2>/dev/null) != set ]] ||
+      die "$f names an AWS profile for CDK, which the deployed-state check would not use: remove it and pass --profile"
+  done
+}
 ENVIRONMENT=$(jq -r '.environment // ""' "$CONFIG")
 REMOVAL=$(jq -r '.removalPolicy // ""' "$CONFIG")
 DISPOSABLE=0
@@ -204,11 +217,19 @@ if [[ $DISPOSABLE -eq 1 && $COMMAND != bootstrap ]]; then
       ${CDK_ARGS[@]+"${CDK_ARGS[@]}"}) && rc=0 || rc=$?
     exit "$rc"
   fi
-  # Synthesized once, checked against what is deployed, and that result deployed or destroyed.
+  # Synthesized once, checked against what is deployed, and that result deployed or destroyed. The
+  # check runs where CDK does, so a relative AWS setting means the same file to both.
+  if [[ $COMMAND == deploy || $COMMAND == destroy ]]; then
+    [[ -f $CHECK && -f $ROOT/scripts/check-deployed.jq ]] || die "$CHECK is missing: deploy from a complete checkout"
+    cdk_profile "$ROOT/infrastructure/cdk.json" "${HOME:-/nonexistent}/.cdk.json"
+  fi
   (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk synth --quiet --app "$APP" \
     --output "$TMP/out" >&2) || die "synthesis failed; nothing deployed"
-  bash "$CHECK" "$TMP/out" "$CONFIG" "$COMMAND" ${SELECT[@]+"${SELECT[@]}"} ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"} ||
-    die "the deployed-state check refused or could not check this $COMMAND; nothing deployed"
+  if [[ $COMMAND == deploy || $COMMAND == destroy ]]; then
+    (cd "$ROOT/infrastructure" && bash "$CHECK" "$TMP/out" "$CONFIG" "$COMMAND" ${SELECT[@]+"${SELECT[@]}"} \
+      ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"}) ||
+      die "the deployed-state check refused or could not check this $COMMAND; nothing deployed"
+  fi
   (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$COMMAND" --app "$TMP/out" \
     ${CDK_ARGS[@]+"${CDK_ARGS[@]}"}) && rc=0 || rc=$?
   exit "$rc"
@@ -388,9 +409,10 @@ note "installing packages afresh in $TMP/src"
 (cd "$TMP/src" && in_env base pnpm install --frozen-lockfile --store-dir "$TMP/store" \
   --config.side-effects-cache=false >&2) || die "the package install failed; nothing deployed"
 
-# An older commit's rules may be looser than today's: a deploy or destroy of anything but main's
-# latest commit reads the configuration with main's latest rules too, in a checked copy of its own.
-if [[ ($COMMAND == deploy || $COMMAND == destroy) && $COMMIT != "$MAIN" ]]; then
+# An older commit's rules may be looser than today's: a deploy, destroy or run of anything but
+# main's latest commit reads the configuration with main's latest rules too, in a checked copy of
+# its own, which also holds the deployed-state check that judges it.
+if [[ ($COMMAND == deploy || $COMMAND == destroy || $COMMAND == run) && $COMMIT != "$MAIN" ]]; then
   note "reading the configuration with the rules of main's latest commit, $MAIN"
   copy_commit "$MAIN" "$TMP/main"
   (cd "$TMP/main" && in_env base pnpm install --frozen-lockfile --store-dir "$TMP/store" \
@@ -467,11 +489,16 @@ if [[ $WEB -eq 1 ]]; then
 fi
 
 # The step with your AWS settings reads the synthesized result only: no app code runs in it. The
-# deployed-state check runs first, from this checkout (so its rules are today's, whatever the
-# commit), reading AWS with your settings.
+# deployed-state check runs first, from the checked copy of main's latest commit (so its rules are
+# today's, whatever the commit), reading AWS with the same settings, from the same folder, as CDK.
 cdk_aws() { (cd "$TMP/src/infrastructure" && in_env aws MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$@"); }
 if [[ $COMMAND == deploy || $COMMAND == destroy ]]; then
-  (cd "$TMP" && in_env aws bash "$CHECK" "$TMP/out" "$CONFIG" "$COMMAND" ${SELECT[@]+"${SELECT[@]}"} \
+  CHECK_ROOT="$TMP/src"; [[ $COMMIT == "$MAIN" ]] || CHECK_ROOT="$TMP/main"
+  CHECK="$CHECK_ROOT/scripts/check-deployed.sh"
+  [[ -f $CHECK && -f $CHECK_ROOT/scripts/check-deployed.jq ]] ||
+    die "main's latest commit has no deployed-state check (scripts/check-deployed.sh); nothing deployed"
+  cdk_profile "$TMP/src/infrastructure/cdk.json"
+  (cd "$TMP/src/infrastructure" && in_env aws bash "$CHECK" "$TMP/out" "$CONFIG" "$COMMAND" ${SELECT[@]+"${SELECT[@]}"} \
     ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"}) ||
     die "the deployed-state check refused or could not check this $COMMAND; nothing deployed"
 fi
