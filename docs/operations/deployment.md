@@ -1928,7 +1928,11 @@ something the configuration keeps (see [The deployed-state check](#the-deployed-
 - both Cognito user pools, collectors and people, with deletion protection on, and everyone in
   them;
 - the evidence bucket and its access-log bucket and, with web hosting, the site bucket and its
-  log bucket. They are versioned, so every version and delete marker must go;
+  log bucket. They are versioned, so every version and delete marker must go. Until the log
+  bucket is gone, its policy still admits CloudFront's log delivery for the deleted stack's
+  delivery source (statement `WebAccessLogDelivery`). That source's name was unique to the
+  deleted stack, so only someone who deliberately made a source of that name in this account
+  could write there; if you keep the bucket, remove that statement from its policy;
 - the log groups under `/muster/<env>/`, and `/aws/vendedlogs/<prefix>/<env>/people-auth-events`;
 - with `encryption.customerManagedKey`, the data key.
 
