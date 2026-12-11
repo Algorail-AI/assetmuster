@@ -317,6 +317,58 @@ function requireRange(value: unknown, name: string, min: number, max: number): n
   return n;
 }
 
+/**
+ * One object of the configuration, read strictly: absent gives `{}` (each setting then takes its
+ * documented default), anything but an object fails, and so does a key that is not a setting, so a
+ * misspelt setting never quietly leaves its default in force.
+ */
+function section(value: unknown, path: string, keys: readonly string[]): Record<string, unknown> {
+  if (value === undefined) return {};
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    fail(`${path} must be an object`);
+  for (const key of Object.keys(value))
+    if (!keys.includes(key)) fail(`${path}.${key} is not a setting`);
+  return value as Record<string, unknown>;
+}
+
+/** The configuration's settings: the top level's, then each section's. */
+const TOP_LEVEL_KEYS = [
+  '$comment',
+  'environment',
+  'namePrefix',
+  'account',
+  'region',
+  'removalPolicy',
+  'collectorAuthDomainPrefix',
+  'peopleAuthDomainPrefix',
+  'deployRepository',
+  'web',
+  'adminApi',
+  'fipsEndpoints',
+  'ingestConcurrency',
+  'encryption',
+  'retention',
+  'backups',
+  'logging',
+  'inventory',
+  'observations',
+  'control',
+  'maintenance',
+  'processing',
+  'rebuild',
+  'archive',
+  'clearance',
+  'alarms',
+  'evidenceCopy',
+] as const;
+const GENERATION_KEYS = ['tableGeneration', 'retainedGenerations'] as const;
+
+/**
+ * Prefixes SSM reserves for parameter names: Muster names its parameters `/<namePrefix>/...`, so a
+ * name prefix may not begin with either (case does not matter to SSM, and namePrefix is lowercase).
+ */
+const RESERVED_PREFIXES = ['aws', 'ssm'] as const;
+
 const DOMAIN_PREFIX = /^[a-z0-9](-?[a-z0-9]){0,62}$/;
 
 function checkDomainPrefix(value: unknown, name: string): string {
@@ -417,7 +469,7 @@ function topicArn(value: unknown, region: unknown): string {
   return value;
 }
 
-const EVIDENCE_COPY_KEYS = new Set([
+const EVIDENCE_COPY_KEYS = [
   'enabled',
   'account',
   'region',
@@ -425,7 +477,7 @@ const EVIDENCE_COPY_KEYS = new Set([
   'lockDays',
   'lockMode',
   'restoreReaders',
-]);
+] as const;
 const REGION = /^[a-z]{2}(-gov)?(-iso[a-z]?)?-[a-z]+-[0-9]$/;
 /** S3 general purpose bucket names, without dots (dots break TLS to virtual-hosted addresses). */
 const BUCKET_NAME = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
@@ -435,16 +487,11 @@ const BUCKET_NAME = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
  * wherever the deployment can be destroyed, so dev and test never lock a file (INV-S8).
  */
 function evidenceCopy(raw: Record<string, unknown>): EvidenceCopyConfig | undefined {
-  const value = raw.evidenceCopy;
-  if (value === undefined) return undefined;
-  if (typeof value !== 'object' || value === null || Array.isArray(value))
-    fail('evidenceCopy must be an object');
-  const v = value as Record<string, unknown>;
-  for (const key of Object.keys(v))
-    if (!EVIDENCE_COPY_KEYS.has(key)) fail(`evidenceCopy.${key} is not a setting`);
+  if (raw.evidenceCopy === undefined) return undefined;
+  const v = section(raw.evidenceCopy, 'evidenceCopy', EVIDENCE_COPY_KEYS);
   if (!requireBoolean(v.enabled, 'evidenceCopy.enabled')) return undefined;
 
-  const enc = (raw.encryption ?? {}) as Record<string, unknown>;
+  const enc = section(raw.encryption, 'encryption', ['customerManagedKey']);
   if (enc.customerManagedKey === true)
     fail(
       'evidenceCopy is not available with encryption.customerManagedKey yet: a KMS-encrypted copy needs key policies across accounts and regions that are not built (ADR-0020)',
@@ -554,9 +601,7 @@ function requireBoolean(value: unknown, name: string): boolean {
 
 /** A table's generations: the live one (default 1) and distinct retained ones, at most 5. */
 function generations(value: unknown, table: string): TableGenerations {
-  if (value !== undefined && (typeof value !== 'object' || value === null || Array.isArray(value)))
-    fail(`${table} must be an object`);
-  const v = (value ?? {}) as Record<string, unknown>;
+  const v = section(value, table, GENERATION_KEYS);
   const opt = <T>(x: unknown, fallback: T, check: (x: unknown) => T): T =>
     x === undefined ? fallback : check(x);
   const tableGeneration = opt(v.tableGeneration, 1, (x) =>
@@ -575,9 +620,13 @@ function generations(value: unknown, table: string): TableGenerations {
 }
 
 function restoreSection(value: unknown): RestoreConfig {
-  if (typeof value !== 'object' || value === null || Array.isArray(value))
-    fail('rebuild.restore must be an object');
-  const v = value as Record<string, unknown>;
+  const v = section(value, 'rebuild.restore', [
+    'stage',
+    'observationsGeneration',
+    'controlGeneration',
+    'originalObservationsGeneration',
+    'originalControlGeneration',
+  ]);
   if (v.stage !== 'observations' && v.stage !== 'inventory')
     fail("rebuild.restore.stage must be 'observations' or 'inventory'");
   return {
@@ -672,8 +721,11 @@ function checkRestore(config: DeploymentConfig) {
 
 /** Validate an untyped object into a DeploymentConfig, failing loudly on anything off. */
 export function parseConfig(raw: unknown): DeploymentConfig {
-  if (typeof raw !== 'object' || raw === null) fail('must be a JSON object');
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) fail('must be a JSON object');
   const r = raw as Record<string, unknown>;
+  // Every key is a setting; `$comment` is a note for people, at the top level only.
+  for (const key of Object.keys(r))
+    if (!(TOP_LEVEL_KEYS as readonly string[]).includes(key)) fail(`${key} is not a setting`);
 
   if (typeof r.environment !== 'string' || !ENVIRONMENT.test(r.environment)) {
     fail('environment must match ' + ENVIRONMENT.source);
@@ -681,6 +733,11 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   if (typeof r.namePrefix !== 'string' || !NAME_PREFIX.test(r.namePrefix)) {
     fail('namePrefix must match ' + NAME_PREFIX.source);
   }
+  for (const reserved of RESERVED_PREFIXES)
+    if (r.namePrefix.startsWith(reserved))
+      fail(
+        `namePrefix may not begin with "${reserved}": SSM reserves it for parameter names, and Muster's are /<namePrefix>/...`,
+      );
   if (r.removalPolicy !== 'retain' && r.removalPolicy !== 'destroy') {
     fail("removalPolicy must be 'retain' or 'destroy'");
   }
@@ -709,32 +766,38 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       'deployRepository must be a git remote address (https://, ssh://, the git@ form or a local path, with no ? or #)',
     );
   }
-  const enc = (r.encryption ?? {}) as Record<string, unknown>;
-  const ret = (r.retention ?? {}) as Record<string, unknown>;
-  const bak = (r.backups ?? {}) as Record<string, unknown>;
-  const log = (r.logging ?? {}) as Record<string, unknown>;
-  const arc = (r.archive ?? {}) as Record<string, unknown>;
-  const web = (r.web ?? {}) as Record<string, unknown>;
-  const inv = (r.inventory ?? {}) as Record<string, unknown>;
-  const proc = (r.processing ?? {}) as Record<string, unknown>;
-  const reb = (r.rebuild ?? {}) as Record<string, unknown>;
-  const api = (r.adminApi ?? {}) as Record<string, unknown>;
-  // A malformed section must fail, not quietly leave both switches off.
-  if (
-    r.maintenance !== undefined &&
-    (typeof r.maintenance !== 'object' || r.maintenance === null || Array.isArray(r.maintenance))
-  )
-    fail('maintenance must be an object');
-  const mnt = (r.maintenance ?? {}) as Record<string, unknown>;
-  // A misspelt threshold must fail, not quietly leave the alarm at its default.
-  if (r.alarms !== undefined) {
-    if (typeof r.alarms !== 'object' || r.alarms === null || Array.isArray(r.alarms))
-      fail('alarms must be an object');
-    for (const key of Object.keys(r.alarms))
-      if (key !== 'inventoryReadUnitsPerHour' && key !== 'topicArn')
-        fail(`alarms.${key} is not a setting`);
-  }
-  const alm = (r.alarms ?? {}) as Record<string, unknown>;
+  // Each section read strictly (section()): a misspelt setting or a malformed section fails,
+  // rather than quietly leaving a default in force (a live table generation, say, or IAM routes).
+  const enc = section(r.encryption, 'encryption', ['customerManagedKey']);
+  const ret = section(r.retention, 'retention', [
+    'observationHotDays',
+    'rawArchiveAfterDays',
+    'auditHotDays',
+    'exportExpiryDays',
+  ]);
+  const bak = section(r.backups, 'backups', ['pointInTimeRecovery']);
+  const log = section(r.logging, 'logging', ['retentionDays']);
+  // legacyConversion is retired but stays known, so false is accepted and true explained below.
+  const arc = section(r.archive, 'archive', [
+    'sweepIntervalMinutes',
+    'sweepMaxItems',
+    'sweepTimeBudgetMinutes',
+    'legacyConversion',
+  ]);
+  const web = section(r.web, 'web', ['allowedOrigins', 'callbackUrls', 'logoutUrls', 'hosting']);
+  const proc = section(r.processing, 'processing', ['enabled', 'paused']);
+  const reb = section(r.rebuild, 'rebuild', [
+    'enabled',
+    'targetGeneration',
+    'confirmAboveUsd',
+    'shards',
+    'mode',
+    'restore',
+  ]);
+  // Leaving adminApi out keeps the defaults; false, null or a list is not "off", and is refused.
+  const api = section(r.adminApi, 'adminApi', ['iamRoutes', 'testSignIn']);
+  const mnt = section(r.maintenance, 'maintenance', ['ingestion', 'configuration']);
+  const alm = section(r.alarms, 'alarms', ['inventoryReadUnitsPerHour', 'topicArn']);
   const devOrTest = ['dev', 'test'].includes(r.environment);
   const opt = <T>(v: unknown, fallback: T, check: (v: unknown) => T): T =>
     v === undefined ? fallback : check(v);
@@ -766,7 +829,7 @@ export function parseConfig(raw: unknown): DeploymentConfig {
       pointInTimeRecovery: requireBoolean(bak.pointInTimeRecovery, 'backups.pointInTimeRecovery'),
     },
     logging: { retentionDays: requireNumber(log.retentionDays, 'logging.retentionDays', 1) },
-    inventory: generations(inv, 'inventory'),
+    inventory: generations(r.inventory, 'inventory'),
     observations: generations(r.observations, 'observations'),
     control: generations(r.control, 'control'),
     maintenance: {

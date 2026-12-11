@@ -495,6 +495,114 @@ describe('deployment config', () => {
     );
   });
 
+  it('refuses a setting it does not know, at every level, so a typo never leaves a default in force', () => {
+    // Generation typos: each would otherwise leave generation 1 live (or no table retained).
+    for (const family of ['inventory', 'observations', 'control'])
+      for (const typo of [{ tableGenration: 2 }, { retainedGeneration: [1] }])
+        expect(
+          () => parseConfig({ ...valid, [family]: typo }),
+          `${family} ${JSON.stringify(typo)}`,
+        ).toThrow(`${family}.${Object.keys(typo)[0]} is not a setting`);
+    // Top-level typos and non-object sections.
+    expect(() => parseConfig({ ...valid, inventroy: { tableGeneration: 2 } })).toThrow(
+      'inventroy is not a setting',
+    );
+    expect(() => parseConfig({ ...valid, adminapi: { iamRoutes: false } })).toThrow(
+      'adminapi is not a setting',
+    );
+    for (const name of [
+      'encryption',
+      'retention',
+      'backups',
+      'logging',
+      'inventory',
+      'observations',
+      'control',
+      'maintenance',
+      'processing',
+      'rebuild',
+      'archive',
+      'web',
+      'alarms',
+      'evidenceCopy',
+    ])
+      for (const bad of [null, [], 'x', 1, true])
+        expect(
+          () => parseConfig({ ...valid, [name]: bad }),
+          `${name}: ${JSON.stringify(bad)}`,
+        ).toThrow(`${name} must be an object`);
+    // A typo inside each section.
+    const typos: [string, Record<string, unknown>, string][] = [
+      ['encryption', { customerManagedKeys: true }, 'encryption.customerManagedKeys'],
+      ['retention', { ...valid.retention, auditDays: 1 }, 'retention.auditDays'],
+      ['backups', { pointInTimeRecovery: true, pitr: false }, 'backups.pitr'],
+      ['logging', { retentionDays: 90, retention: 1 }, 'logging.retention'],
+      ['processing', { enabled: true, pause: true }, 'processing.pause'],
+      ['rebuild', { enable: true }, 'rebuild.enable'],
+      ['archive', { sweepInterval: 30 }, 'archive.sweepInterval'],
+      ['web', { host: true }, 'web.host'],
+      ['maintenance', { ingest: true }, 'maintenance.ingest'],
+      ['alarms', { topic: 'x' }, 'alarms.topic'],
+    ];
+    for (const [name, body, path] of typos)
+      expect(() => parseConfig({ ...valid, [name]: body }), path).toThrow(
+        `${path} is not a setting`,
+      );
+    expect(() =>
+      parseConfig({
+        ...valid,
+        processing: { enabled: true, paused: true },
+        rebuild: {
+          enabled: true,
+          targetGeneration: 2,
+          mode: 'restore',
+          restore: { stage: 'observations', observationGeneration: 2 },
+        },
+      }),
+    ).toThrow('rebuild.restore.observationGeneration is not a setting');
+  });
+
+  it('allows $comment at the top level only', () => {
+    expect(parseConfig({ ...valid, $comment: 'a note' }).environment).toBe('dev');
+    expect(() => parseConfig({ ...valid, inventory: { $comment: 'x' } })).toThrow(
+      'inventory.$comment is not a setting',
+    );
+    expect(() =>
+      parseConfig({ ...valid, retention: { ...valid.retention, $comment: 'x' } }),
+    ).toThrow('retention.$comment is not a setting');
+  });
+
+  it('keeps the retired archive.legacyConversion known: false is accepted, true refused', () => {
+    expect(parseConfig({ ...valid, archive: { legacyConversion: false } }).archive).toBeDefined();
+    expect(() => parseConfig({ ...valid, archive: { legacyConversion: true } })).toThrow(
+      'archive.legacyConversion was removed',
+    );
+  });
+
+  it('takes adminApi only as an object; leaving it out keeps the defaults', () => {
+    expect(parseConfig(valid).adminApi).toEqual({ iamRoutes: true, testSignIn: false });
+    expect(parseConfig({ ...valid, adminApi: {} }).adminApi).toEqual({
+      iamRoutes: true,
+      testSignIn: false,
+    });
+    for (const bad of [false, null, [], 'off', 0])
+      expect(() => parseConfig({ ...valid, adminApi: bad }), JSON.stringify(bad)).toThrow(
+        'adminApi must be an object',
+      );
+    expect(() => parseConfig({ ...valid, adminApi: { iamRoute: false } })).toThrow(
+      'adminApi.iamRoute is not a setting',
+    );
+  });
+
+  it('refuses a name prefix SSM reserves', () => {
+    for (const prefix of ['aws', 'awsmuster', 'aws-muster', 'ssm', 'ssmx', 'ssm-a'])
+      expect(() => parseConfig({ ...valid, namePrefix: prefix }), prefix).toThrow(
+        'namePrefix may not begin with',
+      );
+    for (const prefix of ['muster', 'muster-qa', 'saws', 'assm'])
+      expect(parseConfig({ ...valid, namePrefix: prefix }).namePrefix).toBe(prefix);
+  });
+
   it('validates the people sign-in domain prefix', () => {
     expect(
       parseConfig({ ...valid, peopleAuthDomainPrefix: 'example-muster-signin' })

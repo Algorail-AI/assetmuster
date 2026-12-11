@@ -9,7 +9,9 @@
 # evidenceCopy.enabled. --commit deploys another commit than the one checked out (a rollback to a
 # commit older than this script, say). OPTIONS are --all, --exclusively (-e), --require-approval
 # VALUE, --profile NAME and, for destroy, --force (-f). Nothing else reaches CDK: no other app,
-# build, output or context. bootstrap takes no target: it bootstraps the account and region the
+# build, output or context. The deployed-state check's overrides are OPTIONS too, for it alone:
+# --allow STACK/LOGICAL-ID:OPERATION and --adopt STACK-ID for deploy and destroy, and
+# --switch inventory:FROM:TO with --rebuild-run RUN-ID for deploy (scripts/check-deployed.sh). bootstrap takes no target: it bootstraps the account and region the
 # configuration names (with --copy, the evidence copy's). CDK reads the app even to bootstrap, so
 # bootstrap synthesizes the main app first, as deploy does. diff compares templates only, so it
 # changes nothing in AWS.
@@ -32,6 +34,12 @@
 #     CDK's AWS step also sees your AWS_* settings and your ~/.aws folder, and nothing else of
 #     yours: no Node, npm or CDK setting, and no CDK cache. Settings are handed over in the
 #     environment only, never on a command line, where other users could read an AWS secret.
+# Every deploy and destroy, disposable or checked, synthesizes into a temporary folder, runs the
+# deployed-state check (scripts/check-deployed.sh, INV-DEP3) on that result with your AWS settings,
+# and hands CDK exactly that result. The check is read-only, needs the aws CLI, and refuses what
+# would lose data or widen access unless an override names it. A checked deploy of a commit other
+# than main's latest also reads the configuration with main's latest rules first, so an older
+# commit's looser rules cannot accept a file today's refuse.
 # diff on a checked configuration is a preview of any commit, in the same kind of copy. It runs
 # that commit's code, so preview only commits you would run yourself (AGENTS.md: a branch from
 # outside the maintainers is data). run prepares the copy with every check and runs the operator
@@ -80,25 +88,48 @@ CONFIG="$TMP/config.json"
 cp -- "$ORIG_CONFIG" "$CONFIG" || die "cannot read $ORIG_CONFIG"
 jq -e 'type == "object"' "$CONFIG" >/dev/null 2>&1 || die "$ORIG_CONFIG is not a JSON object"
 
-# ---- What reaches CDK: a short list of options, checked one by one.
-CDK_ARGS=() SCRIPT='' SCRIPT_ARGS=()
+# ---- What reaches CDK: a short list of options, checked one by one. The stacks named, --all,
+# --exclusively and --profile also reach the deployed-state check (SELECT); its overrides reach it
+# alone (CHECK_ARGS).
+CDK_ARGS=() SCRIPT='' SCRIPT_ARGS=() SELECT=() CHECK_ARGS=()
 profile_ok() { [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] || die "--profile takes a profile name"; }
 approval_ok() { [[ $1 =~ ^(never|any-change|broadening)$ ]] || die "--require-approval takes never, any-change or broadening"; }
+# check_opt OPTION VALUE: an override for the deployed-state check, in the form it takes.
+check_opt() {
+  [[ $COMMAND != diff ]] || die "$1 is for deploy or destroy: a preview changes nothing"
+  case $1 in
+    --allow) [[ $2 =~ ^[A-Za-z0-9-]+/[A-Za-z0-9]+:(remove|deletable|rename|redirect|enable)$ ]] ||
+        die "--allow takes STACK/LOGICAL-ID:remove, :deletable, :rename, :redirect or :enable" ;;
+    --adopt) [[ $2 =~ ^arn:[a-z-]+:cloudformation:[a-z0-9-]+:[0-9]{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]{36}$ ]] ||
+        die "--adopt takes a stack ID (arn:...:cloudformation:...:stack/NAME/ID)" ;;
+    --switch) [[ $COMMAND == deploy ]] || die "--switch is for deploy"
+      [[ $2 =~ ^inventory:[0-9]{1,6}:[0-9]{1,6}$ ]] || die "--switch takes inventory:FROM:TO" ;;
+    --rebuild-run) [[ $COMMAND == deploy ]] || die "--rebuild-run is for deploy"
+      [[ $2 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "--rebuild-run takes a rebuild run ID" ;;
+  esac
+  CHECK_ARGS+=("$1" "$2")
+}
 case $COMMAND in
   diff | deploy | destroy)
     while [[ $# -gt 0 ]]; do
       case $1 in
-        --all | --exclusively | -e) CDK_ARGS+=("$1") ;;
+        --all | --exclusively | -e) CDK_ARGS+=("$1") SELECT+=("$1") ;;
         --force | -f) [[ $COMMAND == destroy ]] || die "$1 is for destroy only"; CDK_ARGS+=("$1") ;;
         --require-approval) approval_ok "${2:-}"; CDK_ARGS+=("$1" "$2"); shift ;;
         --require-approval=*) approval_ok "${1#*=}"; CDK_ARGS+=("$1") ;;
-        --profile) profile_ok "${2:-}"; CDK_ARGS+=("$1" "$2"); shift ;;
-        --profile=*) profile_ok "${1#*=}"; CDK_ARGS+=("$1") ;;
-        -*) die "$1 is not passed to CDK (allowed: --all, --exclusively, --require-approval, --profile, --force for destroy)" ;;
-        *) [[ $1 =~ ^[A-Za-z0-9*][A-Za-z0-9*-]*$ ]] || die "not a stack name: $1"; CDK_ARGS+=("$1") ;;
+        --profile) profile_ok "${2:-}"; CDK_ARGS+=("$1" "$2") SELECT+=("$1" "$2"); shift ;;
+        --profile=*) profile_ok "${1#*=}"; CDK_ARGS+=("$1") SELECT+=(--profile "${1#*=}") ;;
+        --allow | --adopt | --switch | --rebuild-run) check_opt "$1" "${2:-}"; shift ;;
+        --allow=* | --adopt=* | --switch=* | --rebuild-run=*) check_opt "${1%%=*}" "${1#*=}" ;;
+        -*) die "$1 is not passed to CDK (allowed: --all, --exclusively, --require-approval, --profile, --force for destroy; and for the deployed-state check --allow, --adopt, --switch, --rebuild-run)" ;;
+        *) [[ $1 =~ ^[A-Za-z0-9*][A-Za-z0-9*-]*$ ]] || die "not a stack name: $1"; CDK_ARGS+=("$1") SELECT+=("$1") ;;
       esac
       shift
     done
+    has() { local a; for a in ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"}; do [[ $a == "$1" ]] && return 0; done; return 1; }
+    if has --switch || has --rebuild-run; then
+      has --switch && has --rebuild-run || die "--switch and --rebuild-run go together: the switch and the finished rebuild run that filled it"
+    fi
     # A preview compares templates only: no change set, no upload, nothing written in AWS.
     [[ $COMMAND == diff ]] && CDK_ARGS=(--method=template ${CDK_ARGS[@]+"${CDK_ARGS[@]}"}) ;;
   bootstrap)
@@ -127,6 +158,11 @@ case $COMMAND in
   *) usage ;;
 esac
 
+[[ $COMMAND != deploy && $COMMAND != destroy ]] || command -v aws >/dev/null ||
+  die "the aws CLI is required: the deployed-state check reads what is deployed with it"
+CHECK="$ROOT/scripts/check-deployed.sh"
+[[ $COMMAND != deploy && $COMMAND != destroy ]] || [[ -f $CHECK && -f $ROOT/scripts/check-deployed.jq ]] ||
+  die "$CHECK is missing: deploy from a complete checkout"
 ENVIRONMENT=$(jq -r '.environment // ""' "$CONFIG")
 REMOVAL=$(jq -r '.removalPolicy // ""' "$CONFIG")
 DISPOSABLE=0
@@ -163,7 +199,17 @@ if [[ $DISPOSABLE -eq 1 && $COMMAND != bootstrap ]]; then
   if [[ $WEB -eq 1 ]]; then
     pnpm --dir "$ROOT" --filter @muster/frontend -s build >&2 || die "cannot build the web interface"
   fi
-  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$COMMAND" --app "$APP" \
+  if [[ $COMMAND == diff ]]; then
+    (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk diff --app "$APP" \
+      ${CDK_ARGS[@]+"${CDK_ARGS[@]}"}) && rc=0 || rc=$?
+    exit "$rc"
+  fi
+  # Synthesized once, checked against what is deployed, and that result deployed or destroyed.
+  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk synth --quiet --app "$APP" \
+    --output "$TMP/out" >&2) || die "synthesis failed; nothing deployed"
+  bash "$CHECK" "$TMP/out" "$CONFIG" "$COMMAND" ${SELECT[@]+"${SELECT[@]}"} ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"} ||
+    die "the deployed-state check refused or could not check this $COMMAND; nothing deployed"
+  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$COMMAND" --app "$TMP/out" \
     ${CDK_ARGS[@]+"${CDK_ARGS[@]}"}) && rc=0 || rc=$?
   exit "$rc"
 fi
@@ -252,18 +298,38 @@ else
     die "commit $COMMIT is not on main of $REMOTE: merge it first, or check out main"
 fi
 
-# The commit's files: regular files only, each with its mode and object.
-g ls-tree -r -z --full-tree "$COMMIT" > "$TMP/tree" || die "cannot read commit $COMMIT"
-EXPECT_PATHS=() EXPECT_MODES=() EXPECT_OIDS=()
-while IFS= read -r -d '' entry; do
-  meta=${entry%%$'\t'*} path=${entry#*$'\t'}
-  read -r mode type oid <<<"$meta"
-  [[ $type == blob && ($mode == 100644 || $mode == 100755) ]] ||
-    die "commit $COMMIT holds a symbolic link or submodule ($path), which could point the build outside the repository"
-  [[ $path != *$'\n'* ]] || die "commit $COMMIT holds a file name with a line break"
-  EXPECT_PATHS+=("$path") EXPECT_MODES+=("$mode") EXPECT_OIDS+=("$oid")
-done < "$TMP/tree"
-[[ ${#EXPECT_PATHS[@]} -gt 0 ]] || die "commit $COMMIT holds no files"
+# copy_commit COMMIT DIR: a fresh copy of COMMIT in DIR, checked file by file against the commit's
+# own record: regular files only, each with its mode and object.
+copy_commit() {
+  local commit=$1 dir=$2 entry meta path mode type oid i f
+  local -a paths=() modes=() oids=() got=()
+  g ls-tree -r -z --full-tree "$commit" > "$TMP/tree" || die "cannot read commit $commit"
+  while IFS= read -r -d '' entry; do
+    meta=${entry%%$'\t'*} path=${entry#*$'\t'}
+    read -r mode type oid <<<"$meta"
+    [[ $type == blob && ($mode == 100644 || $mode == 100755) ]] ||
+      die "commit $commit holds a symbolic link or submodule ($path), which could point the build outside the repository"
+    [[ $path != *$'\n'* ]] || die "commit $commit holds a file name with a line break"
+    paths+=("$path") modes+=("$mode") oids+=("$oid")
+  done < "$TMP/tree"
+  [[ ${#paths[@]} -gt 0 ]] || die "commit $commit holds no files"
+  mkdir "$dir" || die "cannot create $dir"
+  g archive --format=tar "$commit" | env -u TAR_OPTIONS tar -x -f - -C "$dir" ||
+    die "cannot copy commit $commit"
+  # No local archive rule or extraction setting may add, drop or change a file.
+  [[ -z $(find "$dir" ! -type f ! -type d -print -quit) ]] || die "the copy of $commit holds something other than files"
+  [[ $(find "$dir" -type f | wc -l) -eq ${#paths[@]} ]] || die "the copy of $commit does not hold exactly its files"
+  for path in "${paths[@]}"; do printf '%s\n' "$dir/$path"; done > "$TMP/paths"
+  mapfile -t got < <(g hash-object --no-filters --stdin-paths < "$TMP/paths") || die "cannot check the copy of $commit"
+  [[ ${#got[@]} -eq ${#paths[@]} ]] || die "cannot check the copy of $commit"
+  for i in "${!paths[@]}"; do
+    f="$dir/${paths[$i]}"
+    [[ ${got[$i]} == "${oids[$i]}" ]] || die "the copy of ${paths[$i]} differs from commit $commit"
+    if [[ ${modes[$i]} == 100755 ]]; then [[ -x $f ]]; else [[ ! -x $f ]]; fi ||
+      die "the copy of ${paths[$i]} has the wrong mode"
+  done
+}
+
 if [[ -n $PICK ]]; then
   note "deploying commit $COMMIT, not the one checked out"
 elif [[ -n $(g status --porcelain) ]]; then
@@ -271,21 +337,8 @@ elif [[ -n $(g status --porcelain) ]]; then
 fi
 
 # ---- A fresh copy of the commit, checked file by file, and built in a temporary folder.
-mkdir "$TMP/src" "$TMP/home" "$TMP/awshome" "$TMP/store"
-g archive --format=tar "$COMMIT" | env -u TAR_OPTIONS tar -x -f - -C "$TMP/src" ||
-  die "cannot copy commit $COMMIT"
-# No local archive rule or extraction setting may add, drop or change a file.
-[[ -z $(find "$TMP/src" ! -type f ! -type d -print -quit) ]] || die "the copy of $COMMIT holds something other than files"
-[[ $(find "$TMP/src" -type f | wc -l) -eq ${#EXPECT_PATHS[@]} ]] || die "the copy of $COMMIT does not hold exactly its files"
-for path in "${EXPECT_PATHS[@]}"; do printf '%s\n' "$TMP/src/$path"; done > "$TMP/paths"
-mapfile -t GOT_OIDS < <(g hash-object --no-filters --stdin-paths < "$TMP/paths") || die "cannot check the copy of $COMMIT"
-[[ ${#GOT_OIDS[@]} -eq ${#EXPECT_PATHS[@]} ]] || die "cannot check the copy of $COMMIT"
-for i in "${!EXPECT_PATHS[@]}"; do
-  f="$TMP/src/${EXPECT_PATHS[$i]}"
-  [[ ${GOT_OIDS[$i]} == "${EXPECT_OIDS[$i]}" ]] || die "the copy of ${EXPECT_PATHS[$i]} differs from commit $COMMIT"
-  if [[ ${EXPECT_MODES[$i]} == 100755 ]]; then [[ -x $f ]]; else [[ ! -x $f ]]; fi ||
-    die "the copy of ${EXPECT_PATHS[$i]} has the wrong mode"
-done
+mkdir "$TMP/home" "$TMP/awshome" "$TMP/store"
+copy_commit "$COMMIT" "$TMP/src"
 
 # in_env base|aws|ops [NAME=VALUE...] COMMAND...: run COMMAND with only the settings named here.
 # Installing, building and synthesizing (base) see PATH, a temporary home and CDK cache, any proxy
@@ -334,6 +387,17 @@ in_env() {
 note "installing packages afresh in $TMP/src"
 (cd "$TMP/src" && in_env base pnpm install --frozen-lockfile --store-dir "$TMP/store" \
   --config.side-effects-cache=false >&2) || die "the package install failed; nothing deployed"
+
+# An older commit's rules may be looser than today's: a deploy or destroy of anything but main's
+# latest commit reads the configuration with main's latest rules too, in a checked copy of its own.
+if [[ ($COMMAND == deploy || $COMMAND == destroy) && $COMMIT != "$MAIN" ]]; then
+  note "reading the configuration with the rules of main's latest commit, $MAIN"
+  copy_commit "$MAIN" "$TMP/main"
+  (cd "$TMP/main" && in_env base pnpm install --frozen-lockfile --store-dir "$TMP/store" \
+    --config.side-effects-cache=false >&2) || die "the package install for main's latest commit failed; nothing deployed"
+  (cd "$TMP/main/infrastructure" && in_env base pnpm -s exec tsx bin/check-config.ts "$CONFIG" >&2) ||
+    die "$ORIG_CONFIG does not pass the rules of main's latest commit; nothing deployed"
+fi
 if [[ $WEB -eq 1 ]]; then
   (cd "$TMP/src" && in_env base pnpm --filter @muster/frontend -s build >&2) ||
     die "cannot build the web interface; nothing deployed"
@@ -402,8 +466,15 @@ if [[ $WEB -eq 1 ]]; then
   done < "$TMP/web-staged"
 fi
 
-# The step with your AWS settings reads the synthesized result only: no app code runs in it.
+# The step with your AWS settings reads the synthesized result only: no app code runs in it. The
+# deployed-state check runs first, from this checkout (so its rules are today's, whatever the
+# commit), reading AWS with your settings.
 cdk_aws() { (cd "$TMP/src/infrastructure" && in_env aws MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$@"); }
+if [[ $COMMAND == deploy || $COMMAND == destroy ]]; then
+  (cd "$TMP" && in_env aws bash "$CHECK" "$TMP/out" "$CONFIG" "$COMMAND" ${SELECT[@]+"${SELECT[@]}"} \
+    ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"}) ||
+    die "the deployed-state check refused or could not check this $COMMAND; nothing deployed"
+fi
 if [[ $COMMAND == bootstrap ]]; then
   cdk_aws bootstrap --app "$TMP/out" ${CDK_ARGS[@]+"${CDK_ARGS[@]}"} "aws://$TARGET_ACCOUNT/$TARGET_REGION" && rc=0 || rc=$?
 else
