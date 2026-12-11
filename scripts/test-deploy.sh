@@ -42,6 +42,8 @@ case " $* " in
   *" exec tsx bin/check-config.ts "*)
     echo "CHECKCONFIG root=$(cd .. && pwd) app=$(cat ../frontend/src/app.txt 2>/dev/null)" >> "$LOG"
     [[ -e $FLAGS/configfail ]] && { echo "x.json: inventory.tableGenration is not a setting"; exit 1; }
+    # An edit saved to the configuration while it is being read.
+    [[ -e $FLAGS/editconfig ]] && echo ' ' >> "$(<"$FLAGS/editconfig")"
     exit 0 ;;
   *" exec cdk synth "*)
     [[ -e $FLAGS/synthfail ]] && exit 1
@@ -488,6 +490,13 @@ dep "$C/dev.json" run smoke-restore.sh
 touch "$FLAGS/configfail"; dep "$C/dev.json" run smoke-restore.sh; rm -f "$FLAGS/configfail"
 [[ $rc -eq 2 && $(<"$TMP/out") == *"does not pass this working folder's rules; nothing run"* ]] && ! grep -q '^RAN ' "$LOG" &&
   ok "a configuration the working folder's rules refuse stops a disposable run" || bad "disposable run configfail ($rc): $(tail -2 "$TMP/out")"
+# The script reads the file itself, so a run stops if it changed while it was being read.
+for cfg in dev staging; do
+  cp "$C/$cfg.json" "$TMP/$cfg.saved"; echo "$C/$cfg.json" > "$FLAGS/editconfig"
+  dep "$C/$cfg.json" run smoke-restore.sh; rm -f "$FLAGS/editconfig"; cp "$TMP/$cfg.saved" "$C/$cfg.json"
+  [[ $rc -eq 2 && $(<"$TMP/out") == *"changed since this run read it; nothing run"* ]] && ! grep -q '^RAN ' "$LOG" &&
+    ok "a $cfg run stops when the configuration changed while it was read" || bad "$cfg run edited mid-read ($rc): $(tail -2 "$TMP/out")"
+done
 # The check is main's: a working folder's own copy of it judges only a disposable deploy.
 printf '%s\n' '{notes: [], refusals: ["the working folder'"'"'s check"]}' > scripts/check-deployed.jq
 dep "$C/staging.json" deploy --all; dep2=$rc

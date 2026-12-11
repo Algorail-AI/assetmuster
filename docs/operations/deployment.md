@@ -253,7 +253,8 @@ printed too, so you see what you allowed.
   Adding a generation, as a rebuild does, is fine, but a rebuild's target must be a fresh one:
   never the live table, a retained generation or the one a switch leaves. (Retrying a rebuild
   setup whose processing deploy rolled back is fine: the storage stack tags the rebuild target it
-  creates, and never tags a table it already holds.) This is judged from the storage template even
+  creates with that table's own generation, and never tags a table it already holds without that
+  tag.) This is judged from the storage template even
   when the deploy names another stack alone, so a deploy of the ingestion stack cannot quietly
   point it at other tables. The deployed storage stack's table outputs must also match its
   template. Making a rebuilt inventory generation live needs `--switch` (see

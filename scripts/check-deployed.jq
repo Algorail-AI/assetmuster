@@ -24,6 +24,7 @@ def physical: (.Properties.TableName // .Properties.BucketName // .Properties.Lo
   | if type == "string" then " (\(.))" else "" end;
 def tag($k): [(.described.Tags // [])[] | select(.Key == $k) | .Value] | .[0] // null;
 def output($k): [(.described.Outputs // [])[] | select(.OutputKey == $k) | .OutputValue] | .[0] // null;
+def described($k): any((.described.Outputs // [])[]; .OutputKey == $k);
 def selected($sel): .id as $id | $sel | isin($id);
 
 # The table a template's output names: a table name, or a Ref to a table resource that has one.
@@ -63,9 +64,12 @@ def bindings($t; $fam; $ex):
        and ($ex[.["Fn::ImportValue"]] | type) == "string" then $ex[.["Fn::ImportValue"]]
      else {unreadable: true} end]
   | {names: ([.[] | strings] | unique), unreadable: any(.[]; type == "object")};
+# A table resource tagged as a rebuild's target by the storage stack, which tags only its
+# configured target with that table's own generation: any other value is not its mark.
+def selfmarked: .Properties.TableName as $n | ($n | type) == "string"
+  and any(.Properties.Tags | arrays | .[]; .Value as $v | .Key == "muster:rebuild-target" and ($v | type) == "string" and ($n | endswith("-inventory-" + $v)));
 # The table is the rebuild target the template's storage stack made: tagged with its generation.
-def marked($t; $name): any(($t // {}) | entries[]; .value.Type == "AWS::DynamoDB::Table" and .value.Properties.TableName == $name
-  and any(.value.Properties.Tags | arrays | .[]; .Value as $v | .Key == "muster:rebuild-target" and ($v | type) == "string" and ($name | endswith("-inventory-" + $v))));
+def marked($t; $name): any(($t // {}) | entries[]; .value.Type == "AWS::DynamoDB::Table" and .value.Properties.TableName == $name and (.value | selfmarked));
 def tagged: any(.Properties.Tags | arrays | .[]; .Key == "muster:rebuild-target");
 def targets($t): [($t // {}) | entries[] | select(.value.Type == "AWS::Lambda::Function")
   | .value.Properties.Environment.Variables | objects | .MUSTER_REBUILD_TARGET_TABLE // empty];
@@ -131,8 +135,8 @@ def paused($s):
   | if ($o | type) != "object" then
       {never: true, text: "cannot read \(.name)'s deployed outputs"}
     elif ($o | has("Paused") | not) then
-      if $ov == null then empty
-      else {never: true, text: "the deployed \(.name)'s Paused output (\($ov)) does not match its template (none)"} end
+      if described("Paused") | not then empty
+      else {never: true, text: "the deployed \(.name)'s Paused output (\($ov // "with no value")) does not match its template (none)"} end
     elif ($o.Paused.Value | type) != "string" then
       {never: true, text: "cannot read from \(.name)'s deployed template whether it is paused"}
     elif $o.Paused.Value != $ov then
@@ -283,11 +287,12 @@ def resources($s; $sel):
     end;
 
 # The storage stack marks only a table it creates as a rebuild's target: marking one it already
-# holds, a retained generation say, would let a later rebuild fill it.
+# holds, a retained generation say, would let a later rebuild fill it. A held table counts as
+# marked only when its deployed tag names its own generation; one tagged otherwise is held too.
 def marking($s; $sel):
   (first($s.stacks[] | select(.short == "storage" and .described != null)) // empty)
   | select(selected($sel)) | . as $st
-  | [.deployed | entries[] | .value | select(.Type == "AWS::DynamoDB::Table" and (tagged | not)) | .Properties.TableName] as $plain
+  | [.deployed | entries[] | .value | select(.Type == "AWS::DynamoDB::Table" and (selfmarked | not)) | .Properties.TableName] as $plain
   | .proposed | entries[] | .value | select(.Type == "AWS::DynamoDB::Table" and tagged) | .Properties.TableName
   | select(. as $n | $plain | isin($n))
   | {never: true, text: "this deploy would mark \(.), which \($st.name) already holds, as a rebuild's target: a rebuild fills a fresh generation"};

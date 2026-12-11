@@ -204,10 +204,12 @@ fi
 if [[ $DISPOSABLE -eq 1 && $COMMAND != bootstrap ]]; then
   [[ -z $PICK ]] || die "--commit is for a checked configuration; a disposable one deploys this working folder"
   if [[ $COMMAND == run ]]; then
-    cmp -s "$ORIG_CONFIG" "$CONFIG" || die "$ORIG_CONFIG changed since this run read it; nothing run"
     # The file as you wrote it, read by this folder's rules before the script rewrites its copies.
     (cd "$ROOT/infrastructure" && pnpm -s exec tsx bin/check-config.ts "$CONFIG" >&2) ||
       die "$ORIG_CONFIG does not pass this working folder's rules; nothing run"
+    # The script reads the file itself (restore.sh may write the switched configuration back to
+    # it), so it must still be what was read above.
+    cmp -s "$ORIG_CONFIG" "$CONFIG" || die "$ORIG_CONFIG changed since this run read it; nothing run"
     (env -u MUSTER_DEPLOY_ROOT -u MUSTER_DEPLOY_REPOSITORY MUSTER_CONFIG="$ORIG_CONFIG" \
       bash "$ROOT/scripts/$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}) && rc=0 || rc=$?
     exit "$rc"

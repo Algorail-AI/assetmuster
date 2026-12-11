@@ -600,6 +600,16 @@ describe('deployment config', () => {
         },
       }).evidenceCopy,
     ).toBeUndefined();
+    // IAM allows any number of path segments, the path at most 512 characters with its slashes.
+    for (const reader of [
+      `arn:aws:iam::123456789012:role/${'a/'.repeat(51)}restore`,
+      `arn:aws:iam::123456789012:role/${'a'.repeat(510)}/restore`,
+    ])
+      expect(
+        parseConfig({ ...valid, evidenceCopy: { enabled: false, restoreReaders: [reader] } })
+          .evidenceCopy,
+        reader.length.toString(),
+      ).toBeUndefined();
     const bad: [Record<string, unknown>, string][] = [
       [{ account: 'x' }, 'evidenceCopy.account must be a 12-digit string'],
       [{ account: ['123456789012'] }, 'evidenceCopy.account must be a 12-digit string'],
@@ -612,6 +622,14 @@ describe('deployment config', () => {
       ],
       [
         { restoreReaders: ['arn:aws:iam::123456789012:role/team/'] },
+        'evidenceCopy.restoreReaders[0] must be an IAM role ARN',
+      ],
+      [
+        { restoreReaders: [`arn:aws:iam::123456789012:role/${'a'.repeat(511)}/restore`] },
+        'evidenceCopy.restoreReaders[0] must be an IAM role ARN',
+      ],
+      [
+        { restoreReaders: ['arn:aws:iam::123456789012:role/te*m/restore'] },
         'evidenceCopy.restoreReaders[0] must be an IAM role ARN',
       ],
       [{ bucketName: 'Not A Bucket' }, 'evidenceCopy.bucketName must be'],

@@ -480,8 +480,15 @@ const EVIDENCE_COPY_KEYS = [
 ] as const;
 const REGION = /^[a-z]{2}(-gov)?(-iso[a-z]?)?-[a-z]+-[0-9]$/;
 /** S3 general purpose bucket names, without dots (dots break TLS to virtual-hosted addresses). */
-// An optional path of segments each ended by a slash, then the role's own name.
-const ROLE_ARN = /^arn:([a-z-]+):iam::[0-9]{12}:role\/(?:[\w+=,.@-]+\/){0,50}[\w+=,.@-]{1,64}$/;
+// An optional path of segments each ended by a slash, then the role's own name of 1 to 64
+// characters. Path segments take the name's characters only, so no wildcard reaches a policy.
+const ROLE_ARN = /^arn:([a-z-]+):iam::[0-9]{12}:role\/((?:[\w+=,.@-]+\/)*)[\w+=,.@-]{1,64}$/;
+/** A role ARN's parts, or null. IAM allows a path of up to 512 characters, slashes included. */
+function roleArn(value: unknown): RegExpExecArray | null {
+  if (typeof value !== 'string' || value.length > 1024) return null;
+  const m = ROLE_ARN.exec(value);
+  return m && 1 + m[2]!.length <= 512 ? m : null;
+}
 const BUCKET_NAME = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 
 /**
@@ -510,8 +517,7 @@ function evidenceCopyShape(v: Record<string, unknown>): void {
   )
     fail('evidenceCopy.restoreReaders must be a list of at most 10 IAM role ARNs');
   ((v.restoreReaders ?? []) as unknown[]).forEach((arn, i) => {
-    if (typeof arn !== 'string' || !ROLE_ARN.test(arn))
-      fail(`evidenceCopy.restoreReaders[${i}] must be an IAM role ARN`);
+    if (!roleArn(arn)) fail(`evidenceCopy.restoreReaders[${i}] must be an IAM role ARN`);
   });
 }
 
@@ -571,7 +577,7 @@ function evidenceCopy(raw: Record<string, unknown>): EvidenceCopyConfig | undefi
   )
     fail('evidenceCopy.restoreReaders must be a list of at most 10 IAM role ARNs');
   const restoreReaders = ((v.restoreReaders ?? []) as unknown[]).map((arn, i) => {
-    const m = typeof arn === 'string' ? ROLE_ARN.exec(arn) : null;
+    const m = roleArn(arn);
     if (!m) fail(`evidenceCopy.restoreReaders[${i}] must be an IAM role ARN`);
     if (partition !== undefined && m[1] !== partition)
       fail(`evidenceCopy.restoreReaders[${i}] must be in the deployment's partition, ${partition}`);

@@ -352,6 +352,8 @@ fixture muster qa; dep processing '.Outputs.Paused.Value = false'; check deploy 
 refuses "a template whose Paused output is not text, with none described" "cannot read from muster-qa-processing's deployed template whether it is paused"
 fixture muster qa; dep processing 'del(.Outputs)'; desc processing '.Outputs = [{OutputKey: "Paused", OutputValue: "true"}]'; check deploy --all
 refuses "a Paused output the template does not declare" "Paused output (true) does not match its template (none)"
+fixture muster qa; dep processing 'del(.Outputs)'; desc processing '.Outputs = [{OutputKey: "Paused"}]'; check deploy --all
+refuses "a Paused output with no value that the template does not declare" "Paused output (with no value) does not match its template (none)"
 switch_fixture; echo '"last week"' > "$F/tables/muster-qa-inventory-g2"; check deploy --all "${SW[@]}"; refuses "a creation time that cannot be read" "cannot read when muster-qa-inventory-g2 was created"
 switch_fixture; desc processing '.LastUpdatedTime = "soon"'; check deploy --all "${SW[@]}"; refuses "a processing change time that cannot be read" "cannot read when muster-qa-processing last changed"
 # The deployed outputs, which name the control table the run is read from, must be the template's.
@@ -385,6 +387,9 @@ fixture muster qa; both storage '.Resources.InventoryG3 = (.Resources.InventoryG
 check deploy muster-qa-storage --exclusively
 refuses "a storage deploy that marks a table it already holds as a rebuild's target" "would mark muster-qa-inventory-g3, which muster-qa-storage already holds, as a rebuild's target"
 fixture muster qa; new storage "$marked"; check deploy muster-qa-storage --exclusively; passes "a storage deploy that creates its rebuild target marked"
+fixture muster qa; both storage "${marked/Value: \"g3\"/Value: \"g4\"}"; new storage "$marked"; check deploy muster-qa-storage --exclusively
+refuses "a storage deploy that re-marks a held table tagged for another generation" "would mark muster-qa-inventory-g3, which muster-qa-storage already holds, as a rebuild's target"
+fixture muster qa; both storage "$marked"; check deploy muster-qa-storage --exclusively; passes "a storage deploy that keeps its own rebuild target marked"
 fixture muster qa; both storage "${marked/Value: \"g3\"/Value: \"g4\"}"; new processing --argjson r "$(runner muster-qa-inventory-g3)" '.Resources.Runner = $r'
 check deploy --all; refuses "a target tagged for another generation" "would make muster-qa-inventory-g3, which already holds"
 fixture muster qa; new processing --argjson r "$(runner muster-qa-inventory-g3)" '.Resources.Runner = $r'
