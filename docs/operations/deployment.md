@@ -219,10 +219,13 @@ for an inventory switch `dynamodb:GetItem` on the control table and `dynamodb:De
 the new inventory table. It uses the deploy's own profile and AWS settings,
 `AWS_USE_FIPS_ENDPOINT` included, from the folder CDK runs in. A CDK settings file that names a
 profile of its own (`"profile"` in `cdk.json` or `~/.cdk.json`) is refused, because the check
-would not read with it: pass `--profile` instead. It reads every stack of the deployment,
-whichever ones the command names, in a few seconds, and stops on any it does not know (only
-Muster's six stacks, with no nested stack). A stack that cannot be read stops it too: only
-CloudFormation's own "does not exist" makes a stack new.
+would not read with it: pass `--profile` instead. A disposable deploy also needs `HOME` set, the
+folder CDK reads `~/.cdk.json` from. It reads every stack of the deployment, whichever ones the
+command names, in a few seconds, and stops on any it does not know: only Muster's six stacks,
+the main app holding its storage stack and the copy's app its copy stack alone, each named as its
+ID, with no nested stack synthesized or deployed. A stack that cannot be read stops it too: only
+CloudFormation's own "does not exist" makes a stack new, and a deployed template must hold
+resources.
 
 **What it refuses.** Each refusal is printed with its reason and, where there is one, the exact
 option that allows it. After a refusal nothing is deployed. Every change an override allows is
@@ -248,7 +251,9 @@ printed too, so you see what you allowed.
 - **The live tables moving.** The live observations, control and inventory tables must stay
   live, and every retained generation must stay. A stale configuration file is the usual cause.
   Adding a generation, as a rebuild does, is fine, but a rebuild's target must be a fresh one:
-  never the live table or a retained generation. This is judged from the storage template even
+  never the live table, a retained generation or the one a switch leaves. (Retrying a rebuild
+  setup whose processing deploy rolled back is fine: the storage stack's own rebuild target is
+  tagged as such.) This is judged from the storage template even
   when the deploy names another stack alone, so a deploy of the ingestion stack cannot quietly
   point it at other tables. The deployed storage stack's table outputs must also match its
   template. Making a rebuilt inventory generation live needs `--switch` (see
@@ -273,7 +278,8 @@ printed too, so you see what you allowed.
   deploy.
 - **Unpausing processing** while a stack that uses the tables still uses others than the live
   ones, as after a switch that stopped part way, or while a setting naming its tables cannot be
-  read. A processing stack from an older commit, which has no pause setting, counts as running.
+  read. A processing stack from an older commit, which has no pause setting, counts as running,
+  and the deployed processing stack's `Paused` output must match its template.
 
 `<stack>` is the stack's last part (`storage`, `ingestion`, `archive`, `processing`, `web`,
 `evidence-copy`) or its full name, and `<logical ID>` is the resource's ID in the template, which
@@ -291,7 +297,8 @@ stack destroys the stacks that depend on it too, unless you add `--exclusively`.
 **An older commit** (`--commit`) is checked against the stacks as they are, by `main`'s latest
 check, and its configuration is first read with the rules of `main`'s latest commit, for a
 `deploy`, a `destroy` or a `run`, so an older, looser reader cannot accept a file that today's
-refuses.
+refuses. A `run` also reads the file as you wrote it with the rules of the version it runs,
+before the script starts, since the script's own rewrites of it would hide a key written twice.
 
 **Limits.** This is a guard in Muster's script, not a lock in AWS. It does not see CloudFormation
 or CDK run by hand, a second deploy that starts after its check (CDK's approval prompt included),
@@ -1396,8 +1403,10 @@ deployed runner's (and, when resuming, the run's).
    ```
    The [deployed-state check](#the-deployed-state-check) refuses it unless the run finished
    without a stop and filled that table, the table was not made again after the run started,
-   processing has stayed paused since before the run, and the old generation stays retained. If
-   the deploy stops part way, run the same command again. Then set `processing.paused` false and
+   processing has stayed paused since before the run, and the old generation stays retained. An
+   accepted switch prints the two generations and the run. If the deploy stops part way, run the
+   same command again: it is accepted while a stack still uses the old generation, the sign of a
+   switch that stopped, and refused once none does. Then set `processing.paused` false and
    deploy again, without `--switch`: that deploy is refused until every stack that uses the
    inventory table uses the new one. Remove the old generation from `retainedGenerations` once
    you are satisfied, with the `--allow storage/<logical ID>:remove` its refusal prints (with

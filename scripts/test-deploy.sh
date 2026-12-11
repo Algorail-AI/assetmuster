@@ -463,11 +463,21 @@ dep "$C/staging.json" deploy --all
 # An operator script run from an older commit: its configuration is read with main's latest rules too.
 dep --commit "$ONE" "$C/staging.json" run restore.sh
 root=$(copyroot)
-[[ $rc -eq 0 ]] && grep -q "^CHECKCONFIG root=$root/main app=two$" "$LOG" && grep -q '^RAN restore.sh ' "$LOG" &&
+[[ $rc -eq 0 ]] && grep -q "^CHECKCONFIG root=$root/main app=two$" "$LOG" && grep -q "^CHECKCONFIG root=$root/src app=one$" "$LOG" && grep -q '^RAN restore.sh ' "$LOG" &&
   ok "a run from an older commit reads the configuration with main's latest rules first" || bad "older run, main's rules ($rc): $(tail -2 "$TMP/out")"
 touch "$FLAGS/configfail"; dep --commit "$ONE" "$C/staging.json" run restore.sh; rm -f "$FLAGS/configfail"
 [[ $rc -eq 2 && $(<"$TMP/out") == *"does not pass the rules of main's latest commit"* ]] && ! grep -q '^RAN ' "$LOG" &&
   ok "a configuration main's latest rules refuse stops a run from an older commit" || bad "older run configfail ($rc): $(tail -2 "$TMP/out")"
+# A run of main's latest commit reads the file as written too: the script's own rewrites of it
+# would drop a key written twice before it checks them.
+dep "$C/staging.json" run restore.sh
+root=$(copyroot)
+[[ $rc -eq 0 && $(grep -c '^CHECKCONFIG' "$LOG") -eq 1 ]] && grep -q "^CHECKCONFIG root=$root/src app=two$" "$LOG" &&
+  [[ $(grep -n '^CHECKCONFIG\|^RAN ' "$LOG" | head -1) == *CHECKCONFIG* ]] &&
+  ok "a run of main's latest commit reads the configuration with its rules before the script starts" || bad "run, own rules ($rc): $(grep -E '^(CHECKCONFIG|RAN)' "$LOG")"
+touch "$FLAGS/configfail"; dep "$C/staging.json" run restore.sh; rm -f "$FLAGS/configfail"
+[[ $rc -eq 2 && $(<"$TMP/out") == *"does not pass the rules of commit "* ]] && ! grep -q '^RAN ' "$LOG" &&
+  ok "a configuration its own commit's rules refuse stops a run" || bad "run configfail ($rc): $(tail -2 "$TMP/out")"
 # The check is main's: a working folder's own copy of it judges only a disposable deploy.
 printf '%s\n' '{notes: [], refusals: ["the working folder'"'"'s check"]}' > scripts/check-deployed.jq
 dep "$C/staging.json" deploy --all; dep2=$rc
@@ -482,6 +492,13 @@ dep "$C/dev.json" deploy --all
 [[ $rc -eq 2 && $(<"$TMP/out") == *"names an AWS profile for CDK, which the deployed-state check would not use"* && -z $(cdkline deploy) ]] &&
   ok "a CDK profile setting stops a disposable deploy" || bad "cdk.json profile ($rc): $(tail -2 "$TMP/out")"
 git checkout -q -- infrastructure/cdk.json
+# CDK finds ~/.cdk.json through HOME, or the account's home when HOME is unset: the check must
+# read the same file, so HOME must be set.
+for setting in HOME= -uHOME; do
+  DEP_ENV=$setting dep "$C/dev.json" deploy --all
+  [[ $rc -eq 2 && $(<"$TMP/out") == *"HOME is not set: CDK reads its own settings from your home folder"* && -z $(cdkline synth) ]] &&
+    ok "a disposable deploy with HOME ${setting/-uHOME/unset} stops before synthesis" || bad "HOME $setting ($rc): $(tail -2 "$TMP/out")"
+done
 # The evidence copy's own app is checked in the copy's account, with that account's credentials.
 dep --copy "$C/staging.json" deploy --all
 [[ $rc -eq 2 && $(<"$TMP/out") == *"muster-staging-evidence-copy is for account 210987654321, but these credentials are for 123456789012"* && -z $(cdkline deploy) ]] &&

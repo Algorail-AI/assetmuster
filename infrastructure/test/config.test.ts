@@ -593,7 +593,14 @@ describe('deployment config', () => {
     ).toBeUndefined();
     const bad: [Record<string, unknown>, string][] = [
       [{ account: 'x' }, 'evidenceCopy.account must be a 12-digit string'],
+      [{ account: ['123456789012'] }, 'evidenceCopy.account must be a 12-digit string'],
       [{ region: { name: 'us-west-2' } }, 'evidenceCopy.region does not look like'],
+      [{ region: ['us-west-2'] }, 'evidenceCopy.region does not look like'],
+      [{ bucketName: ['copy-bucket'] }, 'evidenceCopy.bucketName must be'],
+      [
+        { restoreReaders: ['not-an-arn'] },
+        'evidenceCopy.restoreReaders[0] must be an IAM role ARN',
+      ],
       [{ bucketName: 'Not A Bucket' }, 'evidenceCopy.bucketName must be'],
       [{ lockDays: 'forever' }, 'evidenceCopy.lockDays'],
       [{ lockMode: 'strict' }, 'evidenceCopy.lockMode must be'],

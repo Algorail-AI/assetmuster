@@ -2,10 +2,11 @@
 # The deployed-state check (INV-DEP3): compare a synthesized deployment with what is deployed, and
 # refuse a deploy or destroy that would lose data or widen access without being told to.
 #
-#   scripts/check-deployed.sh ASSEMBLY CONFIG deploy|destroy [STACK...] [OPTIONS]
+#   scripts/check-deployed.sh ASSEMBLY CONFIG deploy|destroy --app main|copy [STACK...] [OPTIONS]
 #
 # ASSEMBLY is the folder CDK synthesized (cdk synth --output), CONFIG the configuration it was
-# synthesized from. STACK names (CDK's patterns, * allowed), --all and --exclusively say which
+# synthesized from, and --app which of Muster's apps it is: main (bin/muster.ts), which holds the
+# storage stack, or copy (bin/evidence-copy.ts), which holds the evidence-copy stack alone. STACK names (CDK's patterns, * allowed), --all and --exclusively say which
 # stacks the command acts on, as they do for CDK. --profile NAME reads AWS as that profile.
 # The overrides, each for one deliberate change to a stack the command acts on:
 #   --allow STACK/LOGICAL-ID:remove     remove a table, bucket or user pool from a stack
@@ -39,9 +40,10 @@ ASSEMBLY=$1 CONFIG=$2 COMMAND=$3; shift 3
 [[ -f $CONFIG ]] || die "no configuration at $CONFIG"
 
 GEN='[1-9][0-9]{0,5}' # a generation number, without leading zeros
-PATTERNS=() ALL=false EXCLUSIVELY=false PROFILE='' ALLOW=() ADOPT=() SWITCH='' RUN=''
+PATTERNS=() ALL=false EXCLUSIVELY=false PROFILE='' ALLOW=() ADOPT=() SWITCH='' RUN='' APPK=''
 while [[ $# -gt 0 ]]; do
   case $1 in
+    --app) [[ ${2:-} == main || ${2:-} == copy ]] || die "--app takes main or copy"; APPK=$2; shift ;;
     --all) ALL=true ;;
     --exclusively | -e) EXCLUSIVELY=true ;;
     --profile) [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] || die "--profile takes a profile name"; PROFILE=$2; shift ;;
@@ -61,6 +63,7 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+[[ -n $APPK ]] || die "--app main or --app copy is required: which app $ASSEMBLY is decides which stacks it must hold"
 [[ -n $SWITCH && -z $RUN ]] && die "--switch needs --rebuild-run: the finished rebuild run that filled the new generation"
 [[ -z $SWITCH && -n $RUN ]] && die "--rebuild-run goes with --switch"
 [[ $COMMAND == destroy && -n $SWITCH ]] && die "--switch is for deploy"
@@ -87,11 +90,14 @@ jq -e --arg p "$PREFIX-$ENVIRONMENT-" '
   | if ($a | type) != "object" then error("no artifacts") else . end
   | if any($a[]; .type == "cdk:cloud-assembly") then error("a nested assembly") else . end
   | [$a | to_entries[] | select(.value.type == "aws:cloudformation:stack")
-     | {id: .key, name: (.value.properties.stackName // .key), environment: (.value.environment // ""),
+     | {id: .key, name: (.value.properties.stackName // .key), display: (.value.displayName // .key), environment: (.value.environment // ""),
         template: (.value.properties.templateFile // ""), deps: [(.value.dependencies // [])[] | strings]}
      | .short = (if (.name | type) == "string" and (.name | startswith($p)) then .name[($p | length):] else "" end)]
   | if length > 0 then . else error("no stacks") end' "$ASSEMBLY/manifest.json" > "$W/stacks.json" 2>/dev/null ||
   die "cannot read the stacks in $ASSEMBLY"
+# CDK picks stacks by their display name; this check judges them by ID and deploys them by name.
+jq -e 'all(.[]; .name == .id and .display == .id)' "$W/stacks.json" >/dev/null 2>&1 ||
+  die "a stack in $ASSEMBLY has a name or display name other than its ID, so CDK and this check could pick different stacks"
 jq -r '.[] | [.name, .short, .environment, .template] | map(tostring | gsub("[\t\n]"; " ")) | @tsv' "$W/stacks.json" > "$W/stacks.tsv" ||
   die "cannot read the stacks in $ASSEMBLY"
 NAMES=() SHORTS=() ACCOUNTS=() REGIONS=() TEMPLATES=()
@@ -103,11 +109,17 @@ while IFS=$'\t' read -r name short envr template; do
     die "$name has no account and region ($envr): the configuration must name account and region"
   account=${BASH_REMATCH[1]} region=${BASH_REMATCH[2]}
   [[ $template =~ ^[A-Za-z0-9._-]+\.template\.json$ && -f $ASSEMBLY/$template ]] || die "cannot find $name's template in $ASSEMBLY"
-  jq -e '(.Resources // {}) | type == "object" and all(.[]; .Type != "AWS::CloudFormation::Stack")' "$ASSEMBLY/$template" >/dev/null 2>&1 ||
+  jq -e '.Resources | type == "object" and all(.[]; .Type != "AWS::CloudFormation::Stack")' "$ASSEMBLY/$template" >/dev/null 2>&1 ||
     die "cannot read $name's template, or it holds a nested stack, which this check cannot judge"
   NAMES+=("$name") SHORTS+=("$short") ACCOUNTS+=("$account") REGIONS+=("$region") TEMPLATES+=("$template")
 done < "$W/stacks.tsv"
 COUNT=$(jq -e 'length' "$W/stacks.json") && [[ $COUNT -eq ${#NAMES[@]} ]] || die "cannot read the stacks in $ASSEMBLY"
+# Each app holds the stacks it must: the main app its storage stack, whose tables every other
+# stack's are judged against; the copy app its copy stack alone.
+case $APPK in
+  main) [[ " ${SHORTS[*]} " == *" storage "* ]] || die "$ASSEMBLY is not the main app: it holds no $PREFIX-$ENVIRONMENT-storage stack" ;;
+  copy) [[ $COUNT -eq 1 && ${SHORTS[0]} == evidence-copy ]] || die "$ASSEMBLY is not the evidence-copy app: it must hold $PREFIX-$ENVIRONMENT-evidence-copy alone" ;;
+esac
 
 awsq() { aws ${PROFILE:+--profile "$PROFILE"} --output json "$@"; }
 gone() { grep -qxF "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id $1 does not exist" "$W/err"; }
@@ -136,8 +148,10 @@ describe() {
     id=$(jq -er '.Stacks[0].StackId' "$out.d.json") || die "cannot read $name's description from CloudFormation"
     awsq cloudformation get-template --region "$region" --stack-name "$id" --template-stage Original \
       --query TemplateBody > "$out.raw" 2>"$W/err" || die "cannot read $name's deployed template: $(head -1 "$W/err")"
-    jq -e 'if type == "string" then fromjson else . end | if type == "object" and ((.Resources // {}) | type) == "object" then . else error("t") end' \
+    jq -e 'if type == "string" then fromjson else . end | if type == "object" and (.Resources | type) == "object" then . else error("t") end' \
       "$out.raw" > "$out.t.json" 2>/dev/null || die "cannot read $name's deployed template"
+    jq -e 'all(.Resources[]; .Type != "AWS::CloudFormation::Stack")' "$out.t.json" >/dev/null 2>&1 ||
+      die "$name as deployed holds a nested stack, which this check cannot judge"
   elif gone "$name"; then
     echo '{"Stacks": []}' > "$out.d.json" && echo null > "$out.t.json" || die "cannot write in $W"
   else
@@ -170,7 +184,9 @@ if [[ $COMMAND == deploy && -n $storage ]]; then
     for i in "${!NAMES[@]}"; do [[ ${NAMES[i]} == "$name" ]] && known=1; done
     [[ $known -eq 0 ]] || continue
     describe "$name" "${REGIONS[storage]}" "${ACCOUNTS[storage]}" "$W/o-$short"
-    [[ $(jq -r '.Stacks | length' "$W/o-$short.d.json") == 1 ]] || continue
+    n=$(jq -e '.Stacks | length' "$W/o-$short.d.json" 2>/dev/null) || die "cannot read $name from CloudFormation"
+    [[ $n == 0 ]] && continue
+    [[ $n == 1 ]] || die "cannot read $name from CloudFormation"
     jq -e -n --arg s "$short" --arg n "$name" --slurpfile d "$W/o-$short.d.json" --slurpfile t "$W/o-$short.t.json" \
       '{id: $n, short: $s, name: $n, deps: [], described: $d[0].Stacks[0], deployed: $t[0], proposed: null}' > "$W/o-$short.json" 2>/dev/null ||
       die "cannot gather $name"

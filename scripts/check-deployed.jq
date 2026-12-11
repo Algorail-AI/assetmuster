@@ -50,7 +50,10 @@ def exports($t):
            elif ($v | type) == "object" and ($v.Ref | type) == "string" then ($t.Resources[$v.Ref].Properties.TableName // null)
            else null end)}] | from_entries;
 # The tables of one family a stack's functions are set to use, and whether any setting could not
-# be read (a reference this check cannot resolve).
+# be read (a reference this check cannot resolve). A function without the setting uses no table of
+# that family: Muster's functions take their tables from these settings alone, and stop at start
+# when one they need is missing (backend/src/config.ts), so an absent setting cannot point one at
+# another table.
 def bindings($t; $fam; $ex):
   [($t // {}) | entries[] | select(.value.Type == "AWS::Lambda::Function")
    | (.value.Properties.Environment.Variables // {})
@@ -60,20 +63,26 @@ def bindings($t; $fam; $ex):
        and ($ex[.["Fn::ImportValue"]] | type) == "string" then $ex[.["Fn::ImportValue"]]
      else {unreadable: true} end]
   | {names: ([.[] | strings] | unique), unreadable: any(.[]; type == "object")};
+# The table is the rebuild target the template's storage stack made: tagged with its generation.
+def marked($t; $name): any(($t // {}) | entries[]; .value.Type == "AWS::DynamoDB::Table" and .value.Properties.TableName == $name
+  and any(.value.Properties.Tags | arrays | .[]; .Value as $v | .Key == "muster:rebuild-target" and ($v | type) == "string" and ($name | endswith("-inventory-" + $v))));
 def targets($t): [($t // {}) | entries[] | select(.value.Type == "AWS::Lambda::Function")
   | .value.Properties.Environment.Variables | objects | .MUSTER_REBUILD_TARGET_TABLE // empty];
 
 # Milliseconds since 1970 from an ISO 8601 time (any offset) or epoch seconds; null if it is
-# neither, never nothing.
+# neither, never nothing. jq rolls 30 February over into March, so a time must read back exactly
+# as written, and an offset must be one a clock can have (at most 14 hours).
 def epochms:
   first((
     if type == "number" then select(. > 0 and . < 100000000000) | . * 1000 | floor
     elif type == "string" then
       capture("^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2})[T ](?<t>[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.(?<f>[0-9]+))?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})?$") as $c
       | (($c.d + "T" + $c.t + "Z") | fromdateiso8601) as $sec
+      | select(($sec | todate) == $c.d + "T" + $c.t + "Z")
       | ((($c.f // "") + "000")[:3] | tonumber) as $ms
       | (if ($c.z // "Z") == "Z" then 0
          else $c.z | capture("^(?<sg>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2})$")
+           | select((.h | tonumber) <= 14 and (.m | tonumber) <= 59)
            | (if .sg == "+" then 1 else -1 end) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60) end) as $off
       | ($sec - $off) * 1000 + $ms
     else empty end)?) // null;
@@ -115,6 +124,15 @@ def ownership($s):
       end
     else empty end;
 
+def paused($s):
+  (first(($s.stacks + $s.others)[] | select(.short == "processing" and .described != null)) // empty)
+  | (.deployed.Outputs.Paused.Value // null) as $tv | output("Paused") as $ov
+  | if $tv != null and ($tv | type) != "string" then
+      {never: true, text: "cannot read from \(.name)'s deployed template whether it is paused"}
+    elif $tv != $ov then
+      {never: true, text: "the deployed \(.name)'s Paused output (\($ov // "missing")) does not match its template (\($tv // "none"))"}
+    else empty end;
+
 def settled: among(["CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE", "IMPORT_ROLLBACK_COMPLETE"]);
 def statuses($s):
   $s.stacks[] | select(.described != null and (.described.StackStatus | settled | not))
@@ -136,6 +154,10 @@ def switching($s; $sel; $storage; $sw; $mode):
        {never: true, text: "\($sw.from) must stay: add \($s.switch.from) to inventory.retainedGenerations"} else empty end),
     (if $mode == "resume" and (tablenames($storage.deployed) | isin($sw.from) | not) then
        {never: true, text: "\($sw.from) is not in the deployed storage stack, so this is not the switch from it that stopped part way"} else empty end),
+    # A switch that stopped part way left a stack on the old generation. With none left there is
+    # nothing to finish, and every stack on the new table may since have run unpaused.
+    (if $mode == "resume" and ([consumers($s)[] | bindings(.deployed; families[1]; exports($storage.deployed)) | .names[]] | isin($sw.from) | not) then
+       {never: true, text: "no deployed stack still uses \($sw.from), so there is no switch from it to finish: deploy without --switch"} else empty end),
     (if $s.run == null then {never: true, text: "rebuild run \($s.runId) is not in the deployed control table"}
      elif $run.mode != null then {never: true, text: "run \($s.runId) is an evidence restore: its switch goes through scripts/restore.sh"}
      elif $run.stopped != null then {never: true, text: "run \($s.runId) stopped: a switch needs a finished run"}
@@ -189,16 +211,25 @@ def tables($s; $sel):
       (if $mode == "unmatched" then
          {never: true, text: "--switch inventory:\($s.switch.from):\($s.switch.to) does not match this deploy: the deployed live inventory table is \($inv.dep), and this deploy makes \($inv.new) live"}
        else empty end),
-      (if $mode == "switch" or $mode == "resume" then switching($s; $sel; $storage; $sw; $mode) else empty end),
-      # A rebuild fills a fresh generation: never one the storage stack already holds, unless it is
-      # the deployed runner's own target (a run being resumed).
+      (if $mode == "switch" or $mode == "resume" then
+         [switching($s; $sel; $storage; $sw; $mode)] as $r
+         | if ($r | length) > 0 then $r[]
+           else {note: "--switch: the live inventory table moves from \($sw.from) to \($sw.to), filled by rebuild run \($s.runId)"
+             + (if $mode == "resume" then ", finishing the switch that stopped part way" else "" end)} end
+       else empty end),
+      # A rebuild fills a fresh generation: never the live one, nor the one a switch leaves, nor one
+      # the storage stack already holds, unless it is the deployed runner's own target (a run
+      # resumed) or the deployed storage stack made it as the rebuild target (a setup retried).
       ((first(($s.stacks + $s.others)[] | select(.short == "processing")) // null) as $proc
        | if $proc == null or ($proc.proposed // null) == null or ($proc | selected($sel) | not) then empty else
            targets($proc.deployed) as $running
            | targets($proc.proposed)[] as $target
            | $target
            | if type != "string" then {never: true, text: "cannot read which table \($proc.name)'s rebuild runner would fill"}
-             elif . == $inv.dep or . == $inv.new or ((tablenames($storage.deployed) | isin($target)) and ($running | isin($target) | not)) then
+             elif $sw != null and . == $sw.from then
+               {never: true, text: "this deploy would make \(.), the generation the switch leaves, a rebuild's target: a rebuild fills a fresh generation"}
+             elif . == $inv.dep or . == $inv.new or ((tablenames($storage.deployed) | isin($target)) and ($running | isin($target) | not)
+                 and (marked($storage.deployed; $target) | not)) then
                {never: true, text: "this deploy would make \(.), which already holds an inventory generation, a rebuild's target: a rebuild fills a fresh generation"}
              else empty end
          end),
@@ -253,7 +284,9 @@ def replication($t):
        | .value.Properties | (.PolicyDocument, (.Policies // [] | .[].PolicyDocument)) | objects | .Statement // [] | .[]
        | select([.Action] | flatten | isin("s3:ReplicateObject")) | .Condition.StringEquals["aws:ResourceAccount"] // empty] | flatten | unique),
      bucket: ($t.Outputs.EvidenceCopyBucketName.Value // null), region: ($t.Outputs.EvidenceCopyRegion.Value // null)};
-def place: "\(.bucket // "a bucket this check cannot name") (\(.region // "region unknown")\(if (.owners | length) > 0 then ", account \(.owners | join(", "))" else "" end))";
+def place: "\(.bucket // "a bucket this check cannot name") (\(.region // "region unknown")\(if (.owners | length) > 0 then ", account \(.owners | join(", "))" else "" end))"
+  + "; replication rules: \(if (.rules | length) == 0 then "none" else [.rules[] | (.bucket | if type == "string" then . else tojson end)
+      + (if .account != null then " in account \(.account)" else "" end)] | join(", ") end)";
 def redirect($s; $sel):
   (first($s.stacks[] | select(.short == "storage" and .described != null)) // empty)
   | select(selected($sel))
@@ -306,11 +339,14 @@ def printable: gsub("[[:cntrl:]]"; "?");
 | ($s.others //= [])
 | . as $s
 | selection($s) as $sel
-| [if $s.command == "deploy" then ownership($s), statuses($s), tables($s; $sel), resources($s; $sel), redirect($s; $sel), iam($s; $sel)
+| [if $s.command == "deploy" then ownership($s), statuses($s), paused($s), tables($s; $sel), resources($s; $sel), redirect($s; $sel), iam($s; $sel)
    else ownership($s), statuses($s), destroy($s; $sel) end] as $reasons
+| [$reasons[] | .note // empty] as $told
+| [$reasons[] | select(.note == null)] as $reasons
 | ($s.allow + [$s.adopt[] | "adopt:" + .]) as $given
 | [$reasons[] | select(.need != null) | .need] as $needed
 | {notes: ((if $s.command == "destroy" then deletes($s; $sel) else [] end)
+     + $told
      + [$reasons[] | select((.never // false) | not) | select(.need as $n | $given | isin($n)) | "allowed by \(override): \(.text)"]),
    refusals: (
      [$reasons[] | select((.never // false) or (.need as $n | $given | isin($n) | not))

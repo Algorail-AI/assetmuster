@@ -119,6 +119,8 @@ describe('evidenceCopy settings', () => {
       [{ lockDays: 1.5 }, retain, /lockDays must be an integer/],
       [{ keepDays: 30 }, {}, /evidenceCopy.keepDays is not a setting/],
       [{ account: '12345' }, {}, /evidenceCopy.account must be a 12-digit string/],
+      [{ account: ['111111111111'] }, {}, /evidenceCopy.account must be a 12-digit string/],
+      [{ region: ['us-west-2'] }, {}, /evidenceCopy.region does not look like an AWS region/],
       [{ region: 'mars-1' }, {}, /evidenceCopy.region does not look like an AWS region/],
       [
         { region: 'us-gov-west-1' },

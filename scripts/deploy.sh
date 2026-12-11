@@ -61,10 +61,10 @@ for tool in git jq pnpm tar; do command -v "$tool" >/dev/null || die "$tool is r
 
 APP_MAIN='npx tsx bin/muster.ts'
 APP_COPY='npx tsx bin/evidence-copy.ts'
-APP=$APP_MAIN COPY=0 PICK=''
+APP=$APP_MAIN COPY=0 PICK='' APPK=main
 while [[ ${1:-} == --* ]]; do
   case $1 in
-    --copy) APP=$APP_COPY COPY=1; shift ;;
+    --copy) APP=$APP_COPY COPY=1 APPK=copy; shift ;;
     --commit) [[ -n ${2:-} ]] || die "--commit takes a commit"; PICK=$2; shift 2 ;;
     --commit=*) PICK=${1#*=}; [[ -n $PICK ]] || die "--commit takes a commit"; shift ;;
     *) usage ;;
@@ -221,12 +221,15 @@ if [[ $DISPOSABLE -eq 1 && $COMMAND != bootstrap ]]; then
   # check runs where CDK does, so a relative AWS setting means the same file to both.
   if [[ $COMMAND == deploy || $COMMAND == destroy ]]; then
     [[ -f $CHECK && -f $ROOT/scripts/check-deployed.jq ]] || die "$CHECK is missing: deploy from a complete checkout"
-    cdk_profile "$ROOT/infrastructure/cdk.json" "${HOME:-/nonexistent}/.cdk.json"
+    # CDK reads ~/.cdk.json from HOME when it is set, and otherwise from the account's home: the
+    # two agree only when HOME is set.
+    [[ -n ${HOME:-} ]] || die "HOME is not set: CDK reads its own settings from your home folder, and so must this script"
+    cdk_profile "$ROOT/infrastructure/cdk.json" "$HOME/.cdk.json"
   fi
   (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk synth --quiet --app "$APP" \
     --output "$TMP/out" >&2) || die "synthesis failed; nothing deployed"
   if [[ $COMMAND == deploy || $COMMAND == destroy ]]; then
-    (cd "$ROOT/infrastructure" && bash "$CHECK" "$TMP/out" "$CONFIG" "$COMMAND" ${SELECT[@]+"${SELECT[@]}"} \
+    (cd "$ROOT/infrastructure" && bash "$CHECK" "$TMP/out" "$CONFIG" "$COMMAND" --app "$APPK" ${SELECT[@]+"${SELECT[@]}"} \
       ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"}) ||
       die "the deployed-state check refused or could not check this $COMMAND; nothing deployed"
   fi
@@ -426,6 +429,11 @@ if [[ $WEB -eq 1 ]]; then
 fi
 
 if [[ $COMMAND == run ]]; then
+  # The file as you wrote it, read by this commit's rules (main's latest are read above for any
+  # other commit). The script then rewrites its own copies, and a key written twice would be gone
+  # from them before it checks them.
+  (cd "$TMP/src/infrastructure" && in_env base pnpm -s exec tsx bin/check-config.ts "$CONFIG" >&2) ||
+    die "$ORIG_CONFIG does not pass the rules of commit $COMMIT; nothing run"
   # The operator script's own settings pass through; nothing else of yours reaches its CDK steps.
   # Its restore state stays where you keep it (made absolute here, since the script starts in the
   # temporary folder), never in the copy, which is removed afterwards. Each script keeps its own
@@ -498,7 +506,7 @@ if [[ $COMMAND == deploy || $COMMAND == destroy ]]; then
   [[ -f $CHECK && -f $CHECK_ROOT/scripts/check-deployed.jq ]] ||
     die "main's latest commit has no deployed-state check (scripts/check-deployed.sh); nothing deployed"
   cdk_profile "$TMP/src/infrastructure/cdk.json"
-  (cd "$TMP/src/infrastructure" && in_env aws bash "$CHECK" "$TMP/out" "$CONFIG" "$COMMAND" ${SELECT[@]+"${SELECT[@]}"} \
+  (cd "$TMP/src/infrastructure" && in_env aws bash "$CHECK" "$TMP/out" "$CONFIG" "$COMMAND" --app "$APPK" ${SELECT[@]+"${SELECT[@]}"} \
     ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"}) ||
     die "the deployed-state check refused or could not check this $COMMAND; nothing deployed"
 fi

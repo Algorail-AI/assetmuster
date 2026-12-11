@@ -480,7 +480,39 @@ const EVIDENCE_COPY_KEYS = [
 ] as const;
 const REGION = /^[a-z]{2}(-gov)?(-iso[a-z]?)?-[a-z]+-[0-9]$/;
 /** S3 general purpose bucket names, without dots (dots break TLS to virtual-hosted addresses). */
+const ROLE_ARN = /^arn:([a-z-]+):iam::[0-9]{12}:role\/[\w+=,.@/-]{1,512}$/;
 const BUCKET_NAME = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+
+/**
+ * The form of every evidenceCopy setting written, whether or not the copy is on: no misspelling
+ * or wrong shape waits, unseen, for the day it is turned on. Each is a string, number or list as
+ * documented, never something that only reads as one (a one-element list, say).
+ */
+function evidenceCopyShape(v: Record<string, unknown>): void {
+  if (v.account !== undefined && (typeof v.account !== 'string' || !/^[0-9]{12}$/.test(v.account)))
+    fail('evidenceCopy.account must be a 12-digit string');
+  if (v.region !== undefined && (typeof v.region !== 'string' || !REGION.test(v.region)))
+    fail('evidenceCopy.region does not look like an AWS region name');
+  if (
+    v.bucketName !== undefined &&
+    (typeof v.bucketName !== 'string' || !BUCKET_NAME.test(v.bucketName))
+  )
+    fail(
+      'evidenceCopy.bucketName must be 3 to 63 lowercase letters, digits or hyphens, starting and ending with a letter or digit',
+    );
+  if (v.lockDays !== undefined) requireRange(v.lockDays, 'evidenceCopy.lockDays', 1, 36_500);
+  if (v.lockMode !== undefined && v.lockMode !== 'governance' && v.lockMode !== 'compliance')
+    fail("evidenceCopy.lockMode must be 'governance' or 'compliance'");
+  if (
+    v.restoreReaders !== undefined &&
+    (!Array.isArray(v.restoreReaders) || v.restoreReaders.length > 10)
+  )
+    fail('evidenceCopy.restoreReaders must be a list of at most 10 IAM role ARNs');
+  ((v.restoreReaders ?? []) as unknown[]).forEach((arn, i) => {
+    if (typeof arn !== 'string' || !ROLE_ARN.test(arn))
+      fail(`evidenceCopy.restoreReaders[${i}] must be an IAM role ARN`);
+  });
+}
 
 /**
  * The `evidenceCopy` section (ADR-0020). Undefined when absent or not enabled. A lock is refused
@@ -489,27 +521,8 @@ const BUCKET_NAME = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 function evidenceCopy(raw: Record<string, unknown>): EvidenceCopyConfig | undefined {
   if (raw.evidenceCopy === undefined) return undefined;
   const v = section(raw.evidenceCopy, 'evidenceCopy', EVIDENCE_COPY_KEYS);
-  if (!requireBoolean(v.enabled, 'evidenceCopy.enabled')) {
-    // Off, but what is written must still be a setting of the right form: no misspelling or
-    // wrong shape waits, unseen, for the day the copy is turned on.
-    if (v.account !== undefined && !/^[0-9]{12}$/.test(String(v.account)))
-      fail('evidenceCopy.account must be a 12-digit string');
-    if (v.region !== undefined && !REGION.test(String(v.region)))
-      fail('evidenceCopy.region does not look like an AWS region name');
-    if (v.bucketName !== undefined && !BUCKET_NAME.test(String(v.bucketName)))
-      fail(
-        'evidenceCopy.bucketName must be 3 to 63 lowercase letters, digits or hyphens, starting and ending with a letter or digit',
-      );
-    if (v.lockDays !== undefined) requireRange(v.lockDays, 'evidenceCopy.lockDays', 1, 36_500);
-    if (v.lockMode !== undefined && v.lockMode !== 'governance' && v.lockMode !== 'compliance')
-      fail("evidenceCopy.lockMode must be 'governance' or 'compliance'");
-    if (
-      v.restoreReaders !== undefined &&
-      (!Array.isArray(v.restoreReaders) || v.restoreReaders.length > 10)
-    )
-      fail('evidenceCopy.restoreReaders must be a list of at most 10 IAM role ARNs');
-    return undefined;
-  }
+  evidenceCopyShape(v);
+  if (!requireBoolean(v.enabled, 'evidenceCopy.enabled')) return undefined;
 
   const enc = section(raw.encryption, 'encryption', ['customerManagedKey']);
   if (enc.customerManagedKey === true)
@@ -557,10 +570,7 @@ function evidenceCopy(raw: Record<string, unknown>): EvidenceCopyConfig | undefi
   )
     fail('evidenceCopy.restoreReaders must be a list of at most 10 IAM role ARNs');
   const restoreReaders = ((v.restoreReaders ?? []) as unknown[]).map((arn, i) => {
-    const m =
-      typeof arn === 'string'
-        ? /^arn:([a-z-]+):iam::[0-9]{12}:role\/[\w+=,.@/-]{1,512}$/.exec(arn)
-        : null;
+    const m = typeof arn === 'string' ? ROLE_ARN.exec(arn) : null;
     if (!m) fail(`evidenceCopy.restoreReaders[${i}] must be an IAM role ARN`);
     if (partition !== undefined && m[1] !== partition)
       fail(`evidenceCopy.restoreReaders[${i}] must be in the deployment's partition, ${partition}`);
