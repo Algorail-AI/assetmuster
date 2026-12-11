@@ -26,6 +26,7 @@ import {
   differences,
   ensure,
   parseProps,
+  rawDifferences,
   remove,
   type Delivery,
   type DeliveryPorts,
@@ -196,15 +197,17 @@ export async function handleEvent(
   deployed: Deployment,
   note: (message: string, fields: Record<string, unknown>) => void = () => {},
 ): Promise<{ PhysicalResourceId: string; Data?: Record<string, string> }> {
-  const props = parseProps(event.ResourceProperties);
-  const off = differences(props, deployed);
   if (event.RequestType === 'Delete') {
     // A delete for something this handler was not deployed for is not its to carry out. Left
-    // alone, not failed: CloudFormation also sends one for a name a stack used before.
+    // alone, not failed: CloudFormation also sends one for a name a stack used before, in
+    // properties this version may not accept, and a failed delete would block the stack's.
+    const off = rawDifferences(event.ResourceProperties, deployed);
     if (off.length > 0) note('delete left alone: not this deployment', { differs: off });
-    else await remove(ports, props);
-    return { PhysicalResourceId: event.PhysicalResourceId ?? props.name };
+    else await remove(ports, deployed);
+    return { PhysicalResourceId: event.PhysicalResourceId ?? deployed.name };
   }
+  const props = parseProps(event.ResourceProperties);
+  const off = differences(props, deployed);
   // Checked before any call, so a mistyped or forged request deletes nothing on its way to an
   // IAM refusal. A stack whose distribution or log bucket is replaced deploys the handler with
   // the new values first, so its own requests match.

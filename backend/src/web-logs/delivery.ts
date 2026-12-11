@@ -162,8 +162,30 @@ export function differences(props: WebLogProps, deployed: Deployment): string[] 
   );
 }
 
-const owned = (tags: Record<string, string>, props: WebLogProps) =>
-  tags[OWNER_TAG] === props.stackId;
+const PROPERTY = {
+  name: 'Name',
+  stackId: 'StackId',
+  distributionArn: 'DistributionArn',
+  destinationArn: 'DestinationArn',
+} as const;
+
+/**
+ * The same comparison on raw properties, for a delete: nothing else in them matters to it, and
+ * they may come from an older version whose names or fields this one would refuse.
+ */
+export function rawDifferences(
+  raw: Record<string, unknown> | undefined,
+  deployed: Deployment,
+): string[] {
+  return (Object.keys(PROPERTY) as (keyof Deployment)[]).filter(
+    (k) => raw?.[PROPERTY[k]] !== deployed[k],
+  );
+}
+
+/** Whose things these are: the names they go by and the stack whose tag they carry. */
+type Owner = Pick<WebLogProps, 'name' | 'stackId'>;
+
+const owned = (tags: Record<string, string>, props: Owner) => tags[OWNER_TAG] === props.stackId;
 
 function whose(tags: Record<string, string>): string {
   return tags[OWNER_TAG] === undefined ? 'no owner tag' : `${OWNER_TAG} ${tags[OWNER_TAG]}`;
@@ -268,7 +290,7 @@ export async function ensure(
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** What of this stack's is still there: after a cleanup, what something else still uses. */
-export async function leftover(ports: DeliveryPorts, props: WebLogProps): Promise<string[]> {
+export async function leftover(ports: DeliveryPorts, props: Owner): Promise<string[]> {
   const source = await ports.getSource(props.name);
   const destination = await ports.getDestination(props.name);
   const all = await ports.deliveries(props.name, destination?.arn);
@@ -285,7 +307,7 @@ export async function leftover(ports: DeliveryPorts, props: WebLogProps): Promis
  * Remove the delivery, then the destination and the source: each only if it carries this
  * stack's tag and no other delivery uses it. Anything already gone is accepted.
  */
-export async function remove(ports: DeliveryPorts, props: WebLogProps): Promise<void> {
+export async function remove(ports: DeliveryPorts, props: Owner): Promise<void> {
   const source = await ports.getSource(props.name);
   const destination = await ports.getDestination(props.name);
   const all = await ports.deliveries(props.name, destination?.arn);

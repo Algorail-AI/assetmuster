@@ -436,7 +436,6 @@ describe('the custom resource handler', () => {
     ['Update', 'another name', { Name: 'muster-test-web-9f8e7d6c' }],
     ['Update', 'a mistyped distribution', { DistributionArn: DIST2 }],
     ['Update', 'a mistyped bucket', { DestinationArn: DEST2 }],
-    ['Delete', 'the query string', { RecordFields: ['cs-uri-query'] }],
   ] as const)('refuses a %s with %s before calling CloudWatch Logs', async (type, _, over) => {
     const f = new FakeLogs();
     const id = await ensure(f, props(), true);
@@ -457,7 +456,13 @@ describe('the custom resource handler', () => {
     await ensure(f, props(), true);
     f.calls = [];
     const notes: unknown[] = [];
-    for (const over of [{ Name: 'muster-test-web-9f8e7d6c' }, { StackId: OTHER }]) {
+    for (const over of [
+      { Name: 'muster-test-web-9f8e7d6c' },
+      { StackId: OTHER },
+      // A name an earlier version used, which this one would not accept.
+      { Name: 'muster-test-web' },
+      { DistributionArn: DIST2, DestinationArn: 'not an ARN' },
+    ]) {
       const r = await handleEvent(
         {
           RequestType: 'Delete',
@@ -475,7 +480,31 @@ describe('the custom resource handler', () => {
     expect(notes).toEqual([
       ['delete left alone: not this deployment', { differs: ['name'] }],
       ['delete left alone: not this deployment', { differs: ['stackId'] }],
+      ['delete left alone: not this deployment', { differs: ['name'] }],
+      [
+        'delete left alone: not this deployment',
+        { differs: ['distributionArn', 'destinationArn'] },
+      ],
     ]);
+    // No properties at all: nothing to go by, so nothing is deleted.
+    const r = await handleEvent({ RequestType: 'Delete', PhysicalResourceId: 'x' }, f, deployed);
+    expect(r.PhysicalResourceId).toBe('x');
+    expect(f.list.size).toBe(1);
+  });
+
+  it('deletes its own delivery whatever the fields, which an older version may have set', async () => {
+    const f = new FakeLogs();
+    await ensure(f, props(), true);
+    await handleEvent(
+      {
+        RequestType: 'Delete',
+        PhysicalResourceId: NAME,
+        ResourceProperties: { ...raw, RecordFields: ['date', 'cs-uri-query'] },
+      },
+      f,
+      deployed,
+    );
+    expect(f.sources.size + f.destinations.size + f.list.size).toBe(0);
   });
 
   it('reads its deployment from its environment, and needs all of it', () => {

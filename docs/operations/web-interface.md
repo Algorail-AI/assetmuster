@@ -59,7 +59,7 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
   - **What its code adds.** It refuses anything under its names that carries no tag or another
     stack's. It also refuses a request whose stack, names, distribution or bucket differ from
     those it was deployed with, or whose field list holds any field outside the kept ones, before
-    it calls AWS. If a first deploy fails part way, it removes what it made and names anything
+    it calls AWS. A delete request for another stack, name or endpoint is left alone. If a first deploy fails part way, it removes what it made and names anything
     it had to leave.
   - **What it cannot tell apart.** Anyone allowed to invoke the function (`lambda:InvokeFunction`
     on it) can ask it to delete this stack's delivery, as CloudFormation does when the stack is
