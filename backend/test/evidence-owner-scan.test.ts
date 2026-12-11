@@ -65,6 +65,15 @@ describe('every S3 call names the bucket owner', () => {
       expect(c.args, `${c.file} ${c.command}`).not.toMatch(
         /ExpectedBucketOwner|\bBucket:|at\([^()]*\)\./,
       );
+      // No later spread may replace the owner at() gave: after it, only a choice between
+      // object literals written here (whose keys the check above reads) may be spread, never a
+      // value from elsewhere.
+      const later = c.args.replace(/^\s*\{\s*\.\.\.at\([^()]*\)/, '');
+      expect(later, `${c.file} ${c.command}`).not.toMatch(/\.\.\.(?!\()/);
+      for (const m of later.matchAll(/\.\.\.\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g))
+        expect(m[1], `${c.file} ${c.command}`).toMatch(
+          /^[^?]*\?\s*\{[^{}]*\}\s*:\s*(\{\}|[^:]*\?\s*\{[^{}]*\}\s*:\s*\{\})\s*$/,
+        );
     }
   });
 

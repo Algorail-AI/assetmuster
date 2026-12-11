@@ -130,6 +130,11 @@ describe('the data model says what is actually stored and copied', () => {
         /Every observation, assignment, and manual override event is written to S3/,
       ])
         expect(text, `${name}: ${promise}`).not.toMatch(promise);
+    // Exports go to a bucket of their own, because they expire and this one keeps everything.
+    const exportsRow = doc.split('\n').find((l) => l.startsWith('| `exports/'));
+    expect(exportsRow).toMatch(/\bplanned\b/);
+    expect(exportsRow).toMatch(/bucket of their own/);
+    expect(exportsRow).toMatch(/exportExpiryDays/);
     // The retention table's assignment and override archives in S3 are planned.
     for (const row of ['| Assignment history', '| Manual override events']) {
       const line = doc.split('\n').find((l) => l.startsWith(row));

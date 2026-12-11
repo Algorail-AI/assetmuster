@@ -1576,8 +1576,8 @@ already made, but S3 does not copy the change, and a later backfill cannot copy 
 To find such files after upgrading, as the deployment's account:
 1. List unfinished multipart uploads, and let each finish or abort it:
    `aws s3api list-multipart-uploads --region REGION --bucket EVIDENCE-BUCKET --expected-bucket-owner ACCOUNT`.
-2. Run `scripts/evidence-copy-backfill.sh <config> --verify-only`. It reports every evidence file
-   missing from the copy, or there at another size. It compares names and sizes only, so it does
+2. Run `scripts/evidence-copy-backfill.sh <config> --verify-only`. It counts every evidence file
+   missing from the copy, or there at another size, and names the first ten. It compares names and sizes only, so it does
    not see a change of encryption on a file the copy already holds.
 
 ### What it costs
