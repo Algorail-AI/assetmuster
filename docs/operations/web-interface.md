@@ -32,12 +32,36 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
     hash in their names, so they are cached.
 - **The files, plus a generated `config.json`.** Each deploy copies the build, removes files
   from earlier builds, and clears the CloudFront cache.
-- **A log bucket** for CloudFront and bucket access logs, kept for `logging.retentionDays`.
+- **A log bucket** for the distribution's access logs and the site bucket's, kept for
+  `logging.retentionDays`.
+  - The distribution's logs arrive under `cloudfront-v2/`, one folder per distribution and hour.
+    They come from CloudFront's standard logging (version 2), with a field list that **leaves out
+    the query string, the referrer and cookies**, so the sign-in code below never reaches them.
+    Each record keeps the time, edge location and country, the client's address, port and user
+    agent, the method, host and path, the protocol and TLS details, the status, sizes and
+    timings, the cache result and CloudFront's request ID.
+  - CloudFront's legacy logging, under `cloudfront/`, recorded every query string. It is off.
+    Its older files stay until the bucket's lifecycle rule expires them; see
+    [Checking the access logs](#checking-the-access-logs).
+  - The site bucket's own access logs are under `site-bucket/`. They never see a query string:
+    CloudFront does not pass one to the bucket.
+  - The delivery is set up by a small function in the web stack, which runs only while
+    CloudFormation deploys. CloudFront's log delivery must be set up in the partition's global
+    region (US East, N. Virginia, for the commercial partition), whatever the deployment region.
+    The function may touch only the delivery named for this installation
+    (`<namePrefix>-<environment>-web`): for this distribution, into this bucket's
+    `cloudfront-v2/` prefix, and tagged with this stack's ID. It refuses to take over a delivery
+    of that name that another stack, or a person, made.
 
-CloudFront is not offered in GovCloud or the China regions, so the configuration refuses
-`web.hosting` there. It is also refused in AWS's opt-in regions (those launched since 2019, such
-as `eu-south-1`). CloudFront's standard logging cannot write to a bucket in those regions, and the
-log bucket lives in the deployment region. In those partitions, serve `frontend/dist` from a web server of your own.
+The configuration checks `web.hosting` against aws-cdk-lib's own list of regions:
+- CloudFront is not offered in GovCloud, China, the European Sovereign Cloud or the isolated
+  regions, so hosting is refused there.
+- A region that the installed aws-cdk-lib does not know is refused too. Upgrade aws-cdk-lib, or
+  choose a known region.
+- AWS's opt-in regions (those launched since 2019, such as `eu-south-1`) are allowed. Legacy
+  logging could not write to a bucket in them; version 2 can.
+
+Where hosting is refused, serve `frontend/dist` from a web server of your own.
 Write a `config.json` beside `index.html` with the same keys this stack writes: `apiUrl`,
 `signInUrl`, `clientId`, and optionally `collectorTokenUrl` and `ingestScope`. Send the same
 headers.
@@ -70,11 +94,53 @@ first time takes two passes:
 After that, one `scripts/deploy.sh <config> deploy --all` builds and updates everything. The address stays the
 same unless the web stack is deleted.
 
+### Checking the access logs
+
+After the first deployment with standard logging (version 2), or after upgrading to it, check
+that the logs leave sign-in codes out:
+
+```bash
+scripts/check-web-logs.sh infrastructure/config/<env>.json
+```
+
+- It first confirms the distribution has legacy logging off and has finished deploying, so the
+  setting has reached every edge location.
+- It then loads the site once with a made-up `?code=…&state=…`, a referrer and a cookie, and
+  notes CloudFront's request ID from the answer.
+- It waits, 30 minutes at most (`--wait-minutes` changes that), for the record with that ID
+  under `cloudfront-v2/`. It fails if the record does not arrive, if any made-up value or a
+  left-out field appears, or if a kept field is missing.
+- Run it again with `--legacy` at least 24 hours later. CloudFront can deliver late legacy files
+  for hours after legacy logging stops. This lists the legacy files written since the probe, and
+  fails if any of them holds it.
+
+If no record arrives, the delivery may have failed after the deploy: a missing record means a
+lost log, not lost evidence. Look at the delivery with
+`aws logs describe-deliveries --region us-east-1` (the partition's global region), and at the
+`/muster/<environment>/weblogdelivery` log group.
+
+**Older logs.** Legacy files under `cloudfront/` that hold sign-in codes expire with the
+bucket's lifecycle rule, after `logging.retentionDays`. To be rid of them sooner, delete the
+objects under `cloudfront/` in the log bucket (stack output `WebLogBucket`), in the S3 console or
+with the AWS CLI.
+
+**The legacy log-delivery grant.** Turning legacy logging on gave CloudFront's log-delivery
+account a grant on the log bucket's access control list, and CloudFront leaves it there. It
+stays until no rollback to legacy logging is possible (#163). Once you will not go back to a
+Muster version that used legacy logging, you can remove it by resetting the bucket's ACL to
+the owner only:
+
+```bash
+aws s3api put-bucket-acl --bucket <WebLogBucket> --expected-bucket-owner <account> --acl private
+```
+
 ### Cost
 
 For a few administrators, this is close to nothing. The CloudFront free tier covers 1 TB and 10
-million requests a month, and the bucket holds under a megabyte. CloudFront logs are a few
-kilobytes per visit. There is deliberately no WAF in front of the static files: a web ACL costs at
+million requests a month, and the bucket holds under a megabyte. The access logs are a few
+kilobytes per visit: CloudFront charges nothing extra to deliver them to S3, and their storage
+and requests cost under $0.05 a month at a small deployment's load. The function that sets the
+delivery up runs only during deploys. There is deliberately no WAF in front of the static files: a web ACL costs at
 least $5 a month, and the files contain no data.
 
 ## Signing in for the first time
@@ -100,10 +166,11 @@ The session is kept in the browser tab's memory only. Two different clocks apply
 You come back to the screen you were on. **Sign out** revokes the session and ends it at the
 sign-in service too.
 
-CloudFront's logs record each sign-in return address, which includes a one-time sign-in code.
-The code is useless to anyone else: it works once, within minutes, and only with a secret that
-never leaves the browser tab. Still, treat the log bucket as sensitive and keep read access to it
-narrow.
+Sign-in returns to the site root with a one-time code and a state value in the address. The
+access logs leave the query string out, so the code never reaches them, and the page sends no
+referrer. The code would be useless to anyone else anyway: it works once, within minutes, and
+only with a secret that never leaves the browser tab. Logs from before this change, under
+`cloudfront/`, can still hold codes until they expire. Keep read access to the log bucket narrow.
 
 ## Running it locally
 

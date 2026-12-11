@@ -1,0 +1,252 @@
+/**
+ * The web interface's access-log delivery (CloudFront standard logging, version 2): a delivery
+ * source for the distribution, a delivery destination in the log bucket, and the delivery that
+ * joins them with a chosen field list, so the sign-in callback's query string never reaches a
+ * log. CloudFront's delivery must live in the partition's global region, which the web stack's
+ * own CloudFormation cannot reach, so a custom resource in the web stack keeps it (this module
+ * is its logic; delivery-handler.ts is the Lambda entry).
+ *
+ * Ownership. The source and destination are named for the installation and tagged with the web
+ * stack's ID, and so is the delivery. Nothing that exists under those names without this stack's
+ * tag is overwritten, and no delivery without it is repointed or deleted: two stacks can never
+ * take each other's logging over, and a retry after a lost answer finds its own work and goes on.
+ */
+
+export const OWNER_TAG = 'muster:stack-id';
+
+export interface WebLogProps {
+  /** `<namePrefix>-<environment>-web`: the source's and the destination's name. */
+  name: string;
+  /** The distribution whose access logs are delivered. */
+  distributionArn: string;
+  /** The log bucket's ARN followed by the key prefix, `arn:...:s3:::bucket/cloudfront-v2`. */
+  destinationArn: string;
+  recordFields: string[];
+  /** Where in the prefix each file goes, from CloudWatch Logs' suffix variables. */
+  suffixPath: string;
+  /** The web stack's ID: the value of the owner tag. */
+  stackId: string;
+}
+
+export interface Source {
+  name: string;
+  arn: string;
+  resourceArns: string[];
+  tags: Record<string, string>;
+}
+
+export interface Destination {
+  name: string;
+  arn: string;
+  destinationResourceArn: string;
+  outputFormat: string;
+  tags: Record<string, string>;
+}
+
+export interface Delivery {
+  id: string;
+  deliverySourceName: string;
+  deliveryDestinationArn: string;
+  tags: Record<string, string>;
+}
+
+export interface DeliveryConfig {
+  recordFields: string[];
+  fieldDelimiter: string;
+  suffixPath: string;
+}
+
+/** The CloudWatch Logs calls this needs, in the partition's global region. */
+export interface DeliveryPorts {
+  getSource(name: string): Promise<Source | undefined>;
+  getDestination(name: string): Promise<Destination | undefined>;
+  /** Every delivery from this source, or into this destination ARN. */
+  deliveries(sourceName: string, destinationArn: string | undefined): Promise<Delivery[]>;
+  putSource(name: string, resourceArn: string, tags: Record<string, string>): Promise<void>;
+  putDestination(
+    name: string,
+    destinationResourceArn: string,
+    outputFormat: string,
+    tags: Record<string, string>,
+  ): Promise<Destination>;
+  createDelivery(
+    sourceName: string,
+    destinationArn: string,
+    config: DeliveryConfig,
+    tags: Record<string, string>,
+  ): Promise<string>;
+  updateDelivery(id: string, config: DeliveryConfig): Promise<void>;
+  /** Each delete accepts a resource that is already gone. */
+  deleteDelivery(id: string): Promise<void>;
+  deleteSource(name: string): Promise<void>;
+  deleteDestination(name: string): Promise<void>;
+}
+
+/** W3C text, tab-separated (the format's own separator; user agents contain spaces). */
+export const OUTPUT_FORMAT = 'w3c';
+export const FIELD_DELIMITER = '\t';
+
+function text(raw: Record<string, unknown>, key: string, shape: RegExp): string {
+  const v = raw[key];
+  if (typeof v !== 'string' || !shape.test(v))
+    throw new Error(`web log delivery: ${key} is missing or malformed`);
+  return v;
+}
+
+/** The custom resource's properties, checked: CloudFormation passes every value as text. */
+export function parseProps(raw: Record<string, unknown> | undefined): WebLogProps {
+  if (!raw) throw new Error('web log delivery: no properties');
+  const fields = raw.RecordFields;
+  if (
+    !Array.isArray(fields) ||
+    fields.length === 0 ||
+    !fields.every((f) => typeof f === 'string' && /^[a-z][a-z0-9()-]*$/i.test(f))
+  )
+    throw new Error('web log delivery: RecordFields is missing or malformed');
+  return {
+    name: text(raw, 'Name', /^[a-z0-9][a-z0-9-]{0,58}-web$/),
+    distributionArn: text(
+      raw,
+      'DistributionArn',
+      /^arn:aws[a-z-]*:cloudfront::\d{12}:distribution\/[A-Z0-9]+$/,
+    ),
+    destinationArn: text(
+      raw,
+      'DestinationArn',
+      /^arn:aws[a-z-]*:s3:::[a-z0-9.-]{3,63}\/[a-z0-9-]+$/,
+    ),
+    recordFields: fields as string[],
+    suffixPath: text(raw, 'SuffixPath', /^[A-Za-z0-9{}/_-]+$/),
+    stackId: text(raw, 'StackId', /^arn:aws[a-z-]*:cloudformation:[a-z0-9-]+:\d{12}:stack\/\S+$/),
+  };
+}
+
+const owned = (tags: Record<string, string>, props: WebLogProps) =>
+  tags[OWNER_TAG] === props.stackId;
+
+function whose(tags: Record<string, string>): string {
+  return tags[OWNER_TAG] === undefined ? 'no owner tag' : `${OWNER_TAG} ${tags[OWNER_TAG]}`;
+}
+
+/**
+ * Create or update the delivery. Returns the delivery's ID. On a failed create, removes what this
+ * attempt made before failing: CloudFormation sends no delete for a resource whose create failed.
+ */
+export async function ensure(
+  ports: DeliveryPorts,
+  props: WebLogProps,
+  creating: boolean,
+): Promise<string> {
+  const tags = { [OWNER_TAG]: props.stackId };
+  const config: DeliveryConfig = {
+    recordFields: props.recordFields,
+    fieldDelimiter: FIELD_DELIMITER,
+    suffixPath: props.suffixPath,
+  };
+  const undo: (() => Promise<void>)[] = [];
+  try {
+    // 1. Whatever holds these names must already be this stack's.
+    const source = await ports.getSource(props.name);
+    if (source && !owned(source.tags, props))
+      throw new Error(
+        `delivery source ${props.name} exists but is not this stack's (${whose(source.tags)}): refusing to take it over`,
+      );
+    let destination = await ports.getDestination(props.name);
+    if (destination && !owned(destination.tags, props))
+      throw new Error(
+        `delivery destination ${props.name} exists but is not this stack's (${whose(destination.tags)}): refusing to take it over`,
+      );
+
+    // 2. So must every delivery from the source or into the destination.
+    const existing = await ports.deliveries(props.name, destination?.arn);
+    for (const d of existing)
+      if (!owned(d.tags, props))
+        throw new Error(
+          `delivery ${d.id} (from ${d.deliverySourceName} to ${d.deliveryDestinationArn}) is not this stack's (${whose(d.tags)}): refusing to repoint the logging it uses`,
+        );
+
+    // 3. A source or destination in use cannot be repointed. If the distribution, the bucket
+    // or the format changed, delete this stack's deliveries first, then re-make what moved.
+    const sourceMoved =
+      source !== undefined &&
+      (source.resourceArns.length !== 1 || source.resourceArns[0] !== props.distributionArn);
+    const destinationMoved =
+      destination !== undefined &&
+      (destination.destinationResourceArn !== props.destinationArn ||
+        destination.outputFormat !== OUTPUT_FORMAT);
+    let current = existing;
+    if (sourceMoved || destinationMoved) {
+      for (const d of existing) await ports.deleteDelivery(d.id);
+      current = [];
+      if (sourceMoved) await ports.deleteSource(props.name);
+      if (destinationMoved) {
+        await ports.deleteDestination(props.name);
+        destination = undefined;
+      }
+    }
+
+    // 4. The source and the destination, created with the owner tag.
+    if (!source || sourceMoved) {
+      await ports.putSource(props.name, props.distributionArn, tags);
+      if (!source) undo.push(() => ports.deleteSource(props.name));
+    }
+    let into = destination?.arn;
+    if (into === undefined) {
+      const made = await ports.putDestination(
+        props.name,
+        props.destinationArn,
+        OUTPUT_FORMAT,
+        tags,
+      );
+      undo.push(() => ports.deleteDestination(props.name));
+      into = made.arn;
+    }
+
+    // 5. The delivery: this stack's delivery from the source to the destination is updated in
+    // place; any other of its deliveries on the source (a destination since replaced) goes.
+    const mine = current.find(
+      (d) => d.deliverySourceName === props.name && d.deliveryDestinationArn === into,
+    );
+    for (const d of current) if (d !== mine) await ports.deleteDelivery(d.id);
+    if (mine) {
+      await ports.updateDelivery(mine.id, config);
+      return mine.id;
+    }
+    const id = await ports.createDelivery(props.name, into, config, tags);
+    undo.push(() => ports.deleteDelivery(id));
+    return id;
+  } catch (err) {
+    if (creating)
+      for (const step of undo.reverse())
+        await step().catch(() => {
+          // The original failure is the one to report; anything left carries the owner tag,
+          // so the next attempt finds it as its own.
+        });
+    throw err;
+  }
+}
+
+/**
+ * Remove the delivery, then the destination and the source: each only if it carries this
+ * stack's tag and no other delivery uses it. Anything already gone is accepted.
+ */
+export async function remove(ports: DeliveryPorts, props: WebLogProps): Promise<void> {
+  const source = await ports.getSource(props.name);
+  const destination = await ports.getDestination(props.name);
+  const all = await ports.deliveries(props.name, destination?.arn);
+  const mine = all.filter((d) => owned(d.tags, props));
+  for (const d of mine) await ports.deleteDelivery(d.id);
+  const others = all.filter((d) => !owned(d.tags, props));
+  if (
+    destination &&
+    owned(destination.tags, props) &&
+    !others.some((d) => d.deliveryDestinationArn === destination.arn)
+  )
+    await ports.deleteDestination(props.name);
+  if (
+    source &&
+    owned(source.tags, props) &&
+    !others.some((d) => d.deliverySourceName === props.name)
+  )
+    await ports.deleteSource(props.name);
+}

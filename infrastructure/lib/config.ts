@@ -970,26 +970,20 @@ export function parseConfig(raw: unknown): DeploymentConfig {
   if (config.web.hosting && r.region === undefined) {
     fail('web.hosting requires region to be set in the configuration');
   }
-  // CloudFront is a commercial-partition service. A region is optional (the CLI's region is used
-  // otherwise), so this catches the configured case; the deployment would fail anyway.
-  if (config.web.hosting && r.region !== undefined && /-gov-|^cn-|-iso/.test(String(r.region))) {
-    fail(
-      'web.hosting needs CloudFront, which is not available in GovCloud, China or isolated regions',
-    );
-  }
-  // CloudFront's standard logging (legacy) cannot deliver to a bucket in an opt-in region, and the
-  // web stack's log bucket lives in the deployment region. Opt-in regions are the ones launched
-  // since 2019; the pattern names their families (AWS "Regions" documentation).
-  if (
-    config.web.hosting &&
-    r.region !== undefined &&
-    /^(af-south|ap-east|ap-south-2|ap-southeast-[3-9]|ca-west|eu-south|eu-central-2|il-central|me-south|me-central|mx-central)/.test(
-      String(r.region),
-    )
-  ) {
-    fail(
-      'web.hosting writes CloudFront logs to a bucket in the deployment region, which CloudFront cannot do in an opt-in region; deploy in a region enabled by default',
-    );
+  // CloudFront is a commercial-partition service, so hosting is checked against CDK's own table
+  // of regions: a region it does not know is refused (a newer aws-cdk-lib may know it), and so is
+  // any region outside the commercial partition. Opt-in regions are allowed: the access logs are
+  // delivered by CloudFront standard logging (version 2), which can write to a bucket in one.
+  if (config.web.hosting && r.region !== undefined) {
+    const partition = RegionInfo.get(String(r.region)).partition;
+    if (partition === undefined)
+      fail(
+        `web.hosting: this version of aws-cdk-lib does not know region ${String(r.region)}; upgrade aws-cdk-lib or choose a known region`,
+      );
+    if (partition !== 'aws')
+      fail(
+        'web.hosting needs CloudFront, which is not available in GovCloud, China, the European Sovereign Cloud or isolated regions',
+      );
   }
   // A run is its confirmation budget plus up to two minutes measuring the backlog, plus slack.
   // Runs should not overlap. Overlap is safe (every step is idempotent) but wastes work.

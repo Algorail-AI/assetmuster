@@ -17,6 +17,7 @@ import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 import type { Construct } from 'constructs';
 import type { DeploymentConfig } from './config.js';
 import { INGEST_SCOPE, type IngestionStack } from './ingestion-stack.js';
+import { WEB_LOG_PREFIX, webAccessLogs } from './web-logs.js';
 
 export interface WebStackProps extends StackProps {
   config: DeploymentConfig;
@@ -58,9 +59,11 @@ export class WebStack extends Stack {
     });
     const destroy = config.removalPolicy === 'destroy';
 
-    // ----- Logs: CloudFront standard logs and the site bucket's access logs ------------------
-    // CloudFront's standard logging writes with an ACL, so this bucket keeps ACLs enabled for
-    // the log-delivery account; nothing else is granted.
+    // ----- Logs: CloudFront access logs and the site bucket's access logs --------------------
+    // The distribution's access logs arrive under cloudfront-v2/ (web-logs.ts), without the query
+    // string. CloudFront's legacy logging, which wrote every query string under cloudfront/ with an
+    // ACL, is off; its log-delivery grant stays on the bucket's ACL, and ACLs stay enabled, until
+    // no rollback to it is possible (#163). Its old files expire with the lifecycle rule.
     const logs = new s3.Bucket(this, 'Logs', {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,
@@ -178,9 +181,12 @@ export class WebStack extends Stack {
       },
       httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,
       priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
-      enableLogging: true,
-      logBucket: logs,
-      logFilePrefix: 'cloudfront/',
+    });
+    webAccessLogs(this, config, this.distribution, logs);
+    Validations.of(this.distribution).acknowledge({
+      id: 'AwsSolutions-CFR3',
+      reason:
+        'Access logs are delivered by CloudFront standard logging (version 2), which this rule does not see: a custom resource in this stack makes the delivery, with a field list that leaves out the query string, referrer and cookies.',
     });
     Validations.of(this.distribution).acknowledge({
       id: 'AwsSolutions-CFR1',
@@ -269,5 +275,9 @@ export class WebStack extends Stack {
         'Add this to web.allowedOrigins, and with a trailing slash to web.callbackUrls and web.logoutUrls, then deploy again.',
     });
     new CfnOutput(this, 'WebBucket', { value: this.bucket.bucketName });
+    // scripts/check-web-logs.sh reads these to find the distribution and its access logs.
+    new CfnOutput(this, 'WebDistributionId', { value: this.distribution.distributionId });
+    new CfnOutput(this, 'WebLogBucket', { value: logs.bucketName });
+    new CfnOutput(this, 'WebLogPrefix', { value: `${WEB_LOG_PREFIX}/` });
   }
 }

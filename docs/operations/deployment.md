@@ -204,6 +204,12 @@ stack prints the outputs you need: `ApiUrl`, `TokenUrl`, `UserPoolId`, `IngestSc
 on, `PeopleTestClientId`. Every stack carries two tags, `muster:prefix` and `muster:environment`,
 which say which installation it belongs to.
 
+With `web.hosting` on, the web stack also sets up the distribution's access-log delivery in the
+partition's global region, and removes it when the stack is deleted. After the deploy that moves
+a deployment to it (standard logging, version 2, which leaves sign-in codes out of the logs), run
+`scripts/check-web-logs.sh`, and again with `--legacy` a day later
+([web-interface.md](web-interface.md), "Checking the access logs").
+
 ### The deployed-state check
 
 Before CloudFormation sees a `deploy` or `destroy`, `deploy.sh` compares what it is about to do

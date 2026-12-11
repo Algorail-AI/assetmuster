@@ -6,6 +6,7 @@ import type { AwsSolutionsChecks } from 'cdk-nag';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/app.js';
 import { parseConfig } from '../lib/config.js';
+import { RegionInfo } from 'aws-cdk-lib/region-info';
 
 function nagFindings(nag: AwsSolutionsChecks, stack: Stack): string[] {
   return nag
@@ -123,7 +124,7 @@ describe('web stack', () => {
     });
   });
 
-  it('serves over HTTPS only, caches only the hashed assets, and logs', () => {
+  it('serves over HTTPS only, caches only the hashed assets, with no legacy logging', () => {
     template.hasResourceProperties('AWS::CloudFront::Distribution', {
       DistributionConfig: Match.objectLike({
         DefaultRootObject: 'index.html',
@@ -141,7 +142,9 @@ describe('web stack', () => {
             CachePolicyId: '658327ea-f89d-4fab-a63d-7e88639e58f6',
           }),
         ],
-        Logging: Match.objectLike({ Prefix: 'cloudfront/' }),
+        // Legacy logging writes every query string, sign-in codes included: off. The access
+        // logs are delivered by standard logging version 2 (web-logs.test.ts).
+        Logging: Match.absent(),
       }),
     });
   });
@@ -220,17 +223,39 @@ describe('web.hosting configuration', () => {
     expect(parseConfig(base).web.hosting).toBe(false);
   });
 
-  it('is refused where CloudFront does not exist', () => {
+  // Every region aws-cdk-lib knows: commercial ones host (opt-in ones included, since the access
+  // logs no longer need legacy logging), every other partition is refused.
+  it.each(RegionInfo.regions.map((r) => [r.name, r.partition] as const))(
+    'in %s (partition %s) follows CloudFront',
+    (region, partition) => {
+      const parse = () => parseConfig({ ...base, region, web: { hosting: true } });
+      if (partition === 'aws') expect(parse().web.hosting).toBe(true);
+      // A name the general region pattern does not accept is refused before it.
+      else
+        expect(parse).toThrow(
+          /needs CloudFront, which is not available|does not look like an AWS region/,
+        );
+    },
+  );
+
+  it('allows opt-in regions, and refuses the others CloudFront lacks', () => {
+    for (const region of [
+      'eu-south-1',
+      'ap-southeast-3',
+      'me-central-1',
+      'af-south-1',
+      'me-west-1',
+    ])
+      expect(parseConfig({ ...base, region, web: { hosting: true } }).web.hosting).toBe(true);
     for (const region of ['us-gov-west-1', 'cn-north-1', 'us-iso-east-1'])
       expect(() => parseConfig({ ...base, region, web: { hosting: true } })).toThrow(/CloudFront/);
   });
 
-  it('is refused in opt-in regions, where CloudFront cannot write its logs', () => {
-    for (const region of ['eu-south-1', 'ap-southeast-3', 'me-central-1', 'af-south-1'])
-      expect(() => parseConfig({ ...base, region, web: { hosting: true } })).toThrow(/opt-in/);
-    expect(parseConfig({ ...base, region: 'eu-west-1', web: { hosting: true } }).web.hosting).toBe(
-      true,
-    );
+  it('refuses a region this version of aws-cdk-lib does not know', () => {
+    for (const region of ['us-east-9', 'eu-west-7'])
+      expect(() => parseConfig({ ...base, region, web: { hosting: true } })).toThrow(
+        /does not know region .*upgrade aws-cdk-lib or choose a known region/,
+      );
   });
 
   it('requires the region to be named, so the region checks cannot be bypassed', () => {
