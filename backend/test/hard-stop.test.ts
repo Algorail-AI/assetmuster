@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { addHardStop, SweepDeadline } from '../src/processing/hard-stop.js';
 import { BOUNDED_REQUESTS } from '../src/store/bounded-requests.js';
 import { readBoundedObject } from '../src/store/bounded-object.js';
+import { evidenceBucket } from '../src/store/evidence-bucket.js';
 
 const credentials = { accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'secret' };
 
@@ -102,7 +103,12 @@ describe('a response body that stalls after its headers', () => {
   it("is cut off by the sweep's whole-read limit on an S3 read", async () => {
     const started = Date.now();
     await expect(
-      readBoundedObject(s3({ requestTimeout: 60_000 }), 'evidence', 'observations/x.json', 300),
+      readBoundedObject(
+        s3({ requestTimeout: 60_000 }),
+        evidenceBucket('evidence', '111111111111'),
+        'observations/x.json',
+        300,
+      ),
     ).rejects.toThrow();
     expect(Date.now() - started).toBeLessThan(5_000);
   });
@@ -112,7 +118,7 @@ describe('a response body that stalls after its headers', () => {
     await expect(
       readBoundedObject(
         s3({ ...BOUNDED_REQUESTS, socketTimeout: 300 }),
-        'evidence',
+        evidenceBucket('evidence', '111111111111'),
         'observations/x.json',
       ),
     ).rejects.toThrow();

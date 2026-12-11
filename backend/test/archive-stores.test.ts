@@ -18,6 +18,9 @@ import {
 } from '../src/store/dynamo.js';
 import { todoShard } from '../src/archive/shard.js';
 import { S3ArchiveEvidence } from '../src/store/evidence.js';
+import { evidenceBucket } from '../src/store/evidence-bucket.js';
+
+const B = evidenceBucket('b', '111111111111');
 import { observationItem } from '../src/store/observation-item.js';
 import { observation } from './archive-fakes.js';
 
@@ -345,13 +348,16 @@ describe('S3ArchiveEvidence', () => {
       },
     });
     const found = stubS3(() => bytes('{"a":1}'));
-    expect(await new S3ArchiveEvidence(found.s3, 'b').readObservation('k')).toEqual({
+    expect(await new S3ArchiveEvidence(found.s3, B).readObservation('k')).toEqual({
       kind: 'found',
       body: '{"a":1}',
     });
-    expect((found.sent[0] as GetObjectCommand).input).toEqual({ Bucket: 'b', Key: 'k' });
-    const read = (e: unknown) =>
-      new S3ArchiveEvidence(stubS3(() => e).s3, 'b').readObservation('k');
+    expect((found.sent[0] as GetObjectCommand).input).toEqual({
+      Bucket: 'b',
+      ExpectedBucketOwner: '111111111111',
+      Key: 'k',
+    });
+    const read = (e: unknown) => new S3ArchiveEvidence(stubS3(() => e).s3, B).readObservation('k');
     expect(await read({})).toEqual({ kind: 'found', body: '' });
     expect(await read(err('NoSuchKey', 404))).toEqual({ kind: 'missing' });
     expect(await read(err('AccessDenied', 403))).toEqual({ kind: 'forbidden' });
@@ -362,7 +368,7 @@ describe('S3ArchiveEvidence', () => {
     const read = (b: number[]) =>
       new S3ArchiveEvidence(
         stubS3(() => ({ Body: { transformToByteArray: async () => Uint8Array.from(b) } })).s3,
-        'b',
+        B,
       ).readObservation('k');
     // 0xFF is never valid UTF-8; a lenient decoder would turn it into U+FFFD.
     expect(await read([0x22, 0xff, 0x22])).toEqual({ kind: 'found', body: '', malformed: true });
@@ -373,14 +379,15 @@ describe('S3ArchiveEvidence', () => {
 
   it('writes only with If-None-Match, and reports 412, 409, and 403 instead of hiding them', async () => {
     const ok = stubS3(() => ({}));
-    expect(await new S3ArchiveEvidence(ok.s3, 'b').writeObservationOnce('k', '{}')).toBe('written');
+    expect(await new S3ArchiveEvidence(ok.s3, B).writeObservationOnce('k', '{}')).toBe('written');
     expect((ok.sent[0] as PutObjectCommand).input).toMatchObject({
       Bucket: 'b',
+      ExpectedBucketOwner: '111111111111',
       Key: 'k',
       IfNoneMatch: '*',
     });
     const write = (e: Error) =>
-      new S3ArchiveEvidence(stubS3(() => e).s3, 'b').writeObservationOnce('k', '{}');
+      new S3ArchiveEvidence(stubS3(() => e).s3, B).writeObservationOnce('k', '{}');
     expect(await write(err('PreconditionFailed', 412))).toBe('exists');
     expect(await write(err('ConditionalRequestConflict', 409))).toBe('conflict');
     expect(await write(err('AccessDenied', 403))).toBe('forbidden');

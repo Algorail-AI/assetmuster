@@ -6,7 +6,9 @@ import {
   type CopyCheckPorts,
   type ReplicationRule,
 } from '../src/evidence-copy/check.js';
-import { createHandler, emfLine } from '../src/evidence-copy/check-handler.js';
+import type { S3Client } from '@aws-sdk/client-s3';
+import { createHandler, emfLine, s3Ports } from '../src/evidence-copy/check-handler.js';
+import { evidenceBucket } from '../src/store/evidence-bucket.js';
 import { createLogger } from '../src/logging.js';
 
 const NOW = Date.parse('2026-11-23T13:00:00Z');
@@ -262,5 +264,35 @@ describe('evidence copy check handler', () => {
     });
     expect(JSON.parse(lines[0]!).EvidenceCopyHealthy).toBe(0);
     expect(emfLine('x', true, 1)).toContain('"EvidenceCopyHealthy":1');
+  });
+});
+
+describe('s3Ports', () => {
+  it("asks about the evidence bucket only as owned by the deployment's account", async () => {
+    const sent: { name: string; input: Record<string, unknown> }[] = [];
+    const s3 = {
+      send: async (cmd: { constructor: { name: string }; input: Record<string, unknown> }) => {
+        sent.push({ name: cmd.constructor.name, input: cmd.input });
+        return {
+          ReplicationConfiguration: { Rules: [] },
+          Contents: [],
+          ReplicationStatus: 'COMPLETED',
+        };
+      },
+    } as unknown as S3Client;
+    const ports = s3Ports(s3, evidenceBucket('evidence', '111111111111'));
+    await ports.replicationRules();
+    await ports.list('observations/', undefined);
+    expect(await ports.replicationStatus('observations/a.json')).toBe('COMPLETED');
+    expect(sent.map((c) => c.name)).toEqual([
+      'GetBucketReplicationCommand',
+      'ListObjectsV2Command',
+      'HeadObjectCommand',
+    ]);
+    for (const c of sent)
+      expect(c.input, c.name).toMatchObject({
+        Bucket: 'evidence',
+        ExpectedBucketOwner: '111111111111',
+      });
   });
 });

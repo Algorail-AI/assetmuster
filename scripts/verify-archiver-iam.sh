@@ -334,13 +334,13 @@ cleanup() {
     local listing obj vid
     for k in "observations/$RUN/" "raw/$RUN/" "decisions/auto/$RUN/"; do
       # A failed listing is a failed cleanup, not an empty one.
-      if ! listing=$(aws s3api list-object-versions --region "$REGION" --bucket "$BUCKET" --prefix "$k" --output json); then
+      if ! listing=$(aws s3api list-object-versions --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --prefix "$k" --output json); then
         ok=1
         continue
       fi
       while IFS=$'\t' read -r obj vid; do
         [[ -z "$obj" ]] && continue
-        aws s3api delete-object --region "$REGION" --bucket "$BUCKET" --key "$obj" --version-id "$vid" >/dev/null || ok=1
+        aws s3api delete-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "$obj" --version-id "$vid" >/dev/null || ok=1
       done < <(jq -r '((.Versions // []) + (.DeleteMarkers // []))[] | [.Key, .VersionId] | @tsv' <<<"$listing")
     done
   fi

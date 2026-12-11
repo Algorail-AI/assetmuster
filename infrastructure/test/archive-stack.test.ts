@@ -108,11 +108,14 @@ describe('archive stack', () => {
   it('writes archives only once, only under observations/, and lists only that prefix', () => {
     const put = sid('WriteArchiveOnce');
     expect(acts(put)).toEqual(['s3:PutObject']);
-    expect(put.Condition).toEqual({ StringEquals: { 's3:if-none-match': '*' } });
+    expect(put.Condition).toEqual({
+      StringEquals: { 's3:if-none-match': '*', 'aws:ResourceAccount': { Ref: 'AWS::AccountId' } },
+    });
     expect(JSON.stringify(put.Resource)).toContain('/observations/*');
     expect(JSON.stringify(sid('ReadArchive').Resource)).toContain('/observations/*');
     expect(sid('ListArchives').Condition).toEqual({
       StringLike: { 's3:prefix': ['observations/*'] },
+      StringEquals: { 'aws:ResourceAccount': { Ref: 'AWS::AccountId' } },
     });
   });
 

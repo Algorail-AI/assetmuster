@@ -10,6 +10,7 @@ import * as sqs from 'aws-cdk-lib/aws-sqs';
 import type { Construct } from 'constructs';
 import { EVIDENCE_COPY_RULE_ID, type DeploymentConfig } from './config.js';
 import { musterFunction } from './function.js';
+import { evidenceGrant, evidenceSettings } from './evidence-access.js';
 import type { StorageStack } from './storage-stack.js';
 import { liveObservationsStream, liveTables } from './tables.js';
 
@@ -73,7 +74,7 @@ export class ArchiveStack extends Stack {
         MUSTER_ENVIRONMENT: config.environment,
         MUSTER_OBSERVATIONS_TABLE: table.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
-        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        ...evidenceSettings(storage.evidenceBucket.bucketName),
         MUSTER_OBSERVATION_HOT_DAYS: String(config.retention.observationHotDays),
         MUSTER_SWEEP_MAX_ITEMS: String(archive.sweepMaxItems),
         MUSTER_SWEEP_TIME_BUDGET_SECONDS: String(archive.sweepTimeBudgetMinutes * 60),
@@ -126,14 +127,14 @@ export class ArchiveStack extends Stack {
 
     // ----- Evidence bucket: read, write-once, list (so a missing object reads as 404) -------
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'ReadArchive',
         actions: ['s3:GetObject'],
         resources: [`${evidenceArn}/observations/*`],
       }),
     );
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'WriteArchiveOnce',
         actions: ['s3:PutObject'],
         resources: [`${evidenceArn}/observations/*`],
@@ -141,7 +142,7 @@ export class ArchiveStack extends Stack {
       }),
     );
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'ListArchives',
         actions: ['s3:ListBucket'],
         resources: [evidenceArn],
@@ -330,7 +331,7 @@ export class ArchiveStack extends Stack {
       config,
       {
         MUSTER_ENVIRONMENT: config.environment,
-        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        ...evidenceSettings(storage.evidenceBucket.bucketName),
         MUSTER_COPY_RULE_ID: EVIDENCE_COPY_RULE_ID,
         MUSTER_COPY_BUCKET_ARN: `arn:${this.partition}:s3:::${copy.bucketName}`,
         NODE_OPTIONS: '--enable-source-maps',
@@ -340,14 +341,14 @@ export class ArchiveStack extends Stack {
       { timeout: Duration.minutes(10) },
     );
     checker.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'ReadReplicationConfiguration',
         actions: ['s3:GetReplicationConfiguration'],
         resources: [evidenceArn],
       }),
     );
     checker.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'ListArchives',
         actions: ['s3:ListBucket'],
         resources: [evidenceArn],
@@ -355,7 +356,7 @@ export class ArchiveStack extends Stack {
       }),
     );
     checker.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         // HeadObject needs GetObject; the checker asks for headers only.
         sid: 'ReadArchiveHeaders',
         actions: ['s3:GetObject'],

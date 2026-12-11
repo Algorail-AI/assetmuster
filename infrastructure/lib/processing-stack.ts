@@ -22,6 +22,7 @@ import {
   type DeploymentConfig,
 } from './config.js';
 import { musterFunction } from './function.js';
+import { evidenceGrant, evidenceSettings } from './evidence-access.js';
 import { CURRENT_RECORD_ATTRIBUTES } from './ingestion-stack.js';
 import type { StorageStack } from './storage-stack.js';
 import { liveObservationsStream, liveTables, type TableRef } from './tables.js';
@@ -104,7 +105,7 @@ export class ProcessingStack extends Stack {
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_INVENTORY_TABLE: inventory.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
-        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        ...evidenceSettings(storage.evidenceBucket.bucketName),
         MUSTER_OBSERVATION_HOT_DAYS: String(config.retention.observationHotDays),
         NODE_OPTIONS: '--enable-source-maps',
         ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
@@ -338,7 +339,7 @@ export class ProcessingStack extends Stack {
 
     // ----- Evidence bucket: decision archives, write-once
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'DecisionArchiveWrite',
         actions: ['s3:PutObject'],
         resources: [`${evidenceArn}/decisions/auto/*`],
@@ -346,7 +347,7 @@ export class ProcessingStack extends Stack {
       }),
     );
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'DecisionArchiveRead',
         actions: ['s3:GetObject'],
         resources: [`${evidenceArn}/decisions/auto/*`],
@@ -361,14 +362,14 @@ export class ProcessingStack extends Stack {
     // longer hot is read from its archive object. Listing the prefix makes a missing object answer
     // 404 rather than 403, so absence is told apart from a refused read.
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'OccurrenceArchiveRead',
         actions: ['s3:GetObject'],
         resources: [`${evidenceArn}/observations/*`],
       }),
     );
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'OccurrenceArchiveList',
         actions: ['s3:ListBucket'],
         resources: [evidenceArn],
@@ -416,7 +417,7 @@ export class ProcessingStack extends Stack {
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_INVENTORY_TABLE: inventory.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
-        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        ...evidenceSettings(storage.evidenceBucket.bucketName),
         MUSTER_OBSERVATION_HOT_DAYS: String(config.retention.observationHotDays),
         NODE_OPTIONS: '--enable-source-maps',
         ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
@@ -529,7 +530,7 @@ export class ProcessingStack extends Stack {
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_INVENTORY_TABLE: inventory.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
-        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        ...evidenceSettings(storage.evidenceBucket.bucketName),
         NODE_OPTIONS: '--enable-source-maps',
         ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
       },
@@ -626,7 +627,7 @@ export class ProcessingStack extends Stack {
         MUSTER_ENVIRONMENT: config.environment,
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
-        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        ...evidenceSettings(storage.evidenceBucket.bucketName),
         NODE_OPTIONS: '--enable-source-maps',
         ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
       },
@@ -660,7 +661,7 @@ export class ProcessingStack extends Stack {
     });
     // ----- Evidence bucket: decision copies, write-once, and their reads for the 412 comparison.
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'DecisionArchiveWrite',
         actions: ['s3:PutObject'],
         resources: [`${evidenceArn}/decisions/auto/*`],
@@ -668,7 +669,7 @@ export class ProcessingStack extends Stack {
       }),
     );
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'DecisionArchiveRead',
         actions: ['s3:GetObject'],
         resources: [`${evidenceArn}/decisions/auto/*`],
@@ -766,7 +767,7 @@ export class ProcessingStack extends Stack {
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_INVENTORY_TABLE: inventory.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
-        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        ...evidenceSettings(storage.evidenceBucket.bucketName),
         NODE_OPTIONS: '--enable-source-maps',
         ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
       },
@@ -936,14 +937,14 @@ export class ProcessingStack extends Stack {
 
     // ----- Evidence bucket: read decision and occurrence archives, by exact key. No writes.
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'EvidenceRead',
         actions: ['s3:GetObject'],
         resources: [`${evidenceArn}/decisions/auto/*`, `${evidenceArn}/observations/*`],
       }),
     );
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'EvidenceList',
         actions: ['s3:ListBucket'],
         resources: [evidenceArn],
@@ -1024,7 +1025,7 @@ export class ProcessingStack extends Stack {
         MUSTER_ENVIRONMENT: config.environment,
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
-        MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+        ...evidenceSettings(storage.evidenceBucket.bucketName),
         MUSTER_REBUILD_TARGET_TABLE: target,
         MUSTER_REBUILD_LIVE_TABLE: liveInventory,
         MUSTER_REBUILD_SHARDS: String(config.rebuild.shards),
@@ -1163,7 +1164,7 @@ export class ProcessingStack extends Stack {
 
     // ----- Evidence bucket: read and list decisions and occurrence archives. No writes.
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'EvidenceList',
         actions: ['s3:ListBucket'],
         resources: [evidenceArn],
@@ -1173,7 +1174,7 @@ export class ProcessingStack extends Stack {
       }),
     );
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         sid: 'EvidenceRead',
         actions: ['s3:GetObject'],
         resources: [`${evidenceArn}/decisions/auto/*`, `${evidenceArn}/observations/*`],

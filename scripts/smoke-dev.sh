@@ -892,7 +892,9 @@ unfinished_check() {
   archived_at=$(jq -r '.archivedAt // empty' <<<"$item" 2>/dev/null)
   jq -e 'has("archivedAt") and (has("archivePending") | not) and .ttl == .decision.hotUntil' <<<"$item" >/dev/null 2>&1
   expect $? "the decision is marked archived, expiring at its hotUntil" "${item:0:300}"
-  obj=$(aws s3 cp --region "$REGION" "s3://$BUCKET/decisions/auto/$SRC_A/$oid2/$i2.json" - 2>/dev/null) || obj=""
+  obj=""
+  aws s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" \
+    --key "decisions/auto/$SRC_A/$oid2/$i2.json" "$TMP/decision.json" >/dev/null 2>&1 && obj=$(<"$TMP/decision.json")
   jq -n --argjson a "${obj:-null}" --argjson b "$(jq -c '.decision' <<<"$item" 2>/dev/null || echo null)" -e '$a != null and $a == $b' >/dev/null 2>&1
   expect $? "its S3 copy is the decision" "${obj:0:200}"
   check "the copy alone does not project: the API still shows the first value" ok \
@@ -1733,10 +1735,10 @@ todo_or_decision
 expect $? "a processing to-do was written with the observation (T shard), or already decided"
 DAY_PATH=${RECEIVED_AT:0:10}
 DAY_PATH=${DAY_PATH//-//}
-aws s3api head-object --region "$REGION" --bucket "$BUCKET" \
+aws s3api head-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" \
   --key "raw/$SRC_A/$DAY_PATH/$REQUEST_ID.json" >/dev/null 2>&1
 expect $? "raw request bytes are in S3"
-aws s3api get-object --region "$REGION" --bucket "$BUCKET" \
+aws s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" \
   --key "observations/${RECEIVED_AT:0:10}/$SRC_A/$OID/$INSTANCE.json" "$TMP/archive.json" >/dev/null 2>&1 &&
   jq -e --arg i "$INSTANCE" --argjson h "${HOT_UNTIL:-0}" --arg o "$OID" \
     '.format == 2 and .instance == $i and .hotUntil == $h and .observation.observationId == $o' \
@@ -1772,7 +1774,7 @@ if [[ "$EVIDENCE_COPY" == 1 ]]; then
   COPY_DEADLINE=$((SECONDS + ${SMOKE_COPY_SECONDS:-900}))
   COPY_START=$SECONDS
   while :; do
-    COPY_STATUS=$(aws s3api head-object --region "$REGION" --bucket "$BUCKET" \
+    COPY_STATUS=$(aws s3api head-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" \
       --key "observations/${RECEIVED_AT:0:10}/$SRC_A/$OID/$INSTANCE.json" \
       --query ReplicationStatus --output text 2>/dev/null)
     [[ "$COPY_STATUS" == COMPLETED || "$COPY_STATUS" == FAILED ]] && break

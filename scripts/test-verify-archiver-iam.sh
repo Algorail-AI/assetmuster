@@ -317,6 +317,10 @@ grep -q '^FAIL worker: transactional write to an observation (SRC#) .*got allowe
   grep -q 'delete-item .*--table-name muster-dev-observations .*"OBS#worker"' "$AWS_LOG" &&
   ok "cleanup removes the observation a wrongly allowed worker probe wrote" ||
   bad "worker stray: $(grep -c 'OBS#worker' "$AWS_LOG") mentions"
+grep -q 's3api list-object-versions' "$AWS_LOG" &&
+  ! grep 's3api list-object-versions' "$AWS_LOG" | grep -qv -- '--expected-bucket-owner 123456789012' &&
+  ok "cleanup lists the evidence bucket only as owned by the deployment's account" ||
+  bad "evidence cleanup without its owner: $(grep -m1 's3api list-object-versions' "$AWS_LOG")"
 
 # The re-merge pass is probed on a temporary role of its own: its index query names byHead, and
 # cleanup removes the checkpoint item its probe writes beside the real one.

@@ -158,10 +158,13 @@ describe('processing stack', () => {
     expect(JSON.stringify(sid('OccurrenceArchiveRead').Resource)).toContain('/observations/*');
     expect(sid('OccurrenceArchiveList').Condition).toEqual({
       StringLike: { 's3:prefix': ['observations/*'] },
+      StringEquals: { 'aws:ResourceAccount': { Ref: 'AWS::AccountId' } },
     });
     const put = sid('DecisionArchiveWrite');
     expect(JSON.stringify(put.Resource)).toContain('/decisions/auto/*');
-    expect(put.Condition).toEqual({ StringEquals: { 's3:if-none-match': '*' } });
+    expect(put.Condition).toEqual({
+      StringEquals: { 's3:if-none-match': '*', 'aws:ResourceAccount': { Ref: 'AWS::AccountId' } },
+    });
   });
 
   it('alarms on corruption, missing markers, validation failures, archive mismatches and failures', () => {
@@ -483,7 +486,7 @@ describe('the decision-archive and projection sweeps (ADR-0017 sections 10 to 12
     });
     expect(acts(bySid.DecisionArchiveWrite!)).toEqual(['s3:PutObject']);
     expect(bySid.DecisionArchiveWrite!.Condition).toEqual({
-      StringEquals: { 's3:if-none-match': '*' },
+      StringEquals: { 's3:if-none-match': '*', 'aws:ResourceAccount': { Ref: 'AWS::AccountId' } },
     });
     expect(acts(bySid.DecisionArchiveRead!)).toEqual(['s3:GetObject']);
     for (const s of [bySid.DecisionArchiveWrite!, bySid.DecisionArchiveRead!])
@@ -888,6 +891,7 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
     expect(CURRENT_RECORD_ATTRIBUTES).not.toContain('origins');
     expect(sid('EvidenceList').Condition).toEqual({
       StringLike: { 's3:prefix': ['decisions/auto/*', 'observations/*'] },
+      StringEquals: { 'aws:ResourceAccount': { Ref: 'AWS::AccountId' } },
     });
     expect(JSON.stringify(sid('EvidenceRead').Resource)).toContain('/observations/*');
   });

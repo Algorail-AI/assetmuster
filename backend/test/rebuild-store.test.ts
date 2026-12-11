@@ -8,6 +8,7 @@ import { main } from '../src/rebuild/compare-cli.js';
 import { CURRENT_ATTRIBUTES } from '../src/read/handler.js';
 import { createRebuildHandler } from '../src/rebuild/handler.js';
 import { DynamoRebuildStore, SCAN_ATTRIBUTES } from '../src/rebuild/store.js';
+import { evidenceBucket } from '../src/store/evidence-bucket.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
 import { FakeRebuildStore } from './rebuild-fakes.js';
@@ -33,7 +34,7 @@ function stub(answer: (cmd: Sent, n: number) => unknown = () => ({}), live?: str
     {
       observations: 'obs',
       control: 'ctl',
-      evidenceBucket: 'bucket',
+      evidenceBucket: evidenceBucket('bucket', '111111111111'),
       target: 'inv-g2',
       ...(live ? { live } : {}),
     },
@@ -84,6 +85,7 @@ describe('DynamoRebuildStore', () => {
     });
     expect(sent[0]!.input).toEqual({
       Bucket: 'bucket',
+      ExpectedBucketOwner: '111111111111',
       Prefix: 'decisions/auto/',
       MaxKeys: 100,
       StartAfter: 'decisions/auto/0',
@@ -199,6 +201,7 @@ describe('DynamoRebuildStore', () => {
     ).toEqual({ keys: ['observations/2026-10-17/cmdb/p/2.json'], more: false });
     expect(sent[1]!.input).toEqual({
       Bucket: 'bucket',
+      ExpectedBucketOwner: '111111111111',
       Prefix: 'observations/2026-10-17/cmdb/',
       MaxKeys: 5,
       StartAfter: 'observations/2026-10-17/cmdb/o/1.json',

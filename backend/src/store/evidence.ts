@@ -1,6 +1,7 @@
 /** S3-backed EvidenceStore: raw request bytes and version-2 occurrence objects, write-once. */
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { evidenceKeys } from '../keys.js';
+import { at, type EvidenceBucket } from './evidence-bucket.js';
 import { occurrenceArchiveBody } from '../occurrence.js';
 import type {
   ArchiveEvidence,
@@ -13,7 +14,7 @@ import type {
 export class S3EvidenceStore implements EvidenceStore {
   constructor(
     private readonly s3: S3Client,
-    private readonly bucket: string,
+    private readonly bucket: EvidenceBucket,
   ) {}
 
   async putRaw(
@@ -26,7 +27,7 @@ export class S3EvidenceStore implements EvidenceStore {
     // fail the request rather than accept observations whose raw bytes were not kept.
     await this.s3.send(
       new PutObjectCommand({
-        Bucket: this.bucket,
+        ...at(this.bucket),
         Key: evidenceKeys.raw(sourceId, receivedAt, requestId),
         Body: body,
         ContentType: 'application/json',
@@ -40,7 +41,7 @@ export class S3EvidenceStore implements EvidenceStore {
     await this.s3
       .send(
         new PutObjectCommand({
-          Bucket: this.bucket,
+          ...at(this.bucket),
           Key: evidenceKeys.occurrence(
             observation.sourceId,
             receivedAt,
@@ -76,12 +77,12 @@ function statusOf(err: unknown): { name?: string; status?: number } {
 export class S3ArchiveEvidence implements ArchiveEvidence {
   constructor(
     private readonly s3: S3Client,
-    private readonly bucket: string,
+    private readonly bucket: EvidenceBucket,
   ) {}
 
   async readObservation(objectKey: string): Promise<ArchiveRead> {
     try {
-      const r = await this.s3.send(new GetObjectCommand({ Bucket: this.bucket, Key: objectKey }));
+      const r = await this.s3.send(new GetObjectCommand({ ...at(this.bucket), Key: objectKey }));
       const bytes = (await r.Body?.transformToByteArray()) ?? new Uint8Array();
       // Strict decoding, so the string comparison the archiver makes is a byte comparison:
       // malformed UTF-8 is refused instead of being replaced with U+FFFD, and a byte-order mark
@@ -106,7 +107,7 @@ export class S3ArchiveEvidence implements ArchiveEvidence {
     try {
       await this.s3.send(
         new PutObjectCommand({
-          Bucket: this.bucket,
+          ...at(this.bucket),
           Key: objectKey,
           Body: body,
           ContentType: 'application/json',

@@ -426,7 +426,7 @@ fi
 # ---- 2. Estimate, fresh tables, the runner in its observations stage, and pre-warming.
 if ! done_step fresh; then
   BUCKET=$(output storage EvidenceBucketName) || fail "cannot read EvidenceBucketName"
-  objects=$(aws s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix observations/ \
+  objects=$(aws s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --prefix observations/ \
     --query 'length(Contents || `[]`)' --output text) || fail "cannot count the occurrence archives"
   occurrences=$(awk '{ n += $1 } END { print n + 0 }' <<<"$objects")
   ((SHARDS > AT_ONCE)) &&
@@ -554,7 +554,7 @@ if ! done_step copied; then
   [[ "$source" != "$NEW_CTL_TABLE" ]] || die "--control-source is the fresh control table"
   BUCKET=$(output storage EvidenceBucketName) || fail "cannot read EvidenceBucketName"
   (cd "$ROOT" && pnpm -s --filter @muster/backend exec tsx src/rebuild/control-copy-cli.ts \
-    "$REGION" "$STATE/observations.json" "$source" "$BUCKET" "$RUN_ID") > "$STATE/copy.json" ||
+    "$REGION" "$STATE/observations.json" "$source" "$BUCKET" "$ACCOUNT" "$RUN_ID") > "$STATE/copy.json" ||
     fail "the control copy failed or was refused: $(head -c 600 "$STATE/copy.json")"
   echo "restore: control copied from $source"
   mark copied

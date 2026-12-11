@@ -88,6 +88,11 @@ if [[ $JOB -eq 1 ]]; then
   else
     echo "evidence-copy-backfill: S3 has not counted $BUCKET yet; the job costs \$$JOB_DOLLARS plus about \$$DOLLARS_PER_MILLION per million files copied"
   fi
+  # The job runs in the deployment's account, on its evidence bucket: the configuration names
+  # the bucket's owner, and these credentials must be that account's.
+  OWNER=$(jq -r '.account // ""' "$CONFIG")
+  [[ $OWNER == "$ACCOUNT" ]] ||
+    die "$CONFIG is for account ${OWNER:-(none named)}, but these credentials are for $ACCOUNT: run the job as the deployment's account"
   statuses='"NONE","FAILED"'
   [[ $ALL -eq 1 ]] && statuses='"NONE","FAILED","COMPLETED"'
   echo "evidence-copy-backfill: copying files with replication status ${statuses//\"/} from $BUCKET to $COPY ($COPY_REGION)"
@@ -95,7 +100,7 @@ if [[ $JOB -eq 1 ]]; then
     read -r -p "Start the job? [y/N] " answer
     [[ "$answer" == [yY]* ]] || die "not started"
   fi
-  generator=$(jq -cn --arg owner "$ACCOUNT" --arg bucket "arn:$PARTITION:s3:::$BUCKET" --argjson statuses "[$statuses]" \
+  generator=$(jq -cn --arg owner "$OWNER" --arg bucket "arn:$PARTITION:s3:::$BUCKET" --argjson statuses "[$statuses]" \
     '{S3JobManifestGenerator: {ExpectedBucketOwner: $owner, SourceBucket: $bucket, EnableManifestOutput: false,
       Filter: {EligibleForReplication: true, ObjectReplicationStatuses: $statuses}}}')
   JOB_ID=$(aws s3control create-job --region "$REGION" --account-id "$ACCOUNT" \

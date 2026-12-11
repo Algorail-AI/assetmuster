@@ -72,7 +72,7 @@ case "$*" in
   *describe-stack-resources*) printf 'UPDATE_COMPLETE\t2020-01-01T00:00:00.000+00:00\n' ;;
   *get-function-concurrency*) echo "${STUB_RESERVED:-0}" ;;
   *NumberOfObjects*) echo "${STUB_OBJECTS:-10.0}" ;;
-  *"s3api list-objects-v2"*) printf '%b\n' "${STUB_LISTED:-7}" ;;
+  *"s3api list-objects-v2"*) [[ "$*" == *"--expected-bucket-owner 123456789012"* ]] || { echo "AccessDenied: no expected bucket owner" >&2; exit 254; }; printf '%b\n' "${STUB_LISTED:-7}" ;;
   *get-metric-statistics*remerge*) echo "${STUB_REMERGE_BUSY:-0.0}" ;;
   *get-metric-statistics*todosweep*) echo "${STUB_TODOSWEEP_BUSY:-0.0}" ;;
   *get-metric-statistics*) echo "${STUB_BUSY:-0.0}" ;;

@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import type { DecisionCommit } from '../src/processing/ports.js';
 import { DynamoRemergeStore } from '../src/processing/remerge-store.js';
 import { DynamoProcessingStore } from '../src/processing/store.js';
+import { evidenceBucket } from '../src/store/evidence-bucket.js';
 import { ValidationFailure } from '../src/processing/validate.js';
 import { emptyView } from '../src/processing/views.js';
 
@@ -31,7 +32,7 @@ function stub(answer: (cmd: Sent, n: number) => unknown = () => ({})) {
       observations: 'obs',
       inventory: 'inv',
       control: 'ctl',
-      evidenceBucket: 'bucket',
+      evidenceBucket: evidenceBucket('bucket', '111111111111'),
     },
   );
   return { store, sent };
@@ -338,7 +339,11 @@ describe('DynamoProcessingStore: projection and archive', () => {
   it('writes decision objects write-once and maps S3 errors', async () => {
     const put = stub();
     expect(await put.store.putDecisionObject('decisions/auto/a/b/c.json', '{}')).toBe('written');
-    expect(put.sent[0]!.input).toMatchObject({ Bucket: 'bucket', IfNoneMatch: '*' });
+    expect(put.sent[0]!.input).toMatchObject({
+      Bucket: 'bucket',
+      ExpectedBucketOwner: '111111111111',
+      IfNoneMatch: '*',
+    });
     const err = (name: string, status: number) =>
       Object.assign(new Error(name), { name, $metadata: { httpStatusCode: status } });
     expect(
@@ -743,7 +748,12 @@ describe('S3 reads under a whole-read limit (the to-do sweep)', () => {
     const store = new DynamoProcessingStore(
       {} as DynamoDBDocumentClient,
       s3 as unknown as S3Client,
-      { observations: 'obs', inventory: 'inv', control: 'ctl', evidenceBucket: 'bucket' },
+      {
+        observations: 'obs',
+        inventory: 'inv',
+        control: 'ctl',
+        evidenceBucket: evidenceBucket('bucket', '111111111111'),
+      },
       objectReadTimeoutMs === undefined ? {} : { objectReadTimeoutMs },
     );
     return { store, options };

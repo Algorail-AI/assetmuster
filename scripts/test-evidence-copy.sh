@@ -84,6 +84,15 @@ job=$(grep create-job "$AWS_LOG")
   grep -q "SLEEP 30" "$AWS_LOG" && ! grep -q list-objects-v2 "$AWS_LOG" &&
   ok "backfill copies NONE and FAILED files, writes no manifest or report, waits for the job" || bad "backfill ($rc): $out / $job"
 
+cfg elsewhere '.account = "222222222222"'
+run "$BACKFILL" "$TMPD/elsewhere.json" --yes
+[[ $rc -eq 2 && "$out" == *"is for account 222222222222, but these credentials are for 111111111111"* ]] && ! grep -q create-job "$AWS_LOG" &&
+  ok "backfill runs only as the account the configuration names, the evidence bucket's owner" || bad "backfill other account ($rc): $out"
+cfg noaccount 'del(.account)'
+run "$BACKFILL" "$TMPD/noaccount.json" --yes
+[[ $rc -eq 2 && "$out" == *"is for account (none named)"* ]] && ! grep -q create-job "$AWS_LOG" &&
+  ok "backfill needs the configuration to name the bucket's owner" || bad "backfill no account ($rc): $out"
+cfg dev
 run "$BACKFILL" "$TMPD/dev.json" --yes --all
 grep create-job "$AWS_LOG" | grep -c '"ObjectReplicationStatuses":\["NONE","FAILED","COMPLETED"\]' >/dev/null && [[ $rc -eq 0 ]] &&
   ok "--all also copies files sent to an old copy" || bad "--all ($rc): $out"

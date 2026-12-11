@@ -7,6 +7,7 @@ import { dynamoPorts, main } from '../src/rebuild/control-copy-cli.js';
 import type { ControlCopyPorts } from '../src/rebuild/control-copy.js';
 import { createRebuildHandler, restoreStage } from '../src/rebuild/handler.js';
 import { DynamoRebuildStore } from '../src/rebuild/store.js';
+import { evidenceBucket } from '../src/store/evidence-bucket.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
 import { FakeRestoreStore } from './rebuild-fakes.js';
@@ -37,7 +38,12 @@ function store(answer?: (cmd: Sent) => unknown) {
   const s = new DynamoRebuildStore(
     c as unknown as DynamoDBDocumentClient,
     c as unknown as S3Client,
-    { observations: 'obs-g2', control: 'ctl-g2', evidenceBucket: 'bucket', target: 'inv-g2' },
+    {
+      observations: 'obs-g2',
+      control: 'ctl-g2',
+      evidenceBucket: evidenceBucket('bucket', '111111111111'),
+      target: 'inv-g2',
+    },
   );
   return { store: s, sent: c.sent };
 }
@@ -180,31 +186,44 @@ describe('control-copy-cli', () => {
         restore: { stage: 'observations', controlGeneration: 2, ...restore },
       },
     });
-  const args = ['us-east-1', 'cfg.json', 'm-dev-control-recovery-r1', 'bucket-1', 'r1'];
+  const args = [
+    'us-east-1',
+    'cfg.json',
+    'm-dev-control-recovery-r1',
+    'bucket-1',
+    '111111111111',
+    'r1',
+  ];
   const run = (a: string[], config: string, ports: ControlCopyPorts = ok) => {
     const out: string[] = [];
     const used: string[] = [];
+    const buckets: unknown[] = [];
     return main(
       a,
-      (_src, fresh) => {
+      (_src, fresh, bucket) => {
         used.push(fresh);
+        buckets.push(bucket);
         return ports;
       },
       (l) => out.push(l),
       () => config,
-    ).then((code) => ({ code, out, used }));
+    ).then((code) => ({ code, out, used, buckets }));
   };
 
   it('copies into the fresh control generation the configuration names, printing the report', async () => {
     const r = await run(args, restoring());
     expect(r.code).toBe(0);
     expect(r.used).toEqual(['m-dev-control-g2']);
+    expect(r.buckets).toEqual([{ name: 'bucket-1', owner: '111111111111' }]);
     expect(JSON.parse(r.out[0]!)).toMatchObject({ runId: 'r1', copied: 0 });
   });
 
   it('refuses bad arguments, and any destination that is not a fresh restore generation', async () => {
     expect((await run(args.slice(1), restoring())).code).toBe(2);
-    expect((await run([...args.slice(0, 4), 'bad id'], restoring())).code).toBe(2);
+    expect((await run([...args.slice(0, 5), 'bad id'], restoring())).code).toBe(2);
+    // The bucket's owner is an account ID, never left out.
+    expect((await run([...args.slice(0, 4), '1111', 'r1'], restoring())).code).toBe(2);
+    expect((await run([...args.slice(0, 4), 'r1'], restoring())).code).toBe(2);
     for (const [config, reason] of [
       [restoring({ control: { tableGeneration: 2 } }), /live or retained/],
       [
@@ -230,7 +249,10 @@ describe('control-copy-cli', () => {
       expect(r.out.at(-1), config).toMatch(reason);
       expect(r.used, config).toEqual([]);
     }
-    const same = await run([args[0]!, args[1]!, 'm-dev-control-g2', 'bucket-1', 'r1'], restoring());
+    const same = await run(
+      [args[0]!, args[1]!, 'm-dev-control-g2', 'bucket-1', '111111111111', 'r1'],
+      restoring(),
+    );
     expect(same).toMatchObject({ code: 2, used: [] });
     expect(same.out.at(-1)).toMatch(/source is the fresh control table/);
   });
@@ -277,7 +299,7 @@ describe('control-copy-cli', () => {
       s3 as unknown as S3Client,
       'src',
       'fresh-g2',
-      'bucket-1',
+      evidenceBucket('bucket-1', '111111111111'),
     );
     expect(await p.scanSource()).toEqual({
       items: [{ pk: { S: 'a' } }],
@@ -303,6 +325,11 @@ describe('control-copy-cli', () => {
     expect(await p.putFresh({ pk: { S: 'taken' } })).toBe('exists');
     await expect(p.putFresh({ pk: { S: 'broken' } })).rejects.toThrow('InternalServerError');
     expect(await p.decisionArchived('decisions/auto/found.json')).toBe(true);
+    expect(s3.sent.at(-1)!.input).toEqual({
+      Bucket: 'bucket-1',
+      ExpectedBucketOwner: '111111111111',
+      Key: 'decisions/auto/found.json',
+    });
     expect(await p.decisionArchived('decisions/auto/missing.json')).toBe(false);
     await expect(p.decisionArchived('decisions/auto/denied.json')).rejects.toThrow('AccessDenied');
     expect(p.now()).toBeInstanceOf(Date);

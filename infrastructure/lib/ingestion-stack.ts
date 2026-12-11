@@ -30,6 +30,7 @@ import { musterFunction, retentionFor } from './function.js';
 import { People } from './people.js';
 import type { StorageStack } from './storage-stack.js';
 import { liveTables } from './tables.js';
+import { evidenceGrant, evidenceSettings } from './evidence-access.js';
 
 export interface IngestionStackProps extends StackProps {
   config: DeploymentConfig;
@@ -243,7 +244,7 @@ export class IngestionStack extends Stack {
       MUSTER_ENVIRONMENT: config.environment,
       MUSTER_OBSERVATIONS_TABLE: tables.observations.tableName,
       MUSTER_CONTROL_TABLE: tables.control.tableName,
-      MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+      ...evidenceSettings(storage.evidenceBucket.bucketName),
       MUSTER_USER_POOL_ID: this.userPool.userPoolId,
       MUSTER_INGEST_SCOPE: INGEST_SCOPE,
       MUSTER_OBSERVATION_HOT_DAYS: String(config.retention.observationHotDays),
@@ -514,7 +515,7 @@ export class IngestionStack extends Stack {
     // resulting policy resource strings (and the cdk-nag finding ids below) are stable.
     const evidenceArn = Fn.importValue(storage.evidenceBucketArnExportName);
     this.ingestFunction.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         actions: ['s3:PutObject'],
         resources: [`${evidenceArn}/raw/*`, `${evidenceArn}/observations/*`],
         // Write-once is an IAM guarantee, not just application behavior: a write without

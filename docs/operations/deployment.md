@@ -1720,6 +1720,7 @@ for a real copy-back:
 
 ```bash
 REGION=us-east-1
+ACCOUNT=$(jq -er .account infrastructure/config/prod.json)  # the evidence bucket's owner
 SCRATCH=muster-prod-drill-$(date +%Y%m%d%H%M%S)  # a new name, never a bucket you already have
 CREATED=
 # Only a name no bucket has. Outside us-east-1, add to create-bucket:
@@ -1730,7 +1731,10 @@ aws s3api head-bucket --bucket "$SCRATCH" 2>&1 | grep -q '(404)' &&
 
 EVIDENCE=$(aws cloudformation describe-stacks --region "$REGION" --stack-name muster-prod-storage \
   --query "Stacks[0].Outputs[?OutputKey=='EvidenceBucketName'].OutputValue" --output text)
-list() { aws s3api list-objects-v2 --bucket "$1" --query 'Contents[].[Key,Size]' --output text | sort; }
+list() {  # each bucket only as the deployment account's: never a look-alike of the same name
+  aws s3api list-objects-v2 --bucket "$1" --expected-bucket-owner "$ACCOUNT" \
+    --query 'Contents[].[Key,Size]' --output text | sort
+}
 diff <(list "$EVIDENCE") <(list "$CREATED")     # no output: every file, at the same size
 
 [[ -n $CREATED ]] && aws s3 rb "s3://$CREATED" --force   # delete the scratch bucket and its files
@@ -1878,6 +1882,7 @@ configuration file:
 ```bash
 CONFIG=infrastructure/config/prod.json
 REGION=$(jq -er .region "$CONFIG") && ENV=$(jq -er .environment "$CONFIG") &&
+  ACCOUNT=$(jq -er .account "$CONFIG") &&
   P=$(jq -er '.namePrefix + "-" + .environment' "$CONFIG") && echo "removing $P in $REGION"
 RECORD=~/$P-retained.txt   # keep it until the removal is finished
 
@@ -1901,17 +1906,17 @@ delete_pool() {  # changing a pool's settings resets the ones not named, which n
     aws cognito-idp delete-user-pool --region "$REGION" --user-pool-id "$1" && echo "deleted user pool $1"
 }
 delete_bucket() {  # every version and delete marker, 1,000 per request, then the bucket
-  local page count errors
+  local page count errors own=(--expected-bucket-owner "$ACCOUNT")  # only this account's bucket
   while :; do
-    page=$(aws s3api list-object-versions --bucket "$1" --no-paginate --max-keys 1000 --output json \
+    page=$(aws s3api list-object-versions --bucket "$1" "${own[@]}" --no-paginate --max-keys 1000 --output json \
       --query '{Objects: [Versions, DeleteMarkers][][].{Key: Key, VersionId: VersionId}}') || return 1
     count=$(jq '.Objects | length' <<<"$page")
     [[ $count -gt 0 ]] || break
-    errors=$(aws s3api delete-objects --bucket "$1" --delete "$page" \
+    errors=$(aws s3api delete-objects --bucket "$1" "${own[@]}" --delete "$page" \
       --query 'length(Errors || `[]`)' --output text) || return 1
     [[ $errors == 0 ]] || { echo "could not delete every file in $1" >&2; return 1; }
   done
-  aws s3api delete-bucket --bucket "$1" && echo "deleted bucket $1"
+  aws s3api delete-bucket --bucket "$1" "${own[@]}" && echo "deleted bucket $1"
 }
 delete_logs() {
   aws logs delete-log-group --region "$REGION" --log-group-name "$1" && echo "deleted log group $1"

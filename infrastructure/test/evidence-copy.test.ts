@@ -394,7 +394,10 @@ describe('evidence copy, dev: another region of the same account, no lock', () =
       ['ListArchives', ['s3:ListBucket']],
       ['ReadArchiveHeaders', ['s3:GetObject']],
     ]);
-    expect(statements[1]!.Condition).toEqual({ StringLike: { 's3:prefix': ['observations/*'] } });
+    expect(statements[1]!.Condition).toEqual({
+      StringLike: { 's3:prefix': ['observations/*'] },
+      StringEquals: { 'aws:ResourceAccount': { Ref: 'AWS::AccountId' } },
+    });
     expect(JSON.stringify(statements[2]!.Resource)).toContain('/observations/*');
     archive.hasResourceProperties('AWS::Lambda::Function', {
       FunctionName: 'muster-dev-evidencecopycheck',
