@@ -191,3 +191,11 @@ There are also one-off costs:
   and 30 at 10,000. A large deployment may want S3 Batch Operations copy instead; that is a
   follow-up.
 - DynamoDB backups are unchanged (point-in-time recovery, ADR-0018); the copy covers S3 only.
+- The copy holds only files encrypted with S3's own keys: replication as configured here does not
+  copy a file encrypted with KMS. Since 2026-12, a deployment without the customer-managed key
+  refuses an upload that names any encryption but S3's own, so all of its evidence is copied. A
+  file uploaded with KMS encryption before then is not in the copy. A deployment with the key has
+  no copy until item 11 is built (#162).
+- A lock covers only copies made after it was set: S3 applies a bucket's default retention to new
+  files. Copies made before, by the backfill or by replication, stay deletable until they are
+  locked by hand with an S3 Batch Operations job. `check-config` says so whenever a lock is set.

@@ -528,9 +528,9 @@ administrative activity to be recorded.
     IAM Identity Center.
   - A collector's request, and a request turned away before a caller was established, has `-` in
     both.
-- **How long:** `logging.retentionDays`, rounded up to the next period CloudWatch Logs offers and at
-  most 3,653 days, as for every Muster log group: 90 stays 90, and 91 becomes 120. The example
-  configuration sets 90. CloudWatch Logs deletes lines after they expire, usually within 72 hours
+- **How long:** the longer of `logging.retentionDays` and `retention.auditHotDays`, as for every
+  log group holding [audit records](#audit-records), rounded up to the next period CloudWatch Logs
+  offers: 90 stays 90, and 91 becomes 120. The example configuration keeps it 400 days. CloudWatch Logs deletes lines after they expire, usually within 72 hours
   and occasionally later. To see the deployed value:
   ```bash
   aws logs describe-log-groups --log-group-name-prefix /muster/<env>/api-access \
@@ -553,6 +553,34 @@ require a people sign-in token. Scripts that sign requests with IAM must change 
   to `.../<METHOD>/iam/v1/...`.
 
 Leave `adminApi.iamRoutes` unset or `true` through the upgrade. Collector routes are unchanged.
+
+## Audit records
+
+Muster's audit records are log lines in CloudWatch Logs:
+
+| What | Log group |
+|---|---|
+| What each administration call changed: `audit` lines naming the actor | `/muster/<env>/admin` |
+| Every CSV export, started, finished or refused: `audit` lines | `/muster/<env>/export` (and `/muster/<env>/read`, which runs the same code) |
+| Who called which route, for every request | `/muster/<env>/api-access` |
+| People's sign-ins and risk events | `/aws/vendedlogs/<prefix>/<env>/people-auth-events` |
+
+- **How long:** these groups keep their lines for the longer of `logging.retentionDays` and
+  `retention.auditHotDays`, rounded up to the next period CloudWatch Logs offers. The example
+  configuration keeps them 400 days. Every other Muster log group keeps `logging.retentionDays`.
+  A value above 3,653 days, the longest CloudWatch Logs keeps anything, is refused rather than
+  cut.
+- **Not in the evidence.** They are not in the evidence bucket, so they are not in the evidence
+  copy, and no restore brings them back.
+- **Not tamper-proof.** Anyone who can delete a log group, or shorten its retention, in this
+  account can remove them. To keep them out of the account's reach, send them on to storage you
+  control, with a CloudWatch Logs subscription filter or export.
+- **Removing the deployment:** with `removalPolicy: destroy` the stacks delete these groups. Under
+  `retain` they stay; [Remove](#remove) lists what is left.
+- **Cost:** keeping them 400 days instead of 90 costs a few cents a month at about 2,000 assets.
+
+A store of audit events of Muster's own, in the control table and the evidence bucket, is planned
+(`docs/design/data-model.md`, 6.3).
 
 ## Verify
 
@@ -1526,7 +1554,7 @@ Turn it on in the configuration:
 | `account` | the deployment's | The copy bucket's account. Another account protects against losing this one, and against anyone who can delete everything in it: in the deployment's own account, its administrators can delete the copy too. |
 | `region` | the deployment's | The copy bucket's region. Another region protects against losing this one. |
 | `bucketName` | `<namePrefix>-<environment>-evidence-copy-<account>-<region>` | Required when that default is longer than 63 characters. |
-| `lockDays` | no lock | Lock each copy with S3 Object Lock for this many days, counted from when the copy is made (1 to 36,500). Refused unless `removalPolicy` is `retain`: dev and test never lock files. |
+| `lockDays` | no lock | Lock each copy with S3 Object Lock for this many days, counted from when the copy is made (1 to 36,500). Refused unless `removalPolicy` is `retain`: dev and test never lock files. The lock covers only copies made after it was set: copies made before, by the backfill or by replication, stay deletable until you lock them by hand, with an S3 Batch Operations job that sets Object Lock retention on them. Set the lock before the backfill to avoid that. |
 | `lockMode` | `governance` | With `governance`, someone holding `s3:BypassGovernanceRetention` can still delete a locked copy. Every administrator of the copy's account holds it, so in the deployment's own account governance stops mistakes but not an administrator. With `compliance`, nobody can delete it, not even the account's root user, until the days run out. Only closing the AWS account removes it sooner. Choose `compliance` only when you mean it: everything written to the evidence bucket, junk included, then stays in the copy, and is paid for, for `lockDays`. |
 | `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). Give each role's full ARN, exactly, never a wildcard. For a role you sign in to through IAM Identity Center, that is the `AWSReservedSSO_…` role's ARN, path included (`role/aws-reserved/sso.amazonaws.com/…`), as `aws iam get-role` shows it; not the session ARN `aws sts get-caller-identity` prints. That ARN changes if the permission set is removed from the account and assigned again; update `restoreReaders` and redeploy the copy then. S3 does not check that a listed role exists, so prove each one: run `scripts/evidence-copy-backfill.sh <config> --verify-only` as that role. |
 
@@ -1535,8 +1563,12 @@ with `removalPolicy: retain` whose copy shares its account or its region, or has
 
 The configuration refuses `evidenceCopy` together with `encryption.customerManagedKey` for now. A
 copy under your own KMS key needs key policies across accounts and regions that are not built
-yet (ADR-0020); a follow-up adds them. Copies are kept forever, like the evidence; there is no
-expiry setting.
+yet (ADR-0020); a follow-up adds them (#162). Copies are kept forever, like the evidence; there is
+no expiry setting.
+
+**What the copy holds:** every file encrypted with S3's own keys. Without the customer-managed
+key, the evidence bucket refuses an upload that names any other encryption, so that is every
+file. A file uploaded with KMS encryption before that rule existed is not in the copy.
 
 ### What it costs
 
@@ -1956,6 +1988,11 @@ the same way, with `--region COPY-REGION --stack-name "$P-evidence-copy"`. Then 
 `scripts/deploy.sh --copy infrastructure/config/prod.json destroy`,
 and delete the two recorded buckets with `delete_bucket`. A locked copy cannot be emptied until
 its lock runs out.
+
+**A kept copy is emptied by hand, or kept.** Muster never makes a retained copy bucket deletable:
+the deployed-state check refuses it, so changing the configuration to `destroy` first does not
+empty it. Empty and delete it with `delete_bucket` as above, or leave it as an archive and keep
+paying for its storage.
 
 **What stays:**
 - With `backups.pointInTimeRecovery` on, DynamoDB keeps a system backup of each deleted table for

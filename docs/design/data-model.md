@@ -62,7 +62,7 @@ fix is a new observation or an audited assignment change, never an edit.
 | **Current record** | The merged, per-asset item the UI, exports, and API read. Every field value carries provenance. A projection. |
 | **Manual value** | A value a data steward set by hand. Stored as an observation from the `manual` source plus an override item with owner, timestamps, and lifetime semantics. |
 | **Curation state** | Whether an asset is merely `discovered` (seen by a collector, nobody has claimed it) or `managed` (someone has confirmed it matters). Same record shape either way. |
-| **Artifact** | A large piece of evidence (scanner output, policy document, configuration dump, SBOM) stored in S3 and referenced from DynamoDB by location, hash, type, and size. |
+| **Artifact** | A large piece of evidence (scanner output, policy document, configuration dump, SBOM) that stays where the collector keeps it. Muster stores only its reference (location, hash, media type, size), never its bytes; an `artifacts/` area of its own is planned (6.2). |
 
 Naming follows the requirements document (`assetId`, `assetType`, `attributes`). The implementation
 brief's `entityId` is the same concept.
@@ -83,7 +83,7 @@ brief's `entityId` is the same concept.
   "identifiers": { "hostname": "synthetic-host.example", "sourceNativeId": "example-12345" },
   "attributes": { "deviceName": "synthetic-host", "physicalLocation": "example-location" },
   "artifacts": [
-    { "kind": "scanner-output", "uri": "s3://.../raw/...", "sha256": "...", "mediaType": "application/json", "bytes": 48213 }
+    { "kind": "scanner-output", "uri": "https://scanner.example.com/reports/12345", "sha256": "...", "mediaType": "application/json", "bytes": 48213 }
   ]
 }
 ```
@@ -370,14 +370,17 @@ conditions.
 |---|---|---|
 | `raw/<sourceId>/<yyyy>/<mm>/<dd>/<requestId>.json` | Exact request bytes of every request that passed the checks on the whole request, rejected observations included, written before any observation is validated (3.4) | Retained; cold tier after `retention.rawArchiveAfterDays` (90) for objects of 128 KB or more |
 | `observations/<received date>/<sourceId>/<observationId>/<instance>.json` (each element percent-encoded as one path component, so `/` in an id cannot add segments) | One occurrence's version-2 archive object (ADR-0017 section 1): canonical JSON (RFC 8785) of `{format: 2, instance, receivedAt, hotUntil, observation}`, written at ingestion | Retained; cold tier for objects of 128 KB or more |
-| `assignments/<sourceId>/<observationId>/<assignedAt>.json` | Assignment record, written when created or superseded | Retained |
-| `manual/<assetId>/<field>/<ts>.json` | Manual override event | Retained |
-| `artifacts/<assetId>/<sha256>` | Large evidence referenced from DynamoDB | Retained; deduplicated by hash |
+| `decisions/auto/<sourceId>/<observationId>/<instance>.json` | The decision processing made for one occurrence (ADR-0017 section 10), written by the worker before it changes the tables | Retained |
+| `assignments/<sourceId>/<observationId>/<assignedAt>.json` | Assignment record, written when created or superseded: planned. Today an assignment lives only in the tables and is rebuilt from the decisions | Retained |
+| `manual/<assetId>/<field>/<ts>.json` | Manual override event: planned, with manual overrides (5.2) | Retained |
+| `artifacts/<assetId>/<sha256>` | Large evidence referenced from DynamoDB: planned. Today an artifact's bytes stay with the collector, and Muster keeps only the reference | Retained; deduplicated by hash |
 | `exports/<jobId>/...` | Generated export files: planned. When built they go to a bucket of their own, because this one is copied in full and kept forever (ADR-0020) | Expire per export config |
-| `audit/<yyyy>/<mm>/<dd>/...` | Audit event stream copy | Per deployment config |
+| `audit/<yyyy>/<mm>/<dd>/...` | Audit event stream copy: planned. Today the audit records are log lines in CloudWatch Logs, not files here (6.3) | Per deployment config |
 
-Everything in S3 is encrypted with a customer-managed key when the deployment configures one, and
-bucket policies deny unencrypted writes.
+Everything in the evidence bucket is encrypted at rest: with the customer-managed key when the
+deployment configures one, and otherwise with S3's own keys (SSE-S3). Its bucket policy refuses
+requests that do not use TLS and any upload that names another kind of encryption, and S3 blocks
+keys the caller supplies (SSE-C). An upload that names no encryption gets the bucket's default.
 
 Nothing but evidence is written to this bucket: with `evidenceCopy` on, S3 replication copies all
 of it, forever, to the evidence copy (ADR-0020). One shape of key is **reserved** for the IAM
@@ -448,10 +451,14 @@ decision not yet merged, for the projection sweep (ADR-0017 section 12).
 | Export job | `EXPORTJOB#<jobId>` | `META` |
 | Review item | `REVIEW#<yyyy-mm>` | `<ts>#<reviewId>` with GSI on `status` (`byStatus`, sorted by `updatedAt`) |
 | Finding | `FINDING#<assetId>` | `<kind>#<field>` |
-| Audit event | `AUDIT#<yyyy-mm-dd>` | `<ts>#<eventId>` |
+| Audit event (planned) | `AUDIT#<yyyy-mm-dd>` | `<ts>#<eventId>` |
 
-Audit events are also streamed to CloudWatch Logs (and optionally S3) so the DynamoDB copy is a
-convenience, not the only record.
+The `AUDIT#` items are planned, not built. Today the audit records are log lines in CloudWatch
+Logs: the administration, read and export functions' `audit` lines, the API access log and the
+people pool's sign-in events. Those log groups keep them for the longer of
+`logging.retentionDays` and `retention.auditHotDays`. They are not in the evidence bucket, so they
+are neither copied nor restorable, and destroying the deployment deletes them (deployment guide,
+Audit records).
 
 ### 6.4 Item size
 
@@ -563,7 +570,7 @@ record, so such an entry costs a read, never a wrong answer, and a rebuild remov
 | A9 | Stale / expiring assets | inventory GSI `byFreshness` |
 | A10 | Open review items | control GSI `byStatus`, partition `open`, review items only. `status = open` is reserved for review items: the read role may query that partition (it lists the queue), so another kind that used `open` would show its keys and timestamps to it. A new kind needs its own status value |
 | A11 | Rebuild every projection after a rules change | batch job over observations (hot copy, then S3 archive if the window is exceeded) |
-| A12 | Audit trail for a day | control `AUDIT#date` |
+| A12 | Audit trail for a day | control `AUDIT#date`: planned. Today, a CloudWatch Logs query over the audit log groups (6.3) |
 | A13 | Source stopped reporting, or stopped reporting a field | control `HEALTH#id` / `STATUS`; findings |
 
 ## 8. Freshness and lifecycle
@@ -587,11 +594,18 @@ bucket, in the account and region `evidenceCopy` names, optionally locked with S
 checker and two alarms watch the copy. `scripts/evidence-copy-back.sh` refills an evidence
 bucket from it, taking each file's first version and never overwriting.
 
-The **minimum recovery set** is the S3 evidence bucket (observations, assignments, manual
-override events, audit copies) plus the control table (sources, schema versions, source registry
+The copy holds only files encrypted with S3's own keys. A deployment without the customer-managed
+key refuses an upload that names any other encryption, so all of its evidence is copied. The
+configuration refuses the copy with the key for now, so a deployment with the key has no copy
+(#162). A file uploaded with KMS encryption before uploads were limited this way is not in the
+copy.
+
+The **minimum recovery set** is the evidence bucket's `raw/`, `observations/` and
+`decisions/auto/` areas plus the control table (sources, schema versions, source registry
 versions, review decisions). From those, the rebuild command regenerates every projection: source
 views, current records, identifier claims and lookups, field indexes, and type listings, and
 restores each asset's current assignment and live manual overrides from their event history.
+Audit records are not part of the set: they are log lines (6.3), and no restore brings them back.
 Table backups are never put back in place, because a backup is not transaction-consistent
 (ADR-0017 section 10): every recovery from lost tables is the evidence restore of ADR-0018, from
 the evidence and a recovered control table, and the deployment guide is its runbook. The rebuild
