@@ -423,7 +423,7 @@ export class StorageStack extends Stack {
         effect: iam.Effect.DENY,
         principals: [new iam.AnyPrincipal()],
         actions: ['s3:PutObject'],
-        resources: [this.evidenceBucket.arnForObjects('*')],
+        resources: [this.evidenceBucket.arnForObjects('raw/*')],
         conditions: {
           Null: { 's3:x-amz-server-side-encryption': 'false' },
           StringNotEquals: { 's3:x-amz-server-side-encryption': this.key ? 'aws:kms' : 'AES256' },

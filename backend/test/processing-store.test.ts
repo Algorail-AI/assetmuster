@@ -501,10 +501,10 @@ describe('DynamoProcessingStore: reads and recovery paths', () => {
     const bytes = (b: number[]) => ({
       Body: { transformToByteArray: async () => Uint8Array.from(b) },
     });
-    expect(await stub(() => bytes([0x7b, 0x7d])).store.readDecisionObject('k')).toEqual({
-      kind: 'found',
-      body: '{}',
-    });
+    const read = stub(() => bytes([0x7b, 0x7d]));
+    expect(await read.store.readDecisionObject('k')).toEqual({ kind: 'found', body: '{}' });
+    // Only the deployment's own bucket: a bucket of that name in another account is never read.
+    expect(read.sent[0]!.input).toMatchObject({ Key: 'k', ExpectedBucketOwner: '111111111111' });
     expect(await stub(() => bytes([0xff])).store.readDecisionObject('k')).toEqual({
       kind: 'found',
       body: '',

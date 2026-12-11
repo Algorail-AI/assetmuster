@@ -7,6 +7,7 @@ import { buildApp } from '../lib/app.js';
 import { parseConfig } from '../lib/config.js';
 
 const DATA_MODEL = fileURLToPath(new URL('../../docs/design/data-model.md', import.meta.url));
+const GUIDE = fileURLToPath(new URL('../../docs/operations/deployment.md', import.meta.url));
 
 const base = {
   environment: 'qa-dev',
@@ -102,6 +103,39 @@ describe('the data model says what is actually stored and copied', () => {
     expect(named).toEqual(writtenAreas());
     expect(recovery).toContain('control table');
     expect(recovery).not.toMatch(/audit cop|assignments|manual override/i);
+  });
+
+  it('keeps each planned area in the layout, marked planned', () => {
+    const rows = layout();
+    for (const area of ['assignments/', 'manual/', 'artifacts/', 'exports/', 'audit/'])
+      expect(rows.find((r) => r.area === area)?.planned, area).toBe(true);
+  });
+
+  it('promises nothing that is not built, and says what the copy leaves out', () => {
+    const guide = readFileSync(GUIDE, 'utf8');
+    // Phrases that once promised more than is built.
+    for (const [text, name] of [
+      [doc, 'data-model.md'],
+      [guide, 'deployment.md'],
+    ] as const)
+      for (const promise of [
+        /audit cop(y|ies)/i,
+        /\*\*artifact\*\* in S3/,
+        /content in S3/,
+        /copies all of it/,
+        /live manual overrides/,
+        /All evidence is written to S3/,
+      ])
+        expect(text, `${name}: ${promise}`).not.toMatch(promise);
+    // The copy holds only files encrypted with S3's own keys: both documents say what that
+    // leaves out.
+    for (const [text, name] of [
+      [doc, 'data-model.md'],
+      [guide, 'deployment.md'],
+    ] as const) {
+      expect(text, name).toMatch(/uploaded with KMS encryption before/);
+      expect(text, name).toMatch(/s3:UpdateObjectEncryption/);
+    }
   });
 
   it('marks every audit and artifact store that is not built as planned', () => {

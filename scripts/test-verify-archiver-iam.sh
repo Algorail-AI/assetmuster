@@ -321,6 +321,12 @@ grep -q 's3api list-object-versions' "$AWS_LOG" &&
   ! grep 's3api list-object-versions' "$AWS_LOG" | grep -qv -- '--expected-bucket-owner 123456789012' &&
   ok "cleanup lists the evidence bucket only as owned by the deployment's account" ||
   bad "evidence cleanup without its owner: $(grep -m1 's3api list-object-versions' "$AWS_LOG")"
+# So does every probe: reads, writes, listings, deletes and the replication configuration.
+s3calls=$(grep -c -- 's3api .*--bucket' "$AWS_LOG")
+[[ $s3calls -ge 10 ]] &&
+  ! grep -- 's3api .*--bucket' "$AWS_LOG" | grep -qv -- '--expected-bucket-owner 123456789012' &&
+  ok "every one of the $s3calls S3 calls names the evidence bucket's owner" ||
+  bad "S3 call without its owner ($s3calls calls): $(grep -- 's3api .*--bucket' "$AWS_LOG" | grep -v -m1 -- '--expected-bucket-owner 123456789012')"
 
 # The re-merge pass is probed on a temporary role of its own: its index query names byHead, and
 # cleanup removes the checkpoint item its probe writes beside the real one.

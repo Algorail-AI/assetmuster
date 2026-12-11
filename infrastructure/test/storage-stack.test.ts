@@ -1,9 +1,10 @@
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import type { AwsSolutionsChecks } from 'cdk-nag';
-import type { Stack } from 'aws-cdk-lib';
+import type { CfnElement, Stack } from 'aws-cdk-lib';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/app.js';
 import { parseConfig } from '../lib/config.js';
+import type { StorageStack } from '../lib/storage-stack.js';
 
 /** Every cdk-nag finding for a stack, as readable strings (empty when clean). */
 function nagFindings(nag: AwsSolutionsChecks, stack: Stack): string[] {
@@ -37,21 +38,35 @@ const OUR_KEY = 'OUR-KEY'; // the real value is a CloudFormation token; substitu
  * The evidence bucket's upload Denies, and whether they refuse an upload with the given request
  * headers. Evaluates the Deny statements' conditions against sample request contexts with a small
  * evaluator for the operators the policy uses, so the tests check behaviour rather than shape.
+ * Only the evidence bucket's own policy counts, and each Deny must cover every principal and
+ * every file in that bucket.
  */
-function uploadDenies(template: Template) {
-  const policies = Object.values(template.findResources('AWS::S3::BucketPolicy'));
-  const denies = policies
-    .flatMap(
-      (p) =>
-        (p.Properties as { PolicyDocument: { Statement: Record<string, unknown>[] } })
-          .PolicyDocument.Statement,
-    )
-    .filter((st) => st.Effect === 'Deny' && st.Action === 's3:PutObject') as {
+function uploadDenies(storage: StorageStack) {
+  const template = Template.fromStack(storage);
+  const bucket = storage.getLogicalId(storage.evidenceBucket.node.defaultChild as CfnElement);
+  const policies = Object.values(
+    template.findResources('AWS::S3::BucketPolicy', {
+      Properties: { Bucket: { Ref: bucket } },
+    }),
+  );
+  expect(policies).toHaveLength(1);
+  const denies = (
+    policies[0]!.Properties as { PolicyDocument: { Statement: Record<string, unknown>[] } }
+  ).PolicyDocument.Statement.filter(
+    (st) => st.Effect === 'Deny' && st.Action === 's3:PutObject',
+  ) as {
     Sid: string;
+    Principal: unknown;
+    Resource: unknown;
     Condition: Record<string, Record<string, unknown>>;
   }[];
-  for (const d of denies)
+  for (const d of denies) {
     expect(Object.keys(d.Condition).some((k) => k.endsWith('IfExists'))).toBe(false);
+    expect(d.Principal, d.Sid).toEqual({ AWS: '*' });
+    expect(d.Resource, d.Sid).toEqual({
+      'Fn::Join': ['', [{ 'Fn::GetAtt': [bucket, 'Arn'] }, '/*']],
+    });
+  }
   const evaluate = (
     condition: Record<string, Record<string, unknown>>,
     ctx: Record<string, string>,
@@ -259,7 +274,7 @@ describe('storage stack (customer-managed key, retain)', () => {
     });
     // Uploads may not override the configured key or encryption method, but a
     // request with no encryption header (bucket default) must not be denied.
-    const { sids, denied } = uploadDenies(template);
+    const { sids, denied } = uploadDenies(storage);
     expect(sids).toEqual(['DenyKmsWithoutKeyId', 'DenyOtherEncryptionMethods', 'DenyOtherKmsKeys']);
 
     expect(denied({})).toBe(false); // no headers: bucket default (our key)
@@ -275,8 +290,7 @@ describe('storage stack (customer-managed key, retain)', () => {
 describe('evidence encryption without a customer-managed key', () => {
   it("accepts only S3's own keys, so every upload is one replication copies", () => {
     const { storage } = buildApp(parseConfig(base));
-    const template = Template.fromStack(storage);
-    const { sids, denied } = uploadDenies(template);
+    const { sids, denied } = uploadDenies(storage);
     expect(sids).toEqual(['DenyOtherEncryptionMethods']);
     expect(denied({})).toBe(false); // no headers: the bucket default, S3's keys
     expect(denied({ [ENC]: 'AES256' })).toBe(false); // S3's keys, named
@@ -294,12 +308,12 @@ describe('evidence encryption without a customer-managed key', () => {
         evidenceCopy: { enabled: true, region: 'us-west-2' },
       }),
     );
-    for (const [stack, id] of [
-      [built.storage, 'Evidence'],
-      [built.evidenceCopy!, 'Copy'],
+    for (const [stack, own] of [
+      [built.storage, built.storage.evidenceBucket],
+      [built.evidenceCopy!, built.evidenceCopy!.bucket],
     ] as const) {
-      const buckets = Template.fromStack(stack).findResources('AWS::S3::Bucket');
-      const [, bucket] = Object.entries(buckets).find(([logical]) => logical.startsWith(id))!;
+      const id = stack.getLogicalId(own.node.defaultChild as CfnElement);
+      const bucket = Template.fromStack(stack).findResources('AWS::S3::Bucket')[id]!;
       expect(
         (
           bucket.Properties as {

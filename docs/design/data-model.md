@@ -40,8 +40,10 @@ collectors / imports / UI edits
 
 **Evidence versus projection.** Evidence is everything a human or collector asserted: observations,
 the observation-to-asset assignment history (including steward decisions), manual override
-events (set, change, release, expiry), and audit events. All evidence is written to S3 at the time
-it is created, before any projection derived from it. Evidence is never edited. Source views, current records, field index items, and type listings are **projections**:
+events (set, change, release, expiry), and audit events. Evidence is written to S3 when it is
+created, before any projection derived from it: today that is the raw requests, the observations
+and processing's decisions (6.2); manual override and audit events in S3 are planned. Evidence is
+never edited. Source views, current records, field index items, and type listings are **projections**:
 derived state that is convenient to read and always rebuildable from evidence. A `rebuild`
 administrative command regenerates every projection from retained observations. Disaster recovery
 and debugging both lean on this: if a projection looks wrong, rebuild it; if evidence is wrong, the
@@ -357,7 +359,7 @@ in each field's provenance).
 |---|---|---|
 | **observations** | Every observation (append-only), assignments, batch receipts | Evidence. Different retention, different growth rate; the table's change stream is the hand-off to processing (an item can never exist without triggering it); the ingestion role can create and read items here and nowhere else |
 | **inventory** | Current records, identifier claims and lookups, source views, manual overrides, change log, field index, type listings | Projections plus manual values. Point-in-time recovery always on; read-mostly |
-| **control** | Sources, collectors, schema versions, export profiles and jobs, review queue, findings, audit events | Configuration and workflow state; tighter write permissions; audited |
+| **control** | Sources, collectors, schema versions, export profiles and jobs, review queue; findings and audit events are planned | Configuration and workflow state; tighter write permissions; audited |
 
 A single-table design would work technically, but three tables give a sysadmin three clear
 lifecycles: back up and restore inventory on its own, expire observations on a schedule, and lock
@@ -370,7 +372,7 @@ conditions.
 |---|---|---|
 | `raw/<sourceId>/<yyyy>/<mm>/<dd>/<requestId>.json` | Exact request bytes of every request that passed the checks on the whole request, rejected observations included, written before any observation is validated (3.4) | Retained; cold tier after `retention.rawArchiveAfterDays` (90) for objects of 128 KB or more |
 | `observations/<received date>/<sourceId>/<observationId>/<instance>.json` (each element percent-encoded as one path component, so `/` in an id cannot add segments) | One occurrence's version-2 archive object (ADR-0017 section 1): canonical JSON (RFC 8785) of `{format: 2, instance, receivedAt, hotUntil, observation}`, written at ingestion | Retained; cold tier for objects of 128 KB or more |
-| `decisions/auto/<sourceId>/<observationId>/<instance>.json` | The decision processing made for one occurrence (ADR-0017 section 10), written by the worker before it changes the tables | Retained |
+| `decisions/auto/<sourceId>/<observationId>/<instance>.json` | The decision processing made for one occurrence (ADR-0017 section 10). The worker commits the decision to the observations table, then writes this file, then updates the projections; a write that fails is repaired by the decision archive sweep, so a missing file means the sweep has not reached it yet | Retained |
 | `assignments/<sourceId>/<observationId>/<assignedAt>.json` | Assignment record, written when created or superseded: planned. Today an assignment lives only in the tables and is rebuilt from the decisions | Retained |
 | `manual/<assetId>/<field>/<ts>.json` | Manual override event: planned, with manual overrides (5.2) | Retained |
 | `artifacts/<assetId>/<sha256>` | Large evidence referenced from DynamoDB: planned. Today an artifact's bytes stay with the collector, and Muster keeps only the reference | Retained; deduplicated by hash |
@@ -382,8 +384,9 @@ deployment configures one, and otherwise with S3's own keys (SSE-S3). Its bucket
 requests that do not use TLS and any upload that names another kind of encryption, and S3 blocks
 keys the caller supplies (SSE-C). An upload that names no encryption gets the bucket's default.
 
-Nothing but evidence is written to this bucket: with `evidenceCopy` on, S3 replication copies all
-of it, forever, to the evidence copy (ADR-0020). One shape of key is **reserved** for the IAM
+Nothing but evidence is written to this bucket: with `evidenceCopy` on, S3 replication copies
+every file encrypted with S3's own keys, forever, to the evidence copy (ADR-0020; section 9 says
+which files that leaves out). One shape of key is **reserved** for the IAM
 probe (`scripts/verify-archiver-iam.sh`): `<area>/iam-check-<yyyymmddHHMMSS>-<4 hex>/<name>.json`
 directly under `observations/`, `raw/` or `decisions/auto/`. Those files are deliberately invalid,
 and the probe deletes them afterwards, but their copies remain. No real key has that shape:
@@ -457,8 +460,8 @@ The `AUDIT#` items are planned, not built. Today the audit records are log lines
 Logs: the administration, read and export functions' `audit` lines, the API access log and the
 people pool's sign-in events. Those log groups keep them for the longer of
 `logging.retentionDays` and `retention.auditHotDays`. They are not in the evidence bucket, so they
-are neither copied nor restorable, and destroying the deployment deletes them (deployment guide,
-Audit records).
+are neither copied nor restorable. Removing a deployment with `removalPolicy: destroy` deletes
+them; under `retain` the log groups stay (deployment guide, Audit records).
 
 ### 6.4 Item size
 
@@ -466,15 +469,15 @@ Current records carry one provenance block per field. At roughly 300 bytes per f
 version fields, an asset with 200 fields is 60 KB, well under the 400 KB item limit. The current
 record is not a dumping ground: normalized, queryable facts live in DynamoDB; anything large or
 raw (scanner results, policy documents, configuration dumps, SBOMs, vendor output) is an
-**artifact** in S3, referenced from the record by location, SHA-256, media type, size, source, and
-timestamp. Because a current record merges values from many sources, limiting each observation is not
+**artifact**: it stays where the collector keeps it, and the record holds only its reference
+(location, SHA-256, media type and size). Because a current record merges values from many sources, limiting each observation is not
 enough; the record itself has a budget, enforced in three places:
 
 - The schema validator caps a schema at **250 fields per asset type**, and ingestion caps every
   field's **serialized value at 1 KB regardless of type**: a string, a number, a list, or an
   object all count by their serialized size, so a list is bounded by its total bytes rather than
-  by entry count. Anything larger is an artifact (`type: artifact`, a reference in the record and
-  the content in S3). With roughly 300 bytes of provenance per field the worst case is about
+  by entry count. Anything larger is an artifact (`type: artifact`: a reference in the record; the
+  content stays with the collector). With roughly 300 bytes of provenance per field the worst case is about
   330 KB, under the 400 KB item limit.
 - Fields marked searchable or sortable have a tighter cap of **256 bytes on the normalized
   value**, because that value is the prefix of a DynamoDB sort key that also carries
@@ -595,17 +598,19 @@ checker and two alarms watch the copy. `scripts/evidence-copy-back.sh` refills a
 bucket from it, taking each file's first version and never overwriting.
 
 The copy holds only files encrypted with S3's own keys. A deployment without the customer-managed
-key refuses an upload that names any other encryption, so all of its evidence is copied. The
+key refuses an upload that names any other encryption, so every file uploaded since is copied. The
 configuration refuses the copy with the key for now, so a deployment with the key has no copy
-(#162). A file uploaded with KMS encryption before uploads were limited this way is not in the
-copy.
+(#162). Not in the copy: a file uploaded with KMS encryption before uploads were limited this way,
+including a multipart upload started before then and finished after; and a file whose encryption
+someone with `s3:UpdateObjectEncryption` later changed to KMS (no Muster role holds it).
 
 The **minimum recovery set** is the evidence bucket's `raw/`, `observations/` and
 `decisions/auto/` areas plus the control table (sources, schema versions, source registry
 versions, review decisions). From those, the rebuild command regenerates every projection: source
 views, current records, identifier claims and lookups, field indexes, and type listings, and
-restores each asset's current assignment and live manual overrides from their event history.
-Audit records are not part of the set: they are log lines (6.3), and no restore brings them back.
+restores each asset's current assignment from the recorded decisions. Manual overrides are planned
+(5.2). Audit records are not part of the set: they are log lines (6.3), and no restore brings them
+back.
 Table backups are never put back in place, because a backup is not transaction-consistent
 (ADR-0017 section 10): every recovery from lost tables is the evidence restore of ADR-0018, from
 the evidence and a recovered control table, and the deployment guide is its runbook. The rebuild

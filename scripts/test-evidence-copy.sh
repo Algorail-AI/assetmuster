@@ -145,6 +145,14 @@ STUB_COPY_LIST='a\t1\nb\t3\nz\t9' STUB_EVIDENCE_LIST='a\t1\nb\t2\nc\t4' run "$BA
 STUB_COPY_LIST='None' STUB_EVIDENCE_LIST='None' run "$BACKFILL" "$TMPD/dev.json" --verify-only
 [[ $rc -eq 0 && "$out" == *"holds all 0 evidence files"* ]] && ok "--verify handles empty buckets" || bad "verify empty ($rc): $out"
 
+# A comparison that fails, writing nothing, is a failure, not "the copy holds every file".
+mkdir -p "$TMPD/badcomm"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$TMPD/badcomm/comm"
+chmod +x "$TMPD/badcomm/comm"
+STUB_COPY_LIST='a\t1' STUB_EVIDENCE_LIST='a\t1\nb\t2' PATH="$TMPD/badcomm:$PATH" run "$BACKFILL" "$TMPD/dev.json" --verify-only
+[[ $rc -eq 1 && "$out" == *"cannot compare the listings"* && "$out" != *"holds all"* ]] &&
+  ok "--verify fails when the comparison fails" || bad "verify with a failed comparison ($rc): $out"
+
 run "$BACKFILL" "$TMPD/dev.json" --verify-only --all
 [[ $rc -eq 2 ]] && ok "--all cannot go with --verify-only" || bad "all+verify-only ($rc)"
 

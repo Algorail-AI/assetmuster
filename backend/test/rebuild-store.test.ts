@@ -187,6 +187,9 @@ describe('DynamoRebuildStore', () => {
       'observations/2026-10-18/cmdb/',
     ]);
     expect(await store.nextUnits('observations/2026-10-18/cmdb/', 100)).toEqual([]);
+    // Every page of the prefix listing names the deployment's account as the bucket's owner.
+    expect(sent.length).toBeGreaterThan(0);
+    for (const c of sent) expect(c.input).toMatchObject({ ExpectedBucketOwner: '111111111111' });
     sent.length = 0;
     expect(await store.listUnitKeys('observations/2026-10-17/cmdb/', undefined, 1)).toEqual({
       keys: ['observations/2026-10-17/cmdb/o/1.json'],

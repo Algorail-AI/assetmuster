@@ -156,9 +156,11 @@ if [[ $VERIFY -eq 1 ]]; then
   listing "$REGION" "$BUCKET" "$OWNER" > "$TMP/evidence" || fail "cannot list $BUCKET as account $OWNER's bucket"
   listing "$COPY_REGION" "$COPY" "$COPY_OWNER" > "$TMP/copy" ||
     fail "cannot list $COPY as account $COPY_OWNER's bucket"
-  LC_ALL=C comm -23 "$TMP/evidence" "$TMP/copy" > "$TMP/missing"
-  files=$(wc -l < "$TMP/evidence")
-  missing=$(wc -l < "$TMP/missing")
+  # A comparison or count that fails is never read as "nothing missing".
+  LC_ALL=C comm -23 "$TMP/evidence" "$TMP/copy" > "$TMP/missing" ||
+    fail "cannot compare the listings of $BUCKET and $COPY"
+  files=$(wc -l < "$TMP/evidence") && missing=$(wc -l < "$TMP/missing") ||
+    fail "cannot count the listings of $BUCKET and $COPY"
   if [[ $missing -gt 0 ]]; then
     head -10 "$TMP/missing" | sed 's/^/evidence-copy-backfill: not in the copy: /' >&2
     fail "$missing of $files evidence files are not in the copy, or are there at another size"
