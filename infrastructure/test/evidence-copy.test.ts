@@ -195,8 +195,10 @@ describe('evidenceCopy settings', () => {
           },
         }),
       ),
-    ).toEqual([]);
-    // A compliance lock in the same account stops its administrators too.
+    ).toEqual([
+      "the evidence copy's lock covers only copies made after it was set: older copies stay deletable by anyone who can delete in the copy's account until you lock them by hand, with an S3 Batch Operations job (docs/operations/deployment.md, Evidence copy)",
+    ]);
+    // A compliance lock in the same account covers only the copies made after it.
     expect(
       configWarnings(
         parseConfig({
@@ -209,10 +211,13 @@ describe('evidenceCopy settings', () => {
           },
         }),
       ),
-    ).toEqual([]);
+    ).toEqual([
+      "the evidence copy is in the deployment's own account, so that account's administrators can delete every copy no compliance lock covers: set evidenceCopy.account",
+      "the evidence copy's lock covers only copies made after it was set: older copies stay deletable by anyone who can delete in the copy's account until you lock them by hand, with an S3 Batch Operations job (docs/operations/deployment.md, Evidence copy)",
+    ]);
     expect(configWarnings(parseConfig({ ...prod, evidenceCopy: { enabled: true } }))).toEqual([
       "the evidence copy is in the deployment's own region, so it does not survive losing the region: set evidenceCopy.region",
-      "the evidence copy is in the deployment's own account without a compliance lock, so that account's administrators can delete it: set evidenceCopy.account, or lockDays with lockMode compliance",
+      "the evidence copy is in the deployment's own account, so that account's administrators can delete every copy no compliance lock covers: set evidenceCopy.account",
       'the evidence copy has no lock, so anyone who can delete in its account can delete it: set evidenceCopy.lockDays',
     ]);
     // Governance in the same account: its administrators can bypass it.
@@ -224,7 +229,8 @@ describe('evidenceCopy settings', () => {
         }),
       ),
     ).toEqual([
-      "the evidence copy is in the deployment's own account without a compliance lock, so that account's administrators can delete it: set evidenceCopy.account, or lockDays with lockMode compliance",
+      "the evidence copy is in the deployment's own account, so that account's administrators can delete every copy no compliance lock covers: set evidenceCopy.account",
+      "the evidence copy's lock covers only copies made after it was set: older copies stay deletable by anyone who can delete in the copy's account until you lock them by hand, with an S3 Batch Operations job (docs/operations/deployment.md, Evidence copy)",
     ]);
     // Dev is never warned: it can be destroyed, and never locks.
     expect(configWarnings(parseConfig(withCopy({})))).toEqual([]);

@@ -25,12 +25,14 @@ export function musterFunction(
   extra: Partial<lambda.FunctionProps> = {},
   /** Who may assume the role. Defaults to the Lambda service, unconditioned. */
   assumedBy: iam.IPrincipal = new iam.ServicePrincipal('lambda.amazonaws.com'),
+  /** The function writes audit records, so its log group keeps them for the audit retention. */
+  options: { audit?: boolean } = {},
 ): NodejsFunction {
   const removalPolicy =
     config.removalPolicy === 'retain' ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
   const logGroup = new logs.LogGroup(scope, `${id}Logs`, {
     logGroupName: `/muster/${config.environment}/${id.toLowerCase()}`,
-    retention: retentionFor(config.logging.retentionDays),
+    retention: options.audit ? auditRetention(config) : retentionFor(config.logging.retentionDays),
     removalPolicy,
   });
   const role = new iam.Role(scope, `${id}Role`, {
@@ -97,6 +99,17 @@ export function musterFunction(
   return fn;
 }
 
+/**
+ * How long a log group holding audit records keeps them: the longer of `logging.retentionDays` and
+ * `retention.auditHotDays`. The audit records are log lines (the administration, read and export
+ * functions' `audit` lines, the API access log and the people pool's sign-in events); they are not
+ * in the evidence copy, and destroying the deployment deletes them.
+ */
+export function auditRetention(config: DeploymentConfig): logs.RetentionDays {
+  return retentionFor(Math.max(config.logging.retentionDays, config.retention.auditHotDays));
+}
+
+/** The shortest retention CloudWatch offers that keeps `days`; the configuration refuses more than 3,653. */
 export function retentionFor(days: number): logs.RetentionDays {
   const allowed = [
     1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922,

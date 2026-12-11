@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import {
   CfnOutput,
   Duration,
+  RemovalPolicies,
   RemovalPolicy,
   Stack,
   Validations,
@@ -48,6 +49,13 @@ export class WebStack extends Stack {
     }
     const removalPolicy =
       config.removalPolicy === 'retain' ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
+    // CDK makes each bucket policy a resource of its own, deleted by default. Under retain, a
+    // deleted stack or a changed policy ID would leave the kept buckets without their policies
+    // (TLS only, the encryption rules, the copy's limits): every bucket policy here takes the
+    // deployment's removal policy, for deletion and replacement alike.
+    RemovalPolicies.of(this).apply(removalPolicy, {
+      applyToResourceTypes: ['AWS::S3::BucketPolicy'],
+    });
     const destroy = config.removalPolicy === 'destroy';
 
     // ----- Logs: CloudFront standard logs and the site bucket's access logs ------------------

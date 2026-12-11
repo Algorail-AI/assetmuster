@@ -3,7 +3,7 @@ import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
 import type { DeploymentConfig } from './config.js';
-import { retentionFor } from './function.js';
+import { auditRetention } from './function.js';
 
 /** The application roles' group names (ADR-0016 decision 2). Fixed, not configurable. */
 export const PEOPLE_GROUPS = [
@@ -81,7 +81,8 @@ export class People extends Construct {
     // Cognito deliver without adding a CloudWatch Logs resource policy per log group.
     this.authEvents = new logs.LogGroup(this, 'AuthEvents', {
       logGroupName: `/aws/vendedlogs/${config.namePrefix}/${config.environment}/people-auth-events`,
-      retention: retentionFor(config.logging.retentionDays),
+      // Kept as an audit record.
+      retention: auditRetention(config),
       removalPolicy,
     });
     new cognito.CfnLogDeliveryConfiguration(this, 'AuthEventDelivery', {

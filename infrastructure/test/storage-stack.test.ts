@@ -29,6 +29,55 @@ const base = {
   logging: { retentionDays: 90 },
 };
 
+const ENC = 's3:x-amz-server-side-encryption';
+const KEY = 's3:x-amz-server-side-encryption-aws-kms-key-id';
+const OUR_KEY = 'OUR-KEY'; // the real value is a CloudFormation token; substitute for evaluation
+
+/**
+ * The evidence bucket's upload Denies, and whether they refuse an upload with the given request
+ * headers. Evaluates the Deny statements' conditions against sample request contexts with a small
+ * evaluator for the operators the policy uses, so the tests check behaviour rather than shape.
+ */
+function uploadDenies(template: Template) {
+  const policies = Object.values(template.findResources('AWS::S3::BucketPolicy'));
+  const denies = policies
+    .flatMap(
+      (p) =>
+        (p.Properties as { PolicyDocument: { Statement: Record<string, unknown>[] } })
+          .PolicyDocument.Statement,
+    )
+    .filter((st) => st.Effect === 'Deny' && st.Action === 's3:PutObject') as {
+    Sid: string;
+    Condition: Record<string, Record<string, unknown>>;
+  }[];
+  for (const d of denies)
+    expect(Object.keys(d.Condition).some((k) => k.endsWith('IfExists'))).toBe(false);
+  const evaluate = (
+    condition: Record<string, Record<string, unknown>>,
+    ctx: Record<string, string>,
+  ) =>
+    Object.entries(condition).every(([op, kv]) =>
+      Object.entries(kv).every(([key, raw]) => {
+        const expected = typeof raw === 'string' ? raw : OUR_KEY; // token => our key ARN
+        const present = key in ctx;
+        switch (op) {
+          case 'Null':
+            return present === (expected === 'false');
+          case 'StringEquals':
+            return present && ctx[key] === expected;
+          case 'StringNotEquals':
+            return !present || ctx[key] !== expected; // absent key matches NotEquals
+          default:
+            throw new Error(`unexpected operator ${op}`);
+        }
+      }),
+    );
+  return {
+    sids: denies.map((d) => d.Sid).sort(),
+    denied: (ctx: Record<string, string>) => denies.some((d) => evaluate(d.Condition, ctx)),
+  };
+}
+
 describe('storage stack (AWS-managed keys)', () => {
   let template: Template;
   let stackJson: string;
@@ -210,53 +259,8 @@ describe('storage stack (customer-managed key, retain)', () => {
     });
     // Uploads may not override the configured key or encryption method, but a
     // request with no encryption header (bucket default) must not be denied.
-    // Evaluate the Deny statements' conditions against sample request contexts
-    // with a small evaluator for the operators the policy uses, so the test
-    // checks behaviour rather than shape.
-    const policies = Object.values(template.findResources('AWS::S3::BucketPolicy'));
-    const denies = policies
-      .flatMap(
-        (p) =>
-          (p.Properties as { PolicyDocument: { Statement: Record<string, unknown>[] } })
-            .PolicyDocument.Statement,
-      )
-      .filter((st) => st.Effect === 'Deny' && st.Action === 's3:PutObject') as {
-      Sid: string;
-      Condition: Record<string, Record<string, unknown>>;
-    }[];
-    expect(denies.map((d) => d.Sid).sort()).toEqual([
-      'DenyKmsWithoutKeyId',
-      'DenyOtherEncryptionMethods',
-      'DenyOtherKmsKeys',
-    ]);
-    for (const d of denies) {
-      expect(Object.keys(d.Condition).some((k) => k.endsWith('IfExists'))).toBe(false);
-    }
-
-    const ENC = 's3:x-amz-server-side-encryption';
-    const KEY = 's3:x-amz-server-side-encryption-aws-kms-key-id';
-    const OUR_KEY = 'OUR-KEY'; // the real value is a CloudFormation token; substitute for evaluation
-    const evaluate = (
-      condition: Record<string, Record<string, unknown>>,
-      ctx: Record<string, string>,
-    ) =>
-      Object.entries(condition).every(([op, kv]) =>
-        Object.entries(kv).every(([key, raw]) => {
-          const expected = typeof raw === 'string' ? raw : OUR_KEY; // token => our key ARN
-          const present = key in ctx;
-          switch (op) {
-            case 'Null':
-              return present === (expected === 'false');
-            case 'StringEquals':
-              return present && ctx[key] === expected;
-            case 'StringNotEquals':
-              return !present || ctx[key] !== expected; // absent key matches NotEquals
-            default:
-              throw new Error(`unexpected operator ${op}`);
-          }
-        }),
-      );
-    const denied = (ctx: Record<string, string>) => denies.some((d) => evaluate(d.Condition, ctx));
+    const { sids, denied } = uploadDenies(template);
+    expect(sids).toEqual(['DenyKmsWithoutKeyId', 'DenyOtherEncryptionMethods', 'DenyOtherKmsKeys']);
 
     expect(denied({})).toBe(false); // no headers: bucket default (our key)
     expect(denied({ [ENC]: 'aws:kms', [KEY]: OUR_KEY })).toBe(false); // explicit our key
@@ -265,5 +269,47 @@ describe('storage stack (customer-managed key, retain)', () => {
     expect(denied({ [ENC]: 'aws:kms' })).toBe(true); // KMS with no key id => aws/s3, denied
     expect(denied({ [KEY]: 'OTHER-KEY' })).toBe(true); // key id alone, wrong key
     expect(nagFindings(nag, storage)).toEqual([]);
+  });
+});
+
+describe('evidence encryption without a customer-managed key', () => {
+  it("accepts only S3's own keys, so every upload is one replication copies", () => {
+    const { storage } = buildApp(parseConfig(base));
+    const template = Template.fromStack(storage);
+    const { sids, denied } = uploadDenies(template);
+    expect(sids).toEqual(['DenyOtherEncryptionMethods']);
+    expect(denied({})).toBe(false); // no headers: the bucket default, S3's keys
+    expect(denied({ [ENC]: 'AES256' })).toBe(false); // S3's keys, named
+    expect(denied({ [ENC]: 'aws:kms' })).toBe(true); // the aws/s3 key: never replicated
+    expect(denied({ [ENC]: 'aws:kms', [KEY]: 'OTHER-KEY' })).toBe(true); // any KMS key
+    expect(denied({ [ENC]: 'aws:kms:dsse' })).toBe(true); // dual-layer KMS
+  });
+
+  it('blocks keys the caller supplies (SSE-C) on the evidence and copy buckets', () => {
+    const built = buildApp(
+      parseConfig({
+        ...base,
+        account: '123456789012',
+        region: 'us-east-1',
+        evidenceCopy: { enabled: true, region: 'us-west-2' },
+      }),
+    );
+    for (const [stack, id] of [
+      [built.storage, 'Evidence'],
+      [built.evidenceCopy!, 'Copy'],
+    ] as const) {
+      const buckets = Template.fromStack(stack).findResources('AWS::S3::Bucket');
+      const [, bucket] = Object.entries(buckets).find(([logical]) => logical.startsWith(id))!;
+      expect(
+        (
+          bucket.Properties as {
+            BucketEncryption: { ServerSideEncryptionConfiguration: unknown[] };
+          }
+        ).BucketEncryption.ServerSideEncryptionConfiguration,
+        id,
+      ).toEqual([
+        expect.objectContaining({ BlockedEncryptionTypes: { EncryptionType: ['SSE-C'] } }),
+      ]);
+    }
   });
 });

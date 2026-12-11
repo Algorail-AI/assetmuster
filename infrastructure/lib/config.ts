@@ -611,16 +611,19 @@ export function configWarnings(config: DeploymentConfig): string[] {
       warnings.push(
         "the evidence copy is in the deployment's own region, so it does not survive losing the region: set evidenceCopy.region",
       );
-    if (
-      copy.account === config.account &&
-      !(copy.lockDays !== undefined && copy.lockMode === 'compliance')
-    )
+    // A lock covers only copies made after it was set (S3's default retention applies to new
+    // objects), so it never makes a copy in the deployment's own account safe by itself.
+    if (copy.account === config.account)
       warnings.push(
-        "the evidence copy is in the deployment's own account without a compliance lock, so that account's administrators can delete it: set evidenceCopy.account, or lockDays with lockMode compliance",
+        "the evidence copy is in the deployment's own account, so that account's administrators can delete every copy no compliance lock covers: set evidenceCopy.account",
       );
     if (copy.lockDays === undefined)
       warnings.push(
         'the evidence copy has no lock, so anyone who can delete in its account can delete it: set evidenceCopy.lockDays',
+      );
+    else
+      warnings.push(
+        "the evidence copy's lock covers only copies made after it was set: older copies stay deletable by anyone who can delete in the copy's account until you lock them by hand, with an S3 Batch Operations job (docs/operations/deployment.md, Evidence copy)",
       );
   }
   // Processing on in a deployment that keeps its data, with nowhere for its alarms to go.
@@ -859,13 +862,15 @@ export function parseConfig(raw: unknown): DeploymentConfig {
         'retention.rawArchiveAfterDays',
         0,
       ),
-      auditHotDays: requireNumber(ret.auditHotDays, 'retention.auditHotDays', 1),
+      // Both reach CloudWatch Logs, which keeps records at most 3,653 days: more is refused,
+      // never cut silently.
+      auditHotDays: requireRange(ret.auditHotDays, 'retention.auditHotDays', 1, 3653),
       exportExpiryDays: requireNumber(ret.exportExpiryDays, 'retention.exportExpiryDays', 1),
     },
     backups: {
       pointInTimeRecovery: requireBoolean(bak.pointInTimeRecovery, 'backups.pointInTimeRecovery'),
     },
-    logging: { retentionDays: requireNumber(log.retentionDays, 'logging.retentionDays', 1) },
+    logging: { retentionDays: requireRange(log.retentionDays, 'logging.retentionDays', 1, 3653) },
     inventory: generations(r.inventory, 'inventory'),
     observations: generations(r.observations, 'observations'),
     control: generations(r.control, 'control'),
