@@ -480,7 +480,8 @@ const EVIDENCE_COPY_KEYS = [
 ] as const;
 const REGION = /^[a-z]{2}(-gov)?(-iso[a-z]?)?-[a-z]+-[0-9]$/;
 /** S3 general purpose bucket names, without dots (dots break TLS to virtual-hosted addresses). */
-const ROLE_ARN = /^arn:([a-z-]+):iam::[0-9]{12}:role\/[\w+=,.@/-]{1,512}$/;
+// An optional path of segments each ended by a slash, then the role's own name.
+const ROLE_ARN = /^arn:([a-z-]+):iam::[0-9]{12}:role\/(?:[\w+=,.@-]+\/){0,50}[\w+=,.@-]{1,64}$/;
 const BUCKET_NAME = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 
 /**

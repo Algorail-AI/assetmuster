@@ -66,6 +66,7 @@ def bindings($t; $fam; $ex):
 # The table is the rebuild target the template's storage stack made: tagged with its generation.
 def marked($t; $name): any(($t // {}) | entries[]; .value.Type == "AWS::DynamoDB::Table" and .value.Properties.TableName == $name
   and any(.value.Properties.Tags | arrays | .[]; .Value as $v | .Key == "muster:rebuild-target" and ($v | type) == "string" and ($name | endswith("-inventory-" + $v))));
+def tagged: any(.Properties.Tags | arrays | .[]; .Key == "muster:rebuild-target");
 def targets($t): [($t // {}) | entries[] | select(.value.Type == "AWS::Lambda::Function")
   | .value.Properties.Environment.Variables | objects | .MUSTER_REBUILD_TARGET_TABLE // empty];
 
@@ -126,11 +127,16 @@ def ownership($s):
 
 def paused($s):
   (first(($s.stacks + $s.others)[] | select(.short == "processing" and .described != null)) // empty)
-  | (.deployed.Outputs.Paused.Value // null) as $tv | output("Paused") as $ov
-  | if $tv != null and ($tv | type) != "string" then
+  | (.deployed.Outputs // {}) as $o | output("Paused") as $ov
+  | if ($o | type) != "object" then
+      {never: true, text: "cannot read \(.name)'s deployed outputs"}
+    elif ($o | has("Paused") | not) then
+      if $ov == null then empty
+      else {never: true, text: "the deployed \(.name)'s Paused output (\($ov)) does not match its template (none)"} end
+    elif ($o.Paused.Value | type) != "string" then
       {never: true, text: "cannot read from \(.name)'s deployed template whether it is paused"}
-    elif $tv != $ov then
-      {never: true, text: "the deployed \(.name)'s Paused output (\($ov // "missing")) does not match its template (\($tv // "none"))"}
+    elif $o.Paused.Value != $ov then
+      {never: true, text: "the deployed \(.name)'s Paused output (\($ov // "missing")) does not match its template (\($o.Paused.Value))"}
     else empty end;
 
 def settled: among(["CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE", "IMPORT_ROLLBACK_COMPLETE"]);
@@ -181,7 +187,8 @@ def switching($s; $sel; $storage; $sw; $mode):
      # Changed since the run started: only by this switch itself, which stopped part way after
      # switching storage and then processing to the new table.
      elif $mode == "resume" and bindings($proc.deployed; families[1]; exports($storage.deployed)) == {names: [$sw.to], unreadable: false}
-       and $storageChanged != null and $storageChanged > $started and $procChanged >= $storageChanged then empty
+       and $storageChanged != null and $storageChanged > $started and $procChanged >= $storageChanged
+       and (($proc.described.CreationTime | epochms) as $made | $made != null and $made < $started) then empty
      else {never: true, text: "\($proc.name) changed after run \($s.runId) started, so it may not have stayed paused: rebuild again"} end),
     (consumers($s)[] | select(.proposed == null or (selected($sel) | not))
       | {never: true, text: "\(.name) uses the inventory table, so it must be deployed with the switch" + (if .proposed == null then " (it is deployed but not in this deployment)" else ": select it, or use --all" end)});
@@ -235,8 +242,9 @@ def tables($s; $sel):
          end),
       # Unpausing: every consumer must already use the live tables. A processing stack without a
       # Paused output (an older commit's) runs.
-      ((first($s.stacks[] | select(.short == "processing" and .described != null)) // null) as $proc
-       | if $proc != null and ($proc | output("Paused")) == "true" and ($proc.proposed // null) != null
+      # A processing stack created running starts the same way.
+      ((first($s.stacks[] | select(.short == "processing")) // null) as $proc
+       | if $proc != null and ($proc.described == null or ($proc | output("Paused")) == "true")
             and ($proc.proposed.Outputs.Paused.Value // null) != "true" and ($proc | selected($sel)) then
            exports($storage.deployed) as $ex
            | consumers($s)[] as $c | families[] as $fam | live($storage.proposed; $fam.o) as $want
@@ -244,7 +252,7 @@ def tables($s; $sel):
            | if $b.unreadable then
                {never: true, text: "cannot read which \($fam.f) table \($c.name) uses, so processing cannot resume: deploy it first, with processing paused"}
              elif ($b.names - [$want] | length) > 0 then
-               {never: true, text: "processing would resume while \($c.name) still uses \($b.names - [$want] | join(", ")), not the live \($fam.f) table \($want): finish the switch with processing paused, then unpause in a separate deploy"}
+               {never: true, text: "processing would \(if $proc.described == null then "start" else "resume" end) while \($c.name) still uses \($b.names - [$want] | join(", ")), not the live \($fam.f) table \($want): finish the switch with processing paused, then unpause in a separate deploy"}
              else empty end
          else empty end)
     end;
@@ -273,6 +281,16 @@ def resources($s; $sel):
          else {need: "\($st.short)/\($r.key):deletable", text: "\($st.name) would make its \($r.value.Type) \($r.key)\($r.value | physical) deletable (DeletionPolicy or UpdateReplacePolicy Retain to Delete)"} end
        else empty end)
     end;
+
+# The storage stack marks only a table it creates as a rebuild's target: marking one it already
+# holds, a retained generation say, would let a later rebuild fill it.
+def marking($s; $sel):
+  (first($s.stacks[] | select(.short == "storage" and .described != null)) // empty)
+  | select(selected($sel)) | . as $st
+  | [.deployed | entries[] | .value | select(.Type == "AWS::DynamoDB::Table" and (tagged | not)) | .Properties.TableName] as $plain
+  | .proposed | entries[] | .value | select(.Type == "AWS::DynamoDB::Table" and tagged) | .Properties.TableName
+  | select(. as $n | $plain | isin($n))
+  | {never: true, text: "this deploy would mark \(.), which \($st.name) already holds, as a rebuild's target: a rebuild fills a fresh generation"};
 
 # Where evidence replicates to, read from the storage template itself: each enabled rule's
 # destination bucket and account, the account the replication role may write to, and the outputs.
@@ -339,19 +357,19 @@ def printable: gsub("[[:cntrl:]]"; "?");
 | ($s.others //= [])
 | . as $s
 | selection($s) as $sel
-| [if $s.command == "deploy" then ownership($s), statuses($s), paused($s), tables($s; $sel), resources($s; $sel), redirect($s; $sel), iam($s; $sel)
+| [if $s.command == "deploy" then ownership($s), statuses($s), paused($s), tables($s; $sel), marking($s; $sel), resources($s; $sel), redirect($s; $sel), iam($s; $sel)
    else ownership($s), statuses($s), destroy($s; $sel) end] as $reasons
 | [$reasons[] | .note // empty] as $told
 | [$reasons[] | select(.note == null)] as $reasons
 | ($s.allow + [$s.adopt[] | "adopt:" + .]) as $given
 | [$reasons[] | select(.need != null) | .need] as $needed
-| {notes: ((if $s.command == "destroy" then deletes($s; $sel) else [] end)
-     + $told
-     + [$reasons[] | select((.never // false) | not) | select(.need as $n | $given | isin($n)) | "allowed by \(override): \(.text)"]),
-   refusals: (
+| {refusals: (
      [$reasons[] | select((.never // false) or (.need as $n | $given | isin($n) | not))
       | .text + (if .never then "" elif (.need | startswith("adopt:")) then "; if it is, name it with \(override)"
                  else "; if that is intended, name it with \(override)" end)]
      + [$s.allow[] | select(. as $a | $needed | isin($a) | not) | "--allow \(.) matches nothing this \($s.command) would do"]
      + [$s.adopt[] | select(("adopt:" + .) as $a | $needed | isin($a) | not) | "--adopt \(.) names no untagged stack of this deployment"])}
+| .notes = ((if $s.command == "destroy" then deletes($s; $sel) else [] end)
+     + (if (.refusals | length) == 0 then $told else [] end)
+     + [$reasons[] | select((.never // false) | not) | select(.need as $n | $given | isin($n)) | "allowed by \(override): \(.text)"])
 | .notes |= map(printable) | .refusals |= map(printable)

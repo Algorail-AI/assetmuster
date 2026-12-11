@@ -205,6 +205,9 @@ if [[ $DISPOSABLE -eq 1 && $COMMAND != bootstrap ]]; then
   [[ -z $PICK ]] || die "--commit is for a checked configuration; a disposable one deploys this working folder"
   if [[ $COMMAND == run ]]; then
     cmp -s "$ORIG_CONFIG" "$CONFIG" || die "$ORIG_CONFIG changed since this run read it; nothing run"
+    # The file as you wrote it, read by this folder's rules before the script rewrites its copies.
+    (cd "$ROOT/infrastructure" && pnpm -s exec tsx bin/check-config.ts "$CONFIG" >&2) ||
+      die "$ORIG_CONFIG does not pass this working folder's rules; nothing run"
     (env -u MUSTER_DEPLOY_ROOT -u MUSTER_DEPLOY_REPOSITORY MUSTER_CONFIG="$ORIG_CONFIG" \
       bash "$ROOT/scripts/$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}) && rc=0 || rc=$?
     exit "$rc"
@@ -222,8 +225,8 @@ if [[ $DISPOSABLE -eq 1 && $COMMAND != bootstrap ]]; then
   if [[ $COMMAND == deploy || $COMMAND == destroy ]]; then
     [[ -f $CHECK && -f $ROOT/scripts/check-deployed.jq ]] || die "$CHECK is missing: deploy from a complete checkout"
     # CDK reads ~/.cdk.json from HOME when it is set, and otherwise from the account's home: the
-    # two agree only when HOME is set.
-    [[ -n ${HOME:-} ]] || die "HOME is not set: CDK reads its own settings from your home folder, and so must this script"
+    # two agree only when HOME is set, and as a full path, since CDK runs in another folder.
+    [[ ${HOME:-} == /* ]] || die "HOME is not set to a full path: CDK reads its own settings from your home folder, and so must this script"
     cdk_profile "$ROOT/infrastructure/cdk.json" "$HOME/.cdk.json"
   fi
   (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk synth --quiet --app "$APP" \
@@ -431,9 +434,15 @@ fi
 if [[ $COMMAND == run ]]; then
   # The file as you wrote it, read by this commit's rules (main's latest are read above for any
   # other commit). The script then rewrites its own copies, and a key written twice would be gone
-  # from them before it checks them.
-  (cd "$TMP/src/infrastructure" && in_env base pnpm -s exec tsx bin/check-config.ts "$CONFIG" >&2) ||
-    die "$ORIG_CONFIG does not pass the rules of commit $COMMIT; nothing run"
+  # from them before it checks them. A commit older than the reader is read by main's alone.
+  if [[ -f $TMP/src/infrastructure/bin/check-config.ts ]]; then
+    (cd "$TMP/src/infrastructure" && in_env base pnpm -s exec tsx bin/check-config.ts "$CONFIG" >&2) ||
+      die "$ORIG_CONFIG does not pass the rules of commit $COMMIT; nothing run"
+  elif [[ $COMMIT == "$MAIN" ]]; then
+    die "main's latest commit has no configuration reader (infrastructure/bin/check-config.ts); nothing run"
+  else
+    note "commit $COMMIT has no configuration reader of its own; main's latest rules read the file above"
+  fi
   # The operator script's own settings pass through; nothing else of yours reaches its CDK steps.
   # Its restore state stays where you keep it (made absolute here, since the script starts in the
   # temporary folder), never in the copy, which is removed afterwards. Each script keeps its own

@@ -313,6 +313,8 @@ check deploy --all --switch inventory:3:2 --rebuild-run r1
 refuses "a resume that names another retained generation as its source" "no deployed stack still uses muster-qa-inventory-g3"
 dep processing '.Resources.Worker.Properties.Environment.Variables.MUSTER_INVENTORY_TABLE = "muster-qa-inventory-g1"'
 check deploy --all "${SW[@]}"; refuses "a resume where processing changed but still uses the old table" "changed after run r1 started"
+resume_fixture; desc processing '.CreationTime = "2026-12-05T11:05:00Z" | del(.LastUpdatedTime)'; check deploy --all "${SW[@]}"
+refuses "a resume where processing was made again after the run started" "changed after run r1 started"
 resume_fixture; desc processing '.LastUpdatedTime = "2026-12-05T10:50:00Z"'; check deploy --all "${SW[@]}"
 refuses "a resume where processing changed before storage switched" "changed after run r1 started"
 resume_fixture; desc storage '.LastUpdatedTime = "2026-12-05T09:00:00Z"'; check deploy --all "${SW[@]}"
@@ -334,6 +336,7 @@ resume_fixture; both processing '.Resources.Runner = {Type: "AWS::Lambda::Functi
   MUSTER_REBUILD_TARGET_TABLE: "muster-qa-inventory-g1", MUSTER_REBUILD_LIVE_TABLE: "muster-qa-inventory-g2"}}}}'
 check deploy --all "${SW[@]}"
 refuses "a resume that keeps the old generation as a deployed runner's target" "would make muster-qa-inventory-g1, the generation the switch leaves, a rebuild's target"
+[[ $(<"$TMP/out") != *"--switch: the live inventory table moves"* ]] && ok "a refused switch prints no switch note" || bad "switch note beside a refusal: $(<"$TMP/out")"
 # Times that cannot be read stop the switch; none can make a rule vanish.
 switch_fixture; edit "$F/run.json" '.startedAt.S = "yesterday"'; check deploy --all "${SW[@]}"; refuses "a run start that cannot be read" "cannot read when run r1 started"
 switch_fixture; edit "$F/run.json" '.startedAt.S = "yesterday" | .stopped = {M: {}}'; rm "$F/tables/muster-qa-inventory-g2"
@@ -345,6 +348,10 @@ switch_fixture; desc processing '.Outputs |= map(select(.OutputKey != "Paused"))
 refuses "a processing stack whose Paused output is missing while its template has one" "the deployed muster-qa-processing's Paused output (missing) does not match its template (true)"
 fixture muster qa; desc processing '.Outputs |= map(if .OutputKey == "Paused" then .OutputValue = "true" else . end)'; check deploy --all
 refuses "a Paused output other than the template's" "Paused output (true) does not match its template (false)"
+fixture muster qa; dep processing '.Outputs.Paused.Value = false'; check deploy --all
+refuses "a template whose Paused output is not text, with none described" "cannot read from muster-qa-processing's deployed template whether it is paused"
+fixture muster qa; dep processing 'del(.Outputs)'; desc processing '.Outputs = [{OutputKey: "Paused", OutputValue: "true"}]'; check deploy --all
+refuses "a Paused output the template does not declare" "Paused output (true) does not match its template (none)"
 switch_fixture; echo '"last week"' > "$F/tables/muster-qa-inventory-g2"; check deploy --all "${SW[@]}"; refuses "a creation time that cannot be read" "cannot read when muster-qa-inventory-g2 was created"
 switch_fixture; desc processing '.LastUpdatedTime = "soon"'; check deploy --all "${SW[@]}"; refuses "a processing change time that cannot be read" "cannot read when muster-qa-processing last changed"
 # The deployed outputs, which name the control table the run is read from, must be the template's.
@@ -352,6 +359,11 @@ switch_fixture; desc storage '.Outputs |= map(if .OutputKey == "ControlTableName
 check deploy --all "${SW[@]}"; refuses "a storage stack whose outputs do not match its template" "the deployed storage stack's ControlTableName output (muster-qa-control-g7) does not match its template (muster-qa-control)"
 fixture muster qa; desc storage '.Outputs |= map(select(.OutputKey != "InventoryTableName"))'
 check deploy --all; refuses "a storage stack missing an output" "the deployed storage stack's InventoryTableName output (missing) does not match its template"
+# A processing stack created running is held to the same rule as one unpaused.
+fixture muster qa; gone processing; check deploy --all; passes "processing created running when every stack uses the live tables"
+fixture muster qa; gone processing; dep ingestion '.Resources.Api.Properties.Environment.Variables.MUSTER_INVENTORY_TABLE = "muster-qa-inventory-g2"'
+check deploy --all; refuses "processing created running while a stack uses another inventory table" "processing would start while muster-qa-ingestion still uses muster-qa-inventory-g2"
+check deploy muster-qa-web --exclusively; passes "processing left out of the deploy is not judged"
 # A rebuild's target is a fresh table, or the deployed runner's own (a run resumed).
 runner() { jq -n --arg t "$1" '{Type: "AWS::Lambda::Function", Properties: {Environment: {Variables: {MUSTER_REBUILD_TARGET_TABLE: $t, MUSTER_REBUILD_LIVE_TABLE: "muster-qa-inventory-g1"}}}}'; }
 fixture muster qa; new processing --argjson r "$(runner muster-qa-inventory-g1)" '.Resources.Runner = $r'
@@ -369,6 +381,10 @@ check deploy --all; passes "the same rebuild deployed again, to resume its run"
 marked='.Resources.InventoryG3 = (.Resources.InventoryG1 | .Properties.TableName = "muster-qa-inventory-g3" | .Properties.Tags = [{Key: "muster:rebuild-target", Value: "g3"}])'
 fixture muster qa; both storage "$marked"; new processing --argjson r "$(runner muster-qa-inventory-g3)" '.Resources.Runner = $r'
 check deploy --all; passes "a rebuild setup retried: the storage stack made the target, processing rolled back"
+fixture muster qa; both storage '.Resources.InventoryG3 = (.Resources.InventoryG1 | .Properties.TableName = "muster-qa-inventory-g3")'; new storage "$marked"
+check deploy muster-qa-storage --exclusively
+refuses "a storage deploy that marks a table it already holds as a rebuild's target" "would mark muster-qa-inventory-g3, which muster-qa-storage already holds, as a rebuild's target"
+fixture muster qa; new storage "$marked"; check deploy muster-qa-storage --exclusively; passes "a storage deploy that creates its rebuild target marked"
 fixture muster qa; both storage "${marked/Value: \"g3\"/Value: \"g4\"}"; new processing --argjson r "$(runner muster-qa-inventory-g3)" '.Resources.Runner = $r'
 check deploy --all; refuses "a target tagged for another generation" "would make muster-qa-inventory-g3, which already holds"
 fixture muster qa; new processing --argjson r "$(runner muster-qa-inventory-g3)" '.Resources.Runner = $r'

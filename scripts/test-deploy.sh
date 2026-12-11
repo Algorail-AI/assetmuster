@@ -121,7 +121,8 @@ EOF
 chmod +x "$TMP/bin/pnpm" "$TMP/bin/aws" "$TMP/bin/env" "$TMP/bin/sort"
 export PATH="$TMP/bin:$PATH"
 
-# ---- A repository with its own remote. main: zero (before deploy.sh existed), one, two.
+# ---- A repository with its own remote. main: zero (before deploy.sh existed), one, two (the
+# first with a configuration reader, bin/check-config.ts).
 REMOTE="$TMP/remote.git"
 git init -q --bare "$REMOTE"
 REPO="$TMP/repo"
@@ -135,7 +136,9 @@ for s in restore.sh smoke-rebuild.sh smoke-restore.sh; do
   printf '#!/usr/bin/env bash\necho "RAN %s root=$(cd "$(dirname "$0")/.." && pwd -P) deployroot=${MUSTER_DEPLOY_ROOT:-} repo=${MUSTER_DEPLOY_REPOSITORY:-} config=${MUSTER_CONFIG:-} state=${MUSTER_RESTORE_STATE:-} smoke=${SMOKE_CONFIRM:-} node=${NODE_OPTIONS:-} args=$*" >> %q\n' "$s" "$LOG" > "scripts/$s"
 done
 echo one > frontend/src/app.txt
-git add -A && git commit -qm one && echo two > frontend/src/app.txt && git commit -qam two
+git add -A && git commit -qm one && echo two > frontend/src/app.txt
+mkdir -p infrastructure/bin && echo '// the configuration reader (the pnpm stand-in answers for it)' > infrastructure/bin/check-config.ts
+git add -A && git commit -qm two
 git remote add origin "$REMOTE" && git push -q origin main && git fetch -q origin
 MAIN=$(git rev-parse HEAD) ONE=$(git rev-parse HEAD~1)
 [[ $(git ls-files -s scripts/deploy.sh | cut -d' ' -f1) == 100755 ]] || bad "the fixture lost deploy.sh's executable mode"
@@ -463,7 +466,8 @@ dep "$C/staging.json" deploy --all
 # An operator script run from an older commit: its configuration is read with main's latest rules too.
 dep --commit "$ONE" "$C/staging.json" run restore.sh
 root=$(copyroot)
-[[ $rc -eq 0 ]] && grep -q "^CHECKCONFIG root=$root/main app=two$" "$LOG" && grep -q "^CHECKCONFIG root=$root/src app=one$" "$LOG" && grep -q '^RAN restore.sh ' "$LOG" &&
+[[ $rc -eq 0 ]] && grep -q "^CHECKCONFIG root=$root/main app=two$" "$LOG" && grep -q '^RAN restore.sh ' "$LOG" &&
+  [[ $(grep -c '^CHECKCONFIG' "$LOG") -eq 1 && $(<"$TMP/out") == *"has no configuration reader of its own; main's latest rules read the file above"* ]] &&
   ok "a run from an older commit reads the configuration with main's latest rules first" || bad "older run, main's rules ($rc): $(tail -2 "$TMP/out")"
 touch "$FLAGS/configfail"; dep --commit "$ONE" "$C/staging.json" run restore.sh; rm -f "$FLAGS/configfail"
 [[ $rc -eq 2 && $(<"$TMP/out") == *"does not pass the rules of main's latest commit"* ]] && ! grep -q '^RAN ' "$LOG" &&
@@ -478,6 +482,12 @@ root=$(copyroot)
 touch "$FLAGS/configfail"; dep "$C/staging.json" run restore.sh; rm -f "$FLAGS/configfail"
 [[ $rc -eq 2 && $(<"$TMP/out") == *"does not pass the rules of commit "* ]] && ! grep -q '^RAN ' "$LOG" &&
   ok "a configuration its own commit's rules refuse stops a run" || bad "run configfail ($rc): $(tail -2 "$TMP/out")"
+dep "$C/dev.json" run smoke-restore.sh
+[[ $rc -eq 0 && $(grep -E '^(CHECKCONFIG|RAN)' "$LOG" | cut -d' ' -f1-2 | tr '\n' ' ') == "CHECKCONFIG root=$REPO RAN smoke-restore.sh " ]] &&
+  ok "a disposable run reads the configuration with the working folder's rules before the script starts" || bad "disposable run ($rc): $(grep -E '^(CHECKCONFIG|RAN)' "$LOG")"
+touch "$FLAGS/configfail"; dep "$C/dev.json" run smoke-restore.sh; rm -f "$FLAGS/configfail"
+[[ $rc -eq 2 && $(<"$TMP/out") == *"does not pass this working folder's rules; nothing run"* ]] && ! grep -q '^RAN ' "$LOG" &&
+  ok "a configuration the working folder's rules refuse stops a disposable run" || bad "disposable run configfail ($rc): $(tail -2 "$TMP/out")"
 # The check is main's: a working folder's own copy of it judges only a disposable deploy.
 printf '%s\n' '{notes: [], refusals: ["the working folder'"'"'s check"]}' > scripts/check-deployed.jq
 dep "$C/staging.json" deploy --all; dep2=$rc
@@ -492,11 +502,11 @@ dep "$C/dev.json" deploy --all
 [[ $rc -eq 2 && $(<"$TMP/out") == *"names an AWS profile for CDK, which the deployed-state check would not use"* && -z $(cdkline deploy) ]] &&
   ok "a CDK profile setting stops a disposable deploy" || bad "cdk.json profile ($rc): $(tail -2 "$TMP/out")"
 git checkout -q -- infrastructure/cdk.json
-# CDK finds ~/.cdk.json through HOME, or the account's home when HOME is unset: the check must
-# read the same file, so HOME must be set.
-for setting in HOME= -uHOME; do
+# CDK finds ~/.cdk.json through HOME, or the account's home when HOME is unset, from its own
+# folder: the check must read the same file, so HOME must be set, as a full path.
+for setting in HOME= -uHOME HOME=rel; do
   DEP_ENV=$setting dep "$C/dev.json" deploy --all
-  [[ $rc -eq 2 && $(<"$TMP/out") == *"HOME is not set: CDK reads its own settings from your home folder"* && -z $(cdkline synth) ]] &&
+  [[ $rc -eq 2 && $(<"$TMP/out") == *"HOME is not set to a full path: CDK reads its own settings from your home folder"* && -z $(cdkline synth) ]] &&
     ok "a disposable deploy with HOME ${setting/-uHOME/unset} stops before synthesis" || bad "HOME $setting ($rc): $(tail -2 "$TMP/out")"
 done
 # The evidence copy's own app is checked in the copy's account, with that account's credentials.

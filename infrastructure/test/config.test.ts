@@ -591,6 +591,15 @@ describe('deployment config', () => {
     expect(
       parseConfig({ ...valid, evidenceCopy: { enabled: false, region: 'us-west-2' } }).evidenceCopy,
     ).toBeUndefined();
+    expect(
+      parseConfig({
+        ...valid,
+        evidenceCopy: {
+          enabled: false,
+          restoreReaders: ['arn:aws:iam::123456789012:role/team/restore'],
+        },
+      }).evidenceCopy,
+    ).toBeUndefined();
     const bad: [Record<string, unknown>, string][] = [
       [{ account: 'x' }, 'evidenceCopy.account must be a 12-digit string'],
       [{ account: ['123456789012'] }, 'evidenceCopy.account must be a 12-digit string'],
@@ -599,6 +608,10 @@ describe('deployment config', () => {
       [{ bucketName: ['copy-bucket'] }, 'evidenceCopy.bucketName must be'],
       [
         { restoreReaders: ['not-an-arn'] },
+        'evidenceCopy.restoreReaders[0] must be an IAM role ARN',
+      ],
+      [
+        { restoreReaders: ['arn:aws:iam::123456789012:role/team/'] },
         'evidenceCopy.restoreReaders[0] must be an IAM role ARN',
       ],
       [{ bucketName: 'Not A Bucket' }, 'evidenceCopy.bucketName must be'],
