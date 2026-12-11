@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   controlTableName,
@@ -493,6 +496,202 @@ describe('deployment config', () => {
     expect(parseConfig({ ...valid, adminApi: { iamRoutes: false } }).adminApi.iamRoutes).toBe(
       false,
     );
+  });
+
+  it('refuses a setting it does not know, at every level, so a typo never leaves a default in force', () => {
+    // Generation typos: each would otherwise leave generation 1 live (or no table retained).
+    for (const family of ['inventory', 'observations', 'control'])
+      for (const typo of [{ tableGenration: 2 }, { retainedGeneration: [1] }])
+        expect(
+          () => parseConfig({ ...valid, [family]: typo }),
+          `${family} ${JSON.stringify(typo)}`,
+        ).toThrow(`${family}.${Object.keys(typo)[0]} is not a setting`);
+    // Top-level typos and non-object sections.
+    expect(() => parseConfig({ ...valid, inventroy: { tableGeneration: 2 } })).toThrow(
+      'inventroy is not a setting',
+    );
+    expect(() => parseConfig({ ...valid, adminapi: { iamRoutes: false } })).toThrow(
+      'adminapi is not a setting',
+    );
+    for (const name of [
+      'encryption',
+      'retention',
+      'backups',
+      'logging',
+      'inventory',
+      'observations',
+      'control',
+      'maintenance',
+      'processing',
+      'rebuild',
+      'archive',
+      'web',
+      'alarms',
+      'evidenceCopy',
+    ])
+      for (const bad of [null, [], 'x', 1, true])
+        expect(
+          () => parseConfig({ ...valid, [name]: bad }),
+          `${name}: ${JSON.stringify(bad)}`,
+        ).toThrow(`${name} must be an object`);
+    // A typo inside each section.
+    const typos: [string, Record<string, unknown>, string][] = [
+      ['encryption', { customerManagedKeys: true }, 'encryption.customerManagedKeys'],
+      ['retention', { ...valid.retention, auditDays: 1 }, 'retention.auditDays'],
+      ['backups', { pointInTimeRecovery: true, pitr: false }, 'backups.pitr'],
+      ['logging', { retentionDays: 90, retention: 1 }, 'logging.retention'],
+      ['processing', { enabled: true, pause: true }, 'processing.pause'],
+      ['rebuild', { enable: true }, 'rebuild.enable'],
+      ['archive', { sweepInterval: 30 }, 'archive.sweepInterval'],
+      ['web', { host: true }, 'web.host'],
+      ['maintenance', { ingest: true }, 'maintenance.ingest'],
+      ['alarms', { topic: 'x' }, 'alarms.topic'],
+    ];
+    for (const [name, body, path] of typos)
+      expect(() => parseConfig({ ...valid, [name]: body }), path).toThrow(
+        `${path} is not a setting`,
+      );
+    expect(() =>
+      parseConfig({
+        ...valid,
+        processing: { enabled: true, paused: true },
+        rebuild: {
+          enabled: true,
+          targetGeneration: 2,
+          mode: 'restore',
+          restore: { stage: 'observations', observationGeneration: 2 },
+        },
+      }),
+    ).toThrow('rebuild.restore.observationGeneration is not a setting');
+  });
+
+  it('allows $comment at the top level only', () => {
+    expect(parseConfig({ ...valid, $comment: 'a note' }).environment).toBe('dev');
+    expect(() => parseConfig({ ...valid, inventory: { $comment: 'x' } })).toThrow(
+      'inventory.$comment is not a setting',
+    );
+    expect(() =>
+      parseConfig({ ...valid, retention: { ...valid.retention, $comment: 'x' } }),
+    ).toThrow('retention.$comment is not a setting');
+  });
+
+  it('keeps the retired archive.legacyConversion known: false is accepted, true refused', () => {
+    expect(parseConfig({ ...valid, archive: { legacyConversion: false } }).archive).toBeDefined();
+    expect(() => parseConfig({ ...valid, archive: { legacyConversion: true } })).toThrow(
+      'archive.legacyConversion was removed',
+    );
+    for (const bad of [{ $comment: 'x' }, 'true', 1, null])
+      expect(
+        () => parseConfig({ ...valid, archive: { legacyConversion: bad } }),
+        JSON.stringify(bad),
+      ).toThrow('archive.legacyConversion');
+  });
+
+  it('checks the settings of a disabled evidence copy too', () => {
+    expect(
+      parseConfig({ ...valid, evidenceCopy: { enabled: false, region: 'us-west-2' } }).evidenceCopy,
+    ).toBeUndefined();
+    expect(
+      parseConfig({
+        ...valid,
+        evidenceCopy: {
+          enabled: false,
+          restoreReaders: ['arn:aws:iam::123456789012:role/team/restore'],
+        },
+      }).evidenceCopy,
+    ).toBeUndefined();
+    // IAM allows any number of path segments, the path at most 512 characters with its slashes.
+    for (const reader of [
+      `arn:aws:iam::123456789012:role/${'a/'.repeat(51)}restore`,
+      `arn:aws:iam::123456789012:role/${'a'.repeat(510)}/restore`,
+    ])
+      expect(
+        parseConfig({ ...valid, evidenceCopy: { enabled: false, restoreReaders: [reader] } })
+          .evidenceCopy,
+        reader.length.toString(),
+      ).toBeUndefined();
+    const bad: [Record<string, unknown>, string][] = [
+      [{ account: 'x' }, 'evidenceCopy.account must be a 12-digit string'],
+      [{ account: ['123456789012'] }, 'evidenceCopy.account must be a 12-digit string'],
+      [{ region: { name: 'us-west-2' } }, 'evidenceCopy.region does not look like'],
+      [{ region: ['us-west-2'] }, 'evidenceCopy.region does not look like'],
+      [{ bucketName: ['copy-bucket'] }, 'evidenceCopy.bucketName must be'],
+      [
+        { restoreReaders: ['not-an-arn'] },
+        'evidenceCopy.restoreReaders[0] must be an IAM role ARN',
+      ],
+      [
+        { restoreReaders: ['arn:aws:iam::123456789012:role/team/'] },
+        'evidenceCopy.restoreReaders[0] must be an IAM role ARN',
+      ],
+      [
+        { restoreReaders: [`arn:aws:iam::123456789012:role/${'a'.repeat(511)}/restore`] },
+        'evidenceCopy.restoreReaders[0] must be an IAM role ARN',
+      ],
+      [
+        { restoreReaders: ['arn:aws:iam::123456789012:role/te*m/restore'] },
+        'evidenceCopy.restoreReaders[0] must be an IAM role ARN',
+      ],
+      [{ bucketName: 'Not A Bucket' }, 'evidenceCopy.bucketName must be'],
+      [{ lockDays: 'forever' }, 'evidenceCopy.lockDays'],
+      [{ lockMode: 'strict' }, 'evidenceCopy.lockMode must be'],
+      [
+        { restoreReaders: 'arn:aws:iam::123456789012:role/r' },
+        'evidenceCopy.restoreReaders must be',
+      ],
+    ];
+    for (const [setting, message] of bad)
+      expect(
+        () => parseConfig({ ...valid, evidenceCopy: { enabled: false, ...setting } }),
+        message,
+      ).toThrow(message);
+  });
+
+  it('refuses a configuration file that sets a key twice', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'muster-config-'));
+    try {
+      const file = join(dir, 'twice.json');
+      const body = JSON.stringify(valid).slice(1, -1);
+      writeFileSync(file, `{"adminApi": {"iamRoutes": false}, ${body}, "adminApi": {}}`);
+      expect(() => loadConfig(file)).toThrow('adminApi is set twice in');
+      writeFileSync(
+        file,
+        `{${body}, "adminApi": {"iamRoutes": false, "testSignIn": false, "iamRoutes": true}}`,
+      );
+      expect(() => loadConfig(file)).toThrow('adminApi.iamRoutes is set twice in');
+      // The same key in two different objects, and keys that only look alike, are fine.
+      writeFileSync(
+        file,
+        `{${body}, "adminApi": {"iamRoutes": false}, "$comment": "adminApi \\"x\\" iamRoutes", "web": {"allowedOrigins": [], "callbackUrls": [], "logoutUrls": []}}`,
+      );
+      expect(loadConfig(file).adminApi.iamRoutes).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('takes adminApi only as an object; leaving it out keeps the defaults', () => {
+    expect(parseConfig(valid).adminApi).toEqual({ iamRoutes: true, testSignIn: false });
+    expect(parseConfig({ ...valid, adminApi: {} }).adminApi).toEqual({
+      iamRoutes: true,
+      testSignIn: false,
+    });
+    for (const bad of [false, null, [], 'off', 0])
+      expect(() => parseConfig({ ...valid, adminApi: bad }), JSON.stringify(bad)).toThrow(
+        'adminApi must be an object',
+      );
+    expect(() => parseConfig({ ...valid, adminApi: { iamRoute: false } })).toThrow(
+      'adminApi.iamRoute is not a setting',
+    );
+  });
+
+  it('refuses a name prefix SSM reserves', () => {
+    for (const prefix of ['aws', 'awsmuster', 'aws-muster', 'ssm', 'ssmx', 'ssm-a'])
+      expect(() => parseConfig({ ...valid, namePrefix: prefix }), prefix).toThrow(
+        'namePrefix may not begin with',
+      );
+    for (const prefix of ['muster', 'muster-qa', 'saws', 'assm'])
+      expect(parseConfig({ ...valid, namePrefix: prefix }).namePrefix).toBe(prefix);
   });
 
   it('validates the people sign-in domain prefix', () => {

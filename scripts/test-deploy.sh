@@ -39,11 +39,24 @@ case " $* " in
     rm -rf "$dir/frontend/dist" && mkdir -p "$dir/frontend/dist/assets" &&
       echo "built from $(cat "$dir/frontend/src/app.txt")" > "$dir/frontend/dist/index.html" &&
       echo '{"nested":true}' > "$dir/frontend/dist/assets/config.json" && echo '{"local":true}' > "$dir/frontend/dist/config.json" ;;
+  *" exec tsx bin/check-config.ts "*)
+    echo "CHECKCONFIG root=$(cd .. && pwd) app=$(cat ../frontend/src/app.txt 2>/dev/null)" >> "$LOG"
+    [[ -e $FLAGS/configfail ]] && { echo "x.json: inventory.tableGenration is not a setting"; exit 1; }
+    # An edit saved to the configuration while it is being read.
+    [[ -e $FLAGS/editconfig ]] && echo ' ' >> "$(<"$FLAGS/editconfig")"
+    exit 0 ;;
   *" exec cdk synth "*)
     [[ -e $FLAGS/synthfail ]] && exit 1
     out=''; prev=''
     for a in "$@"; do [[ $prev == --output ]] && out=$a; prev=$a; done
     echo "SYNTH env=$(jq -r .environment "$MUSTER_CONFIG")" >> "$LOG"
+    p=$(jq -r '.namePrefix + "-" + .environment' "$MUSTER_CONFIG")
+    if [[ " $* " == *" bin/evidence-copy.ts "* ]]; then
+      mkdir -p "$out" && echo '{"Resources": {}}' > "$out/$p-evidence-copy.template.json"
+      jq -n --arg p "$p" --arg env "aws://$(jq -r '.evidenceCopy.account // .account' "$MUSTER_CONFIG")/$(jq -r '.evidenceCopy.region // .region' "$MUSTER_CONFIG")" \
+        '{artifacts: {("\($p)-evidence-copy"): {type: "aws:cloudformation:stack", environment: $env, properties: {templateFile: "\($p)-evidence-copy.template.json"}}}}' > "$out/manifest.json"
+      exit 0
+    fi
     mkdir -p "$out/asset.f00d" && echo code > "$out/asset.f00d/index.mjs"
     if [[ -f ../frontend/dist/index.html ]]; then
       cp -r ../frontend/dist "$out/asset.aaaa" && rm -f "$out/asset.aaaa/config.json"
@@ -56,12 +69,17 @@ case " $* " in
       [[ -e $FLAGS/gennewline ]] && mv "$out/asset.bbbb/config.json" "$out/asset.bbbb/config.json"$'\n'
       # rekey: the fresh build is staged, but uploaded under another name than the template reads.
       key=aaaa.zip; [[ -e $FLAGS/rekey ]] && key=elsewhere.zip
-      jq -n '{Resources: {Files: {Type: "Custom::CDKBucketDeployment", Properties: {SourceBucketNames: ["assets-bucket", "assets-bucket"], SourceObjectKeys: ["aaaa.zip", "bbbb.zip"]}}}}' > "$out/muster-x-web.template.json"
+      jq -n '{Resources: {Files: {Type: "Custom::CDKBucketDeployment", Properties: {SourceBucketNames: ["assets-bucket", "assets-bucket"], SourceObjectKeys: ["aaaa.zip", "bbbb.zip"]}}}}' > "$out/$p-web.template.json"
       jq -n --arg key "$key" '{files: {
         aaaa: {source: {path: "asset.aaaa", packaging: "zip"}, destinations: {d: {bucketName: "assets-bucket", objectKey: $key}}},
-        bbbb: {source: {path: "asset.bbbb", packaging: "zip"}, destinations: {d: {bucketName: "assets-bucket", objectKey: "bbbb.zip"}}}}}' > "$out/muster-x-web.assets.json"
+        bbbb: {source: {path: "asset.bbbb", packaging: "zip"}, destinations: {d: {bucketName: "assets-bucket", objectKey: "bbbb.zip"}}}}}' > "$out/$p-web.assets.json"
     fi
-    echo '{}' > "$out/muster-x-storage.template.json" ;;
+    echo '{"Resources": {}}' > "$out/$p-storage.template.json"
+    jq -n --arg p "$p" --arg env "aws://$(jq -r '.account // "unknown-account"' "$MUSTER_CONFIG")/$(jq -r '.region // "unknown-region"' "$MUSTER_CONFIG")" \
+      --argjson web "$([[ -f $out/$p-web.template.json ]] && echo true || echo false)" \
+      '{artifacts: ({("\($p)-storage"): {type: "aws:cloudformation:stack", environment: $env, properties: {templateFile: "\($p)-storage.template.json"}}}
+        + if $web then {("\($p)-web"): {type: "aws:cloudformation:stack", environment: $env, properties: {templateFile: "\($p)-web.template.json"}, dependencies: ["\($p)-storage"]}} else {} end)}' \
+      > "$out/manifest.json" ;;
   *" exec cdk "*)
     app=''; prev=''
     for a in "$@"; do [[ $prev == --app ]] && app=$a; prev=$a; done
@@ -73,7 +91,23 @@ exit 0
 EOF
 cat > "$TMP/bin/aws" <<'EOF'
 #!/usr/bin/env bash
-echo "AWS $*" >> "$(cd "$(dirname "$0")/.." && pwd)/log"; exit 1
+base="$(cd "$(dirname "$0")/.." && pwd)"
+echo "AWS aws=${AWS_PROFILE:-} home=$HOME cwd=$PWD :: $*" >> "$base/log"
+[[ " $* " == *" --output json "* && ! -e $base/flags/awsdeny ]] || { echo "An error occurred (AccessDenied)" >&2; exit 254; }
+case " $* " in
+  *" sts get-caller-identity "*) if [[ -e $base/flags/copyacct ]]; then echo '"210987654321"'; else echo '"123456789012"'; fi ;;
+  *" cloudformation describe-stacks "*)
+    name=''; prev=''; for a in "$@"; do [[ $prev == --stack-name ]] && name=$a; prev=$a; done
+    # foreign: the storage stack's name is taken by another installation (environment qa-dev).
+    if [[ -e $base/flags/foreign && $name == *-storage ]]; then
+      jq -n --arg n "$name" '{Stacks: [{StackName: $n, StackId: "arn:aws:cloudformation:us-east-1:123456789012:stack/\($n)/00000000-0000-0000-0000-000000000001",
+        StackStatus: "UPDATE_COMPLETE", Tags: [{Key: "muster:environment", Value: "qa-dev"}]}]}'
+      exit 0
+    fi
+    printf '\nAn error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id %s does not exist\n' "$name" >&2; exit 254 ;;
+  *" cloudformation get-template "*) echo '{"Resources": {}}' ;;
+  *) exit 254 ;;
+esac
 EOF
 cat > "$TMP/bin/env" <<'EOF'
 #!/bin/bash
@@ -89,7 +123,8 @@ EOF
 chmod +x "$TMP/bin/pnpm" "$TMP/bin/aws" "$TMP/bin/env" "$TMP/bin/sort"
 export PATH="$TMP/bin:$PATH"
 
-# ---- A repository with its own remote. main: zero (before deploy.sh existed), one, two.
+# ---- A repository with its own remote. main: zero (before deploy.sh existed), one, two (the
+# first with a configuration reader, bin/check-config.ts).
 REMOTE="$TMP/remote.git"
 git init -q --bare "$REMOTE"
 REPO="$TMP/repo"
@@ -98,14 +133,16 @@ mkdir -p infrastructure frontend/src
 echo zero > frontend/src/app.txt && echo '{}' > infrastructure/cdk.json
 printf 'frontend/dist/\nnode_modules/\nuntracked.txt\n' > .gitignore
 git add -A && git commit -qm zero && ZERO=$(git rev-parse HEAD)
-mkdir -p scripts && cp -p "$HERE/deploy.sh" scripts/deploy.sh
+mkdir -p scripts && cp -p "$HERE/deploy.sh" "$HERE/check-deployed.sh" "$HERE/check-deployed.jq" scripts/
 for s in restore.sh smoke-rebuild.sh smoke-restore.sh; do
   printf '#!/usr/bin/env bash\necho "RAN %s root=$(cd "$(dirname "$0")/.." && pwd -P) deployroot=${MUSTER_DEPLOY_ROOT:-} repo=${MUSTER_DEPLOY_REPOSITORY:-} config=${MUSTER_CONFIG:-} state=${MUSTER_RESTORE_STATE:-} smoke=${SMOKE_CONFIRM:-} node=${NODE_OPTIONS:-} args=$*" >> %q\n' "$s" "$LOG" > "scripts/$s"
 done
 echo one > frontend/src/app.txt
-git add -A && git commit -qm one && echo two > frontend/src/app.txt && git commit -qam two
+git add -A && git commit -qm one && echo two > frontend/src/app.txt
+mkdir -p infrastructure/bin && echo '// the configuration reader (the pnpm stand-in answers for it)' > infrastructure/bin/check-config.ts
+git add -A && git commit -qm two
 git remote add origin "$REMOTE" && git push -q origin main && git fetch -q origin
-MAIN=$(git rev-parse HEAD)
+MAIN=$(git rev-parse HEAD) ONE=$(git rev-parse HEAD~1)
 [[ $(git ls-files -s scripts/deploy.sh | cut -d' ' -f1) == 100755 ]] || bad "the fixture lost deploy.sh's executable mode"
 
 cfg() { # cfg FILE JQ-EXPRESSION: a configuration, from a complete staging base
@@ -139,12 +176,16 @@ norefs() { [[ -z $(git -C "$REPO" for-each-ref refs/muster-deploy) ]]; }
 # ---- Disposable configurations run in the working folder, as they are.
 git checkout -q -b feature && echo wip > frontend/src/app.txt
 dep "$C/dev.json" deploy --all
+out=$(sed -n -E 's/.*exec cdk synth --quiet --app npx tsx bin\/muster.ts --output ([^ ]+)$/\1/p' "$LOG")
+chkcwd=$(sed -n -E 's/^AWS .* cwd=([^ ]+) :: .*sts get-caller-identity.*/\1/p' "$LOG")
+order=$(sed -n -E 's/^PNPM .*:: -s exec cdk (synth|deploy) .*/\1/p; s/^AWS .*:: --output json (sts|cloudformation) .*/check/p' "$LOG" | uniq | tr '\n' ' ')
 [[ $rc -eq 0 ]] && grep -q "^PNPM cwd=$REPO .*:: --dir $REPO --filter @muster/frontend -s build" "$LOG" &&
-  [[ $(cdkline deploy) == *"--app npx tsx bin/muster.ts --all || env=dev"* ]] &&
+  [[ -n $out && $(cdkline deploy) == *"--app $out --all || env=dev"* && $order == "synth check deploy " ]] &&
   grep -q "^PNPM cwd=$REPO/infrastructure .* config=/.*/config.json :: -s exec cdk deploy" "$LOG" &&
   ! grep -q " config=$C/dev.json " "$LOG" && ! grep -q " install " "$LOG" &&
-  ok "a disposable configuration deploys from the working folder, from a private copy of its configuration" ||
-  bad "disposable deploy ($rc): $(cat "$LOG" "$TMP/out")"
+  [[ $(<"$TMP/out") == *"check-deployed: 2 stacks match what is deployed for this deploy"* && $chkcwd == "$REPO/infrastructure" ]] &&
+  ok "a disposable configuration is synthesized from the working folder, checked where CDK runs against what is deployed, and that result deployed" ||
+  bad "disposable deploy ($rc): $order // $(cat "$LOG" "$TMP/out")"
 # The file is replaced with a staging one while the web interface builds: nothing changes.
 printf '%s\n%s\n' "$C/dev-swapped.json" "$C/staging.json" > "$FLAGS/swap"; cp "$C/dev.json" "$C/dev-swapped.json"
 dep "$C/dev-swapped.json" deploy --all; rm -f "$FLAGS/swap"
@@ -158,7 +199,7 @@ dep --commit "$MAIN" "$C/dev.json" deploy; refused "--commit with a disposable c
 [[ $(grep '^RAN smoke-restore.sh' "$LOG") == *"root=$REPO deployroot= repo= config=$C/dev.json "* ]] &&
   ok "a disposable run uses the working folder, and clears any prepared-copy markers" || bad "disposable run: $(cat "$LOG")"
 git checkout -q -- . && git checkout -q main
-mkdir -p "$TMP/nogit/scripts" "$TMP/nogit/infrastructure" && cp -p "$HERE/deploy.sh" "$TMP/nogit/scripts/"
+mkdir -p "$TMP/nogit/scripts" "$TMP/nogit/infrastructure" && cp -p "$HERE/deploy.sh" "$HERE/check-deployed.sh" "$HERE/check-deployed.jq" "$TMP/nogit/scripts/"
 dep "$TMP/nogit" "$C/dev.json" diff
 [[ $rc -eq 0 ]] && cdkline diff >/dev/null && ok "a disposable configuration runs outside git" || bad "disposable outside git ($rc)"
 
@@ -206,7 +247,7 @@ touch "$FLAGS/synthfail"; dep "$C/staging.json" deploy --all; rm -f "$FLAGS/synt
 dep "$C/staging.json" deploy
 [[ $rc -eq 0 && $(cdkline deploy) == *"cdk deploy --app "*" || env=staging"* ]] && ok "a deploy with no options works" || bad "no options ($rc): $(tail -2 "$TMP/out")"
 
-dep --copy "$C/staging.json" deploy
+touch "$FLAGS/copyacct"; dep --copy "$C/staging.json" deploy; rm -f "$FLAGS/copyacct"
 [[ $rc -eq 0 ]] && ! grep -q 'frontend -s build' "$LOG" && grep -q "exec cdk synth --quiet --app npx tsx bin/evidence-copy.ts" "$LOG" &&
   cdkline deploy >/dev/null && ok "--copy synthesizes the evidence-copy app, with no web build" || bad "--copy ($rc): $(cat "$LOG")"
 cfg "$C/nocopy.json" 'del(.evidenceCopy)'; cfg "$C/offcopy.json" '.evidenceCopy.enabled = false'
@@ -326,7 +367,7 @@ dep "$C/query.json" deploy --all
   ok "refused: a deployRepository with a query, and its value is never printed" || bad "query ($rc): $(<"$TMP/out")"
 
 git clone -q --depth 1 "file://$REMOTE" "$TMP/shallow"
-mkdir -p "$TMP/shallow/scripts" && cp -p "$HERE/deploy.sh" "$TMP/shallow/scripts/" && git -C "$TMP/shallow" remote set-url origin "$REMOTE"
+mkdir -p "$TMP/shallow/scripts" && cp -p "$HERE/deploy.sh" "$HERE/check-deployed.sh" "$HERE/check-deployed.jq" "$TMP/shallow/scripts/" && git -C "$TMP/shallow" remote set-url origin "$REMOTE"
 dep "$TMP/shallow" "$C/staging.json" deploy --all; refused "a shallow clone" "is shallow"
 mv "$REMOTE" "$REMOTE.away"; dep "$C/staging.json" deploy --all; mv "$REMOTE.away" "$REMOTE"
 refused "a failed fetch" "cannot fetch main"
@@ -364,6 +405,128 @@ dep --copy "$C/samecopy.json" bootstrap
   ok "--copy with a copy in the deployment's own account bootstraps the copy's region there" || bad "same-account copy bootstrap ($rc): $(tail -2 "$TMP/out")"
 git checkout -q unmerged
 dep "$C/dev.json" bootstrap; refused "bootstrap with a disposable configuration is checked too" "is not on main"
+
+# ---- The deployed-state check (INV-DEP3): every deploy and destroy, both paths; previews and
+# bootstraps never. Its rules have their own tests (scripts/test-check-deployed.sh).
+git checkout -q main
+dep "$C/staging.json" deploy --all --profile ops
+root=$(copyroot) line=$(cdkline deploy)
+chk=$(grep -E '^AWS .* :: --profile ops --output json sts get-caller-identity --region us-east-1 ' "$LOG")
+[[ $rc -eq 0 && -n $chk && $chk == *" aws= home=$root/awshome cwd=$root/src/infrastructure "* && $line == *"--app $root/out --all --profile ops ||"* ]] &&
+  [[ $(grep -n -E '^AWS .*cloudformation describe-stacks' "$LOG" | head -1 | cut -d: -f1) -lt $(grep -n '^CDK ' "$LOG" | cut -d: -f1) ]] &&
+  ok "a checked deploy runs the check on its synthesized result, with the AWS step's settings, before CDK" ||
+  bad "checked deploy's check ($rc): $chk // $line"
+touch "$FLAGS/awsdeny"
+for cfgfile in "$C/staging.json" "$C/dev.json"; do
+  for command in deploy "destroy --force"; do
+    # shellcheck disable=SC2086
+    dep "$cfgfile" $command --all
+    [[ $rc -eq 2 && $(<"$TMP/out") == *"the deployed-state check refused or could not check this ${command%% *}; nothing deployed"* &&
+      -z $(cdkline "${command%% *}") ]] &&
+      ok "a check that cannot read AWS stops a $command ($(basename "$cfgfile"))" || bad "awsdeny $command $cfgfile ($rc): $(tail -2 "$TMP/out")"
+  done
+done
+rm -f "$FLAGS/awsdeny"; touch "$FLAGS/foreign"
+for command in deploy "destroy --force"; do
+  # shellcheck disable=SC2086
+  dep "$C/dev.json" $command --all
+  [[ $rc -eq 2 && $(<"$TMP/out") == *"refused: muster-dev-storage belongs to environment qa-dev, not dev"* && -z $(cdkline "${command%% *}") ]] &&
+    ok "another installation's stack stops a disposable $command" || bad "foreign disposable $command ($rc): $(tail -3 "$TMP/out")"
+done
+rm -f "$FLAGS/foreign"; touch "$FLAGS/awsdeny"
+dep "$C/dev.json" diff
+[[ $rc -eq 0 && -n $(cdkline diff) ]] && ! grep -q '^AWS ' "$LOG" && ok "a preview runs no check" || bad "diff with check ($rc): $(cat "$LOG")"
+dep "$C/staging.json" bootstrap
+[[ $rc -eq 0 && -n $(cdkline bootstrap) ]] && ! grep -q '^AWS ' "$LOG" && ok "a bootstrap runs no check" || bad "bootstrap with check ($rc): $(cat "$LOG")"
+rm -f "$FLAGS/awsdeny"
+dep "$C/staging.json" deploy --all --allow storage/Evidence:remove --allow=ingestion/IamRoutes:enable
+[[ $rc -eq 2 && $(<"$TMP/out") == *"refused: --allow storage/Evidence:remove matches nothing this deploy would do"* &&
+  $(<"$TMP/out") == *"refused: --allow ingestion/IamRoutes:enable matches nothing"* && -z $(cdkline deploy) ]] &&
+  ok "overrides reach the check, never CDK, and one that matches nothing refuses" || bad "unused override ($rc): $(tail -3 "$TMP/out")"
+for bad in "--allow storage/Evidence" "--allow storage/Evidence:delete" "--allow ../x:remove" "--adopt muster-staging-web" \
+  "--switch observations:1:2" "--switch inventory:1:2" "--rebuild-run r1" "--switch inventory:1:2 --rebuild-run bad/id" \
+  "--switch inventory:01:2 --rebuild-run r1" "--switch inventory:2:2 --rebuild-run r1"; do
+  # shellcheck disable=SC2086
+  dep "$C/staging.json" deploy --all $bad; refused "a malformed or incomplete override ($bad)" "deploy:"
+done
+dep "$C/staging.json" diff --allow storage/Evidence:remove; refused "an override on a preview" "is for deploy or destroy"
+dep "$C/staging.json" destroy --switch inventory:1:2 --rebuild-run r1; refused "--switch on destroy" "is for deploy"
+# An older commit than main's latest: its configuration is also read with main's latest rules.
+dep --commit "$ZERO" "$C/staging.json" deploy --all
+root=$(copyroot)
+[[ $rc -eq 0 && $(<"$TMP/out") == *"reading the configuration with the rules of main's latest commit"* ]] &&
+  grep -q "^CHECKCONFIG root=$root/main app=two$" "$LOG" && [[ $(cdkline deploy) == *"index=built from zero"* ]] &&
+  grep -q '^AWS .* :: --output json cloudformation describe-stacks --region us-east-1 --stack-name muster-staging-storage' "$LOG" &&
+  ok "a deploy of an older commit reads the configuration with main's latest rules, and is checked against the stacks as they are" ||
+  bad "older commit, main's rules ($rc): $(grep CHECKCONFIG "$LOG") // $(tail -2 "$TMP/out")"
+touch "$FLAGS/configfail"; dep --commit "$ZERO" "$C/staging.json" deploy --all; rm -f "$FLAGS/configfail"
+[[ $rc -eq 2 && $(<"$TMP/out") == *"does not pass the rules of main's latest commit; nothing deployed"* &&
+  $(<"$TMP/out") == *"inventory.tableGenration is not a setting"* && -z $(cdkline deploy) && -z $(grep '^AWS ' "$LOG") ]] &&
+  ok "a configuration main's latest rules refuse stops the deploy of an older commit" || bad "configfail ($rc): $(tail -2 "$TMP/out")"
+dep "$C/staging.json" deploy --all
+! grep -q '^CHECKCONFIG' "$LOG" && ok "a deploy of main's latest commit reads the configuration once, in its own synthesis" || bad "extra check-config"
+# An operator script run from an older commit: its configuration is read with main's latest rules too.
+dep --commit "$ONE" "$C/staging.json" run restore.sh
+root=$(copyroot)
+[[ $rc -eq 0 ]] && grep -q "^CHECKCONFIG root=$root/main app=two$" "$LOG" && grep -q '^RAN restore.sh ' "$LOG" &&
+  [[ $(grep -c '^CHECKCONFIG' "$LOG") -eq 1 && $(<"$TMP/out") == *"has no configuration reader of its own; main's latest rules read the file above"* ]] &&
+  ok "a run from an older commit reads the configuration with main's latest rules first" || bad "older run, main's rules ($rc): $(tail -2 "$TMP/out")"
+touch "$FLAGS/configfail"; dep --commit "$ONE" "$C/staging.json" run restore.sh; rm -f "$FLAGS/configfail"
+[[ $rc -eq 2 && $(<"$TMP/out") == *"does not pass the rules of main's latest commit"* ]] && ! grep -q '^RAN ' "$LOG" &&
+  ok "a configuration main's latest rules refuse stops a run from an older commit" || bad "older run configfail ($rc): $(tail -2 "$TMP/out")"
+# A run of main's latest commit reads the file as written too: the script's own rewrites of it
+# would drop a key written twice before it checks them.
+dep "$C/staging.json" run restore.sh
+root=$(copyroot)
+[[ $rc -eq 0 && $(grep -c '^CHECKCONFIG' "$LOG") -eq 1 ]] && grep -q "^CHECKCONFIG root=$root/src app=two$" "$LOG" &&
+  [[ $(grep -n '^CHECKCONFIG\|^RAN ' "$LOG" | head -1) == *CHECKCONFIG* ]] &&
+  ok "a run of main's latest commit reads the configuration with its rules before the script starts" || bad "run, own rules ($rc): $(grep -E '^(CHECKCONFIG|RAN)' "$LOG")"
+touch "$FLAGS/configfail"; dep "$C/staging.json" run restore.sh; rm -f "$FLAGS/configfail"
+[[ $rc -eq 2 && $(<"$TMP/out") == *"does not pass the rules of commit "* ]] && ! grep -q '^RAN ' "$LOG" &&
+  ok "a configuration its own commit's rules refuse stops a run" || bad "run configfail ($rc): $(tail -2 "$TMP/out")"
+dep "$C/dev.json" run smoke-restore.sh
+[[ $rc -eq 0 && $(grep -E '^(CHECKCONFIG|RAN)' "$LOG" | cut -d' ' -f1-2 | tr '\n' ' ') == "CHECKCONFIG root=$REPO RAN smoke-restore.sh " ]] &&
+  ok "a disposable run reads the configuration with the working folder's rules before the script starts" || bad "disposable run ($rc): $(grep -E '^(CHECKCONFIG|RAN)' "$LOG")"
+touch "$FLAGS/configfail"; dep "$C/dev.json" run smoke-restore.sh; rm -f "$FLAGS/configfail"
+[[ $rc -eq 2 && $(<"$TMP/out") == *"does not pass this working folder's rules; nothing run"* ]] && ! grep -q '^RAN ' "$LOG" &&
+  ok "a configuration the working folder's rules refuse stops a disposable run" || bad "disposable run configfail ($rc): $(tail -2 "$TMP/out")"
+# The script reads the file itself, so a run stops if it changed while it was being read.
+for cfg in dev staging; do
+  cp "$C/$cfg.json" "$TMP/$cfg.saved"; echo "$C/$cfg.json" > "$FLAGS/editconfig"
+  dep "$C/$cfg.json" run smoke-restore.sh; rm -f "$FLAGS/editconfig"; cp "$TMP/$cfg.saved" "$C/$cfg.json"
+  [[ $rc -eq 2 && $(<"$TMP/out") == *"changed since this run read it; nothing run"* ]] && ! grep -q '^RAN ' "$LOG" &&
+    ok "a $cfg run stops when the configuration changed while it was read" || bad "$cfg run edited mid-read ($rc): $(tail -2 "$TMP/out")"
+done
+# The check is main's: a working folder's own copy of it judges only a disposable deploy.
+printf '%s\n' '{notes: [], refusals: ["the working folder'"'"'s check"]}' > scripts/check-deployed.jq
+dep "$C/staging.json" deploy --all; dep2=$rc
+[[ $dep2 -eq 0 && -n $(cdkline deploy) ]] && ok "a checked deploy runs main's check, not the working folder's" || bad "checked deploy used the working folder's check ($dep2)"
+dep "$C/dev.json" deploy --all
+[[ $rc -eq 2 && $(<"$TMP/out") == *"refused: the working folder's check"* && -z $(cdkline deploy) ]] &&
+  ok "a disposable deploy runs the working folder's check" || bad "disposable deploy ignored its check ($rc)"
+git checkout -q -- scripts/check-deployed.jq
+# A CDK setting that names a profile the check would not read.
+echo '{"profile": "other"}' > infrastructure/cdk.json
+dep "$C/dev.json" deploy --all
+[[ $rc -eq 2 && $(<"$TMP/out") == *"names an AWS profile for CDK, which the deployed-state check would not use"* && -z $(cdkline deploy) ]] &&
+  ok "a CDK profile setting stops a disposable deploy" || bad "cdk.json profile ($rc): $(tail -2 "$TMP/out")"
+git checkout -q -- infrastructure/cdk.json
+# CDK finds ~/.cdk.json through HOME, or the account's home when HOME is unset, from its own
+# folder: the check must read the same file, so HOME must be set, as a full path.
+for setting in HOME= -uHOME HOME=rel; do
+  DEP_ENV=$setting dep "$C/dev.json" deploy --all
+  [[ $rc -eq 2 && $(<"$TMP/out") == *"HOME is not set to a full path: CDK reads its own settings from your home folder"* && -z $(cdkline synth) ]] &&
+    ok "a disposable deploy with HOME ${setting/-uHOME/unset} stops before synthesis" || bad "HOME $setting ($rc): $(tail -2 "$TMP/out")"
+done
+# The evidence copy's own app is checked in the copy's account, with that account's credentials.
+dep --copy "$C/staging.json" deploy --all
+[[ $rc -eq 2 && $(<"$TMP/out") == *"muster-staging-evidence-copy is for account 210987654321, but these credentials are for 123456789012"* && -z $(cdkline deploy) ]] &&
+  ok "--copy is checked against the copy's account" || bad "--copy wrong account ($rc): $(tail -2 "$TMP/out")"
+touch "$FLAGS/copyacct"; dep --copy "$C/staging.json" deploy --all; rm -f "$FLAGS/copyacct"
+[[ $rc -eq 0 && -n $(cdkline deploy) ]] && grep -q -- '--stack-name muster-staging-evidence-copy' "$LOG" &&
+  grep -q -- 'sts get-caller-identity --region us-west-2 ' "$LOG" &&
+  ok "--copy with the copy account's credentials is checked in the copy's region and deployed" || bad "--copy ($rc): $(tail -4 "$TMP/out")"
+git checkout -q unmerged
 
 # ---- A preview runs from any commit, compares templates only, and leaves nothing behind.
 dep "$C/norepo.json" diff --all
@@ -409,7 +572,7 @@ cfg "$C/ops-norepo.json" '.processing = {enabled: true} | del(.deployRepository)
 op() { : > "$LOG"; (cd "$TMP/ops" && env "$@") > "$TMP/out" 2>&1; rc=$?; }
 want="checked configuration (INV-DEP1)" in=(MUSTER_DEPLOY_ROOT="$TMP/ops" MUSTER_DEPLOY_REPOSITORY="$REMOTE")
 refuses() { [[ $rc -ne 0 && $(<"$TMP/out") == *"$want"* && $(calls) == 0 ]] && ok "$1" || bad "$1 ($rc): $(tail -2 "$TMP/out")"; }
-goes_on() { [[ $(<"$TMP/out") != *"$want"* ]] && grep -q '^AWS sts get-caller-identity' "$LOG" && ok "$1" || bad "$1 ($rc): $(tail -2 "$TMP/out") // $(cat "$LOG")"; }
+goes_on() { [[ $(<"$TMP/out") != *"$want"* ]] && grep -q '^AWS .* :: sts get-caller-identity' "$LOG" && ok "$1" || bad "$1 ($rc): $(tail -2 "$TMP/out") // $(cat "$LOG")"; }
 op bash "$TMP/ops/scripts/restore.sh" "$C/ops-retain.json" --run-id r1 --yes
 refuses "restore.sh refuses outside a prepared copy, before any AWS call"
 op SMOKE_CONFIRM=staging VERIFY_CONFIRM=staging bash "$TMP/ops/scripts/smoke-rebuild.sh" "$C/ops-retain.json"

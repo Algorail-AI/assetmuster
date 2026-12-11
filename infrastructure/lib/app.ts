@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { App, Aspects, Validations } from 'aws-cdk-lib';
+import { App, Aspects, Tags, Validations } from 'aws-cdk-lib';
 import { AwsSolutionsChecks } from 'cdk-nag';
 import { AlarmNotifications } from './alarm-notifications.js';
 import { ArchiveStack } from './archive-stack.js';
@@ -42,6 +42,17 @@ const REQUIRED_CONTEXT: Record<string, boolean | string> = {
   // (CloudFormation exports) stop the ingestion stack dropping them while the web stack uses them.
   '@aws-cdk/core:defaultCrossStackReferences': 'strong',
 };
+
+/**
+ * Every stack, and through it every resource, says which installation it belongs to: its name
+ * prefix and environment. scripts/check-deployed.sh refuses to deploy over or destroy a stack whose
+ * tags name another installation (rule 0), as two installations' names can coincide (prefix
+ * `muster` with environment `qa-dev`, and prefix `muster-qa` with environment `dev`).
+ */
+function tagInstallation(app: App, config: DeploymentConfig) {
+  Tags.of(app).add('muster:prefix', config.namePrefix);
+  Tags.of(app).add('muster:environment', config.environment);
+}
 
 export interface BuildOptions {
   /** The built web interface. Defaults to frontend/dist in this repository. */
@@ -97,6 +108,8 @@ export function buildApp(
     web.addDependency(ingestion);
   }
 
+  tagInstallation(app, config);
+
   // Every alarm in every stack sends its ALARM and OK changes to the operator's topic (#93).
   if (config.alarms.topicArn !== undefined)
     Aspects.of(app).add(new AlarmNotifications(config.alarms.topicArn));
@@ -139,6 +152,7 @@ export function buildEvidenceCopyApp(
     copy,
     env: { account: copy.account, region: copy.region },
   });
+  tagInstallation(app, config);
   const nag = new AwsSolutionsChecks(app, { verbose: true });
   Validations.of(app).addPlugins(nag);
   return { app, evidenceCopy, nag };
