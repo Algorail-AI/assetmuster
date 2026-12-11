@@ -26,10 +26,11 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import type { Construct } from 'constructs';
 import { clearanceVariable } from '@muster/shared';
 import type { DeploymentConfig } from './config.js';
-import { musterFunction, retentionFor } from './function.js';
+import { auditRetention, musterFunction } from './function.js';
 import { People } from './people.js';
 import type { StorageStack } from './storage-stack.js';
 import { liveTables } from './tables.js';
+import { evidenceGrant, evidenceSettings } from './evidence-access.js';
 
 export interface IngestionStackProps extends StackProps {
   config: DeploymentConfig;
@@ -243,7 +244,7 @@ export class IngestionStack extends Stack {
       MUSTER_ENVIRONMENT: config.environment,
       MUSTER_OBSERVATIONS_TABLE: tables.observations.tableName,
       MUSTER_CONTROL_TABLE: tables.control.tableName,
-      MUSTER_EVIDENCE_BUCKET: storage.evidenceBucket.bucketName,
+      ...evidenceSettings(storage.evidenceBucket.bucketName),
       MUSTER_USER_POOL_ID: this.userPool.userPoolId,
       MUSTER_INGEST_SCOPE: INGEST_SCOPE,
       MUSTER_OBSERVATION_HOT_DAYS: String(config.retention.observationHotDays),
@@ -251,8 +252,14 @@ export class IngestionStack extends Stack {
       // FIPS-validated SDK endpoints where the partition requires them (GovCloud).
       ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
     };
-    const fn = (id: string, entry: string, extra: Partial<lambda.FunctionProps> = {}) =>
-      musterFunction(this, id, entry, config, commonEnv, extra);
+    // The administration, read and export functions write the audit records (their `audit`
+    // lines), so their log groups keep them for the audit retention.
+    const fn = (
+      id: string,
+      entry: string,
+      extra: Partial<lambda.FunctionProps> = {},
+      audit = false,
+    ) => musterFunction(this, id, entry, config, commonEnv, extra, undefined, { audit });
 
     // The pause switches (ADR-0018 section 5): the function answers 503 before doing anything.
     this.ingestFunction = fn('Ingest', 'ingest/handler.ts', {
@@ -265,19 +272,24 @@ export class IngestionStack extends Stack {
     // get it, and they refuse to start without it.
     const clearance = clearanceVariable(config.clearance);
     // Reserved capacity: administrators can always revoke, whatever collectors are doing.
-    this.adminFunction = fn('Admin', 'admin/handler.ts', {
-      reservedConcurrentExecutions: 5,
-      environment: {
-        ...commonEnv,
-        MUSTER_CLEARANCE: clearance,
-        MUSTER_PEOPLE_ISSUER: this.people.issuer,
-        MUSTER_PEOPLE_CLIENT_IDS: Fn.join(
-          ',',
-          this.people.clients.map((c) => c.userPoolClientId),
-        ),
-        ...(config.maintenance.configuration ? { MUSTER_MAINTENANCE_CONFIGURATION: 'true' } : {}),
+    this.adminFunction = fn(
+      'Admin',
+      'admin/handler.ts',
+      {
+        reservedConcurrentExecutions: 5,
+        environment: {
+          ...commonEnv,
+          MUSTER_CLEARANCE: clearance,
+          MUSTER_PEOPLE_ISSUER: this.people.issuer,
+          MUSTER_PEOPLE_CLIENT_IDS: Fn.join(
+            ',',
+            this.people.clients.map((c) => c.userPoolClientId),
+          ),
+          ...(config.maintenance.configuration ? { MUSTER_MAINTENANCE_CONFIGURATION: 'true' } : {}),
+        },
       },
-    });
+      true,
+    );
     // Inventory reads (ADR-0015) and the review queue: read-only access to asset records, the
     // schema, review items and reports, each limited to its own keys and attributes.
     const liveInventory = tables.inventory.tableName;
@@ -292,17 +304,24 @@ export class IngestionStack extends Stack {
         this.people.clients.map((c) => c.userPoolClientId),
       ),
     };
-    this.readFunction = fn('Read', 'read/handler.ts', {
-      reservedConcurrentExecutions: 5,
-      environment: readEnvironment,
-    });
+    this.readFunction = fn(
+      'Read',
+      'read/handler.ts',
+      { reservedConcurrentExecutions: 5, environment: readEnvironment },
+      true,
+    );
     // The CSV export: the same code, its own capacity, and only the inventory grants below.
     // 2 GB: a window of 100 records, each up to about 10 MB once read (export.ts).
-    this.exportFunction = fn('Export', 'read/handler.ts', {
-      reservedConcurrentExecutions: EXPORT_CONCURRENCY,
-      memorySize: 2048,
-      environment: readEnvironment,
-    });
+    this.exportFunction = fn(
+      'Export',
+      'read/handler.ts',
+      {
+        reservedConcurrentExecutions: EXPORT_CONCURRENCY,
+        memorySize: 2048,
+        environment: readEnvironment,
+      },
+      true,
+    );
     // Only the type listings' asset ids, and only a current record's own attributes: the roles
     // cannot fetch source views or ledger entries, which hold unmasked values. Select must be
     // SPECIFIC_ATTRIBUTES, so a request without a projection (which would return everything) is
@@ -514,7 +533,7 @@ export class IngestionStack extends Stack {
     // resulting policy resource strings (and the cdk-nag finding ids below) are stable.
     const evidenceArn = Fn.importValue(storage.evidenceBucketArnExportName);
     this.ingestFunction.addToRolePolicy(
-      new iam.PolicyStatement({
+      evidenceGrant({
         actions: ['s3:PutObject'],
         resources: [`${evidenceArn}/raw/*`, `${evidenceArn}/observations/*`],
         // Write-once is an IAM guarantee, not just application behavior: a write without
@@ -584,9 +603,10 @@ export class IngestionStack extends Stack {
     );
 
     // ----- API -------------------------------------------------------------------------
+    // Who called what, for every request: kept as an audit record.
     const accessLogs = new logs.LogGroup(this, 'ApiAccessLogs', {
       logGroupName: `/muster/${config.environment}/api-access`,
-      retention: retentionFor(config.logging.retentionDays),
+      retention: auditRetention(config),
       removalPolicy,
     });
     this.api = new apigwv2.HttpApi(this, 'Api', {

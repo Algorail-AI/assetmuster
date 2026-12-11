@@ -27,6 +27,7 @@ import type { HolderRecord, SourceView } from '../processing/model.js';
 import { DynamoProcessingStore, measured, toHolder, viewItem } from '../processing/store.js';
 import { CURRENT_ATTRIBUTES } from '../read/handler.js';
 import { readBoundedObject } from '../store/bounded-object.js';
+import { at, type EvidenceBucket } from '../store/evidence-bucket.js';
 import type { SourceRecord } from '../store/types.js';
 import type {
   Cursor,
@@ -44,7 +45,7 @@ export interface RebuildTables {
   /** The live observations and control tables; in a restore, the fresh generations. */
   observations: string;
   control: string;
-  evidenceBucket: string;
+  evidenceBucket: EvidenceBucket;
   /** The fresh inventory table this run fills. */
   target: string;
   /**
@@ -140,7 +141,7 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
   async listDecisionKeys(startAfter: string | undefined, max: number) {
     const r = await this.s3.send(
       new ListObjectsV2Command({
-        Bucket: this.t.evidenceBucket,
+        ...at(this.t.evidenceBucket),
         Prefix: 'decisions/auto/',
         MaxKeys: max,
         ...(startAfter ? { StartAfter: startAfter } : {}),
@@ -163,7 +164,7 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
     do {
       const r = await this.s3.send(
         new ListObjectsV2Command({
-          Bucket: this.t.evidenceBucket,
+          ...at(this.t.evidenceBucket),
           Prefix: prefix,
           Delimiter: '/',
           ...(token ? { ContinuationToken: token } : startAfter ? { StartAfter: startAfter } : {}),
@@ -203,7 +204,7 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
   async listUnitKeys(unit: string, startAfter: string | undefined, max: number) {
     const r = await this.s3.send(
       new ListObjectsV2Command({
-        Bucket: this.t.evidenceBucket,
+        ...at(this.t.evidenceBucket),
         Prefix: unit,
         MaxKeys: max,
         ...(startAfter ? { StartAfter: startAfter } : {}),

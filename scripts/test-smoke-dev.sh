@@ -1354,5 +1354,15 @@ sat_case() {
   ! sat_sweep_events 0 "$TMPD/stale-events.json" && [[ $(cat "$TMPD/stale-events.json") == null ]]
 ) && ok "the sweep log goes to the verdict through a file, whatever its size" || bad "sat_input size (case $?)"
 
+# Every S3 call the smoke makes is on the evidence bucket and names its owner, the configuration's
+# account: a bucket of the same name in another account is never read. Checked on the text,
+# because those reads are in the run itself, which needs a deployment.
+calls=$(grep -c 'aws s3api\|aws s3 ' "$SMOKE")
+[[ $calls -ge 4 ]] &&
+  ! grep 'aws s3api\|aws s3 ' "$SMOKE" | grep -qv -- '--bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT"' &&
+  grep -q '^ACCOUNT=$(jq -er .account "$CONFIG")' "$SMOKE" &&
+  ok "every one of the smoke's $calls S3 calls names the evidence bucket's owner" ||
+  bad "a smoke S3 call without its owner: $(grep 'aws s3api\|aws s3 ' "$SMOKE" | grep -v -m1 -- '--expected-bucket-owner "$ACCOUNT"')"
+
 [[ $fails -eq 0 ]] || { echo "test-smoke-dev: $fails failure(s)"; exit 1; }
 echo "test-smoke-dev: all passed"

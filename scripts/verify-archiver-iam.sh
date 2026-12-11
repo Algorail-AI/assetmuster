@@ -334,13 +334,13 @@ cleanup() {
     local listing obj vid
     for k in "observations/$RUN/" "raw/$RUN/" "decisions/auto/$RUN/"; do
       # A failed listing is a failed cleanup, not an empty one.
-      if ! listing=$(aws s3api list-object-versions --region "$REGION" --bucket "$BUCKET" --prefix "$k" --output json); then
+      if ! listing=$(aws s3api list-object-versions --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --prefix "$k" --output json); then
         ok=1
         continue
       fi
       while IFS=$'\t' read -r obj vid; do
         [[ -z "$obj" ]] && continue
-        aws s3api delete-object --region "$REGION" --bucket "$BUCKET" --key "$obj" --version-id "$vid" >/dev/null || ok=1
+        aws s3api delete-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "$obj" --version-id "$vid" >/dev/null || ok=1
       done < <(jq -r '((.Versions // []) + (.DeleteMarkers // []))[] | [.Key, .VersionId] | @tsv' <<<"$listing")
     done
   fi
@@ -430,6 +430,8 @@ use_policies() {
   T_ST=$(jq -r .SessionToken <<<"$creds")
 }
 # as_role COMMAND...: run one aws command as the temporary role.
+# Every S3 call here, probe or cleanup, names the evidence bucket's owner, so a probe of a role
+# whose grant is too broad never reaches a bucket of the same name in another account.
 as_role() { AWS_ACCESS_KEY_ID=$T_AK AWS_SECRET_ACCESS_KEY=$T_SK AWS_SESSION_TOKEN=$T_ST aws "$@"; }
 
 # Synthetic items, written with the caller's credentials. The observation is already archived, so
@@ -543,7 +545,7 @@ skipped() {
 }
 update() { as_role dynamodb update-item --region "$REGION" --table-name "$TABLE" "$@"; }
 get() { as_role dynamodb get-item --region "$REGION" --consistent-read "$@"; }
-put() { as_role s3api put-object --region "$REGION" --bucket "$BUCKET" --body "$TMP/body.json" "$@"; }
+put() { as_role s3api put-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --body "$TMP/body.json" "$@"; }
 index_query() { # index_query INDEX KEY-ATTRIBUTE VALUE: one query of an inventory index's partition
   as_role dynamodb query --region "$REGION" --table-name "$INVENTORY" --index-name "$1" \
     --key-condition-expression '#k = :v' --expression-attribute-names "{\"#k\":\"$2\"}" \
@@ -613,7 +615,7 @@ probe "S3 archive write with If-None-Match" allowed put --key "$S3_KEY" --if-non
 probe "S3 second write-once of the same key" PreconditionFailed put --key "$S3_KEY" --if-none-match '*'
 probe "S3 write outside observations/" denied put --key "raw/$RUN/probe.json" --if-none-match '*'
 probe "S3 read of a missing archive is not-found, not denied" NoSuchKey \
-  as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
+  as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "observations/$RUN/missing.json" "$TMP/out"
 
 query_shard() {
   as_role dynamodb query --region "$REGION" --table-name "$TABLE" --index-name byArchivePending \
@@ -814,17 +816,17 @@ resolver_probes() { # resolver_probes WHO TAG
   probe "$who: decision archive write without If-None-Match" denied put --key "decisions/auto/$RUN/$tag-2.json"
   probe "$who: S3 write outside decisions/auto/" denied put --key "observations/$RUN/$tag.json" --if-none-match '*'
   probe "$who: listing the evidence bucket" denied \
-    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --max-items 1
+    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --max-items 1
   # Occurrence archives, read-only (ADR-0018 section 6): listing observations/ makes a missing
   # archive answer 404, so an occurrence no longer hot is told apart from a refused read.
   probe "$who: listing observations/" allowed \
-    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix observations/ --max-items 1
+    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --prefix observations/ --max-items 1
   probe "$who: listing decisions/auto/" denied \
-    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix decisions/auto/ --max-items 1
+    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --prefix decisions/auto/ --max-items 1
   probe "$who: S3 read of a missing occurrence archive is not-found" NoSuchKey \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "observations/$RUN/missing.json" "$TMP/out"
   probe "$who: S3 read outside observations/ and decisions/auto/" denied \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "raw/$RUN/missing.json" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "raw/$RUN/missing.json" "$TMP/out"
 }
 if [[ -n "$WORKER_ROLE" ]]; then
   use_policies "$WORKER_ROLE" worker
@@ -914,16 +916,16 @@ if [[ -n "$DECARCHIVE_ROLE" ]]; then
   probe "decision archive: decision archive write with If-None-Match" allowed put --key "$DA_S3" --if-none-match '*'
   probe "decision archive: second write-once of the same key" PreconditionFailed put --key "$DA_S3" --if-none-match '*'
   probe "decision archive: S3 read of the decision archive" allowed \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "$DA_S3" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "$DA_S3" "$TMP/out"
   probe "decision archive: decision archive write without If-None-Match" denied \
     put --key "decisions/auto/$RUN/decisionarchive-2.json"
   probe "decision archive: S3 write outside decisions/auto/" denied \
     put --key "observations/$RUN/decisionarchive.json" --if-none-match '*'
   # The archiver's probe wrote S3_KEY above, so a refusal here is not a missing object's 403.
   probe "decision archive: S3 read of an occurrence archive" denied \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "$S3_KEY" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "$S3_KEY" "$TMP/out"
   probe "decision archive: listing decisions/auto/" denied \
-    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix decisions/auto/ --max-items 1
+    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --prefix decisions/auto/ --max-items 1
   stream_probe "decision archive"
 else
   echo "verify-archiver-iam: decision-archive sweep not deployed; its probes skipped"
@@ -970,12 +972,12 @@ projection_probes() { # projection_probes WHO TAG OWN
     get --table-name "$CONTROL" --key '{"pk":{"S":"SCHEMA"},"sk":{"S":"ACTIVE"}}'
   probe "$who: a schema write" denied standalone "$CONTROL" "$(item SCHEMA "PROBE-$RUN")"
   probe "$who: S3 read of a missing decision archive is not-found" NoSuchKey \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "decisions/auto/$RUN/missing.json" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "decisions/auto/$RUN/missing.json" "$TMP/out"
   probe "$who: S3 read of a missing occurrence archive is not-found" NoSuchKey \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "observations/$RUN/missing.json" "$TMP/out"
   probe "$who: S3 write" denied put --key "decisions/auto/$RUN/$tag.json" --if-none-match '*'
   probe "$who: listing raw/" denied \
-    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix raw/ --max-items 1
+    as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --prefix raw/ --max-items 1
   stream_probe "$who"
 }
 
@@ -1173,22 +1175,22 @@ fi
 # headers, read only. The archiver's probe above wrote $S3_KEY.
 if [[ -n "$COPY_CHECK_ROLE" ]]; then
   use_policies "$COPY_CHECK_ROLE" copycheck
-  copy_list() { as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --max-items 1 "$@"; }
-  wait_until as_role s3api get-bucket-replication --region "$REGION" --bucket "$BUCKET"
+  copy_list() { as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --max-items 1 "$@"; }
+  wait_until as_role s3api get-bucket-replication --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT"
   probe "copy checker: read the replication configuration" allowed \
-    as_role s3api get-bucket-replication --region "$REGION" --bucket "$BUCKET"
+    as_role s3api get-bucket-replication --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT"
   probe "copy checker: list observations/" allowed copy_list --prefix "observations/$RUN/"
   probe "copy checker: an occurrence archive's headers" allowed \
-    as_role s3api head-object --region "$REGION" --bucket "$BUCKET" --key "$S3_KEY"
+    as_role s3api head-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "$S3_KEY"
   probe "copy checker: list the whole bucket" denied copy_list
   probe "copy checker: list raw/" denied copy_list --prefix raw/
   probe "copy checker: read raw/" denied \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "raw/$RUN/missing.json" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "raw/$RUN/missing.json" "$TMP/out"
   probe "copy checker: read decisions/" denied \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "decisions/auto/$RUN/missing.json" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "decisions/auto/$RUN/missing.json" "$TMP/out"
   probe "copy checker: any write" denied put --key "observations/$RUN/checker.json" --if-none-match '*'
   probe "copy checker: a delete" denied \
-    as_role s3api delete-object --region "$REGION" --bucket "$BUCKET" --key "$S3_KEY"
+    as_role s3api delete-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "$S3_KEY"
 else
   echo "verify-archiver-iam: evidence copy checker not found; its probes skipped"
 fi
@@ -1269,11 +1271,11 @@ if [[ -n "$REBUILD_ROLE" && "$RESTORE_STAGE" == observations ]]; then
   if [[ -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None ]]; then
     probe "restore: any write to the target in this stage" denied rput "$REBUILD_TARGET" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
   fi
-  list_() { as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --max-items 1 "$@"; }
+  list_() { as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --max-items 1 "$@"; }
   probe "restore: listing observations/" allowed list_ --prefix observations/
   probe "restore: listing raw/" denied list_ --prefix raw/
   probe "restore: S3 read of a missing occurrence archive is not-found" NoSuchKey \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "observations/$RUN/missing.json" "$TMP/out"
   probe "restore: S3 write" denied put --key "observations/$RUN/restore.json" --if-none-match '*'
 
 # ---- The rebuild runner (ADR-0017 section 13), while rebuild.enabled has it deployed; also a
@@ -1339,18 +1341,18 @@ elif [[ -n "$REBUILD_ROLE" && -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None 
   probe "rebuild: its own checkpoint (REBUILD#)" allowed tput_ "$CONTROL" "$(item "REBUILD#$RUN" RUN)"
   probe "rebuild: a review write" denied tput_ "$CONTROL" "$(item "REVIEW#IAMPROBE-$RUN" rebuild)"
   probe "rebuild: a schema write" denied tput_ "$CONTROL" "$(item "SCHEMA" "PROBE-$RUN")"
-  list_() { as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --max-items 1 "$@"; }
+  list_() { as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --max-items 1 "$@"; }
   probe "rebuild: listing decisions/auto/" allowed list_ --prefix decisions/auto/
   probe "rebuild: listing observations/" allowed list_ --prefix observations/
   probe "rebuild: listing raw/" denied list_ --prefix raw/
   probe "rebuild: listing the whole bucket" denied list_
   probe "rebuild: S3 read of a missing decision archive is not-found" NoSuchKey \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "decisions/auto/$RUN/missing.json" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "decisions/auto/$RUN/missing.json" "$TMP/out"
   probe "rebuild: S3 read of a missing occurrence archive is not-found" NoSuchKey \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "observations/$RUN/missing.json" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "observations/$RUN/missing.json" "$TMP/out"
   probe "rebuild: S3 write of a decision archive" denied put --key "decisions/auto/$RUN/rebuild.json" --if-none-match '*'
   probe "rebuild: S3 read outside decisions/ and observations/" denied \
-    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --key "raw/$RUN/missing.json" "$TMP/out"
+    as_role s3api get-object --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "raw/$RUN/missing.json" "$TMP/out"
 else
   echo "verify-archiver-iam: rebuild runner not deployed (rebuild.enabled is off); rebuild probes skipped"
 fi

@@ -443,7 +443,9 @@ describe('ingestion stack', () => {
     expect(JSON.stringify(s3.Resource)).toContain('/raw/*');
     expect(JSON.stringify(s3.Resource)).toContain('/observations/*');
     // Write-once is enforced by IAM, not only by the code (ADR-0011).
-    expect(s3.Condition).toEqual({ StringEquals: { 's3:if-none-match': '*' } });
+    expect(s3.Condition).toEqual({
+      StringEquals: { 's3:if-none-match': '*', 'aws:ResourceAccount': { Ref: 'AWS::AccountId' } },
+    });
     const all = statements.flatMap(acts);
     expect(
       all.some(

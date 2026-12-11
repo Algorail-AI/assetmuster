@@ -2,6 +2,7 @@ import {
   Aws,
   CfnOutput,
   Duration,
+  RemovalPolicies,
   RemovalPolicy,
   Stack,
   type StackProps,
@@ -55,6 +56,13 @@ export class StorageStack extends Stack {
     const { config } = props;
     const removalPolicy =
       config.removalPolicy === 'retain' ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
+    // CDK makes each bucket policy a resource of its own, deleted by default. Under retain, a
+    // deleted stack or a changed policy ID would leave the kept buckets without their policies
+    // (TLS only, the encryption rules, the copy's limits): every bucket policy here takes the
+    // deployment's removal policy, for deletion and replacement alike.
+    RemovalPolicies.of(this).apply(removalPolicy, {
+      applyToResourceTypes: ['AWS::S3::BucketPolicy'],
+    });
     const name = (suffix: string) => `${config.namePrefix}-${config.environment}-${suffix}`;
     this.evidenceBucketArnExportName = name('evidence-bucket-arn');
 
@@ -296,6 +304,9 @@ export class StorageStack extends Stack {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: this.key ? s3.BucketEncryption.KMS : s3.BucketEncryption.S3_MANAGED,
       ...(this.key ? { encryptionKey: this.key, bucketKeyEnabled: true } : {}),
+      // A key the caller supplies (SSE-C) is never kept by S3: evidence written with one could be
+      // read only by whoever holds that key, and replication skips it.
+      blockedEncryptionTypes: [s3.BlockedEncryptionType.SSE_C],
       enforceSSL: true,
       objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_ENFORCED,
       versioned: true,
@@ -400,25 +411,26 @@ export class StorageStack extends Stack {
       new CfnOutput(this, 'EvidenceBackfillRoleArn', { value: backfill.roleArn });
     }
 
-    // With a customer-managed key, refuse uploads that name a different
-    // encryption method or key. A Deny must only fire when the header is
-    // PRESENT and wrong: the "...IfExists" operators treat an absent key as a
-    // match, which would deny uploads that rely on the bucket default. So each
-    // statement pairs a Null check (header present) with the mismatch test.
+    // Refuse uploads that name another encryption method than the bucket's own: S3's keys
+    // (AES256) without a customer-managed key, so that every object stays one replication copies
+    // to the evidence copy; that key (aws:kms) with one. A Deny must only fire when the header
+    // is PRESENT and wrong: the "...IfExists" operators treat an absent key as a match, which
+    // would deny uploads that rely on the bucket default. So each statement pairs a Null check
+    // (header present) with the mismatch test.
+    this.evidenceBucket.addToResourcePolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyOtherEncryptionMethods',
+        effect: iam.Effect.DENY,
+        principals: [new iam.AnyPrincipal()],
+        actions: ['s3:PutObject'],
+        resources: [this.evidenceBucket.arnForObjects('*')],
+        conditions: {
+          Null: { 's3:x-amz-server-side-encryption': 'false' },
+          StringNotEquals: { 's3:x-amz-server-side-encryption': this.key ? 'aws:kms' : 'AES256' },
+        },
+      }),
+    );
     if (this.key) {
-      this.evidenceBucket.addToResourcePolicy(
-        new iam.PolicyStatement({
-          sid: 'DenyOtherEncryptionMethods',
-          effect: iam.Effect.DENY,
-          principals: [new iam.AnyPrincipal()],
-          actions: ['s3:PutObject'],
-          resources: [this.evidenceBucket.arnForObjects('*')],
-          conditions: {
-            Null: { 's3:x-amz-server-side-encryption': 'false' },
-            StringNotEquals: { 's3:x-amz-server-side-encryption': 'aws:kms' },
-          },
-        }),
-      );
       this.evidenceBucket.addToResourcePolicy(
         new iam.PolicyStatement({
           sid: 'DenyOtherKmsKeys',

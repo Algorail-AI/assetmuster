@@ -68,7 +68,7 @@ case "$*" in
   *"scan"*byArchivePending*'"S":"D"'*) [[ $(count copying) -le ${STUB_COPYING_ROUNDS:-0} ]] && echo 4 || echo "${STUB_UNCOPIED:-0}" ;;
   *"scan"*byArchivePending*) [[ $(count drain) -le ${STUB_PENDING_ROUNDS:-0} ]] && echo 5 || echo 0 ;;
   *describe-continuous-backups*PointInTimeRecoveryStatus*) echo "${STUB_PITR:-ENABLED}" ;;
-  *"s3api list-objects-v2"*) echo "${STUB_OCCURRENCES:-1000}" ;;
+  *"s3api list-objects-v2"*) [[ "$*" == *"--expected-bucket-owner 123456789012"* ]] || { echo "AccessDenied: no expected bucket owner" >&2; exit 254; }; echo "${STUB_OCCURRENCES:-1000}" ;;
   *describe-continuous-backups*) echo "$(( $(date +%s) + 600 ))" ;;
   *restore-table-to-point-in-time*) echo "arn:example:dynamodb:example-region-1::table/muster-dev-control-pitr" ;;
   *"lambda invoke"*)
@@ -169,8 +169,8 @@ grep -q 'tag-resource .*--resource-arn arn:example:dynamodb:example-region-1::ta
   ok "tags the scratch table with its run, once it exists" || bad "scratch tags"
 awk '/cdk deploy/ && /freeze.json/ { d = NR } /^SLEEP 150$/ && d { print "ok"; exit }' "$AWS_LOG" | grep -q ok && [[ -f "$S/frozen-at" ]] &&
   ok "waits out the functions' timeouts after the freeze" || bad "quiet wait"
-grep -q "control-copy-cli.ts example-region-1 $S/observations.json muster-dev-control-pitr-r1 muster-dev-evidence r1" "$AWS_LOG" &&
-  ok "copies from the scratch table with the observations-stage configuration" || bad "control copy: $(grep control-copy "$AWS_LOG")"
+grep -q "control-copy-cli.ts example-region-1 $S/observations.json muster-dev-control-pitr-r1 muster-dev-evidence 123456789012 r1" "$AWS_LOG" &&
+  ok "copies from the scratch table with the observations-stage configuration, the bucket owned by the deployment's account" || bad "control copy: $(grep control-copy "$AWS_LOG")"
 [[ $(grep -c '^REBUILD' "$AWS_LOG") == 2 ]] && grep -q '^REBUILD observations .*--run-id r1 --confirm' "$AWS_LOG" && grep -q '^REBUILD inventory ' "$AWS_LOG" &&
   ok "runs both stages with the same run id" || bad "stages"
 ! grep -q 'update-table' "$AWS_LOG" && [[ "$out" == *"no pre-warming"* ]] && ok "a small restore is not pre-warmed" || bad "warm small"

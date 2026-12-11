@@ -15,6 +15,7 @@ import {
 import { compileSchema, type CompiledSchema } from '@muster/shared';
 import { controlKeys, observationKeys } from '../keys.js';
 import { readBoundedObject } from '../store/bounded-object.js';
+import { at, type EvidenceBucket } from '../store/evidence-bucket.js';
 import { estimateItemBytes } from '../store/item-size.js';
 import type { SourceRecord } from '../store/types.js';
 import { gen12, processingKeys, VIEW_PARTS, type OccurrenceId, type ViewPart } from './keys.js';
@@ -40,7 +41,7 @@ export interface ProcessingTables {
   observations: string;
   inventory: string;
   control: string;
-  evidenceBucket: string;
+  evidenceBucket: EvidenceBucket;
 }
 
 const ITEM_LIMIT = 400 * 1024;
@@ -525,7 +526,7 @@ export class DynamoProcessingStore implements ProcessingStore {
     try {
       await this.s3.send(
         new PutObjectCommand({
-          Bucket: this.t.evidenceBucket,
+          ...at(this.t.evidenceBucket),
           Key: key,
           Body: body,
           ContentType: 'application/json',
@@ -549,7 +550,7 @@ export class DynamoProcessingStore implements ProcessingStore {
   async readDecisionObject(key: string) {
     try {
       const r = await this.s3.send(
-        new GetObjectCommand({ Bucket: this.t.evidenceBucket, Key: key }),
+        new GetObjectCommand({ ...at(this.t.evidenceBucket), Key: key }),
         this.readOptions(),
       );
       const bytes = (await r.Body?.transformToByteArray()) ?? new Uint8Array();

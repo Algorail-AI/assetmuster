@@ -10,6 +10,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { createLogger, type Logger } from '../logging.js';
+import { at, evidenceBucket, type EvidenceBucket } from '../store/evidence-bucket.js';
 import {
   checkCopy,
   type CopyCheckPorts,
@@ -40,13 +41,13 @@ export function emfLine(environment: string, healthy: boolean, now: number): str
 
 export function s3Ports(
   s3: S3Client,
-  bucket: string,
+  bucket: EvidenceBucket,
   now: () => number = Date.now,
 ): CopyCheckPorts {
   return {
     async replicationRules() {
       try {
-        const r = await s3.send(new GetBucketReplicationCommand({ Bucket: bucket }));
+        const r = await s3.send(new GetBucketReplicationCommand(at(bucket)));
         return (r.ReplicationConfiguration?.Rules ?? []) as never;
       } catch (err) {
         if ((err as { name?: string }).name === 'ReplicationConfigurationNotFoundError')
@@ -56,7 +57,7 @@ export function s3Ports(
     },
     async list(prefix, token) {
       const r = await s3.send(
-        new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken: token }),
+        new ListObjectsV2Command({ ...at(bucket), Prefix: prefix, ContinuationToken: token }),
       );
       return {
         objects: (r.Contents ?? [])
@@ -66,7 +67,7 @@ export function s3Ports(
       };
     },
     async replicationStatus(key) {
-      const r = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+      const r = await s3.send(new HeadObjectCommand({ ...at(bucket), Key: key }));
       return r.ReplicationStatus;
     },
     now,
@@ -113,7 +114,10 @@ function required(name: string): string {
 let cached: ReturnType<typeof createHandler> | undefined;
 export const handler = async () => {
   cached ??= createHandler({
-    ports: s3Ports(new S3Client({}), required('MUSTER_EVIDENCE_BUCKET')),
+    ports: s3Ports(
+      new S3Client({}),
+      evidenceBucket(required('MUSTER_EVIDENCE_BUCKET'), required('MUSTER_EVIDENCE_BUCKET_OWNER')),
+    ),
     target: {
       ruleId: required('MUSTER_COPY_RULE_ID'),
       destinationArn: required('MUSTER_COPY_BUCKET_ARN'),

@@ -353,6 +353,7 @@ describe('restore observations stage: the fresh generations only', () => {
       expect(all).not.toContain(a);
     expect(r.sid('EvidenceList').Condition).toEqual({
       StringLike: { 's3:prefix': ['decisions/auto/*', 'observations/*'] },
+      StringEquals: { 'aws:ResourceAccount': { Ref: 'AWS::AccountId' } },
     });
   });
 

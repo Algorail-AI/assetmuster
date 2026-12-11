@@ -528,9 +528,9 @@ administrative activity to be recorded.
     IAM Identity Center.
   - A collector's request, and a request turned away before a caller was established, has `-` in
     both.
-- **How long:** `logging.retentionDays`, rounded up to the next period CloudWatch Logs offers and at
-  most 3,653 days, as for every Muster log group: 90 stays 90, and 91 becomes 120. The example
-  configuration sets 90. CloudWatch Logs deletes lines after they expire, usually within 72 hours
+- **How long:** the longer of `logging.retentionDays` and `retention.auditHotDays`, as for every
+  log group holding [audit records](#audit-records), rounded up to the next period CloudWatch Logs
+  offers: 90 stays 90, and 91 becomes 120. The example configuration keeps it 400 days. CloudWatch Logs deletes lines after they expire, usually within 72 hours
   and occasionally later. To see the deployed value:
   ```bash
   aws logs describe-log-groups --log-group-name-prefix /muster/<env>/api-access \
@@ -553,6 +553,34 @@ require a people sign-in token. Scripts that sign requests with IAM must change 
   to `.../<METHOD>/iam/v1/...`.
 
 Leave `adminApi.iamRoutes` unset or `true` through the upgrade. Collector routes are unchanged.
+
+## Audit records
+
+Muster's audit records are log lines in CloudWatch Logs:
+
+| What | Log group |
+|---|---|
+| What each administration call changed: `audit` lines naming the actor | `/muster/<env>/admin` |
+| Every CSV export that passed sign-in and role checks, started, finished or refused: `audit` lines | `/muster/<env>/export` (and `/muster/<env>/read`, which runs the same code) |
+| Who called which route, for every request, those turned away before the function included | `/muster/<env>/api-access` |
+| People's sign-ins and risk events | `/aws/vendedlogs/<prefix>/<env>/people-auth-events` |
+
+- **How long:** these groups keep their lines for the longer of `logging.retentionDays` and
+  `retention.auditHotDays`, rounded up to the next period CloudWatch Logs offers. The example
+  configuration keeps them 400 days. Every other log group Muster creates keeps
+  `logging.retentionDays`. A value above 3,653 days, the longest period CloudWatch Logs offers
+  short of keeping lines forever, is refused rather than cut.
+- **Not in the evidence.** They are not in the evidence bucket, so they are not in the evidence
+  copy, and no restore brings them back.
+- **Not tamper-proof.** Anyone who can delete a log group, or shorten its retention, in this
+  account can remove them. To keep them out of the account's reach, send them on to storage you
+  control, with a CloudWatch Logs subscription filter or export.
+- **Removing the deployment:** with `removalPolicy: destroy` the stacks delete these groups. Under
+  `retain` they stay; [Remove](#remove) lists what is left.
+- **Cost:** keeping them 400 days instead of 90 costs a few cents a month at about 2,000 assets.
+
+A store of audit events of Muster's own, in the control table and the evidence bucket, is planned
+(`docs/design/data-model.md`, 6.3).
 
 ## Verify
 
@@ -1526,17 +1554,31 @@ Turn it on in the configuration:
 | `account` | the deployment's | The copy bucket's account. Another account protects against losing this one, and against anyone who can delete everything in it: in the deployment's own account, its administrators can delete the copy too. |
 | `region` | the deployment's | The copy bucket's region. Another region protects against losing this one. |
 | `bucketName` | `<namePrefix>-<environment>-evidence-copy-<account>-<region>` | Required when that default is longer than 63 characters. |
-| `lockDays` | no lock | Lock each copy with S3 Object Lock for this many days, counted from when the copy is made (1 to 36,500). Refused unless `removalPolicy` is `retain`: dev and test never lock files. |
+| `lockDays` | no lock | Lock each copy with S3 Object Lock for this many days, counted from when the copy is made (1 to 36,500). Refused unless `removalPolicy` is `retain`: dev and test never lock files. The lock covers only copies made after it was set: copies made before, by the backfill or by replication, stay deletable until you lock them by hand, with an S3 Batch Operations job that sets Object Lock retention on them. Set the lock before the backfill to avoid that. |
 | `lockMode` | `governance` | With `governance`, someone holding `s3:BypassGovernanceRetention` can still delete a locked copy. Every administrator of the copy's account holds it, so in the deployment's own account governance stops mistakes but not an administrator. With `compliance`, nobody can delete it, not even the account's root user, until the days run out. Only closing the AWS account removes it sooner. Choose `compliance` only when you mean it: everything written to the evidence bucket, junk included, then stays in the copy, and is paid for, for `lockDays`. |
-| `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). Give each role's full ARN, exactly, never a wildcard. For a role you sign in to through IAM Identity Center, that is the `AWSReservedSSO_…` role's ARN, path included (`role/aws-reserved/sso.amazonaws.com/…`), as `aws iam get-role` shows it; not the session ARN `aws sts get-caller-identity` prints. That ARN changes if the permission set is removed from the account and assigned again; update `restoreReaders` and redeploy the copy then. S3 does not check that a listed role exists, so prove each one: run `scripts/evidence-copy-backfill.sh <config> --verify-only` as that role. |
+| `restoreReaders` | none | IAM role ARNs that may list and read the copy, for copying back from another account (below). Give each role's full ARN, exactly, never a wildcard. For a role you sign in to through IAM Identity Center, that is the `AWSReservedSSO_…` role's ARN, path included (`role/aws-reserved/sso.amazonaws.com/…`), as `aws iam get-role` shows it; not the session ARN `aws sts get-caller-identity` prints. That ARN changes if the permission set is removed from the account and assigned again; update `restoreReaders` and redeploy the copy then. S3 does not check that a listed role exists, so prove each one: as that role, list the copy, naming the copy's account as its owner: `aws s3api list-objects-v2 --region COPY-REGION --bucket COPY-BUCKET --expected-bucket-owner COPY-ACCOUNT --max-items 1`. (`--verify-only` compares both buckets, so it runs as the deployment's account; a reader in another account cannot run it yet, #166.) |
 
 For production, keep the copy in another account and region. `check-config` warns a deployment
 with `removalPolicy: retain` whose copy shares its account or its region, or has no lock.
 
 The configuration refuses `evidenceCopy` together with `encryption.customerManagedKey` for now. A
 copy under your own KMS key needs key policies across accounts and regions that are not built
-yet (ADR-0020); a follow-up adds them. Copies are kept forever, like the evidence; there is no
-expiry setting.
+yet (ADR-0020); a follow-up adds them (#162). Copies are kept forever, like the evidence; there is
+no expiry setting.
+
+**What the copy holds:** every file encrypted with S3's own keys. Without the customer-managed
+key, the evidence bucket refuses an upload that names any other encryption, so that is every
+upload started since. Not in the copy: a file uploaded with KMS encryption before that rule
+existed, including a multipart upload started before and finished after. A file someone later
+switches to KMS with `s3:UpdateObjectEncryption` (no Muster role holds it, #167) keeps the copy
+already made, but S3 does not copy the change, and a later backfill cannot copy it again.
+
+To find such files after upgrading, as the deployment's account:
+1. List unfinished multipart uploads, and let each finish or abort it:
+   `aws s3api list-multipart-uploads --region REGION --bucket EVIDENCE-BUCKET --expected-bucket-owner ACCOUNT`.
+2. Run `scripts/evidence-copy-backfill.sh <config> --verify-only`. It counts every evidence file
+   missing from the copy, or there at another size, and names the first ten. It compares names and sizes only, so it does
+   not see a change of encryption on a file the copy already holds.
 
 ### What it costs
 
@@ -1720,6 +1762,7 @@ for a real copy-back:
 
 ```bash
 REGION=us-east-1
+ACCOUNT=$(jq -er .account infrastructure/config/prod.json)  # the evidence bucket's owner
 SCRATCH=muster-prod-drill-$(date +%Y%m%d%H%M%S)  # a new name, never a bucket you already have
 CREATED=
 # Only a name no bucket has. Outside us-east-1, add to create-bucket:
@@ -1730,10 +1773,22 @@ aws s3api head-bucket --bucket "$SCRATCH" 2>&1 | grep -q '(404)' &&
 
 EVIDENCE=$(aws cloudformation describe-stacks --region "$REGION" --stack-name muster-prod-storage \
   --query "Stacks[0].Outputs[?OutputKey=='EvidenceBucketName'].OutputValue" --output text)
-list() { aws s3api list-objects-v2 --bucket "$1" --query 'Contents[].[Key,Size]' --output text | sort; }
-diff <(list "$EVIDENCE") <(list "$CREATED")     # no output: every file, at the same size
+list() {  # each bucket only as the deployment account's: never a look-alike of the same name
+  aws s3api list-objects-v2 --bucket "$1" --expected-bucket-owner "$ACCOUNT" \
+    --query 'Contents[].[Key,Size]' --output text > "$2" && sort -o "$2" "$2"
+}
+(  # in a subshell, so its temporary folder goes with it
+  LISTS=$(mktemp -d) || exit 1
+  trap 'rm -rf "$LISTS"' EXIT
+  list "$EVIDENCE" "$LISTS/evidence" && list "$CREATED" "$LISTS/copied" &&
+    diff "$LISTS/evidence" "$LISTS/copied" && echo "MATCH: every file, at the same size"
+)
+```
 
-[[ -n $CREATED ]] && aws s3 rb "s3://$CREATED" --force   # delete the scratch bucket and its files
+Only after `MATCH`, delete the scratch bucket and its files:
+
+```bash
+[[ -n $CREATED ]] && aws s3 rb "s3://$CREATED" --force
 ```
 
 Lines from `diff` starting with `<` are files only in the evidence bucket: usually evidence
@@ -1878,6 +1933,7 @@ configuration file:
 ```bash
 CONFIG=infrastructure/config/prod.json
 REGION=$(jq -er .region "$CONFIG") && ENV=$(jq -er .environment "$CONFIG") &&
+  ACCOUNT=$(jq -er .account "$CONFIG") &&
   P=$(jq -er '.namePrefix + "-" + .environment' "$CONFIG") && echo "removing $P in $REGION"
 RECORD=~/$P-retained.txt   # keep it until the removal is finished
 
@@ -1901,17 +1957,18 @@ delete_pool() {  # changing a pool's settings resets the ones not named, which n
     aws cognito-idp delete-user-pool --region "$REGION" --user-pool-id "$1" && echo "deleted user pool $1"
 }
 delete_bucket() {  # every version and delete marker, 1,000 per request, then the bucket
-  local page count errors
+  # Only a bucket of the account named (the deployment's unless a second argument names another).
+  local page count errors own=(--expected-bucket-owner "${2:-$ACCOUNT}")
   while :; do
-    page=$(aws s3api list-object-versions --bucket "$1" --no-paginate --max-keys 1000 --output json \
+    page=$(aws s3api list-object-versions --bucket "$1" "${own[@]}" --no-paginate --max-keys 1000 --output json \
       --query '{Objects: [Versions, DeleteMarkers][][].{Key: Key, VersionId: VersionId}}') || return 1
     count=$(jq '.Objects | length' <<<"$page")
     [[ $count -gt 0 ]] || break
-    errors=$(aws s3api delete-objects --bucket "$1" --delete "$page" \
+    errors=$(aws s3api delete-objects --bucket "$1" "${own[@]}" --delete "$page" \
       --query 'length(Errors || `[]`)' --output text) || return 1
     [[ $errors == 0 ]] || { echo "could not delete every file in $1" >&2; return 1; }
   done
-  aws s3api delete-bucket --bucket "$1" && echo "deleted bucket $1"
+  aws s3api delete-bucket --bucket "$1" "${own[@]}" && echo "deleted bucket $1"
 }
 delete_logs() {
   aws logs delete-log-group --region "$REGION" --log-group-name "$1" && echo "deleted log group $1"
@@ -1949,8 +2006,16 @@ its record with `--region COPY-REGION --stack-name "$P-evidence-copy"` (`>> "$RE
 Under `retain` its stack leaves the copy bucket and its access-log bucket, so record them first,
 the same way, with `--region COPY-REGION --stack-name "$P-evidence-copy"`. Then run
 `scripts/deploy.sh --copy infrastructure/config/prod.json destroy`,
-and delete the two recorded buckets with `delete_bucket`. A locked copy cannot be emptied until
-its lock runs out.
+and delete the two recorded buckets with `delete_bucket BUCKET "$(jq -er .evidenceCopy.account
+infrastructure/config/prod.json)"`, which names the copy's account as their owner. A locked copy
+cannot be emptied until its lock runs out.
+
+**A kept copy is emptied by hand, or kept.** Muster never makes a retained copy bucket deletable:
+the deployed-state check refuses it, so changing the configuration to `destroy` first does not
+empty it. Empty and delete it with `delete_bucket` as above, or leave it as an archive and keep
+paying for its storage. A kept copy keeps its bucket policy too, and that still lets the roles in
+`evidenceCopy.restoreReaders` list and read it: before removing the copy's stack, empty
+`restoreReaders` and deploy the copy once more, or edit the kept policy afterwards.
 
 **What stays:**
 - With `backups.pointInTimeRecovery` on, DynamoDB keeps a system backup of each deleted table for

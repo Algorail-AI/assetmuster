@@ -88,6 +88,11 @@ if [[ $JOB -eq 1 ]]; then
   else
     echo "evidence-copy-backfill: S3 has not counted $BUCKET yet; the job costs \$$JOB_DOLLARS plus about \$$DOLLARS_PER_MILLION per million files copied"
   fi
+  # The job runs in the deployment's account, on its evidence bucket: the configuration names
+  # the bucket's owner, and these credentials must be that account's.
+  OWNER=$(jq -r '.account // ""' "$CONFIG")
+  [[ $OWNER == "$ACCOUNT" ]] ||
+    die "$CONFIG is for account ${OWNER:-(none named)}, but these credentials are for $ACCOUNT: run the job as the deployment's account"
   statuses='"NONE","FAILED"'
   [[ $ALL -eq 1 ]] && statuses='"NONE","FAILED","COMPLETED"'
   echo "evidence-copy-backfill: copying files with replication status ${statuses//\"/} from $BUCKET to $COPY ($COPY_REGION)"
@@ -95,7 +100,7 @@ if [[ $JOB -eq 1 ]]; then
     read -r -p "Start the job? [y/N] " answer
     [[ "$answer" == [yY]* ]] || die "not started"
   fi
-  generator=$(jq -cn --arg owner "$ACCOUNT" --arg bucket "arn:$PARTITION:s3:::$BUCKET" --argjson statuses "[$statuses]" \
+  generator=$(jq -cn --arg owner "$OWNER" --arg bucket "arn:$PARTITION:s3:::$BUCKET" --argjson statuses "[$statuses]" \
     '{S3JobManifestGenerator: {ExpectedBucketOwner: $owner, SourceBucket: $bucket, EnableManifestOutput: false,
       Filter: {EligibleForReplication: true, ObjectReplicationStatuses: $statuses}}}')
   JOB_ID=$(aws s3control create-job --region "$REGION" --account-id "$ACCOUNT" \
@@ -151,9 +156,11 @@ if [[ $VERIFY -eq 1 ]]; then
   listing "$REGION" "$BUCKET" "$OWNER" > "$TMP/evidence" || fail "cannot list $BUCKET as account $OWNER's bucket"
   listing "$COPY_REGION" "$COPY" "$COPY_OWNER" > "$TMP/copy" ||
     fail "cannot list $COPY as account $COPY_OWNER's bucket"
-  LC_ALL=C comm -23 "$TMP/evidence" "$TMP/copy" > "$TMP/missing"
-  files=$(wc -l < "$TMP/evidence")
-  missing=$(wc -l < "$TMP/missing")
+  # A comparison or count that fails is never read as "nothing missing".
+  LC_ALL=C comm -23 "$TMP/evidence" "$TMP/copy" > "$TMP/missing" ||
+    fail "cannot compare the listings of $BUCKET and $COPY"
+  files=$(wc -l < "$TMP/evidence") && missing=$(wc -l < "$TMP/missing") ||
+    fail "cannot count the listings of $BUCKET and $COPY"
   if [[ $missing -gt 0 ]]; then
     head -10 "$TMP/missing" | sed 's/^/evidence-copy-backfill: not in the copy: /' >&2
     fail "$missing of $files evidence files are not in the copy, or are there at another size"

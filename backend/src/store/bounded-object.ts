@@ -4,6 +4,7 @@
  * it enters Muster.
  */
 import { GetObjectCommand, type S3Client } from '@aws-sdk/client-s3';
+import { at, type EvidenceBucket } from './evidence-bucket.js';
 
 /**
  * The largest evidence object read. An occurrence archive holds one observation of at most
@@ -22,7 +23,7 @@ export type BoundedObject =
  */
 export async function readBoundedObject(
   s3: S3Client,
-  bucket: string,
+  bucket: EvidenceBucket,
   key: string,
   /**
    * Bound the whole read, every attempt and the body included (the to-do sweep). The SDK keeps
@@ -33,7 +34,7 @@ export async function readBoundedObject(
 ): Promise<BoundedObject> {
   try {
     const r = await s3.send(
-      new GetObjectCommand({ Bucket: bucket, Key: key }),
+      new GetObjectCommand({ ...at(bucket), Key: key }),
       timeoutMs === undefined ? {} : { abortSignal: AbortSignal.timeout(timeoutMs) },
     );
     if (r.ContentLength === undefined || r.ContentLength > MAX_OBJECT_BYTES) {

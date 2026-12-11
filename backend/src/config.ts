@@ -1,10 +1,12 @@
 /** Runtime configuration for the Lambda functions, from environment variables set by CDK. */
 import { DEFAULT_SWEEP_BUDGET, type SweepBudget } from './archive/sweep.js';
+import { evidenceBucket, type EvidenceBucket } from './store/evidence-bucket.js';
 
 export interface BackendConfig {
   observationsTable: string;
   controlTable: string;
-  evidenceBucket: string;
+  /** The live evidence bucket and the account that must own it. */
+  evidenceBucket: EvidenceBucket;
   /** Collector user pool; only the admin function needs it, and it requires it there. */
   userPoolId?: string;
   /** People pool issuer URL (ADR-0016); only the admin function needs it, and it requires it there. */
@@ -40,7 +42,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   return {
     observationsTable: required('MUSTER_OBSERVATIONS_TABLE'),
     controlTable: required('MUSTER_CONTROL_TABLE'),
-    evidenceBucket: required('MUSTER_EVIDENCE_BUCKET'),
+    evidenceBucket: evidenceBucket(
+      required('MUSTER_EVIDENCE_BUCKET'),
+      required('MUSTER_EVIDENCE_BUCKET_OWNER'),
+    ),
     ...(env.MUSTER_USER_POOL_ID ? { userPoolId: env.MUSTER_USER_POOL_ID } : {}),
     ...(env.MUSTER_PEOPLE_ISSUER ? { peopleIssuer: env.MUSTER_PEOPLE_ISSUER } : {}),
     peopleClientIds: (env.MUSTER_PEOPLE_CLIENT_IDS ?? '').split(',').filter(Boolean),

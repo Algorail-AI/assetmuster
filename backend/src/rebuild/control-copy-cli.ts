@@ -4,12 +4,13 @@
  * created the fresh table and before the restore run starts:
  *
  *   pnpm --filter @muster/backend exec tsx src/rebuild/control-copy-cli.ts \
- *     <region> <deployment-config.json> <source-table> <evidence-bucket> <run-id>
+ *     <region> <deployment-config.json> <source-table> <evidence-bucket> <bucket-owner> <run-id>
  *
  * The source is a point-in-time recovery of the control table, or the live table when it survived
  * (its writes frozen). The destination is never typed: it is the fresh control generation the
  * deployment configuration names for a restore's observations stage, which must be neither the
- * live nor a retained generation.
+ * live nor a retained generation. The evidence bucket is read only as owned by <bucket-owner>, the
+ * deployment's account.
  * Prints the copy's report as JSON. Exit codes: 0 copied, 1 refused, 2 usage or AWS failure.
  */
 import {
@@ -22,18 +23,20 @@ import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { S3Client } from '@aws-sdk/client-s3';
 import { readBoundedObject } from '../store/bounded-object.js';
+import { evidenceBucket, type EvidenceBucket } from '../store/evidence-bucket.js';
 import { copyControl, CopyRefused, type AttrMap, type ControlCopyPorts } from './control-copy.js';
 
 const TABLE = /^[A-Za-z0-9_.-]{3,255}$/;
 const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const ACCOUNT = /^[0-9]{12}$/;
 
 export function dynamoPorts(
   ddb: DynamoDBClient,
   s3: S3Client,
   source: string,
   fresh: string,
-  bucket: string,
+  bucket: EvidenceBucket,
 ): ControlCopyPorts {
   const scan = async (table: string, cursor?: AttrMap) => {
     const r = await ddb.send(
@@ -122,20 +125,21 @@ export function freshControlTable(configText: string): string {
 
 export async function main(
   args: string[],
-  ports: (source: string, fresh: string, bucket: string) => ControlCopyPorts,
+  ports: (source: string, fresh: string, bucket: EvidenceBucket) => ControlCopyPorts,
   print: (line: string) => void,
   readFile: (path: string) => string,
 ): Promise<number> {
-  const [, configPath, source, bucket, runId] = args;
+  const [, configPath, source, bucket, owner, runId] = args;
   if (
-    args.length !== 5 ||
+    args.length !== 6 ||
     !configPath ||
     !TABLE.test(source ?? '') ||
     !BUCKET.test(bucket ?? '') ||
+    !ACCOUNT.test(owner ?? '') ||
     !RUN_ID.test(runId ?? '')
   ) {
     print(
-      'usage: control-copy-cli.ts <region> <deployment-config.json> <source-table> <bucket> <run-id>',
+      'usage: control-copy-cli.ts <region> <deployment-config.json> <source-table> <bucket> <bucket-owner> <run-id>',
     );
     return 2;
   }
@@ -151,7 +155,10 @@ export async function main(
     return 2;
   }
   try {
-    const report = await copyControl(ports(source!, fresh, bucket!), runId!);
+    const report = await copyControl(
+      ports(source!, fresh, evidenceBucket(bucket!, owner!)),
+      runId!,
+    );
     print(JSON.stringify(report, null, 2));
     return 0;
   } catch (err) {

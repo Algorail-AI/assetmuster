@@ -1,6 +1,7 @@
 import {
   CfnOutput,
   Duration,
+  RemovalPolicies,
   RemovalPolicy,
   Stack,
   type StackProps,
@@ -31,6 +32,13 @@ export class EvidenceCopyStack extends Stack {
     const { config, copy } = props;
     const removalPolicy =
       config.removalPolicy === 'retain' ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
+    // CDK makes each bucket policy a resource of its own, deleted by default. Under retain, a
+    // deleted stack or a changed policy ID would leave the kept buckets without their policies
+    // (TLS only, the encryption rules, the copy's limits): every bucket policy here takes the
+    // deployment's removal policy, for deletion and replacement alike.
+    RemovalPolicies.of(this).apply(removalPolicy, {
+      applyToResourceTypes: ['AWS::S3::BucketPolicy'],
+    });
     const destroy = config.removalPolicy === 'destroy';
     Tags.of(this).add('muster:environment', config.environment);
     Tags.of(this).add('muster:component', 'evidence-copy');
@@ -56,6 +64,8 @@ export class EvidenceCopyStack extends Stack {
     // can be destroyed: dev and test never lock a file. No lifecycle rules: every version is kept,
     // because evidence is written once and a copy-back takes each file's first version.
     this.bucket = new s3.Bucket(this, 'Copy', {
+      // Never a key the caller supplies (SSE-C), which S3 does not keep.
+      blockedEncryptionTypes: [s3.BlockedEncryptionType.SSE_C],
       bucketName: copy.bucketName,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,

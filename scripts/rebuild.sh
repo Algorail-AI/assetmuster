@@ -267,7 +267,7 @@ else
     die "cannot read the evidence bucket's object count"
   objects=${objects%.*}
   if [[ "$objects" == -1 ]]; then
-    objects=$(aws s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --prefix decisions/auto/ \
+    objects=$(aws s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --prefix decisions/auto/ \
       --query 'length(Contents || `[]`)' --output text) || die "cannot count the decision archives"
     # The CLI applies the query to each page of 1,000 keys and prints one count per page.
     objects=$(awk '{ n += $1 } END { print n + 0 }' <<<"$objects")

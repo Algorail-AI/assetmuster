@@ -84,6 +84,15 @@ job=$(grep create-job "$AWS_LOG")
   grep -q "SLEEP 30" "$AWS_LOG" && ! grep -q list-objects-v2 "$AWS_LOG" &&
   ok "backfill copies NONE and FAILED files, writes no manifest or report, waits for the job" || bad "backfill ($rc): $out / $job"
 
+cfg elsewhere '.account = "222222222222"'
+run "$BACKFILL" "$TMPD/elsewhere.json" --yes
+[[ $rc -eq 2 && "$out" == *"is for account 222222222222, but these credentials are for 111111111111"* ]] && ! grep -q create-job "$AWS_LOG" &&
+  ok "backfill runs only as the account the configuration names, the evidence bucket's owner" || bad "backfill other account ($rc): $out"
+cfg noaccount 'del(.account)'
+run "$BACKFILL" "$TMPD/noaccount.json" --yes
+[[ $rc -eq 2 && "$out" == *"is for account (none named)"* ]] && ! grep -q create-job "$AWS_LOG" &&
+  ok "backfill needs the configuration to name the bucket's owner" || bad "backfill no account ($rc): $out"
+cfg dev
 run "$BACKFILL" "$TMPD/dev.json" --yes --all
 grep create-job "$AWS_LOG" | grep -c '"ObjectReplicationStatuses":\["NONE","FAILED","COMPLETED"\]' >/dev/null && [[ $rc -eq 0 ]] &&
   ok "--all also copies files sent to an old copy" || bad "--all ($rc): $out"
@@ -135,6 +144,14 @@ STUB_COPY_LIST='a\t1\nb\t3\nz\t9' STUB_EVIDENCE_LIST='a\t1\nb\t2\nc\t4' run "$BA
 
 STUB_COPY_LIST='None' STUB_EVIDENCE_LIST='None' run "$BACKFILL" "$TMPD/dev.json" --verify-only
 [[ $rc -eq 0 && "$out" == *"holds all 0 evidence files"* ]] && ok "--verify handles empty buckets" || bad "verify empty ($rc): $out"
+
+# A comparison that fails, writing nothing, is a failure, not "the copy holds every file".
+mkdir -p "$TMPD/badcomm"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$TMPD/badcomm/comm"
+chmod +x "$TMPD/badcomm/comm"
+STUB_COPY_LIST='a\t1' STUB_EVIDENCE_LIST='a\t1\nb\t2' PATH="$TMPD/badcomm:$PATH" run "$BACKFILL" "$TMPD/dev.json" --verify-only
+[[ $rc -eq 1 && "$out" == *"cannot compare the listings"* && "$out" != *"holds all"* ]] &&
+  ok "--verify fails when the comparison fails" || bad "verify with a failed comparison ($rc): $out"
 
 run "$BACKFILL" "$TMPD/dev.json" --verify-only --all
 [[ $rc -eq 2 ]] && ok "--all cannot go with --verify-only" || bad "all+verify-only ($rc)"
