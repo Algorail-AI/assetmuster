@@ -282,6 +282,40 @@ describe('web access-log delivery', () => {
     expect(f.destinations.size + f.list.size).toBe(0);
   });
 
+  it.each([
+    [
+      'its source logging another distribution',
+      (f: FakeLogs) => ensure(f, props({ distributionArn: DIST2 }), true),
+      /\(delivery source muster-test-web-1a2b3c4d logs another distribution\)/,
+    ],
+    [
+      'its destination delivering into another bucket',
+      (f: FakeLogs) => ensure(f, props({ destinationArn: DEST2 }), true),
+      /\(delivery destination muster-test-web-1a2b3c4d delivers elsewhere or in another format\)/,
+    ],
+    [
+      'a delivery of its source into another destination',
+      async (f: FakeLogs) => {
+        await f.putSource(NAME, DIST, mine);
+        f.seedDelivery(NAME, `arn:aws:logs:us-east-1:${ACCOUNT}:delivery-destination:old`, mine);
+      },
+      /\(delivery x\d+ goes from muster-test-web-1a2b3c4d to arn:aws:logs:us-east-1:\d+:delivery-destination:old\)/,
+    ],
+  ])(
+    'a create that finds %s refuses to change it, so it never leaves a replacement',
+    async (_, setUp, why) => {
+      const f = new FakeLogs();
+      await setUp(f);
+      const was = JSON.stringify([...f.sources, ...f.destinations, ...f.list]);
+      f.calls = [];
+      const err = ensure(f, props(), true);
+      await expect(err).rejects.toThrow(/^a create found this stack's logging set up differently /);
+      await expect(err).rejects.toThrow(why);
+      expect(writes(f)).toEqual([]);
+      expect(JSON.stringify([...f.sources, ...f.destinations, ...f.list])).toBe(was);
+    },
+  );
+
   it('says what is left even when it cannot clean up or look', async () => {
     // The create succeeds and loses its answer; then every read of the destination fails.
     const f = new FakeLogs();

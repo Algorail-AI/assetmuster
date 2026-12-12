@@ -15,9 +15,10 @@ configuration file that is never committed.
   or later (it signs the administration calls itself, with `--aws-sigv4`), and `jq`.
 - **Enough Lambda concurrency.** Muster reserves some of the account's concurrent executions for
   its own functions, and AWS keeps at least 100 unreserved. With the defaults
-  (`ingestConcurrency` 20, processing on) Muster reserves 38. While a
-  [rebuild](#rebuilding-the-inventory) is deployed it reserves 65, with the default 32 runners.
-  `make smoke` runs a rebuild, so the account's limit in the deployment's region must be at least 165.
+  (`ingestConcurrency` 20, processing on) Muster reserves 38, and one more with web hosting. While
+  a [rebuild](#rebuilding-the-inventory) is deployed it reserves 27 more, with the default 32
+  runners. `make smoke` runs a rebuild, so the account's limit in the deployment's region must be
+  at least 166.
   New accounts can start lower. Read the limit, and ask for more if it is short:
 
   ```bash

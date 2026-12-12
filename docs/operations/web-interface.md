@@ -60,8 +60,11 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
   - **What its code adds.** It refuses anything under its names that carries no tag or another
     stack's. It also refuses a request whose stack, names, distribution or bucket differ from
     those it was deployed with, or whose field list holds any field outside the kept ones, before
-    it calls AWS. A delete request for another stack, name or endpoint is left alone. If a first deploy fails part way, it removes what it made and names anything
-    it had to leave.
+    it calls AWS. A delete request for another stack, name or endpoint is left alone. A first
+    deploy only adds what is missing: it refuses to change anything of this stack's it finds set
+    up differently, which is an update's job. If a first deploy fails part way, it removes what
+    it made and names anything it had to leave. The function runs one request at a time
+    (reserved concurrency 1), so two overlapping requests cannot undo each other's work.
   - **Deletes.** It carries out a delete only while CloudFormation is deleting, rolling back or
     cleaning up the stack, and refuses one at any other time, so a request from anyone else
     allowed to invoke it (`lambda:InvokeFunction`) cannot switch logging off. One sent during
@@ -138,6 +141,8 @@ scripts/check-web-logs.sh infrastructure/config/<env>.json
   may have expired (after `logging.retentionDays` as it was when the probe was sent, or as it is
   now, whichever is shorter), it reports the result as inconclusive (exit code 3): send a new
   probe. A conclusive answer needs `logging.retentionDays` of at least 2 when the probe is sent.
+  It sees the retention only at those two moments: if you lowered it and raised it again in
+  between, its answer does not count; send a new probe.
 
 If no record arrives, the delivery may have failed after the deploy: a missing record means a
 lost log, not lost evidence. Look at the delivery with

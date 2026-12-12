@@ -135,7 +135,8 @@ export function webAccessLogs(
       MUSTER_WEB_LOG_DESTINATION_ARN: into,
       ...(config.fipsEndpoints ? { AWS_USE_FIPS_ENDPOINT: 'true' } : {}),
     },
-    { timeout: Duration.minutes(2) },
+    // One request at a time: two overlapping requests could otherwise undo each other's work.
+    { timeout: Duration.minutes(2), reservedConcurrentExecutions: 1 },
   );
   const grant = (s: iam.PolicyStatementProps) => fn.addToRolePolicy(new iam.PolicyStatement(s));
   grant({

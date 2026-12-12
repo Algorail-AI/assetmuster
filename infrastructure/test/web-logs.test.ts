@@ -229,6 +229,10 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
     });
   });
 
+  it('runs the handler one request at a time, so two cannot undo each other', () => {
+    expect(handlerFunction(stack).Properties.ReservedConcurrentExecutions).toBe(1);
+  });
+
   it('sends the handler to FIPS endpoints when the deployment asks', () => {
     const built = buildApp(
       parseConfig({ ...base, region: 'eu-west-1', fipsEndpoints: true, web: { hosting: true } }),

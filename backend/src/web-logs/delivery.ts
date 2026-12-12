@@ -236,14 +236,6 @@ export async function ensure(
           `delivery ${d.id} (from ${d.deliverySourceName} to ${d.deliveryDestinationArn}) is not this stack's (${whose(d.tags)}): refusing to repoint the logging it uses`,
         );
 
-    before = {
-      source: source !== undefined,
-      destination: destination !== undefined,
-      deliveries: new Set(existing.map((d) => d.id)),
-    };
-
-    // 3. A source or destination in use cannot be repointed. If the distribution, the bucket
-    // or the format changed, delete this stack's deliveries first, then re-make what moved.
     const sourceMoved =
       source !== undefined &&
       (source.resourceArns.length !== 1 || source.resourceArns[0] !== props.distributionArn);
@@ -251,6 +243,40 @@ export async function ensure(
       destination !== undefined &&
       (destination.destinationResourceArn !== props.destinationArn ||
         destination.outputFormat !== OUTPUT_FORMAT);
+
+    // 3. A create adds what is missing and changes nothing that was there: only an earlier
+    // attempt of this same create can have left anything, with these same settings. Anything
+    // else is an update's to change, so a failed create never has a replacement to account for.
+    if (creating) {
+      const changes = [
+        ...(sourceMoved ? [`delivery source ${props.name} logs another distribution`] : []),
+        ...(destinationMoved
+          ? [`delivery destination ${props.name} delivers elsewhere or in another format`]
+          : []),
+        ...existing
+          .filter(
+            (d) =>
+              d.deliverySourceName !== props.name || d.deliveryDestinationArn !== destination?.arn,
+          )
+          .map(
+            (d) =>
+              `delivery ${d.id} goes from ${d.deliverySourceName} to ${d.deliveryDestinationArn}`,
+          ),
+      ];
+      if (changes.length > 0)
+        throw new Error(
+          `a create found this stack's logging set up differently (${changes.join('; ')}): refusing to change it; remove it, then deploy again`,
+        );
+    }
+
+    before = {
+      source: source !== undefined,
+      destination: destination !== undefined,
+      deliveries: new Set(existing.map((d) => d.id)),
+    };
+
+    // 4. A source or destination in use cannot be repointed. If the distribution, the bucket
+    // or the format changed, delete this stack's deliveries first, then re-make what moved.
     let current = existing;
     if (sourceMoved || destinationMoved) {
       for (const d of existing) await ports.deleteDelivery(d.id);
@@ -262,7 +288,7 @@ export async function ensure(
       }
     }
 
-    // 4. The source and the destination, created with the owner tag.
+    // 5. The source and the destination, created with the owner tag.
     if (!source || sourceMoved) await ports.putSource(props.name, props.distributionArn, tags);
     let into = destination?.arn;
     if (into === undefined) {
@@ -275,7 +301,7 @@ export async function ensure(
       into = made.arn;
     }
 
-    // 5. The delivery: this stack's delivery from the source to the destination is updated in
+    // 6. The delivery: this stack's delivery from the source to the destination is updated in
     // place; any other of its deliveries on the source (a destination since replaced) goes.
     const mine = current.find(
       (d) => d.deliverySourceName === props.name && d.deliveryDestinationArn === into,
