@@ -244,9 +244,11 @@ export async function ensure(
       (destination.destinationResourceArn !== props.destinationArn ||
         destination.outputFormat !== OUTPUT_FORMAT);
 
-    // 3. A create adds what is missing and changes nothing that was there: only an earlier
-    // attempt of this same create can have left anything, with these same settings. Anything
-    // else is an update's to change, so a failed create never has a replacement to account for.
+    // 3. A create moves nothing it finds: only an earlier attempt of this same create can have
+    // left anything, with these same endpoints. A source, destination or delivery that points
+    // elsewhere is an update's to change, so a failed create never has a replacement to account
+    // for. It only reapplies the record settings to a delivery from this source to this
+    // destination.
     if (creating) {
       const changes = [
         ...(sourceMoved ? [`delivery source ${props.name} logs another distribution`] : []),

@@ -18,7 +18,7 @@ configuration file that is never committed.
   (`ingestConcurrency` 20, processing on) Muster reserves 38, and one more with web hosting. While
   a [rebuild](#rebuilding-the-inventory) is deployed it reserves 27 more, with the default 32
   runners. `make smoke` runs a rebuild, so the account's limit in the deployment's region must be
-  at least 166.
+  at least 165, or 166 with web hosting.
   New accounts can start lower. Read the limit, and ask for more if it is short:
 
   ```bash

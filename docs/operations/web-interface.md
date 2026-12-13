@@ -61,8 +61,10 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
     stack's. It also refuses a request whose stack, names, distribution or bucket differ from
     those it was deployed with, or whose field list holds any field outside the kept ones, before
     it calls AWS. A delete request for another stack, name or endpoint is left alone. A first
-    deploy only adds what is missing: it refuses to change anything of this stack's it finds set
-    up differently, which is an update's job. If a first deploy fails part way, it removes what
+    deploy never moves anything it finds: it refuses this stack's source, destination or delivery
+    when it logs another distribution or delivers elsewhere, which is an update's job, and only
+    reapplies the field list to a delivery that already goes from this source to this
+    destination. If a first deploy fails part way, it removes what
     it made and names anything it had to leave. The function runs one request at a time
     (reserved concurrency 1), so two overlapping requests cannot undo each other's work.
   - **Deletes.** It carries out a delete only while CloudFormation is deleting, rolling back or
