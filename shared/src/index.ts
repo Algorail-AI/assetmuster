@@ -9,3 +9,4 @@ export * from './observation/values.js';
 export * from './observation/validate.js';
 export * from './canonical/index.js';
 export * from './clearance.js';
+export * from './web-log-fields.js';

@@ -32,12 +32,59 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
     hash in their names, so they are cached.
 - **The files, plus a generated `config.json`.** Each deploy copies the build, removes files
   from earlier builds, and clears the CloudFront cache.
-- **A log bucket** for CloudFront and bucket access logs, kept for `logging.retentionDays`.
+- **A log bucket** for the distribution's access logs and the site bucket's, kept for
+  `logging.retentionDays`.
+  - The distribution's logs arrive under `cloudfront-v2/`, one folder per distribution and hour.
+    They come from CloudFront's standard logging (version 2), with a field list that **leaves out
+    the query string, the referrer and cookies**, so the sign-in code below never reaches them.
+    Each record keeps the time, edge location and country, the client's address, port and user
+    agent, the method, host and path, the protocol and TLS details, the status, sizes and
+    timings, the cache result and CloudFront's request ID.
+  - CloudFront's legacy logging, under `cloudfront/`, recorded every query string. It is off.
+    Its older files stay until the bucket's lifecycle rule expires them; see
+    [Checking the access logs](#checking-the-access-logs).
+  - The site bucket's own access logs are under `site-bucket/`. They never see a query string:
+    CloudFront does not pass one to the bucket.
+  - The delivery is set up by a small function in the web stack, which runs only while
+    CloudFormation deploys. CloudFront's log delivery must be set up in the partition's global
+    region (US East, N. Virginia, for the commercial partition), whatever the deployment region.
+    Its delivery source and destination are named for the installation and this instance of the
+    web stack, `<namePrefix>-<environment>-web-<first 8 characters of the stack's ID>`, and
+    they and the delivery carry a `muster:stack-id` tag with the stack's ID.
+  - **What IAM allows the function.** It may create or change only that source, and only for
+    this distribution; only that destination, and only into this bucket's `cloudfront-v2/`
+    prefix; and a delivery only with this stack's tag. It may change or delete only a source,
+    destination or delivery that carries the tag. It can put the tag on a delivery only as it
+    creates one, and on the source or destination only if they carry no other stack's, so it
+    cannot claim another stack's. It may read its own stack's status.
+  - **What its code adds.** It refuses anything under its names that carries no tag or another
+    stack's. It also refuses a request whose stack, names, distribution or bucket differ from
+    those it was deployed with, or whose field list holds any field outside the kept ones, before
+    it calls AWS. A delete request for another stack, name or endpoint is left alone. A first
+    deploy never moves anything it finds: it refuses this stack's source, destination or delivery
+    when it logs another distribution or delivers elsewhere, which is an update's job, and only
+    reapplies the field list to a delivery that already goes from this source to this
+    destination. If a first deploy fails part way, it removes what
+    it made and names anything it had to leave. The function runs one request at a time
+    (reserved concurrency 1), so two overlapping requests cannot undo each other's work.
+  - **Deletes.** It carries out a delete only while CloudFormation is deleting, rolling back or
+    cleaning up the stack, and refuses one at any other time, so a request from anyone else
+    allowed to invoke it (`lambda:InvokeFunction`) cannot switch logging off. One sent during
+    such a CloudFormation operation could; keep that permission to administrators. A request
+    can never add a sign-in code to a log.
 
-CloudFront is not offered in GovCloud or the China regions, so the configuration refuses
-`web.hosting` there. It is also refused in AWS's opt-in regions (those launched since 2019, such
-as `eu-south-1`). CloudFront's standard logging cannot write to a bucket in those regions, and the
-log bucket lives in the deployment region. In those partitions, serve `frontend/dist` from a web server of your own.
+The configuration checks `web.hosting` against aws-cdk-lib's own list of regions:
+- Muster hosts the web interface in the commercial AWS partition only: its CloudFront setup and
+  log delivery are built and tested there. Hosting is refused in GovCloud, China, the European
+  Sovereign Cloud and the isolated regions.
+- A region that the installed aws-cdk-lib does not know is refused too. Upgrade aws-cdk-lib, or
+  choose a known region.
+- AWS's opt-in regions (those launched since 2019, such as `eu-south-1`) are allowed. Legacy
+  logging cannot write to a bucket in one; standard logging (version 2) can, by
+  [AWS's account](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging-legacy-s3.html).
+  `scripts/check-web-logs.sh` proves it end to end for any deployment.
+
+Where hosting is refused, serve `frontend/dist` from a web server of your own.
 Write a `config.json` beside `index.html` with the same keys this stack writes: `apiUrl`,
 `signInUrl`, `clientId`, and optionally `collectorTokenUrl` and `ingestScope`. Send the same
 headers.
@@ -70,11 +117,62 @@ first time takes two passes:
 After that, one `scripts/deploy.sh <config> deploy --all` builds and updates everything. The address stays the
 same unless the web stack is deleted.
 
+### Checking the access logs
+
+After the first deployment with standard logging (version 2), or after upgrading to it, check
+that the logs leave sign-in codes out:
+
+```bash
+scripts/check-web-logs.sh infrastructure/config/<env>.json
+```
+
+- It first confirms the distribution has legacy logging off and has finished deploying, so the
+  setting has reached every edge location.
+- It then loads the site once with a made-up `?code=…&state=…`, a referrer and a cookie, and
+  notes CloudFront's request ID from the answer.
+- It waits, 30 minutes at most (`--wait-minutes` changes that), for the record whose
+  `x-edge-request-id` is that ID under `cloudfront-v2/`. It fails if the record does not arrive,
+  if any made-up value appears anywhere in its file, or if the file's fields are not exactly the
+  kept ones.
+- It saves the probe, with the account, region, distribution and bucket it went to, under
+  `~/.local/state/muster`.
+- Run it again with `--legacy` between 24 hours and `logging.retentionDays` days later.
+  CloudFront can deliver late legacy files for hours after legacy logging stops. This lists the
+  legacy files written since the probe, and fails if any of them holds it. It refuses a probe
+  sent to another account, region, distribution or bucket. Once a file that recorded the probe
+  may have expired (after `logging.retentionDays` as it was when the probe was sent, or as it is
+  now, whichever is shorter), it reports the result as inconclusive (exit code 3): send a new
+  probe. A conclusive answer needs `logging.retentionDays` of at least 2 when the probe is sent.
+  It sees the retention only at those two moments: if you lowered it and raised it again in
+  between, its answer does not count; send a new probe.
+
+If no record arrives, the delivery may have failed after the deploy: a missing record means a
+lost log, not lost evidence. Look at the delivery with
+`aws logs describe-deliveries --region us-east-1` (the partition's global region; its source is
+`<namePrefix>-<environment>-web-…`), and at the `/muster/<environment>/weblogdelivery` log group.
+
+**Older logs.** Legacy files under `cloudfront/` that hold sign-in codes expire with the
+bucket's lifecycle rule, after `logging.retentionDays`. To be rid of them sooner, delete the
+objects under `cloudfront/` in the log bucket (stack output `WebLogBucket`), in the S3 console or
+with the AWS CLI.
+
+**The legacy log-delivery grant.** Turning legacy logging on gave CloudFront's log-delivery
+account a grant on the log bucket's access control list, and CloudFront leaves it there. It
+stays until no rollback to legacy logging is possible (#163). Once you will not go back to a
+Muster version that used legacy logging, you can remove it by resetting the bucket's ACL to
+the owner only:
+
+```bash
+aws s3api put-bucket-acl --bucket <WebLogBucket> --expected-bucket-owner <account> --acl private
+```
+
 ### Cost
 
 For a few administrators, this is close to nothing. The CloudFront free tier covers 1 TB and 10
-million requests a month, and the bucket holds under a megabyte. CloudFront logs are a few
-kilobytes per visit. There is deliberately no WAF in front of the static files: a web ACL costs at
+million requests a month, and the bucket holds under a megabyte. The access logs are a few
+kilobytes per visit: CloudFront charges nothing extra to deliver them to S3, and their storage
+and requests cost under $0.05 a month at a small deployment's load. The function that sets the
+delivery up runs only during deploys. There is deliberately no WAF in front of the static files: a web ACL costs at
 least $5 a month, and the files contain no data.
 
 ## Signing in for the first time
@@ -100,10 +198,11 @@ The session is kept in the browser tab's memory only. Two different clocks apply
 You come back to the screen you were on. **Sign out** revokes the session and ends it at the
 sign-in service too.
 
-CloudFront's logs record each sign-in return address, which includes a one-time sign-in code.
-The code is useless to anyone else: it works once, within minutes, and only with a secret that
-never leaves the browser tab. Still, treat the log bucket as sensitive and keep read access to it
-narrow.
+Sign-in returns to the site root with a one-time code and a state value in the address. The
+access logs leave the query string out, so the code never reaches them, and the page sends no
+referrer. The code would be useless to anyone else anyway: it works once, within minutes, and
+only with a secret that never leaves the browser tab. Logs from before this change, under
+`cloudfront/`, can still hold codes until they expire. Keep read access to the log bucket narrow.
 
 ## Running it locally
 
