@@ -12,12 +12,6 @@ minimumReleaseAge: 4320
 allowBuilds:
   esbuild: true
 
-# Security floor for GHSA-qhr7-859c-m2p7, GHSA-6j4f-fj2g-mc7p and GHSA-q2hr-2g5m-vwhr
-# (brace-expansion DoS, dev-only via eslint/typescript-eslint -> minimatch).
-# Remove once eslint's dependency tree resolves brace-expansion >=5.0.12 without it.
-# Note: aws-cdk-lib bundles its own brace-expansion copy, which this cannot reach;
-# that is fixed by a CDK release that bundles a patched version.
-#
 # Security floor for GHSA-68fv-2mgg-jv7q (source-map-js, dev-only via vitest -> vite -> postcss
 # and @vitest/coverage-v8 -> magicast). Remove once both paths resolve >=1.2.2 without it.
 #
@@ -29,7 +23,6 @@ allowBuilds:
 # eslint). 7.1.2 is the latest 7.1 patch, past the 3-day minimum release age. Remove once eslint
 # resolves >=7.1.0 without it.
 overrides:
-  'brace-expansion@>=5.0.0 <5.0.12': '5.0.12'
   'source-map-js@>=1.0.0 <1.2.2': '1.2.2'
   'undici@>=8.0.0 <8.12.2': '8.12.2'
   'cross-spawn@>=7.0.0 <7.1.0': '7.1.2'
