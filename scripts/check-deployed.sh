@@ -122,12 +122,19 @@ case $APPK in
 esac
 
 awsq() { aws ${PROFILE:+--profile "$PROFILE"} --output json "$@"; }
-gone() { grep -qxF "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id $1 does not exist" "$W/err"; }
+# CloudFormation's own answer that a stack does not exist, the whole line: AWS CLI 2.38 and later
+# put "aws: [ERROR]: " before it (after a blank line), earlier versions print it bare.
+gone() {
+  local m="An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id $1 does not exist"
+  grep -qxF -e "$m" -e "aws: [ERROR]: $m" "$W/err"
+}
+# The first line of the last error that says something (newer CLIs begin with a blank line).
+err1() { grep -m1 -v '^[[:space:]]*$' "$W/err"; }
 
 # ---- Whose credentials these are: every stack must be in that account. Asked in a stack's own
 # region, so the answer comes from that partition.
 awsq sts get-caller-identity --region "${REGIONS[0]}" --query Account > "$W/caller.json" 2>"$W/err" ||
-  die "cannot read which account these credentials are for: $(head -1 "$W/err")"
+  die "cannot read which account these credentials are for: $(err1)"
 caller=$(jq -er 'strings' "$W/caller.json" 2>/dev/null) && [[ $caller =~ ^[0-9]{12}$ ]] ||
   die "cannot read which account these credentials are for"
 for i in "${!NAMES[@]}"; do
@@ -147,7 +154,7 @@ describe() {
       die "cannot read $name's description from CloudFormation"
     id=$(jq -er '.Stacks[0].StackId' "$out.d.json") || die "cannot read $name's description from CloudFormation"
     awsq cloudformation get-template --region "$region" --stack-name "$id" --template-stage Original \
-      --query TemplateBody > "$out.raw" 2>"$W/err" || die "cannot read $name's deployed template: $(head -1 "$W/err")"
+      --query TemplateBody > "$out.raw" 2>"$W/err" || die "cannot read $name's deployed template: $(err1)"
     jq -e 'if type == "string" then fromjson else . end | if type == "object" and (.Resources | type) == "object" then . else error("t") end' \
       "$out.raw" > "$out.t.json" 2>/dev/null || die "cannot read $name's deployed template"
     jq -e 'all(.Resources[]; .Type != "AWS::CloudFormation::Stack")' "$out.t.json" >/dev/null 2>&1 ||
@@ -155,7 +162,7 @@ describe() {
   elif gone "$name"; then
     echo '{"Stacks": []}' > "$out.d.json" && echo null > "$out.t.json" || die "cannot write in $W"
   else
-    die "cannot read $name from CloudFormation: $(head -1 "$W/err")"
+    die "cannot read $name from CloudFormation: $(err1)"
   fi
 }
 
@@ -211,7 +218,7 @@ if [[ -n $SWITCH ]]; then
   [[ $control =~ ^$PREFIX-$ENVIRONMENT-control(-g$GEN)?$ ]] || die "--switch needs the deployed storage stack's ControlTableName output"
   key=$(jq -cn --arg r "REBUILD#$RUN" '{pk: {S: $r}, sk: {S: "RUN"}}') || die "cannot write the run's key"
   awsq dynamodb get-item --region "$region" --table-name "$control" --key "$key" --consistent-read \
-    > "$W/item.json" 2>"$W/err" || die "cannot read rebuild run $RUN from $control: $(head -1 "$W/err")"
+    > "$W/item.json" 2>"$W/err" || die "cannot read rebuild run $RUN from $control: $(err1)"
   # The run record in plain JSON: each attribute's string or number, a map or flag as present.
   jq -e 'if type != "object" then error("x") else . end
     | .Item // null | if . == null then null else with_entries(.value |= (.S // .N // (if .M then "map" elif .BOOL != null then .BOOL else "other" end))) end' \
@@ -224,7 +231,7 @@ if [[ -n $SWITCH ]]; then
   elif grep -q '(ResourceNotFoundException)' "$W/err"; then
     echo '{"missing": true}' > "$W/target.json" || die "cannot write in $W"
   else
-    die "cannot read $target: $(head -1 "$W/err")"
+    die "cannot read $target: $(err1)"
   fi
 fi
 
@@ -243,7 +250,7 @@ jq -e -n --slurpfile parts "$W/parts.json" --slurpfile others "$W/others.json" \
   die "cannot gather the stacks"
 
 jq -f "$HERE/check-deployed.jq" "$W/state.json" > "$W/result.json" 2>"$W/err" ||
-  die "cannot apply the rules: $(head -1 "$W/err")"
+  die "cannot apply the rules: $(err1)"
 jq -e -s 'length == 1 and (.[0] | (.notes | type) == "array" and (.refusals | type) == "array"
   and all(.notes[], .refusals[]; type == "string"))' "$W/result.json" >/dev/null 2>&1 || die "the rules gave no answer"
 refused=$(jq -e '.refusals | length' "$W/result.json") || die "the rules gave no answer"

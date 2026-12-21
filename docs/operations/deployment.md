@@ -15,9 +15,10 @@ configuration file that is never committed.
   or later (it signs the administration calls itself, with `--aws-sigv4`), and `jq`.
 - **Enough Lambda concurrency.** Muster reserves some of the account's concurrent executions for
   its own functions, and AWS keeps at least 100 unreserved. With the defaults
-  (`ingestConcurrency` 20, processing on) Muster reserves 38. While a
-  [rebuild](#rebuilding-the-inventory) is deployed it reserves 65, with the default 32 runners.
-  `make smoke` runs a rebuild, so the account's limit in the deployment's region must be at least 165.
+  (`ingestConcurrency` 20, processing on) Muster reserves 38, and one more with web hosting. While
+  a [rebuild](#rebuilding-the-inventory) is deployed it reserves 27 more, with the default 32
+  runners. `make smoke` runs a rebuild, so the account's limit in the deployment's region must be
+  at least 165, or 166 with web hosting.
   New accounts can start lower. Read the limit, and ask for more if it is short:
 
   ```bash
@@ -203,6 +204,12 @@ stack prints the outputs you need: `ApiUrl`, `TokenUrl`, `UserPoolId`, `IngestSc
 `PeopleUserPoolId`, `PeopleWebClientId`, `PeopleSignInUrl`, `IamRoutes`, and, where test sign-in is
 on, `PeopleTestClientId`. Every stack carries two tags, `muster:prefix` and `muster:environment`,
 which say which installation it belongs to.
+
+With `web.hosting` on, the web stack also sets up the distribution's access-log delivery in the
+partition's global region, and removes it when the stack is deleted. After the deploy that moves
+a deployment to it (standard logging, version 2, which leaves sign-in codes out of the logs), run
+`scripts/check-web-logs.sh`, and again with `--legacy` a day later, within
+`logging.retentionDays` ([web-interface.md](web-interface.md), "Checking the access logs").
 
 ### The deployed-state check
 
@@ -1922,7 +1929,11 @@ something the configuration keeps (see [The deployed-state check](#the-deployed-
 - both Cognito user pools, collectors and people, with deletion protection on, and everyone in
   them;
 - the evidence bucket and its access-log bucket and, with web hosting, the site bucket and its
-  log bucket. They are versioned, so every version and delete marker must go;
+  log bucket. They are versioned, so every version and delete marker must go. Until the log
+  bucket is gone, its policy still admits CloudFront's log delivery for the deleted stack's
+  delivery source (statement `WebAccessLogDelivery`). That source's name was unique to the
+  deleted stack, so only someone who deliberately made a source of that name in this account
+  could write there; if you keep the bucket, remove that statement from its policy;
 - the log groups under `/muster/<env>/`, and `/aws/vendedlogs/<prefix>/<env>/people-auth-events`;
 - with `encryption.customerManagedKey`, the data key.
 
