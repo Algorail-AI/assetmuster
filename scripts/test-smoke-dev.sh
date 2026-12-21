@@ -457,9 +457,13 @@ T=arn:aws:sns:example-region-1:123456789012:m-dev-alarms
     SECONDS=$((SECONDS + (c + r < 40 ? c + r : 40)))
   }
   sleep() { SECONDS=$((SECONDS + $1)); }
-  # SECONDS also counts real time; simulated() takes off what really passed since start().
-  start() { T0=$(date +%s); SECONDS=0; }
-  simulated() { echo $((SECONDS - ($(date +%s) - T0))); }
+  # Simulated time only. Once unset, SECONDS is an ordinary variable in this subshell: it no longer
+  # counts real time, so only the mocked calls and sleeps move it and the check is exact. Taking
+  # real time off with date instead failed now and then by one second, when a second turned
+  # between the two clock reads (#179).
+  unset SECONDS
+  start() { SECONDS=0; }
+  simulated() { echo "$SECONDS"; }
   for limit in 120 60 41 35 25 7 3 1 0; do
     SMOKE_PROBE_SECONDS=$limit
     aws() { slow "$@"; echo '{"AlarmHistoryItems": []}'; }
