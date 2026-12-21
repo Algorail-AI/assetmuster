@@ -11,9 +11,9 @@
     "synth": "cdk synth --quiet"
   },
   "dependencies": {
-    "@aws-sdk/core": "^3.981.3",
+    "@aws-sdk/core": "^3.982.2",
     "@muster/shared": "workspace:*",
-    "aws-cdk-lib": "^2.278.0",
+    "aws-cdk-lib": "^2.279.0",
     "cdk-nag": "^3.1.0",
     "constructs": "^10.8.1"
   },
