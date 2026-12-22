@@ -189,9 +189,9 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
   it('names the source and destination for this stack instance, within the 60 characters allowed', () => {
     const [, r] = custom();
     const stackId = (name: string) =>
-      `arn:aws:cloudformation:eu-west-1:111111111111:stack/${name}/4453cf90-ca4a-11f1-8381-0efff4fe56f5`;
+      `arn:aws:cloudformation:eu-west-1:111111111111:stack/${name}/a1b2c3d4-0000-11f1-8000-000000000001`;
     expect(evaluate(r.Properties.Name, { 'AWS::StackId': stackId('muster-test-web') })).toBe(
-      'muster-test-web-4453cf90',
+      'muster-test-web-a1b2c3d4',
     );
     // The longest prefix and environment the configuration allows.
     const longest = `${'p'.repeat(20)}-${'e'.repeat(16)}`;
@@ -199,7 +199,7 @@ describe('web access logs (CloudFront standard logging, version 2)', () => {
       JSON.parse(JSON.stringify(r.Properties.Name).replace('muster-test', longest)),
       { 'AWS::StackId': stackId(`${longest}-web`) },
     ) as string;
-    expect(name).toBe(`${longest}-web-4453cf90`);
+    expect(name).toBe(`${longest}-web-a1b2c3d4`);
     expect(name.length).toBeLessThanOrEqual(60);
     // The handler's own check of the name's shape.
     expect(name).toMatch(/^[a-z][a-z0-9-]{1,48}-web-[0-9a-f]{8}$/);
