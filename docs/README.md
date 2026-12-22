@@ -23,7 +23,7 @@ Phases follow section 19 of the requirements.
 | Phase | Scope | Status |
 |---|---|---|
 | 0. Scaffold | Repository structure, governance, CI, design documents, base storage stack | done |
-| 1. Foundation | Schema format, deployment, authentication and roles, source registration, ingestion, storage, basic UI, CSV export | done (first usable release, November 2026) |
+| 1. Foundation | Schema format, deployment, authentication and roles, source registration, ingestion, storage, basic UI, CSV export | built; the first usable release waits for the security hardening in #138 |
 | 2. Correlation and quality | Correlation rules, duplicate detection, precedence and provenance, freshness, findings, source health | partly done: correlation, ambiguous matches held for a person, precedence and provenance. Freshness, findings and source health: #135 |
 | 3. Operational maturity | Steward workflows, dashboards, async exports, backup automation, accessibility and performance testing, hardening | partly done: backup and recovery (point-in-time recovery, evidence copy, rebuild, restore) and alarms. Steward actions (#81, #82, #83), dashboards (#131) and background exports: planned |
 | 4. Extensibility | More export formats, query API, notifications, additional collectors including AWS discovery, optional AI query layer | later |
