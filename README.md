@@ -10,12 +10,13 @@ A muster is a roll call to confirm who is actually present. That is what Muster 
 asset has to keep answering. Flagging the ones that stopped, and records that are incomplete or
 conflicting, is the next part of the roadmap.
 
-> Status: **first usable release** (November 2026). Muster deploys into your own AWS account with
-> production settings by following [the deployment guide](docs/operations/deployment.md). Before
-> each release, a fresh install into an empty account is tested by following only the documents
-> ([install test](docs/operations/install-test.md)). Until 1.0, a release may still change things
-> in ways that need you to act; the release notes will say how. See the
-> [roadmap](docs/README.md#roadmap).
+> Status: **pre-release.** Muster deploys into your own AWS account with production settings by
+> following [the deployment guide](docs/operations/deployment.md). Before each release, a fresh
+> install into an empty account is tested by following only the documents
+> ([install test](docs/operations/install-test.md)). The first usable release waits for the
+> security hardening tracked in issue #138; until it ships, use Muster with test data only. Until
+> 1.0, a release may still change things in ways that need you to act; the release notes will say
+> how. See the [roadmap](docs/README.md#roadmap).
 
 ## What it does today
 
