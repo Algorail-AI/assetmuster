@@ -34,10 +34,11 @@ After 1.0, the supported-version policy will be published here.
 - Git hooks are installed from the trusted main branch into the clone's `.git` directory, never
   run from a checkout, so checking out a branch cannot run that branch's code
   (`scripts/install-git-hooks.sh`).
-- CI also runs static analysis (CodeQL) and dependency review, which checks each pull request's
-  new dependencies, when the repository variable `GHAS_ENABLED` is `true`. CodeQL needs GitHub
-  code scanning and dependency review needs the dependency graph, both free on public
-  repositories. A fork without them leaves the variable unset, and skips both.
+- GitHub code scanning runs CodeQL static analysis (default setup: the TypeScript code and the
+  GitHub Actions workflows, extended query suite) on pull requests, on main and weekly.
+- CI runs dependency review, which checks each pull request's new dependencies, when the
+  repository variable `GHAS_ENABLED` is `true`. It needs the dependency graph, free on public
+  repositories. A fork without it leaves the variable unset, and skips the check.
 - GitHub secret scanning and push protection are on for the repository.
 - Security-sensitive changes get a dedicated review before merge.
 - Releases will ship with a software bill of materials and artifact hashes.
