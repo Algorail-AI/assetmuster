@@ -23,9 +23,10 @@ conflicting, is the next part of the roadmap.
 
 - **Collectors** register, get their own client credentials, and send single reports or batches
   over HTTPS ([collector guide](docs/collectors/guide.md)).
-- **Every report is kept as evidence**, permanently, in S3. DynamoDB holds recent reports while
-  they are processed. The evidence can be copied to another AWS account or region, and copied
-  back.
+- **Every report is kept as evidence** in S3. Muster sets no expiry on a report's current copy, so it
+  goes only if you delete it, or remove a deployment configured to delete its data. An older
+  version left behind by an overwrite expires after 30 days. DynamoDB holds recent reports while
+  they are processed. The evidence can be copied to another AWS account or region, and copied back.
 - **The processing pipeline** matches reports to assets by your schema's identifiers, and merges
   each field by your precedence rules. It records which source and observation supplied each value,
   or that it is the schema's default, and keeps a change history for each asset. It never merges two existing assets on its own:
@@ -63,9 +64,9 @@ conflicting, is the next part of the roadmap.
   version reporting turned off in this repository; it talks to AWS and fetches CDK's public list
   of notices. Anything else a deployment sends is what you configure, such as an evidence copy in
   another account. Clone, inspect, deploy, operate.
-- **Built for scrutiny.** Least-privilege IAM, encryption everywhere, audit logging, partition-aware
-  infrastructure (commercial and GovCloud), and a development process that produces the evidence
-  a security or supply-chain review will ask for.
+- **Built for scrutiny.** IAM scoped to each component and checked in CI, encryption everywhere,
+  audit logging, partition-aware infrastructure (commercial and GovCloud), and a development
+  process that produces the evidence a security or supply-chain review will ask for.
 
 ## How it works
 

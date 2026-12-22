@@ -1,5 +1,8 @@
 # Deployment
 
+> **Pre-release.** Until the first usable release, deploy Muster with synthetic test data only. The
+> [README](../../README.md)'s status says why.
+
 Muster deploys into your AWS account with the AWS CDK. Everything account-specific lives in one
 configuration file that is never committed.
 
