@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { App, Aspects, Tags, Validations } from 'aws-cdk-lib';
+import { App, Aspects, DefaultStackSynthesizer, Tags, Validations } from 'aws-cdk-lib';
 import { AwsSolutionsChecks } from 'cdk-nag';
 import { AlarmNotifications } from './alarm-notifications.js';
 import { ArchiveStack } from './archive-stack.js';
@@ -8,7 +8,7 @@ import { EvidenceCopyStack } from './evidence-copy-stack.js';
 import { IngestionStack } from './ingestion-stack.js';
 import { ProcessingStack } from './processing-stack.js';
 import { StorageStack } from './storage-stack.js';
-import { WebStack } from './web-stack.js';
+import { WebStack, webAssetPrefix } from './web-stack.js';
 
 export interface MusterApp {
   app: App;
@@ -101,6 +101,10 @@ export function buildApp(
     web = new WebStack(app, stackName('web'), {
       config,
       env,
+      // The site build, config.json and this stack's function code go under their own prefix in
+      // CDK's asset bucket, so the deployment helper can be allowed to read those and nothing
+      // else there (web-stack.ts).
+      synthesizer: new DefaultStackSynthesizer({ bucketPrefix: webAssetPrefix(config) }),
       ingestion,
       assetsPath:
         options.webAssetsPath ?? fileURLToPath(new URL('../../frontend/dist', import.meta.url)),

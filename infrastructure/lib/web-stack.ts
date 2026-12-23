@@ -1,7 +1,9 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  Aws,
   CfnOutput,
+  DefaultStackSynthesizer,
   Duration,
   RemovalPolicies,
   RemovalPolicy,
@@ -11,13 +13,26 @@ import {
   type StackProps,
 } from 'aws-cdk-lib';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import * as awslogs from 'aws-cdk-lib/aws-logs';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as s3assets from 'aws-cdk-lib/aws-s3-assets';
 import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 import type { Construct } from 'constructs';
 import type { DeploymentConfig } from './config.js';
+import { retentionFor } from './function.js';
 import { INGEST_SCOPE, type IngestionStack } from './ingestion-stack.js';
 import { WEB_LOG_PREFIX, webAccessLogs } from './web-logs.js';
+
+/**
+ * Where the web stack's assets go in CDK's asset bucket: the site build, the generated
+ * config.json and the stack's own function code. The deployment helper may read `.zip` objects
+ * under this prefix and nothing else in that bucket.
+ */
+export function webAssetPrefix(config: DeploymentConfig): string {
+  return `${config.namePrefix}-${config.environment}-web/`;
+}
 
 export interface WebStackProps extends StackProps {
   config: DeploymentConfig;
@@ -205,10 +220,58 @@ export class WebStack extends Stack {
     });
 
     // ----- Files: the build, plus config.json generated from this deployment ----------------
+    // CDK's helper copies the files. It gets a role of its own that CDK cannot add to, so the
+    // grants CDK would make (every object in the asset bucket, invalidations on every
+    // distribution, the basic execution policy) are not made, and the policy below is all it has.
+    const prefix = webAssetPrefix(config);
+    const helperLogs = new awslogs.LogGroup(this, 'FilesHelperLogs', {
+      logGroupName: `/muster/${config.environment}/websitefiles`,
+      retention: retentionFor(config.logging.retentionDays),
+      removalPolicy,
+    });
+    const helperRole = new iam.Role(this, 'FilesHelperRole', {
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+      description: 'Muster web interface file deployment (CDK BucketDeployment helper)',
+    });
+    const site = new s3assets.Asset(this, 'SiteBuild', {
+      path: assetsPath,
+      exclude: ['config.json'],
+    });
+    const helperPolicy = new iam.Policy(this, 'FilesHelperPolicy', {
+      roles: [helperRole],
+      statements: [
+        // The site build, config.json and this stack's function code: .zip objects under the
+        // stack's own prefix. The stack's template there is .json and stays out of reach.
+        new iam.PolicyStatement({
+          actions: ['s3:GetObject'],
+          resources: [site.bucket.arnForObjects(`${prefix}*.zip`)],
+        }),
+        // List the site bucket to prune it, and read its tags: on delete, the helper leaves the
+        // files to the bucket's own removal when the bucket is tagged as owned by this stack.
+        new iam.PolicyStatement({
+          actions: ['s3:ListBucket', 's3:GetBucketTagging'],
+          resources: [this.bucket.bucketArn],
+        }),
+        new iam.PolicyStatement({
+          actions: ['s3:PutObject', 's3:DeleteObject', 's3:AbortMultipartUpload'],
+          resources: [this.bucket.arnForObjects('*')],
+        }),
+        new iam.PolicyStatement({
+          actions: ['cloudfront:CreateInvalidation', 'cloudfront:GetInvalidation'],
+          resources: [
+            `arn:${Aws.PARTITION}:cloudfront::${Aws.ACCOUNT_ID}:distribution/${this.distribution.distributionId}`,
+          ],
+        }),
+        new iam.PolicyStatement({
+          actions: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+          resources: [helperLogs.logGroupArn],
+        }),
+      ],
+    });
     const deployment = new s3deploy.BucketDeployment(this, 'Files', {
       destinationBucket: this.bucket,
       sources: [
-        s3deploy.Source.asset(assetsPath, { exclude: ['config.json'] }),
+        s3deploy.Source.bucket(site.bucket, site.s3ObjectKey),
         s3deploy.Source.jsonData('config.json', {
           apiUrl: ingestion.api.apiEndpoint,
           signInUrl,
@@ -221,42 +284,26 @@ export class WebStack extends Stack {
       distribution: this.distribution,
       distributionPaths: ['/*'],
       memoryLimit: 512,
+      role: helperRole.withoutPolicyUpdates(),
+      logGroup: helperLogs,
     });
-    // The deployment's helper function and role come from CDK and act only while CloudFormation
-    // deploys. Each wildcard is acknowledged separately, so a new one fails synth.
-    const helper = Validations.of(deployment.handlerRole);
-    helper.acknowledge({
-      id: 'AwsSolutions-IAM4[Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]',
-      reason:
-        "CDK's BucketDeployment helper writes its own logs through the basic execution policy.",
-    });
-    for (const action of ['s3:GetBucket*', 's3:GetObject*', 's3:List*'])
-      helper.acknowledge({
-        id: `AwsSolutions-IAM5[Action::${action}]`,
-        reason:
-          "CDK's BucketDeployment helper reads the build from the CDK asset bucket and lists the site bucket to prune old files.",
-      });
-    for (const action of ['s3:Abort*', 's3:DeleteObject*'])
-      helper.acknowledge({
-        id: `AwsSolutions-IAM5[Action::${action}]`,
-        reason: "CDK's BucketDeployment helper replaces and prunes files in this site bucket only.",
-      });
-    helper.acknowledge({
-      id: 'AwsSolutions-IAM5[Resource::<SiteE53D7754.Arn>/*]',
-      reason: 'Object-level access to this site bucket, which holds only the public static files.',
-    });
+    // The helper runs only once its policy is in place.
+    deployment.node.addDependency(helperPolicy);
+    const helper = Validations.of(helperPolicy);
     // cdk-nag prints the asset bucket with the real account and region when the stack has them.
     const account = Token.isUnresolved(this.account) ? '<AWS::AccountId>' : this.account;
     const region = Token.isUnresolved(this.region) ? '<AWS::Region>' : this.region;
+    const qualifier =
+      this.synthesizer.bootstrapQualifier ?? DefaultStackSynthesizer.DEFAULT_QUALIFIER;
     helper.acknowledge({
-      id: `AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:s3:::cdk-hnb659fds-assets-${account}-${region}/*]`,
+      id: 'AwsSolutions-IAM5[Resource::<SiteE53D7754.Arn>/*]',
       reason:
-        'Reads the uploaded build from the CDK bootstrap asset bucket; the grant covers the whole bucket (every CDK asset in this account and region). Only CloudFormation invokes the helper.',
+        'Write and prune the files of this site bucket only, which holds only the public static files.',
     });
     helper.acknowledge({
-      id: 'AwsSolutions-IAM5[Resource::*]',
+      id: `AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:s3:::cdk-${qualifier}-assets-${account}-${region}/${prefix}*.zip]`,
       reason:
-        "CDK's BucketDeployment helper grants cloudfront:CreateInvalidation and GetInvalidation on all resources; it invalidates only this distribution.",
+        "Read this stack's .zip uploads under its own prefix in CDK's asset bucket: the site build, config.json and the stack's function code, which is open-source code (CDK's helper and Muster's own). Reading by prefix lets a rollback reach the previous build.",
     });
     // The helper function is a stack-level singleton named Custom::CDKBucketDeployment<uuid>.
     // Acknowledge L1 on it alone, so any other function in this stack is still checked.
