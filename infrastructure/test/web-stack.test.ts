@@ -234,7 +234,13 @@ describe('web stack', () => {
     });
     const logsId = id('AWS::Logs::LogGroup', { LogGroupName: '/muster/test/websitefiles' });
     const distributionId = id('AWS::CloudFront::Distribution', {});
-    const resources = template.toJSON().Resources as Record<string, any>;
+    type Statement = { Action: string | string[]; Resource: unknown };
+    type Resource = {
+      Type: string;
+      Properties: Record<string, unknown> & { PolicyDocument?: { Statement: Statement[] } };
+      DependsOn?: string[];
+    };
+    const resources = template.toJSON().Resources as Record<string, Resource>;
 
     // The helper function runs as that role, logs to its own group, and the role has no managed
     // or inline policy: only the one policy below.
@@ -245,8 +251,8 @@ describe('web stack', () => {
     const helperFn = helperFns[0]![1];
     expect(helperFn.Properties.Role).toEqual({ 'Fn::GetAtt': [roleId, 'Arn'] });
     expect(helperFn.Properties.LoggingConfig).toEqual({ LogGroup: { Ref: logsId } });
-    expect(resources[roleId].Properties.ManagedPolicyArns).toBeUndefined();
-    expect(resources[roleId].Properties.Policies).toBeUndefined();
+    expect(resources[roleId]!.Properties.ManagedPolicyArns).toBeUndefined();
+    expect(resources[roleId]!.Properties.Policies).toBeUndefined();
     const attached = Object.entries(resources).filter(
       ([, r]) =>
         r.Type === 'AWS::IAM::Policy' && JSON.stringify(r.Properties.Roles).includes(`"${roleId}"`),
@@ -255,7 +261,8 @@ describe('web stack', () => {
     const [policyId, policy] = attached[0]!;
 
     const siteArn = { 'Fn::GetAtt': [siteId, 'Arn'] };
-    expect(policy.Properties.PolicyDocument.Statement).toEqual([
+    const statements = policy.Properties.PolicyDocument!.Statement;
+    expect(statements).toEqual([
       {
         Action: 's3:GetObject',
         Effect: 'Allow',
@@ -302,7 +309,7 @@ describe('web stack', () => {
       },
     ]);
     // No wildcard action, no bare '*' resource, and no bucket policy grants the helper anything.
-    for (const st of policy.Properties.PolicyDocument.Statement) {
+    for (const st of statements) {
       for (const a of [st.Action].flat()) expect(a, a).not.toContain('*');
       expect(st.Resource).not.toBe('*');
     }
