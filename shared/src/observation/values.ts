@@ -14,8 +14,6 @@ import { fixedIssueMessage } from './issues.js';
 const DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const DATETIME =
   /^(\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(\.\d{1,9})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
-// Deliberately simple: one @, no spaces, a dot in the domain. Exhaustive RFC 5322 is not the goal.
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const HOSTNAME_LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i;
 const MAC = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/;
 
@@ -55,6 +53,20 @@ export function toUtcTimestamp(v: string): string {
   const iso = d.toISOString();
   if (!/^\d{4}-/.test(iso)) return v; // expanded-year form: caller has already rejected it
   return iso.slice(0, 19) + '.' + fraction + 'Z';
+}
+
+/**
+ * An email address: one `@` with something before it, a dot inside the part after it, and no
+ * whitespace. This is the rule of the regular expression /^[^\s@]+@[^\s@]+\.[^\s@]+$/, checked
+ * in linear time. That expression backtracks: its time grows with the square of the input's
+ * length. Values are capped at LIMITS.maxValueBytes first, so it was never slow here, but the
+ * check should not depend on the cap. Deliberately simple: exhaustive RFC 5322 is not the goal.
+ */
+export function isValidEmail(v: string): boolean {
+  const at = v.indexOf('@');
+  if (at < 1 || v.includes('@', at + 1) || /\s/.test(v)) return false;
+  const dot = v.indexOf('.', at + 2);
+  return dot !== -1 && dot < v.length - 1;
 }
 
 export function isValidHostname(v: string): boolean {
@@ -186,7 +198,7 @@ function scalarProblem(
       return isValidDateTime(value) ? undefined : 'is not a valid RFC 3339 timestamp';
     case 'email':
       if (typeof value !== 'string') return 'expected an email address';
-      return EMAIL.test(value) ? lengthAndPattern(value, field) : 'is not an email address';
+      return isValidEmail(value) ? lengthAndPattern(value, field) : 'is not an email address';
     case 'uri':
       if (typeof value !== 'string') return 'expected a URI';
       return isValidUri(value) ? lengthAndPattern(value, field) : 'is not a URI';
