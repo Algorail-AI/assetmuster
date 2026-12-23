@@ -1,9 +1,10 @@
 name: security
 
-# CodeQL static analysis, secret scanning (gitleaks CLI), and dependency audit.
-# CodeQL needs GitHub code scanning enabled for the repository (free for public
-# repos). The GHAS_ENABLED repository variable gates it so a fork without code
-# scanning skips cleanly instead of failing red.
+# Secret scanning (gitleaks CLI) and dependency audit. CodeQL static analysis is not
+# in this file: it runs as GitHub code scanning's default setup, configured in the
+# repository's settings (JavaScript/TypeScript and the GitHub Actions workflows, with
+# the extended query suite). GitHub refuses results from a workflow's own CodeQL job
+# while default setup is on.
 on:
   push:
     branches: [main]
@@ -20,21 +21,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  codeql:
-    if: ${{ vars.GHAS_ENABLED == 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      security-events: write
-      actions: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        with:
-          languages: javascript-typescript
-          queries: security-extended
-      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-
   secrets:
     # gitleaks CLI, pinned by version and checksum. The gitleaks GitHub Action
     # requires a paid license for organization accounts; the binary does not.
