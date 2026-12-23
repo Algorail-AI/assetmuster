@@ -54,6 +54,10 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
     stack would be readable the same way.
   - If your CDK bootstrap bucket uses a customer-managed KMS key, the helper cannot read the
     build. CDK's own helper role could not either. Bootstrap with the default encryption.
+  - Versions before this one let Lambda create the helper's log group, with no expiry:
+    `/aws/lambda/<namePrefix>-<environment>-web-CustomCDKBucketDeploy…`. Upgrading leaves it
+    behind. Delete it, or give it a retention period, with `aws logs delete-log-group` or
+    `aws logs put-retention-policy`.
 - **A log bucket** for the distribution's access logs and the site bucket's, kept for
   `logging.retentionDays`.
   - The distribution's logs arrive under `cloudfront-v2/`, one folder per distribution and hour.
