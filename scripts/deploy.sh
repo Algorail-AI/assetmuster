@@ -254,7 +254,7 @@ served() {
   [[ -n $file && -f $site$file ]] || die "deployed, but this build's index.html names no hashed file to check"
   for f in /index.html "$file"; do
     rm -f "$TMP/served"
-    curl -fsS --proto =https --max-time 60 -o "$TMP/served" "$url$f" ||
+    curl -q -fsS --proto =https --max-time 60 -o "$TMP/served" "$url$f" ||
       die "deployed, but cannot fetch $url$f to check what the site serves"
     cmp -s "$TMP/served" "$site$f" ||
       die "deployed, but $url$f is not this build's: the site serves another build (docs/operations/web-interface.md, When a web stack update fails)"

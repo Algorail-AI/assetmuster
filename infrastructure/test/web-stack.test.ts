@@ -251,6 +251,10 @@ describe('web stack', () => {
     const helperFn = helperFns[0]![1];
     expect(helperFn.Properties.Role).toEqual({ 'Fn::GetAtt': [roleId, 'Arn'] });
     expect(helperFn.Properties.LoggingConfig).toEqual({ LogGroup: { Ref: logsId } });
+    // CDK's Python handler, which copies with the AWS CLI from its layer: the handler the policy
+    // below is written for (app.ts pins @aws-cdk/aws-s3-deployment:modernResource off).
+    expect(helperFn.Properties.Runtime).toMatch(/^python/);
+    expect(JSON.stringify(helperFn.Properties.Layers)).toContain('AwsCliLayer');
     expect(resources[roleId]!.Properties.ManagedPolicyArns).toBeUndefined();
     expect(resources[roleId]!.Properties.Policies).toBeUndefined();
     const attached = Object.entries(resources).filter(
@@ -279,7 +283,7 @@ describe('web stack', () => {
           ],
         },
       },
-      { Action: ['s3:GetBucketTagging', 's3:ListBucket'], Effect: 'Allow', Resource: siteArn },
+      { Action: 's3:ListBucket', Effect: 'Allow', Resource: siteArn },
       {
         Action: ['s3:AbortMultipartUpload', 's3:DeleteObject', 's3:PutObject'],
         Effect: 'Allow',

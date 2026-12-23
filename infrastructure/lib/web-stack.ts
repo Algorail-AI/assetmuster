@@ -254,10 +254,10 @@ export class WebStack extends Stack {
           actions: ['s3:GetObject'],
           resources: [site.bucket.arnForObjects(`${prefix}*.zip`)],
         }),
-        // List the site bucket to prune it, and read its tags: on delete, the helper leaves the
-        // files to the bucket's own removal when the bucket is tagged as owned by this stack.
+        // List the site bucket to prune it. A delete leaves the files (RetainOnDelete, CDK's
+        // default), so the helper never reads the bucket's tags; the bucket's own removal clears it.
         new iam.PolicyStatement({
-          actions: ['s3:ListBucket', 's3:GetBucketTagging'],
+          actions: ['s3:ListBucket'],
           resources: [this.bucket.bucketArn],
         }),
         new iam.PolicyStatement({

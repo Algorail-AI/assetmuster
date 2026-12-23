@@ -41,6 +41,10 @@ const REQUIRED_CONTEXT: Record<string, boolean | string> = {
   // The web stack reads the API and sign-in addresses from the ingestion stack. Strong references
   // (CloudFormation exports) stop the ingestion stack dropping them while the web stack uses them.
   '@aws-cdk/core:defaultCrossStackReferences': 'strong',
+  // The web deployment helper's policy (web-stack.ts) is written for CDK's Python handler,
+  // which copies with the AWS CLI. This flag would swap in another handler that needs other
+  // permissions; its immutable role would make that fail, so keep it off.
+  '@aws-cdk/aws-s3-deployment:modernResource': false,
 };
 
 /**

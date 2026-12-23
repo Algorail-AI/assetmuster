@@ -44,11 +44,14 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
     - create and read cache invalidations on this distribution;
     - write to its own log group, `/muster/<environment>/websitefiles`, kept for
       `logging.retentionDays`.
-  - **What that leaves.** Anyone allowed to invoke the helper (`lambda:InvokeFunction`) could
-    copy a `.zip` from under that prefix onto the public site. Those are the site's own builds
-    and open-source function code (CDK's helper and Muster's own), so nothing private. Code
-    of your own that you add to the web stack would be readable the same way. Keep that
-    permission to administrators.
+  - **What that leaves.** Anyone allowed to invoke the helper (`lambda:InvokeFunction`) can
+    change the site's code. The helper replaces text in the files it copies wherever its request
+    says, so they could alter `index.html` or the script, or put an older build back. The
+    browser would run that code as the site's own. Treat that permission as write access to the
+    site, and keep it to administrators. CDK's own helper role allowed the same. What the helper
+    can read under the prefix is the site's own builds and open-source function code (CDK's
+    helper and Muster's own), so nothing private; code of your own that you add to the web
+    stack would be readable the same way.
   - If your CDK bootstrap bucket uses a customer-managed KMS key, the helper cannot read the
     build. CDK's own helper role could not either. Bootstrap with the default encryption.
 - **A log bucket** for the distribution's access logs and the site bucket's, kept for

@@ -573,7 +573,7 @@ dep "$C/dev.json" deploy --all --refresh-site
 marker=$(sed -n -E 's/^SYNTH env=dev refresh=(.*)$/\1/p' "$LOG")
 [[ $rc -eq 0 && $marker =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$ && -n $(cdkline deploy) ]] &&
   grep -q "^AWS .*cloudformation describe-stacks --region us-east-1 --stack-name muster-dev-web --query .* --output json$" "$LOG" &&
-  [[ $(grep -c '^CURL ' "$LOG") -eq 2 ]] && grep -q '^CURL .* https://site.example.com/index.html$' "$LOG" &&
+  [[ $(grep -c '^CURL ' "$LOG") -eq 2 ]] && grep -q '^CURL -q .* https://site.example.com/index.html$' "$LOG" &&
   grep -q '^CURL .* https://site.example.com/assets/app-0a1b2c3d.js$' "$LOG" &&
   [[ $(<"$TMP/out") == *"the site at https://site.example.com serves this build"* ]] &&
   ok "--refresh-site hands synthesis a fresh marker, then checks the served page and a hashed file against the build" ||
