@@ -57,6 +57,8 @@ function tagInstallation(app: App, config: DeploymentConfig) {
 export interface BuildOptions {
   /** The built web interface. Defaults to frontend/dist in this repository. */
   webAssetsPath?: string;
+  /** scripts/deploy.sh --refresh-site's marker: the web deployment copies the build again. */
+  refreshSite?: string;
 }
 
 export function buildApp(
@@ -108,6 +110,7 @@ export function buildApp(
       ingestion,
       assetsPath:
         options.webAssetsPath ?? fileURLToPath(new URL('../../frontend/dist', import.meta.url)),
+      ...(options.refreshSite === undefined ? {} : { refreshSite: options.refreshSite }),
     });
     web.addDependency(ingestion);
   }

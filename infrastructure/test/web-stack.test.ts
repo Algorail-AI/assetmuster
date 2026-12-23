@@ -315,6 +315,44 @@ describe('web stack', () => {
   });
 });
 
+describe('web stack --refresh-site marker', () => {
+  const synth = (refreshSite?: string) =>
+    Template.fromStack(
+      buildApp(
+        parseConfig({ ...base, region: 'us-east-1', web: { hosting: true } }),
+        undefined,
+        refreshSite === undefined
+          ? { webAssetsPath: assets }
+          : { webAssetsPath: assets, refreshSite },
+      ).web!,
+    ).toJSON() as {
+      Resources: Record<string, { Type: string; Properties: Record<string, unknown> }>;
+    };
+
+  it('changes only one property of the web deployment', () => {
+    const plain = synth();
+    const marked = synth('20261223T120000Z-0a1b');
+    const [id, copy] = Object.entries(marked.Resources).find(
+      ([, r]) => r.Type === 'Custom::CDKBucketDeployment',
+    )!;
+    expect(copy.Properties.MusterRefreshSite).toBe('20261223T120000Z-0a1b');
+    delete copy.Properties.MusterRefreshSite;
+    expect(plain.Resources[id]!.Properties.MusterRefreshSite).toBeUndefined();
+    expect(marked).toEqual(plain);
+  }, 120_000);
+
+  it('refuses anything but a marker deploy.sh makes', () => {
+    for (const bad of [
+      '',
+      'yes',
+      '20261223T120000Z',
+      '20261223T120000Z-0A1B',
+      '20261223T120000Z-0a1b\n',
+    ])
+      expect(() => synth(bad), JSON.stringify(bad)).toThrow(/not a refresh marker/);
+  }, 120_000);
+});
+
 describe('web stack assets', () => {
   it("go under the stack's own prefix in CDK's asset bucket: the template as .json, the rest as .zip", () => {
     const built = buildApp(

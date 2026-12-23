@@ -12,4 +12,6 @@ if (!configPath) {
     'No deployment configuration. Set MUSTER_CONFIG=<path> or pass -c config=<path>. See infrastructure/config/dev.example.json.',
   );
 }
-buildApp(loadConfig(configPath), app);
+// scripts/deploy.sh --refresh-site sets this, so the web deployment copies the build again.
+const refreshSite = process.env.MUSTER_REFRESH_SITE;
+buildApp(loadConfig(configPath), app, refreshSite === undefined ? {} : { refreshSite });

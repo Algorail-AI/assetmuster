@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import {
   Aws,
   CfnOutput,
+  type CfnResource,
+  CustomResource,
   DefaultStackSynthesizer,
   Duration,
   RemovalPolicies,
@@ -39,6 +41,12 @@ export interface WebStackProps extends StackProps {
   ingestion: IngestionStack;
   /** The built interface: frontend/dist, produced by `pnpm --filter @muster/frontend build`. */
   assetsPath: string;
+  /**
+   * scripts/deploy.sh --refresh-site's marker. The web deployment carries it as one extra property,
+   * which its helper ignores, so CloudFormation updates the deployment and the helper copies the
+   * build to the site again even when nothing else changed.
+   */
+  refreshSite?: string;
 }
 
 /**
@@ -289,6 +297,18 @@ export class WebStack extends Stack {
     });
     // The helper runs only once its policy is in place.
     deployment.node.addDependency(helperPolicy);
+    if (props.refreshSite !== undefined) {
+      if (!/^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$/.test(props.refreshSite))
+        throw new Error(
+          `MUSTER_REFRESH_SITE is not a refresh marker (scripts/deploy.sh --refresh-site sets it): ${JSON.stringify(props.refreshSite)}`,
+        );
+      const copies = deployment.node.children.filter((c) => c instanceof CustomResource);
+      if (copies.length !== 1) throw new Error('BucketDeployment custom resource not found');
+      (copies[0]!.node.defaultChild as CfnResource).addPropertyOverride(
+        'MusterRefreshSite',
+        props.refreshSite,
+      );
+    }
     const helper = Validations.of(helperPolicy);
     // cdk-nag prints the asset bucket with the real account and region when the stack has them.
     const account = Token.isUnresolved(this.account) ? '<AWS::AccountId>' : this.account;
