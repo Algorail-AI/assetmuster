@@ -24,10 +24,3 @@ updates:
       interval: 'weekly'
       day: 'monday'
     open-pull-requests-limit: 5
-    # CodeQL refuses to run when its init and analyze steps are different versions, so their
-    # updates must land in one commit. Pinned by commit, each step is its own dependency
-    # (github/codeql-action/init, .../analyze); a tag reference would be plain
-    # github/codeql-action. The slash keeps other repositories with that prefix out.
-    groups:
-      codeql-action:
-        patterns: ['github/codeql-action', 'github/codeql-action/*']
