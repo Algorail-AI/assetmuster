@@ -162,16 +162,21 @@ AWSARGS=(--profile <your deploy profile> --region "$(jq -r .region "$CONFIG")")
 STACK=$(aws "${AWSARGS[@]}" cloudformation describe-stacks --stack-name <namePrefix>-<environment>-web \
   --query 'Stacks[0].StackId' --output text)
 echo "$STACK"   # the account in it must be the configuration's
-# Why the rollback stopped: expect only the web deployment (Custom::CDKBucketDeployment),
-# failing to copy the earlier build from CDK's asset bucket.
-aws "${AWSARGS[@]}" cloudformation describe-stack-events --stack-name "$STACK" --max-items 50 \
-  --query "StackEvents[?ResourceStatus=='UPDATE_FAILED'].[LogicalResourceId,ResourceType,ResourceStatusReason]" --output text
+# Every failure, and the stack's own steps, newest first (see below).
+aws "${AWSARGS[@]}" cloudformation describe-stack-events --stack-name "$STACK" --max-items 500 \
+  --query "StackEvents[?contains(ResourceStatus, 'FAILED') || ResourceType=='AWS::CloudFormation::Stack'].[Timestamp,LogicalResourceId,ResourceType,ResourceStatus,ResourceStatusReason]" \
+  --output text
 aws "${AWSARGS[@]}" cloudformation continue-update-rollback --stack-name "$STACK" --resources-to-skip <that logical ID>
 aws "${AWSARGS[@]}" cloudformation wait stack-rollback-complete --stack-name "$STACK"
 scripts/deploy.sh "$CONFIG" deploy <namePrefix>-<environment>-web --profile <your deploy profile> --refresh-site
 ```
 
-If any other resource failed, do not skip it: find out why first.
+The events come newest first. Read down to the stack's own `UPDATE_ROLLBACK_IN_PROGRESS` line,
+where the rollback began (raise `--max-items` if the list stops before it). Above that line, the
+only failure must be the web deployment (`Custom::CDKBucketDeployment`), failing to copy the
+earlier build from CDK's asset bucket: its logical ID is the one to skip. If anything else
+failed during the rollback, do not skip it: find out why first. Below that line is what made
+the update fail in the first place; put that right before you deploy again.
 
 For a checked configuration, add `--commit <ref>` before the configuration to deploy the commit
 you mean, as for any rollback. That commit must have `--refresh-site` (this version or later):
@@ -180,8 +185,8 @@ copy. To go back to an older interface, deploy a commit that has both, such as a
 main.
 
 `--refresh-site` makes the deploy copy the build to the site even when nothing else changed. It
-checks, before deploying, that the build carries its request. It then fetches the site's `index.html` and one hashed file the build names, and compares them with
-the build it uploaded. If they differ, cannot be fetched, or the stack gives no address, it says
+checks, before deploying, that the build carries its request. It then fetches the site's
+`index.html` and one hashed file the build names, and compares them with the build it uploaded. If they differ, cannot be fetched, or the stack gives no address, it says
 so and exits with code 2, after the deploy. Use it whenever you doubt the site holds the build
 the stack describes.
 
