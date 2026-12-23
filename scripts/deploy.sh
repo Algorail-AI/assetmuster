@@ -14,8 +14,9 @@
 # --switch inventory:FROM:TO with --rebuild-run RUN-ID for deploy (scripts/check-deployed.sh).
 # --refresh-site, for a deploy that includes the web stack, makes the web deployment copy this
 # build to the site even when nothing else changed, then fetches the site's index.html and one
-# hashed file it names and compares them with the build just uploaded (the deployment guide says
-# when: after a web rollback CloudFormation had to complete by skipping that copy). bootstrap takes no target: it bootstraps the account and region the
+# hashed file it names and compares them with the build just uploaded (docs/operations/
+# web-interface.md says when: after a web rollback CloudFormation had to complete by skipping
+# that copy). bootstrap takes no target: it bootstraps the account and region the
 # configuration names (with --copy, the evidence copy's). CDK reads the app even to bootstrap, so
 # bootstrap synthesizes the main app first, as deploy does. diff compares templates only, so it
 # changes nothing in AWS.
@@ -256,7 +257,7 @@ served() {
     curl -fsS --proto =https --max-time 60 -o "$TMP/served" "$url$f" ||
       die "deployed, but cannot fetch $url$f to check what the site serves"
     cmp -s "$TMP/served" "$site$f" ||
-      die "deployed, but $url$f is not this build's: the site serves another build (see the deployment guide, Web interface)"
+      die "deployed, but $url$f is not this build's: the site serves another build (docs/operations/web-interface.md, When a web stack update fails)"
   done
   note "the site at $url serves this build"
 }
