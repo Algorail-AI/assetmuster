@@ -70,11 +70,15 @@ case " $* " in
       [[ -e $FLAGS/genlink ]] && rm "$out/asset.bbbb/config.json" && ln -s /etc/hostname "$out/asset.bbbb/config.json"
       [[ -e $FLAGS/gennewline ]] && mv "$out/asset.bbbb/config.json" "$out/asset.bbbb/config.json"$'\n'
       # rekey: the fresh build is staged, but uploaded under another name than the template reads.
-      key=aaaa.zip; [[ -e $FLAGS/rekey ]] && key=elsewhere.zip
-      jq -n '{Resources: {Files: {Type: "Custom::CDKBucketDeployment", Properties: {SourceBucketNames: ["assets-bucket", "assets-bucket"], SourceObjectKeys: ["aaaa.zip", "bbbb.zip"]}}}}' > "$out/$p-web.template.json"
-      jq -n --arg key "$key" '{files: {
+      # The uploads go under the web stack's prefix, as CDK writes them. nomarker: the app ignores
+      # --refresh-site's marker, as a commit from before it would.
+      key=$p-web/aaaa.zip; [[ -e $FLAGS/rekey ]] && key=$p-web/elsewhere.zip
+      mark=${MUSTER_REFRESH_SITE:-}; [[ -e $FLAGS/nomarker ]] && mark=''
+      jq -n --arg w "$p-web/" --arg m "$mark" '{Resources: {Files: {Type: "Custom::CDKBucketDeployment", Properties: ({SourceBucketNames: ["assets-bucket", "assets-bucket"],
+        SourceObjectKeys: ["\($w)aaaa.zip", "\($w)bbbb.zip"]} + if $m == "" then {} else {MusterRefreshSite: $m} end)}}}' > "$out/$p-web.template.json"
+      jq -n --arg key "$key" --arg w "$p-web/" '{files: {
         aaaa: {source: {path: "asset.aaaa", packaging: "zip"}, destinations: {d: {bucketName: "assets-bucket", objectKey: $key}}},
-        bbbb: {source: {path: "asset.bbbb", packaging: "zip"}, destinations: {d: {bucketName: "assets-bucket", objectKey: "bbbb.zip"}}}}}' > "$out/$p-web.assets.json"
+        bbbb: {source: {path: "asset.bbbb", packaging: "zip"}, destinations: {d: {bucketName: "assets-bucket", objectKey: "\($w)bbbb.zip"}}}}}' > "$out/$p-web.assets.json"
     fi
     echo '{"Resources": {}}' > "$out/$p-storage.template.json"
     jq -n --arg p "$p" --arg env "aws://$(jq -r '.account // "unknown-account"' "$MUSTER_CONFIG")/$(jq -r '.region // "unknown-region"' "$MUSTER_CONFIG")" \
@@ -120,11 +124,13 @@ cat > "$TMP/bin/curl" <<'EOF'
 base="$(cd "$(dirname "$0")/.." && pwd)"
 out='' prev='' url=''
 for a in "$@"; do [[ $prev == -o ]] && out=$a; prev=$a; url=$a; done
-echo "CURL $*" >> "$base/log"
+echo "CURL secret=${AWS_SECRET_ACCESS_KEY:+set} fn=$(declare -F leakfn) :: $*" >> "$base/log"
 [[ -e $base/flags/curlfail ]] && exit 22
 path=${url#https://site.example.com}
 [[ $path != "$url" && -n $out ]] || exit 22
-if [[ -e $base/flags/servedstale && $path == /index.html ]]; then echo stale > "$out"; else cp "$(<"$base/distpath")$path" "$out" || exit 22; fi
+if [[ -e $base/flags/servedstale && $path == /index.html ]] || [[ -e $base/flags/servedstaleasset && $path == /assets/* ]]; then
+  echo stale > "$out"
+else cp "$(<"$base/distpath")$path" "$out" || exit 22; fi
 EOF
 cat > "$TMP/bin/env" <<'EOF'
 #!/bin/bash
@@ -569,24 +575,40 @@ dep "$C/dev.json" destroy --all --force --refresh-site; refused "--refresh-site 
 cfg "$C/dev-noweb.json" '.environment = "dev" | .removalPolicy = "destroy" | .web.hosting = false'
 dep "$C/dev-noweb.json" deploy --all --refresh-site; refused "--refresh-site without web hosting" "needs web.hosting"
 dep "$C/dev.json" deploy muster-dev-storage --refresh-site; refused "--refresh-site without the web stack" "needs muster-dev-web in this deploy"
+dep "$C/dev.json" deploy muster-dev-storage --profile muster-dev-web --refresh-site
+refused "--refresh-site with the web stack's name only as a profile" "needs muster-dev-web in this deploy"
 dep "$C/dev.json" deploy --all --refresh-site
 marker=$(sed -n -E 's/^SYNTH env=dev refresh=(.*)$/\1/p' "$LOG")
 [[ $rc -eq 0 && $marker =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$ && -n $(cdkline deploy) ]] &&
   grep -q "^AWS .*cloudformation describe-stacks --region us-east-1 --stack-name muster-dev-web --query .* --output json$" "$LOG" &&
-  [[ $(grep -c '^CURL ' "$LOG") -eq 2 ]] && grep -q '^CURL -q .* https://site.example.com/index.html$' "$LOG" &&
-  grep -q '^CURL .* https://site.example.com/assets/app-0a1b2c3d.js$' "$LOG" &&
+  [[ $(grep -c '^CURL ' "$LOG") -eq 2 ]] && grep -q '^CURL .* :: -q .* https://site.example.com/index.html$' "$LOG" &&
+  grep -q '^CURL .* :: -q .* https://site.example.com/assets/app-0a1b2c3d.js$' "$LOG" &&
   [[ $(<"$TMP/out") == *"the site at https://site.example.com serves this build"* ]] &&
   ok "--refresh-site hands synthesis a fresh marker, then checks the served page and a hashed file against the build" ||
   bad "refresh ($rc): $marker // $(tail -3 "$TMP/out")"
 dep "$C/dev.json" deploy --all
 [[ $rc -eq 0 && $(grep -c '^SYNTH env=dev refresh=$' "$LOG") -eq 1 && $(grep -c '^CURL ' "$LOG") -eq 0 ]] &&
   ok "without --refresh-site, no marker and no fetch" || bad "no refresh ($rc): $(grep -E '^(SYNTH|CURL)' "$LOG")"
-dep "$C/staging.json" deploy muster-staging-web --profile ops --refresh-site
+# A checked configuration fetches in the cleaned environment: no AWS secret, no function of yours,
+# and the real curl even when a function by that name is exported.
+leakfn() { :; }; eval "curl() { echo FNCURL >> '$LOG'; }"; export -f leakfn curl
+AWS_SECRET_ACCESS_KEY=TopSecretValue1 dep "$C/staging.json" deploy muster-staging-web --profile ops --refresh-site
+export -n -f leakfn curl; unset -f leakfn curl
 [[ $rc -eq 0 && $(<"$TMP/out") == *"serves this build"* ]] &&
   grep -q "^AWS aws=.*:: --profile ops cloudformation describe-stacks .*--stack-name muster-staging-web " "$LOG" &&
-  ok "--refresh-site on a checked configuration, the web stack named, asks with the profile CDK used" ||
-  bad "refresh named ($rc): $(grep '^AWS .*--query' "$LOG") // $(tail -2 "$TMP/out")"
-for flag in servedstale curlfail noweburl; do
+  [[ $(grep -c '^CURL secret= fn= :: -q ' "$LOG") -eq 2 ]] && ! grep -q FNCURL "$LOG" &&
+  ok "--refresh-site on a checked configuration, the web stack named, asks with the profile CDK used and fetches in a clean environment" ||
+  bad "refresh named ($rc): $(grep -E '^(AWS .*--query|CURL|FNCURL)' "$LOG") // $(tail -2 "$TMP/out")"
+# A build whose web deployment ignores the marker (a commit from before --refresh-site) is not deployed.
+touch "$FLAGS/nomarker"
+for cfgf in dev staging; do
+  dep "$C/$cfgf.json" deploy --all --refresh-site
+  [[ $rc -eq 2 && -z $(cdkline deploy) && $(grep -c '^CURL ' "$LOG") -eq 0 &&
+    $(tail -1 "$TMP/out") == *"does not carry the --refresh-site marker"*"nothing deployed" ]] &&
+    ok "--refresh-site stops before deploying a build without its marker ($cfgf)" || bad "nomarker $cfgf ($rc): $(tail -1 "$TMP/out")"
+done
+rm -f "$FLAGS/nomarker"
+for flag in servedstale servedstaleasset curlfail noweburl; do
   touch "$FLAGS/$flag"; dep "$C/dev.json" deploy --all --refresh-site; rm -f "$FLAGS/$flag"
   [[ $rc -eq 2 && -n $(cdkline deploy) && $(tail -1 "$TMP/out") == "deploy: deployed, but "* ]] &&
     ok "--refresh-site fails, after the deploy, when the site cannot be shown to serve this build ($flag)" ||

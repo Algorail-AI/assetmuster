@@ -58,6 +58,13 @@ describe('web stack', () => {
     expect(findings).toEqual([]);
   });
 
+  it("deletes the deployment helper's log group with the stack, under destroy", () => {
+    template.hasResource('AWS::Logs::LogGroup', {
+      Properties: { LogGroupName: '/muster/test/websitefiles' },
+      DeletionPolicy: 'Delete',
+    });
+  });
+
   it('still passes cdk-nag when the account and region are known (as in a real deployment)', () => {
     const built = buildApp(
       parseConfig({
@@ -324,6 +331,30 @@ describe('web stack', () => {
     const deployments = Object.values(template.findResources('Custom::CDKBucketDeployment'));
     expect(deployments[0]!.DependsOn).toContain(policyId);
   });
+});
+
+describe('web deployment helper log group, under retain', () => {
+  // Kept on delete and replacement, but removed when the update that creates it rolls back: a
+  // group left behind would stop the next try, which creates it by name again.
+  it('is removed only when the update that creates it rolls back', () => {
+    const template = Template.fromStack(
+      buildApp(
+        parseConfig({
+          ...base,
+          removalPolicy: 'retain',
+          region: 'us-east-1',
+          web: { hosting: true },
+        }),
+        undefined,
+        { webAssetsPath: assets },
+      ).web!,
+    );
+    template.hasResource('AWS::Logs::LogGroup', {
+      Properties: { LogGroupName: '/muster/test/websitefiles' },
+      DeletionPolicy: 'RetainExceptOnCreate',
+      UpdateReplacePolicy: 'Retain',
+    });
+  }, 120_000);
 });
 
 describe('web stack --refresh-site marker', () => {

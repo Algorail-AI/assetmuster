@@ -235,7 +235,10 @@ export class WebStack extends Stack {
     const helperLogs = new awslogs.LogGroup(this, 'FilesHelperLogs', {
       logGroupName: `/muster/${config.environment}/websitefiles`,
       retention: retentionFor(config.logging.retentionDays),
-      removalPolicy,
+      // Under retain, kept on delete and replacement, but removed when the update that creates it
+      // rolls back (RetainExceptOnCreate): a group left behind would stop the next try, which
+      // creates it by name again.
+      removalPolicy: destroy ? removalPolicy : RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE,
     });
     const helperRole = new iam.Role(this, 'FilesHelperRole', {
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),

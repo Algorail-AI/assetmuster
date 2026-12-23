@@ -40,7 +40,7 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
   - **What IAM allows the helper.** It runs as a role of its own, which CDK cannot add to, with
     no managed policy. It may:
     - read `.zip` objects under that prefix, and nothing else in the asset bucket;
-    - list the site bucket and read its tags, and write and delete files in it;
+    - list the site bucket, and write and delete files in it;
     - create and read cache invalidations on this distribution;
     - write to its own log group, `/muster/<environment>/websitefiles`, kept for
       `logging.retentionDays`.
@@ -151,22 +151,36 @@ rolls back. Its rollback cannot read the earlier build, which was uploaded witho
 so the stack stops in `UPDATE_ROLLBACK_FAILED`.
 
 To finish the rollback, skip the helper's resource. The site may then hold the newer build while
-the stack describes the older one. Then copy the build you mean to run back onto the site:
+the stack describes the older one. Then copy the build you mean to run back onto the site.
+
+Run each command with the profile you deploy with and the configuration's region, and name the
+stack by its full ID, so every step reaches the installation that failed:
 
 ```bash
-STACK=<namePrefix>-<environment>-web
-aws cloudformation describe-stack-resources --stack-name "$STACK" \
-  --query "StackResources[?ResourceType=='Custom::CDKBucketDeployment'].LogicalResourceId" --output text
-aws cloudformation continue-update-rollback --stack-name "$STACK" --resources-to-skip <that logical ID>
-aws cloudformation wait stack-rollback-complete --stack-name "$STACK"
-scripts/deploy.sh infrastructure/config/<env>.json deploy "$STACK" --refresh-site
+CONFIG=infrastructure/config/<env>.json
+AWSARGS=(--profile <your deploy profile> --region "$(jq -r .region "$CONFIG")")
+STACK=$(aws "${AWSARGS[@]}" cloudformation describe-stacks --stack-name <namePrefix>-<environment>-web \
+  --query 'Stacks[0].StackId' --output text)
+echo "$STACK"   # the account in it must be the configuration's
+# Why the rollback stopped: expect only the web deployment (Custom::CDKBucketDeployment),
+# failing to copy the earlier build from CDK's asset bucket.
+aws "${AWSARGS[@]}" cloudformation describe-stack-events --stack-name "$STACK" --max-items 50 \
+  --query "StackEvents[?ResourceStatus=='UPDATE_FAILED'].[LogicalResourceId,ResourceType,ResourceStatusReason]" --output text
+aws "${AWSARGS[@]}" cloudformation continue-update-rollback --stack-name "$STACK" --resources-to-skip <that logical ID>
+aws "${AWSARGS[@]}" cloudformation wait stack-rollback-complete --stack-name "$STACK"
+scripts/deploy.sh "$CONFIG" deploy <namePrefix>-<environment>-web --profile <your deploy profile> --refresh-site
 ```
 
+If any other resource failed, do not skip it: find out why first.
+
 For a checked configuration, add `--commit <ref>` before the configuration to deploy the commit
-you mean, as for any rollback.
+you mean, as for any rollback. That commit must have `--refresh-site` (this version or later):
+an older build ignores the request, and `deploy.sh` refuses it rather than deploy without the
+copy. To go back to an older interface, deploy a commit that has both, such as a revert on
+main.
 
 `--refresh-site` makes the deploy copy the build to the site even when nothing else changed. It
-then fetches the site's `index.html` and one hashed file the build names, and compares them with
+checks, before deploying, that the build carries its request. It then fetches the site's `index.html` and one hashed file the build names, and compares them with
 the build it uploaded. If they differ, cannot be fetched, or the stack gives no address, it says
 so and exits with code 2, after the deploy. Use it whenever you doubt the site holds the build
 the stack describes.
