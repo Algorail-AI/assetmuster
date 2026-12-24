@@ -264,6 +264,11 @@ describe('evidence copy check handler', () => {
       statuses: {},
     });
     expect(JSON.parse(lines[0]!).EvidenceCopyHealthy).toBe(0);
+    for (const prefix of ['muster', 'other'])
+      expect(JSON.parse(emfLine({ prefix, environment: 'dev' }, true, 1))).toMatchObject({
+        Prefix: prefix,
+        Environment: 'dev',
+      });
     expect(emfLine({ prefix: 'other', environment: 'dev' }, true, 1)).toContain(
       '"EvidenceCopyHealthy":1',
     );

@@ -19,9 +19,12 @@ cat > "$TMPD/bin/aws" <<'EOF'
 echo "$*" >> "$AWS_LOG"
 case "$*" in
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
-  *muster:prefix*) printf '%b\n' "${STUB_OWNER-muster\\tdev}" ;;
-  *RemergeFunctionName*) echo "${STUB_FUNCTION-muster-dev-remerge}" ;;
-  *Paused*) echo "${STUB_PAUSED:-false}" ;;
+  *describe-stacks*)
+    [[ -z "${STUB_NOSTACK:-}" ]] || { echo "An error occurred (Throttling)" >&2; exit 254; }
+    owner=${STUB_OWNER-muster dev}
+    jq -n --arg p "${owner% *}" --arg e "${owner#* }" --arg f "${STUB_FUNCTION-muster-dev-remerge}" --arg z "${STUB_PAUSED:-false}" \
+      '{Stacks: [{Tags: [{Key: "muster:prefix", Value: $p}, {Key: "muster:environment", Value: $e}] | map(select(.Value != "-")),
+        Outputs: [{OutputKey: "Paused", OutputValue: $z}, {OutputKey: "RemergeFunctionName", OutputValue: $f}] | map(select(.OutputValue != ""))}]}' ;;
   *"lambda invoke"*)
     if [[ -n "${STUB_THROTTLED:-}" ]]; then
       echo "An error occurred (TooManyRequestsException) when calling the Invoke operation: Rate Exceeded." >&2
@@ -61,17 +64,21 @@ STUB_ACCOUNT=999999999999 run
 [[ $rc -eq 2 && "$out" == *"not 123456789012"* ]] && ! grep -q "lambda invoke\|describe-stacks" "$AWS_LOG" &&
   ok "credentials for another account are refused before anything is read or invoked" || bad "account (rc=$rc)"
 
-for owner in 'mus\tter-dev' 'None\tdev' 'muster\tNone'; do
+for owner in 'muster-dev x' 'other dev' '- dev' 'muster -' '- -'; do
   STUB_OWNER=$owner run
   [[ $rc -eq 2 && "$out" == *"is not tagged as prefix muster, environment dev"* ]] && ! grep -q "lambda invoke" "$AWS_LOG" &&
     ok "another installation's stack of the same name is refused ($owner)" || bad "owner $owner (rc=$rc): $out"
 done
 
+STUB_NOSTACK=1 run
+[[ $rc -eq 2 && "$out" == *"cannot read stack muster-dev-processing"* ]] && ! grep -q "lambda invoke" "$AWS_LOG" &&
+  ok "a stack that cannot be read runs nothing" || bad "unreadable stack (rc=$rc): $out"
+
 STUB_REPORT='not json' run
 [[ $rc -eq 1 && "$out" == *"report is not what the pass returns"* ]] && ok "a report that is not the pass's fails" ||
   bad "bad report (rc=$rc): $out"
 
-STUB_FUNCTION=None run
+STUB_FUNCTION='' run
 [[ $rc -eq 2 && "$out" == *"is processing enabled"* ]] && ! grep -q "lambda invoke" "$AWS_LOG" &&
   ok "no deployed pass is refused before any invoke" || bad "no function (rc=$rc)"
 

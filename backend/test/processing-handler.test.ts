@@ -51,34 +51,37 @@ describe('processing stream handler', () => {
 });
 
 describe('processing metrics', () => {
-  it('writes one embedded-metric line, and nothing when there is nothing to report', async () => {
-    const { count, processingEmfWriter } = await import('../src/processing/metrics.js');
-    const lines: string[] = [];
-    const write = processingEmfWriter(
-      { prefix: 'other', environment: 'dev' },
-      (l) => lines.push(l),
-      () => 7,
-    );
-    const tally = {};
-    count(tally, 'ResolvedNew');
-    count(tally, 'ResolvedNew', 2);
-    write(tally);
-    write({});
-    expect(lines).toHaveLength(1);
-    expect(JSON.parse(lines[0]!)).toMatchObject({
-      _aws: {
-        Timestamp: 7,
-        CloudWatchMetrics: [
-          {
-            Namespace: 'Muster/Processing',
-            Dimensions: [['Prefix', 'Environment']],
-            Metrics: [{ Name: 'ResolvedNew', Unit: 'Count' }],
-          },
-        ],
-      },
-      Prefix: 'other',
-      Environment: 'dev',
-      ResolvedNew: 3,
-    });
-  });
+  it.each(['muster', 'other'])(
+    'writes one embedded-metric line for prefix %s, and nothing when there is nothing to report',
+    async (prefix) => {
+      const { count, processingEmfWriter } = await import('../src/processing/metrics.js');
+      const lines: string[] = [];
+      const write = processingEmfWriter(
+        { prefix, environment: 'dev' },
+        (l) => lines.push(l),
+        () => 7,
+      );
+      const tally = {};
+      count(tally, 'ResolvedNew');
+      count(tally, 'ResolvedNew', 2);
+      write(tally);
+      write({});
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toMatchObject({
+        _aws: {
+          Timestamp: 7,
+          CloudWatchMetrics: [
+            {
+              Namespace: 'Muster/Processing',
+              Dimensions: [['Prefix', 'Environment']],
+              Metrics: [{ Name: 'ResolvedNew', Unit: 'Count' }],
+            },
+          ],
+        },
+        Prefix: prefix,
+        Environment: 'dev',
+        ResolvedNew: 3,
+      });
+    },
+  );
 });

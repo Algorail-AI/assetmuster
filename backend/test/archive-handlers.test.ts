@@ -155,33 +155,36 @@ describe('archiver handler', () => {
 });
 
 describe('emfWriter', () => {
-  it('writes one embedded-metric-format line with the prefix and environment dimensions', () => {
-    const lines: string[] = [];
-    emfWriter(
-      { prefix: 'other', environment: 'dev' },
-      (l) => lines.push(l),
-      () => 42,
-    )({ Confirmations: 3, Failures: 0 });
-    emfWriter({ prefix: 'other', environment: 'dev' }, (l) => lines.push(l))({});
-    expect(lines).toHaveLength(1);
-    expect(JSON.parse(lines[0]!)).toEqual({
-      _aws: {
-        Timestamp: 42,
-        CloudWatchMetrics: [
-          {
-            Namespace: ARCHIVE_METRIC_NAMESPACE,
-            Dimensions: [['Prefix', 'Environment']],
-            Metrics: [
-              { Name: 'Confirmations', Unit: 'Count' },
-              { Name: 'Failures', Unit: 'Count' },
-            ],
-          },
-        ],
-      },
-      Prefix: 'other',
-      Environment: 'dev',
-      Confirmations: 3,
-      Failures: 0,
-    });
-  });
+  it.each(['muster', 'other'])(
+    'writes one embedded-metric-format line with the prefix and environment dimensions (%s)',
+    (prefix) => {
+      const lines: string[] = [];
+      emfWriter(
+        { prefix, environment: 'dev' },
+        (l) => lines.push(l),
+        () => 42,
+      )({ Confirmations: 3, Failures: 0 });
+      emfWriter({ prefix, environment: 'dev' }, (l) => lines.push(l))({});
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toEqual({
+        _aws: {
+          Timestamp: 42,
+          CloudWatchMetrics: [
+            {
+              Namespace: ARCHIVE_METRIC_NAMESPACE,
+              Dimensions: [['Prefix', 'Environment']],
+              Metrics: [
+                { Name: 'Confirmations', Unit: 'Count' },
+                { Name: 'Failures', Unit: 'Count' },
+              ],
+            },
+          ],
+        },
+        Prefix: prefix,
+        Environment: 'dev',
+        Confirmations: 3,
+        Failures: 0,
+      });
+    },
+  );
 });

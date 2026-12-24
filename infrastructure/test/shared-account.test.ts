@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Stack } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
@@ -69,6 +69,25 @@ const LOCAL = new Set([
   'AWS::CloudWatch::Alarm MetricName',
 ]);
 
+/** A name as CloudFormation would build it in the one account and region both installations use. */
+const PSEUDO: Record<string, string> = {
+  'AWS::AccountId': base.account,
+  'AWS::Region': base.region,
+  'AWS::Partition': 'aws',
+};
+function resolved(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(resolved);
+  if (v === null || typeof v !== 'object') return v;
+  const o = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolved(x)]));
+  if (typeof o.Ref === 'string' && o.Ref in PSEUDO) return PSEUDO[o.Ref];
+  const join = o['Fn::Join'] as [string, unknown[]] | undefined;
+  if (join?.[1].every((x) => typeof x === 'string')) return join[1].join(join[0]);
+  const sub = o['Fn::Sub'];
+  if (typeof sub === 'string')
+    return sub.replace(/\$\{(AWS::\w+)\}/g, (all, n) => PSEUDO[n] ?? all);
+  return o;
+}
+
 /**
  * Every fixed name a template gives a resource, as `type property value`. A name built from the
  * account or region is fixed too: both installations share those.
@@ -81,7 +100,7 @@ const names = (i: Pick<Installation, 'resources'>) =>
       ...(Properties.ResponseHeadersPolicyConfig as object | undefined),
     })
       .filter(([key, v]) => /(^Name|Name|^Domain)$/.test(key) && !LOCAL.has(`${Type} ${key}`) && v)
-      .map(([key, v]) => `${Type} ${key} ${JSON.stringify(v)}`)
+      .map(([key, v]) => `${Type} ${key} ${JSON.stringify(resolved(v))}`)
       // A reference to another resource of the same stack is not a fixed name.
       .filter((n) => !/"Ref":"(?!AWS::)|"Fn::GetAtt"/.test(n)),
   );
@@ -131,14 +150,13 @@ describe('two installations sharing an account, region and environment name', ()
   it('would see a shared name, one built from the account or nested included', () => {
     const seen = (Type: string, Properties: Record<string, unknown>) =>
       names({ resources: [{ stack: 's', id: 'r', resource: { Type, Properties } }] });
-    expect(
-      seen('AWS::S3::Bucket', { BucketName: { 'Fn::Sub': 'logs-${AWS::AccountId}' } }),
-    ).toHaveLength(1);
-    expect(
-      seen('AWS::S3::Bucket', {
-        BucketName: { 'Fn::Join': ['-', ['logs', { Ref: 'AWS::AccountId' }]] },
-      }),
-    ).toHaveLength(1);
+    const written = [
+      'logs-123456789012',
+      { 'Fn::Sub': 'logs-${AWS::AccountId}' },
+      { 'Fn::Join': ['-', ['logs', { Ref: 'AWS::AccountId' }]] },
+    ].map((BucketName) => seen('AWS::S3::Bucket', { BucketName }));
+    // One bucket, however its name is written.
+    for (const w of written) expect(w).toEqual(['AWS::S3::Bucket BucketName "logs-123456789012"']);
     expect(
       seen('AWS::CloudFront::ResponseHeadersPolicy', {
         ResponseHeadersPolicyConfig: { Name: 'x' },
@@ -232,6 +250,14 @@ describe('the shared rules', () => {
       });
       expect(got.trim()).toBe(logGroupName({ namePrefix, environment }, 'api-access'));
     }
+  });
+
+  it('are the only place a script names a log group', () => {
+    const scripts = new URL('../../scripts/', import.meta.url);
+    const named = readdirSync(scripts)
+      .filter((f) => f.endsWith('.sh') && !f.startsWith('test-') && f !== 'log-names.sh')
+      .filter((f) => /["' ]\/muster\//.test(readFileSync(new URL(f, scripts), 'utf8')));
+    expect(named).toEqual([]);
   });
 
   it('never give two installations one log group, even when a prefix is another’s environment', () => {

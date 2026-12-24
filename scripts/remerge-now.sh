@@ -42,19 +42,17 @@ ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
 CALLER=$(aws sts get-caller-identity --query Account --output text) || die "no AWS credentials"
 [[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, not $ACCOUNT"
 
-output() {
-  aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
-    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
-}
 # `muster-qa` with `dev` and `muster` with `qa-dev` give one stack name: the tags say whose it is.
-OWNER=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
-  --query "Stacks[0].[Tags[?Key=='muster:prefix']|[0].Value, Tags[?Key=='muster:environment']|[0].Value]" \
-  --output text 2>/dev/null) || OWNER=""
-[[ -z "$OWNER" || "$OWNER" == "$PREFIX"$'\t'"$ENVIRONMENT" ]] ||
-  die "stack $PREFIX-$ENVIRONMENT-processing is not tagged as prefix $PREFIX, environment $ENVIRONMENT; nothing run"
-FUNCTION=$(output RemergeFunctionName 2>/dev/null) || FUNCTION=""
-[[ -n "$FUNCTION" && "$FUNCTION" != None ]] ||
-  die "no re-merge pass in $PREFIX-$ENVIRONMENT-processing; is processing enabled and deployed?"
+# The outputs come from the same answer as the tags, and an answer without them runs nothing.
+NAME="$PREFIX-$ENVIRONMENT-processing"
+STACK=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$NAME" --output json 2>/dev/null |
+  jq -ce '.Stacks[0] | objects') || die "cannot read stack $NAME; is processing enabled and deployed?"
+jq -e --arg p "$PREFIX" --arg e "$ENVIRONMENT" '[.Tags[]? | {(.Key): .Value}] | add // {}
+  | .["muster:prefix"] == $p and .["muster:environment"] == $e' <<<"$STACK" >/dev/null ||
+  die "stack $NAME is not tagged as prefix $PREFIX, environment $ENVIRONMENT; nothing run"
+output() { jq -r --arg k "$1" '[.Outputs[]? | select(.OutputKey == $k) | .OutputValue][0] // empty' <<<"$STACK"; }
+FUNCTION=$(output RemergeFunctionName)
+[[ -n "$FUNCTION" ]] || die "no re-merge pass in $NAME; is processing enabled and deployed?"
 [[ $(output Paused) == true ]] && die "processing is paused; the re-merge pass does not run until it is resumed"
 
 OUT=$(mktemp -d) || { echo "remerge-now: cannot create a temporary directory" >&2; exit 1; }
