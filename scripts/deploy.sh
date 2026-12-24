@@ -164,7 +164,11 @@ case $COMMAND in
       smoke-rebuild.sh) [[ $# -eq 0 || ($# -eq 1 && $1 == --preflight) ]] ||
           die "smoke-rebuild.sh takes only --preflight here; its configuration is $ORIG_CONFIG"
         SCRIPT_ARGS=("$@") ;;
-      smoke-restore.sh) [[ $# -eq 0 ]] || die "smoke-restore.sh takes no arguments here; its configuration is $ORIG_CONFIG" ;;
+      smoke-restore.sh) [[ $# -eq 0 || ($# -eq 2 && $1 == --clean-up && -n $2) ]] ||
+          die "smoke-restore.sh takes only --clean-up FOLDER here; its configuration is $ORIG_CONFIG"
+        # Made absolute: the script starts in another folder.
+        [[ $# -eq 0 || $2 == /* ]] || set -- "$1" "$PWD/$2"
+        SCRIPT_ARGS=("$@") ;;
       *) die "run takes restore.sh, smoke-rebuild.sh or smoke-restore.sh" ;;
     esac ;;
   *) usage ;;
@@ -527,14 +531,13 @@ fi
 
 if [[ $COMMAND == run ]]; then
   # The recovery scripts of an older commit may lack a safeguard main's have now, and would then
-  # act on the deployment without it: only the same version of them runs (scripts/installation.sh).
+  # act on the deployment without it: only the very scripts that main's latest commit lists run.
   if [[ $COMMIT != "$MAIN" ]]; then
-    recovery_version() { sed -n 's/^RECOVERY_VERSION=\([1-9][0-9]*\)$/\1/p' "$1/scripts/installation.sh" 2>/dev/null; }
-    want=$(recovery_version "$TMP/main") || want=''
-    have=$(recovery_version "$TMP/src") || have=''
-    [[ $want =~ ^[0-9]+$ ]] || die "main's latest commit does not state its recovery scripts' version (scripts/installation.sh); nothing run"
-    [[ $have == "$want" ]] ||
-      die "commit $COMMIT has recovery scripts of version ${have:-0}, and main's latest are version $want: the older ones lack a safeguard; run it from main's latest commit; nothing run"
+    accepted="$TMP/main/scripts/recovery-accepted.txt" sum="$TMP/main/scripts/recovery-checksum.sh"
+    [[ -f $accepted && -f $sum ]] ||
+      die "main's latest commit does not say which recovery scripts are safe to run (scripts/recovery-accepted.txt); nothing run"
+    have=$(bash "$sum" "$TMP/src/scripts") && [[ $have =~ ^[0-9a-f]{64}$ ]] && grep -qE "^$have( |\$)" "$accepted" ||
+      die "commit $COMMIT has other recovery scripts than those main's latest commit accepts, so they may lack a safeguard: run it from main's latest commit; nothing run"
   fi
   # The file as you wrote it, read by this commit's rules (main's latest are read above for any
   # other commit). The script then rewrites its own copies, and a key written twice would be gone

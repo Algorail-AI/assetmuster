@@ -6,11 +6,12 @@
 # The caller sets PREFIX, ENVIRONMENT, REGION and RUN_ID, and STATE, the run's state folder. There:
 #   scratch.json      the table this run asked for: its random name, the table to recover and to
 #                     which second, all saved before the request, and the new table's id, saved from
-#                     AWS's answer once that answer names the same source and second. Without that
+#                     AWS's answer once that answer names the same source and second, with the time of
+#                     that answer. Without that
 #                     id the table is never used or deleted. It is the only record of that table, so
 #                     one that cannot be read is kept as it is, and is never taken for "none".
 #   scratch-unproven  names this run asked for without getting an answer, or can no longer prove,
-#                     each with the second it was asked for.
+#                     each with the second at which that was so: no request for it came later.
 #
 # The id is what proves it afterwards: DynamoDB gives each table its own and never changes it, and
 # it says where a table was recovered from only until the recovery has finished (seen on 2026-12-24:
@@ -70,7 +71,8 @@ scratch_aws() {
 scratch_epoch() {
   local t=$1
   [[ "$t" =~ ^[0-9]+(\.[0-9]+)?$ ]] && { echo "${t%%.*}"; return 0; }
-  [[ "$t" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2} ]] && date -u -d "$t" +%s 2>/dev/null
+  # The whole text: `date` reads other spellings too, a fraction after a comma among them.
+  [[ "$t" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?$ ]] && date -u -d "$t" +%s 2>/dev/null
 }
 
 # scratch_save JQ-EDIT [JQ-ARGS...]: change scratch.json, whole or not at all.
@@ -82,13 +84,14 @@ scratch_save() {
 }
 
 # scratch_disown: stop using the table in scratch.json, and keep its name for the operator. A record
-# that cannot be read stays where it is.
+# that cannot be read stays where it is. The time beside the name is now, not when the record was
+# made: a script stopped in between can have sent its request long after that.
 scratch_disown() {
   local rc
   scratch_record && rc=0 || rc=$?
   [[ $rc -ne 1 ]] || return 0
   [[ $rc -eq 0 ]] || return 1
-  echo "$(scratch_field name) $(scratch_field asked)" >> "$STATE/scratch-unproven" && rm -f "$STATE/scratch.json" && return 0
+  echo "$(scratch_field name) $(date -u +%s)" >> "$STATE/scratch-unproven" && rm -f "$STATE/scratch.json" && return 0
   SCRATCH_WHY="cannot write in $STATE"
   return 1
 }
@@ -103,8 +106,7 @@ scratch_describe() {
     SCRATCH_WHY="cannot read $1's description"
     return 2
   fi
-  # That call's own answer: another service's (a credential helper's, say) says nothing of the table.
-  [[ "$SCRATCH_SAID" == *"(ResourceNotFoundException) when calling the DescribeTable operation"* ]] && { SCRATCH_WHY="$1 does not exist"; return 1; }
+  aws_missing DescribeTable ResourceNotFoundException "$1" "$SCRATCH_SAID" && { SCRATCH_WHY="$1 does not exist"; return 1; }
   SCRATCH_WHY="cannot read $1: ${SCRATCH_SAID:0:300}"
   return 2
 }
@@ -151,7 +153,7 @@ scratch_request() {
     return 1
   fi
   id=$(jq -r .TableId <<<"$described")
-  if ! scratch_save '.tableId = $i' --arg i "$id"; then
+  if ! scratch_save '.tableId = $i | .asked = $a' --arg i "$id" --argjson a "$(date -u +%s)"; then
     scratch_disown
     SCRATCH_WHY="the recovery into $name began, but its table id could not be saved in $STATE"
     return 1

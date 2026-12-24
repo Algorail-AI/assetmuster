@@ -219,6 +219,10 @@ if [[ ! -e "$STATE/run.json" ]] && [[ -e "$STATE/steps" || -e "$STATE/freeze.jso
   [[ ! -s "$STATE/scratch-created" ]] || echo "restore: it asked for the scratch table $(tr '\n' ' ' < "$STATE/scratch-created")and nothing proves which table that is now" >&2
   die "run $RUN_ID has no run.json in $STATE: an older version of this script started it, or the file was lost. It cannot be resumed; nothing was changed. Leave that folder as it is: \"If a restore does not finish\" in docs/operations/deployment.md says how to go back"
 fi
+# Nor can one whose finished steps say that it deployed, while the record of that is gone: it would
+# pass for a new run, and get the ids of whatever stacks are there now.
+[[ ! -s "$STATE/steps" || -e "$STATE/deployed" ]] ||
+  die "run $RUN_ID has finished steps in $STATE/steps, but its record of what it deployed ($STATE/deployed) is gone: it cannot be resumed; nothing was changed"
 if [[ ! -f "$STATE/original.json" ]]; then
   # Published with a hard link, which never replaces a file: of two runs started at once with one
   # run ID, the second finds the first one's copy and is compared with it like a resumed run.
@@ -487,8 +491,8 @@ if [[ $(jq -r '.web.hosting // false' "$BASE") == true && ! -f "$ROOT/frontend/d
 fi
 echo "restore: observations g$OBS_LIVE -> g$OBS_NEW, control g$CTL_LIVE -> g$CTL_NEW, inventory g$INV_LIVE -> g$INV_NEW"
 # A resumed run goes on only from where it left the deployment. One that switched must still be
-# there, before its switch.json is called what the deployment runs on.
-! changing || expect_stage "${STAGES[@]}"
+# there, whole, before its switch.json is called what the deployment runs on.
+if done_step switched; then expect_stage switch; elif changing; then expect_stage "${STAGES[@]}"; fi
 
 # The control copy needs point-in-time recovery of the control table, unless the operator brings
 # a recovered table: check before anything is frozen.
@@ -513,9 +517,6 @@ if ! done_step freeze; then
     fail "cannot record when the freeze ended in $STATE"
   mark freeze
 fi
-# counted: the sum of the counts on standard input, one a line (the CLI gives one for each page).
-# Fails when there is none, or when one is not a count: neither is zero.
-counted() { awk '!/^[0-9]+$/ { bad = 1 } { n += $1 } END { if (bad || NR == 0) exit 1; print n + 0 }'; }
 if ! done_step drained; then
   status=$(table_status "$LIVE_OBS_TABLE") || fail "cannot read the live observations table"
   if [[ "$status" == missing ]]; then
@@ -659,7 +660,6 @@ if ! done_step copied; then
       fi
     fi
     if [[ -z "$source" ]]; then
-      expect_stage observations
       frozen=$(scratch_epoch "$(cat "$STATE/frozen-at" 2>/dev/null)") || fail "cannot read when the freeze was deployed ($STATE/frozen-at)"
       # Recover from a moment after the freeze, so the copy holds every configuration change.
       RECOVER_TO=''
@@ -672,6 +672,7 @@ if ! done_step copied; then
         ((RECOVER_TO > frozen))
       }
       wait_until "point-in-time recovery to pass the freeze" 1800 past_freeze
+      expect_stage observations # after that wait, however long it was
       sse=()
       key=$(aws dynamodb describe-table --region "$REGION" --table-name "$LIVE_CTL_TABLE" \
         --query 'Table.SSEDescription.KMSMasterKeyArn' --output text) || fail "cannot read $LIVE_CTL_TABLE's encryption"
@@ -688,6 +689,7 @@ if ! done_step copied; then
     }
     # A recovery takes longer the larger the table; the control table is small.
     wait_until "the recovery of $source" 21600 scratch_ready
+    expect_stage observations # the recovery can take hours
     # Tagged, since no stack owns it: it is a full copy of the control data until deleted.
     scratch_tag || fail "$SCRATCH_WHY"
   fi
@@ -765,18 +767,23 @@ replace_own() {
 private="keep it with your private configuration, never in a public repository"
 if [[ $UPDATED -eq 1 ]]; then
   echo "restore: $OWN is that configuration already; $private"
-elif [[ $YES -eq 0 ]] && ask "write it over $OWN?"; then
-  # Checked after the answer, byte for byte, so no edit (one made while the question waited, or a
-  # change of layout only) is overwritten.
-  if ! cmp -s "$STATE/original.json" "$OWN"; then
+elif [[ $YES -eq 1 ]] || ! ask "write it over $OWN?"; then
+  [[ $YES -eq 1 ]] || expect_stage switch # as below
+  echo "restore: copy $STATE/switch.json over $OWN yourself before the next deploy; $private"
+else
+  # However long the answer took, another restore can have switched meanwhile, and this switch.json
+  # would then name tables that are no longer live.
+  expect_stage switch
+  # Byte for byte, so no edit (one made while the question waited, or a change of layout only) is
+  # overwritten. 1 is a difference; anything higher, a file that could not be read.
+  cmp -s "$STATE/original.json" "$OWN" 2>/dev/null && rc=0 || rc=$?
+  if [[ $rc -eq 1 ]]; then
     echo "restore: $OWN changed since this run started, so it is left as it is; merge $STATE/switch.json into it yourself before the next deploy; $private"
-  elif replace_own; then
+  elif [[ $rc -eq 0 ]] && replace_own; then
     echo "restore: $OWN updated; $private"
   else
     UNFINISHED+=("$OWN could not be updated: copy $STATE/switch.json over it yourself before the next deploy; $private")
   fi
-else
-  echo "restore: copy $STATE/switch.json over $OWN yourself before the next deploy; $private"
 fi
 # Only on proof that this run made it, and never a table the operator brought.
 if ! name=$(scratch_name); then

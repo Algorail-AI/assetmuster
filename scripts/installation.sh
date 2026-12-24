@@ -9,11 +9,6 @@
 # a name alone proves nothing: every stack must carry both of its installation's tags
 # (infrastructure/lib/app.ts), and what is read from a stack comes from the same answer as its tags.
 
-# The version of the recovery scripts' safeguards. scripts/deploy.sh runs them from an older commit
-# only when that commit has the same number as main's latest: an older one lacks a safeguard.
-# shellcheck disable=SC2034 # read by scripts/deploy.sh
-RECOVERY_VERSION=1
-
 installation_say() { echo "installation: $*" >&2; }
 
 # installation_own_file CONFIG: the operator's own file, to name in messages and offer to update.
@@ -27,6 +22,23 @@ installation_own_file() {
     printf '%s\n' "$1"
   fi
 }
+
+# aws_missing OPERATION ERROR NAME TEXT: whether TEXT, what the AWS CLI said when a call failed, holds
+# that operation's own answer that NAME does not exist. An error of another call (a credential
+# helper's, say) can stand in the same text, and says nothing of NAME. AWS CLI 2.38 and later put
+# "aws: [ERROR]: " before the line, earlier versions print it bare.
+aws_missing() {
+  local line begins="An error occurred ($2) when calling the $1 operation"
+  while IFS= read -r line; do
+    line=${line#"aws: [ERROR]: "}
+    [[ "$line" == "$begins"* && "${line#"$begins"}" =~ [^A-Za-z0-9_.-]"$3"([^A-Za-z0-9_.-]|$) ]] && return 0
+  done <<<"$4"
+  return 1
+}
+
+# counted: the sum of the counts on standard input, one a line (the CLI gives one for each page).
+# Fails when there is none, or when one is not a count: neither is zero.
+counted() { awk '!/^[0-9]+$/ { bad = 1 } { n += $1 } END { if (bad || NR == 0) exit 1; print n + 0 }'; }
 
 # installation_table FAMILY GENERATION: that table's name, as infrastructure/lib/config.ts makes it.
 installation_table() {
@@ -191,6 +203,8 @@ installation_state() {
     installation_say "stack $PREFIX-$ENVIRONMENT-storage does not exist"
     return 2
   fi
+  # Of these two, only whether they exist is compared.
+  for suffix in web evidence-copy; do [[ ${stacks[$suffix]} == null ]] || stacks[$suffix]='{}'; done
   for suffix in ingestion archive processing; do
     [[ ${stacks[$suffix]} == null ]] || uses[$suffix]=$(installation_uses "${stacks[$suffix]}") || return 2
   done
@@ -201,7 +215,7 @@ installation_state() {
   fi
   jq -ce -n --arg b "$PREFIX-$ENVIRONMENT-" --argjson s "${stacks[storage]}" --argjson i "${stacks[ingestion]}" --argjson a "${stacks[archive]}" \
     --argjson p "${stacks[processing]}" --argjson iu "${uses[ingestion]}" --argjson au "${uses[archive]}" --argjson pu "${uses[processing]}" \
-    --argjson paused "$paused" --argjson r "$tables" '
+    --argjson paused "$paused" --argjson w "${stacks[web]}" --argjson c "${stacks[evidence-copy]}" --argjson r "$tables" '
     def out($st; $k): [$st.Outputs[]? | select(.OutputKey == $k) | .OutputValue][0] // null;
     # Generation 1 of observations and control keeps the bare name; every other table ends in -gN.
     def generation: . as $n | first(
@@ -210,7 +224,9 @@ installation_state() {
         | ($n[($b + $f + "-g" | length):]) | select(test("^[1-9][0-9]*$")) | tonumber | select(. > 1 or $f == "inventory") | {f: $f, g: .}),
       {f: "unknown", g: $n});
     ($r.StackResourceSummaries | if type == "array" and length > 0 then . else error("no resources") end) as $all
-    | if all($all[]; (.ResourceType | type) == "string" and (.ResourceStatus | type) == "string") then . else error("a partial answer") end
+    # A row must say what it is of: one that does not could be a table.
+    | if all($all[]; (.ResourceType | type) == "string" and (.ResourceType | test("^[A-Za-z0-9]+::[A-Za-z0-9]"))
+          and (.ResourceStatus | type) == "string" and (.ResourceStatus | test("^[A-Z_]+$"))) then . else error("a partial answer") end
     | [$all[] | select(.ResourceType == "AWS::DynamoDB::Table" and (.ResourceStatus | IN("DELETE_COMPLETE", "DELETE_SKIPPED") | not))
         | .PhysicalResourceId | if type == "string" then generation else error("a table without a name") end] as $t
     | {ids: {storage: $s.StackId, ingestion: $i.StackId, archive: $a.StackId, processing: $p.StackId},
@@ -219,6 +235,7 @@ installation_state() {
         tables: (reduce ("observations", "control", "inventory", "unknown") as $f ({}; .[$f] = ([$t[] | select(.f == $f) | .g] | sort)))},
        ingestion: (if $i == null then null else {uses: $iu, maintenance: $paused} end),
        archive: (if $a == null then null else {uses: $au} end),
+       web: $w, "evidence-copy": $c,
        processing: (if $p == null then null else {uses: $pu, paused: out($p; "Paused"),
          runner: ({function: out($p; "RebuildFunctionName"), target: out($p; "RebuildTargetTable"), shards: out($p; "RebuildShards"),
            mode: out($p; "RebuildMode"), stage: out($p; "RestoreStage"), observations: out($p; "RestoreObservationsTable"),
@@ -230,7 +247,8 @@ installation_state() {
 
 # installation_wanted CONFIG: what a deploy of that configuration leaves, in the same form (without
 # the stacks' ids). The table names are infrastructure/lib/config.ts's. The app always makes the
-# storage, ingestion and archive stacks, and the processing stack when processing is on.
+# storage, ingestion and archive stacks, and the others when the configuration asks for them (the
+# evidence copy's only when it is in the same account).
 installation_wanted() {
   installation_plain "$1" | jq -ce --arg b "$PREFIX-$ENVIRONMENT-" '
     def name($f; $g): $b + $f + (if $g == 1 and $f != "inventory" then "" else "-g\($g)" end);
@@ -248,6 +266,8 @@ installation_wanted() {
           unknown: []}},
        ingestion: {uses: $uses, maintenance: {ingestion: (.maintenance.ingestion == true), configuration: (.maintenance.configuration == true)}},
        archive: {uses: ($uses | .inventory = [])},
+       web: (if .web.hosting == true then {} else null end),
+       "evidence-copy": (if .evidenceCopy.enabled == true and (.evidenceCopy.account // .account | tostring) == .account then {} else null end),
        processing: (if .processing.enabled != true then null else {uses: $uses,
          paused: (if .processing.paused == true then "true" else "false" end),
          runner: (if $runner | not then null else {function: ($b + "rebuild"),
@@ -267,8 +287,10 @@ installation_wanted() {
 # line for each difference from the first stage named); 2 cannot tell (said on stderr).
 #
 # Compared: the tables by family and generation, which are live, which each stack uses, the
-# ingestion, administration and processing pauses, and the rebuild runner. Nothing else: an alarm or
-# a retention period changed by another deploy is not noticed.
+# ingestion, administration and processing pauses, the rebuild runner, and that every stack the
+# configuration asks for exists. Nothing else: an alarm or a retention period changed by another
+# deploy is not noticed. Nor is a web stack that the configuration no longer asks for, which no
+# deploy of it touches.
 INSTALLATION_IDS=''
 INSTALLATION_NOW=''
 INSTALLATION_WHY=''
@@ -297,12 +319,13 @@ installation_is() {
             | select($has.live[$f] != $gets.live[$f])
             | "live \($f) table: the configuration says \($gets.live[$f]), the deployed one is \($has.live[$f] // "unreadable")"),
           (select($has.tables.unknown != []) | "the storage stack has tables this version does not know: \($has.tables.unknown | list)")
-        elif $has == null and $gets == null then empty
+        elif $gets == null and ($has == null or $stack == "web") then empty
         elif $has == null then "the \($stack) stack does not exist, and the configuration has one"
         elif $gets == null then "there is a \($stack) stack, and the configuration has none"
+        elif $stack == "web" or $stack == "evidence-copy" then empty
         else
           (("observations", "control", "inventory") as $f
-            | ($has.uses[$f] - $gets.uses[$f]) | select(. != [])
+            | select($has.uses[$f] != $gets.uses[$f])
             | "\($f) table in use: the configuration gives the \($stack) stack \($gets.uses[$f] | list), its functions use \($has.uses[$f] | list)"),
           (if $stack == "ingestion" then
             ("ingestion", "configuration") as $k
@@ -315,7 +338,7 @@ installation_is() {
               | "processing.paused: the configuration says \($gets.paused), the deployed stack \($has.paused // "does not say")")
           else empty end)
         end;
-    [("storage", "ingestion", "archive", "processing") as $s
+    [("storage", "ingestion", "archive", "processing", "web", "evidence-copy") as $s
       | {stack: $s, at: [range(0; $stages | length) as $i | select([differences($s; $stages[$i].wants)] == []) | $i]}] as $places
     | [("storage", "ingestion", "archive", "processing") as $s | select($ids != null and $ids[$s] != $d.ids[$s]) | $s] as $others
     | if $others != [] then "the \($others[]) stack is not the one this began with: it was deleted, or made again, since"

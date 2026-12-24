@@ -57,6 +57,16 @@ const configurations: Record<string, object> = {
     ...base,
     evidenceCopy: { enabled: true, region: 'us-west-2', account: '123456789012' },
   },
+  'one with a copy in the same account, written as a number here and as text there': {
+    ...base,
+    account: 123456789012,
+    evidenceCopy: { enabled: true, region: 'us-west-2', account: '123456789012' },
+  },
+  'one with a copy of its evidence in another account': {
+    ...base,
+    evidenceCopy: { enabled: true, region: 'us-west-2', account: '210987654321' },
+  },
+  'one with a web interface': { ...base, web: { hosting: true } },
   'a freeze': paused,
   'a repair rebuild': { ...paused, rebuild: { enabled: true, targetGeneration: 2 } },
   'a repair rebuild with its shards set': {
@@ -163,6 +173,8 @@ function made(config: object) {
       },
     },
     archive: { uses: uses(built.archive) },
+    web: built.web ? {} : null,
+    'evidence-copy': built.evidenceCopy ? {} : null,
     processing:
       built.processing && p
         ? {

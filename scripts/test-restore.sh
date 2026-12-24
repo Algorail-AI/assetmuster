@@ -366,6 +366,25 @@ if script --version 2>/dev/null | grep -q util-linux; then
     "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/checked.json") --run-id r6" /dev/null 2>&1); rc=$?
   [[ $rc -eq 0 && "$out" == *"$TMPD/own.json updated"* ]] && cmp -s "$TMPD/state-tty4/muster-dev-r6/switch.json" "$TMPD/own.json" &&
     cmp -s "$TMPD/checked.json" "$TMPD/cfg.json" && ok "given a checked copy, it updates your own file" || bad "own file ($rc): $(tail -3 <<<"$out")"
+  # What happens while that question waits. A finished run, run again, asks only this.
+  waited() { # waited RUN COMMANDS ANSWER
+    cfg; cp "$TMPD/cfg.json" "$TMPD/tty5.json"; fresh_state; run "$TMPD/tty5.json" --run-id "$1" --yes
+    [[ $rc -eq 0 ]] || bad "a run to ask about ($rc): $out"
+    rm -f "$TMPD/typed"
+    { for _ in {1..300}; do grep -q 'write it over' "$TMPD/typed" 2>/dev/null && break; command -p sleep 0.1; done; eval "$2"; printf '%s\n' "$3" "$3"; } |
+      script -qec "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/tty5.json") --run-id $1" /dev/null > "$TMPD/typed" 2>&1; rc=$?
+    out=$(<"$TMPD/typed")
+  }
+  later='jq ".inventory = {tableGeneration: 3, retainedGenerations: [1, 2]}" "$(state "$1")/switch.json" | tee "$DEPLOYED"/{storage,ingestion,archive,processing}.json > /dev/null'
+  waited w1 "$later" y
+  [[ $rc -eq 2 && "$out" == *"switch.json is out of date"* && "$out" != *"tty5.json updated"* ]] && cmp -s "$TMPD/tty5.json" "$TMPD/cfg.json" &&
+    ok "another switch while the question waits: the file is not overwritten" || bad "a later switch, yes ($rc): $(tail -4 <<<"$out")"
+  waited w2 "$later" n
+  [[ $rc -eq 2 && "$out" == *"switch.json is out of date"* && "$out" != *"restore: copy "* ]] &&
+    ok "nor is the operator told to copy it" || bad "a later switch, no ($rc): $(tail -4 <<<"$out")"
+  waited w3 'rm "$TMPD/tty5.json"' y
+  [[ $rc -eq 1 && "$out" == *"THE SWITCH IS DONE, but not everything after it"*"tty5.json could not be updated"* && "$out" != *"changed since this run started"* ]] &&
+    ok "a file that is gone when the answer comes is not called updated, or edited" || bad "file gone ($rc): $(tail -4 <<<"$out")"
 else
   echo "skip: no util-linux script(1) to give the restore a terminal; its interactive ending is untested here"
 fi

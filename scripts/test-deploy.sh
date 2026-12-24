@@ -160,7 +160,9 @@ mkdir -p scripts && cp -p "$HERE/deploy.sh" "$HERE/check-deployed.sh" "$HERE/che
 for s in restore.sh smoke-rebuild.sh smoke-restore.sh; do
   printf '#!/usr/bin/env bash\necho "RAN %s root=$(cd "$(dirname "$0")/.." && pwd -P) deployroot=${MUSTER_DEPLOY_ROOT:-} repo=${MUSTER_DEPLOY_REPOSITORY:-} config=${MUSTER_CONFIG:-} own=${MUSTER_CONFIG_ORIGINAL:-} same=$(cmp -s "${MUSTER_CONFIG:-/dev/null}" "${MUSTER_CONFIG_ORIGINAL:-/}" && echo yes || echo no) state=${MUSTER_RESTORE_STATE:-} smoke=${SMOKE_CONFIRM:-} node=${NODE_OPTIONS:-} args=$*" >> %q\n' "$s" "$LOG" > "scripts/$s"
 done
-echo 'RECOVERY_VERSION=1' > scripts/installation.sh
+cp "$HERE/recovery-checksum.sh" scripts/
+for s in rebuild.sh installation.sh scratch-table.sh; do echo "echo $s one" > "scripts/$s"; done
+bash scripts/recovery-checksum.sh > scripts/recovery-accepted.txt || bad "the fixture's recovery scripts have no checksum"
 echo one > frontend/src/app.txt
 git add -A && git commit -qm one && echo two > frontend/src/app.txt
 mkdir -p infrastructure/bin && echo '// the configuration reader (the pnpm stand-in answers for it)' > infrastructure/bin/check-config.ts
@@ -636,25 +638,39 @@ ran=$(grep '^RAN smoke-rebuild.sh' "$LOG")
 dep "$C/staging.json" run smoke-restore.sh
 [[ $rc -eq 0 && $(grep '^RAN smoke-restore.sh' "$LOG") == *"args=" ]] && ok "run smoke-restore.sh with no arguments works" || bad "run smoke-restore ($rc)"
 dep "$C/staging.json" run smoke-rebuild.sh "$C/dev.json"; refused "smoke-rebuild.sh with another configuration" "takes only --preflight"
-dep "$C/staging.json" run smoke-restore.sh "$C/dev.json"; refused "smoke-restore.sh with an argument" "takes no arguments"
+dep "$C/staging.json" run smoke-restore.sh "$C/dev.json"; refused "smoke-restore.sh with another configuration" "takes only --clean-up FOLDER"
+dep "$C/staging.json" run smoke-restore.sh --clean-up; refused "smoke-restore.sh --clean-up without a folder" "takes only --clean-up FOLDER"
+dep "$C/staging.json" run smoke-restore.sh --clean-up /kept --other; refused "smoke-restore.sh --clean-up with more" "takes only --clean-up FOLDER"
+dep "$C/staging.json" run smoke-restore.sh --clean-up "/kept/a b"
+[[ $rc -eq 0 && $(grep '^RAN smoke-restore.sh' "$LOG") == *"args=--clean-up /kept/a b" ]] && ok "run passes smoke-restore.sh the folder to clean up" || bad "run clean-up ($rc): $(tail -2 "$TMP/out")"
+dep "$C/staging.json" run smoke-restore.sh --clean-up kept/here
+[[ $rc -eq 0 && $(grep '^RAN smoke-restore.sh' "$LOG") == *"args=--clean-up $REPO/kept/here" ]] && ok "a relative one is where it was named, outside the copy" || bad "relative clean-up ($rc): $(tail -2 "$TMP/out")"
 
-# ---- Recovery scripts older than main's safeguards do not run. In a repository of its own.
+# ---- Recovery scripts that main's latest commit does not list do not run. In a repository of its own.
 R2="$TMP/remote2.git" REPO2="$TMP/repo2"
 git clone -q --bare "$REMOTE" "$R2" && git clone -q "$R2" "$REPO2" && cfg "$C/rv.json" ".deployRepository = \"$R2\"" || bad "cannot make the second repository"
 later() { (cd "$REPO2" && git checkout -q main && "$@" && git add -A && git commit -qm later && git push -q origin main && git fetch -q origin); }
 OLD=$(git -C "$REPO2" rev-parse origin/main)
-later bash -c 'echo RECOVERY_VERSION=2 > scripts/installation.sh' || bad "cannot commit a later version"
+WAS=$(cat "$REPO2/scripts/recovery-accepted.txt")
+later bash -c 'echo "echo a safeguard" >> scripts/scratch-table.sh; bash scripts/recovery-checksum.sh > scripts/recovery-accepted.txt' || bad "cannot commit a later safeguard"
 for s in restore.sh smoke-rebuild.sh smoke-restore.sh; do
   dep "$REPO2" --commit "$OLD" "$C/rv.json" run "$s"
-  [[ $rc -eq 2 && $(<"$TMP/out") == *"has recovery scripts of version 1, and main's latest are version 2"* ]] && ! grep -q '^RAN ' "$LOG" &&
+  [[ $rc -eq 2 && $(<"$TMP/out") == *"has other recovery scripts than those main's latest commit accepts"* ]] && ! grep -q '^RAN ' "$LOG" &&
     ok "an older commit's $s without main's safeguards does not run" || bad "older $s ($rc): $(tail -2 "$TMP/out")"
 done
 dep "$REPO2" "$C/rv.json" run restore.sh
 [[ $rc -eq 0 ]] && grep -q '^RAN restore.sh' "$LOG" && ok "main's latest recovery scripts run" || bad "latest recovery ($rc): $(tail -2 "$TMP/out")"
-later rm scripts/installation.sh || bad "cannot commit without a version"
+# Kept on main's list, with the reason, the older ones run; part of a checksum is not on the list.
+later bash -c 'echo "$1 as safe: the change was to a message only" >> scripts/recovery-accepted.txt' _ "$WAS" || bad "cannot commit an older line"
 dep "$REPO2" --commit "$OLD" "$C/rv.json" run restore.sh
-[[ $rc -eq 2 && $(<"$TMP/out") == *"does not state its recovery scripts' version"* ]] && ! grep -q '^RAN ' "$LOG" &&
-  ok "with no version on main, an older commit's scripts do not run" || bad "no version on main ($rc): $(tail -2 "$TMP/out")"
+[[ $rc -eq 0 ]] && grep -q '^RAN restore.sh' "$LOG" && ok "an older commit's recovery scripts run while main lists them" || bad "listed older ($rc): $(tail -2 "$TMP/out")"
+later bash -c 'sed -i "s/^$1/${1}0/" scripts/recovery-accepted.txt' _ "$WAS" || bad "cannot commit another line"
+dep "$REPO2" --commit "$OLD" "$C/rv.json" run restore.sh
+[[ $rc -eq 2 ]] && ! grep -q '^RAN ' "$LOG" && ok "and not on a line that only begins like theirs" || bad "longer line ($rc): $(tail -2 "$TMP/out")"
+later rm scripts/recovery-accepted.txt || bad "cannot commit without the list"
+dep "$REPO2" --commit "$OLD" "$C/rv.json" run restore.sh
+[[ $rc -eq 2 && $(<"$TMP/out") == *"does not say which recovery scripts are safe to run"* ]] && ! grep -q '^RAN ' "$LOG" &&
+  ok "with no list on main, an older commit's scripts do not run" || bad "no list on main ($rc): $(tail -2 "$TMP/out")"
 
 # ---- The real operator scripts refuse a checked configuration outside a prepared copy.
 mkdir -p "$TMP/ops/scripts" "$TMP/ops/infrastructure"
@@ -664,8 +680,8 @@ cfg "$C/ops-destroy.json" '.processing = {enabled: true} | .removalPolicy = "des
 cfg "$C/ops-norepo.json" '.processing = {enabled: true} | del(.deployRepository)'
 op() { : > "$LOG"; (cd "$TMP/ops" && env "$@") > "$TMP/out" 2>&1; rc=$?; }
 want="checked configuration (INV-DEP1)" in=(MUSTER_DEPLOY_ROOT="$TMP/ops" MUSTER_DEPLOY_REPOSITORY="$REMOTE")
-# Reading the configuration's rules, which changes nothing, may come first.
-refuses() { [[ $rc -ne 0 && $(<"$TMP/out") == *"$want"* ]] && ! grep -E '^(PNPM|CDK|RAN|AWS)' "$LOG" | grep -qv 'check-config\.ts' && ok "$1" || bad "$1 ($rc): $(tail -2 "$TMP/out")"; }
+# Before any of the checkout's own code, the configuration's reader included.
+refuses() { [[ $rc -ne 0 && $(<"$TMP/out") == *"$want"* ]] && ! grep -qE '^(PNPM|CDK|RAN|AWS|CHECKCONFIG)' "$LOG" && ok "$1" || bad "$1 ($rc): $(tail -2 "$TMP/out")"; }
 goes_on() { [[ $(<"$TMP/out") != *"$want"* ]] && grep -q '^AWS .* :: sts get-caller-identity' "$LOG" && ok "$1" || bad "$1 ($rc): $(tail -2 "$TMP/out") // $(cat "$LOG")"; }
 op bash "$TMP/ops/scripts/restore.sh" "$C/ops-retain.json" --run-id r1 --yes
 refuses "restore.sh refuses outside a prepared copy, before any AWS call"

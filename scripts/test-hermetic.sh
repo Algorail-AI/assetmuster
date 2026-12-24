@@ -13,7 +13,7 @@ bad() { echo "FAIL: $1"; fails=$((fails+1)); }
 
 # 1a. Every `$(mktemp -d)` assignment is followed on its line by a stop on failure.
 # The stop must really stop: "|| exit" or "|| die" on the same line, not merely a message.
-unchecked=$(grep -n -E '=\$?\(?"?\$\(mktemp -d\)' "$ROOT"/scripts/*.sh "$ROOT"/scripts/claude-hooks/*.sh "$ROOT"/Makefile |
+unchecked=$(grep -n -E '=\$?\(?"?\$\(mktemp -d\)' "$ROOT"/scripts/*.sh "$ROOT"/scripts/test-stubs/*.sh "$ROOT"/scripts/claude-hooks/*.sh "$ROOT"/Makefile |
   grep -v -E '\|\|.*\b(exit|die)\b' || true)
 if [[ -z "$unchecked" ]]; then ok "every mktemp -d is checked"
 else
@@ -26,7 +26,9 @@ fi
 # a few checks first that need none) and fails, rather than carrying on with an empty path.
 for t in "$HERE"/test-*.sh "$HERE"/claude-hooks/test-*.sh; do
   [[ "$t" == "$HERE/test-hermetic.sh" ]] && continue
-  grep -q 'mktemp -d' "$t" || continue
+  # Its own, or the one that the stand-ins it reads make for it.
+  mapfile -t reads < <(sed -n 's,^source "$HERE/\(test-stubs/[a-z-]*\.sh\)".*,'"$HERE"'/\1,p' "$t")
+  grep -q 'mktemp -d' "$t" ${reads[@]+"${reads[@]}"} || continue
   out=$(TMPDIR=/nonexistent/muster-hermetic timeout 60 bash "$t" 2>&1); rc=$?
   [[ $rc -ne 0 && ( "$out" == *"cannot create a temporary directory"* || "$out" == *"mktemp: failed to create"* ) &&
      $(grep -c '^ok' <<<"$(sed -n '/mktemp/,$p' <<<"$out")") -eq 0 ]] &&

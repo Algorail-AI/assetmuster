@@ -94,6 +94,32 @@ meddled "a clean-up never deletes fresh tables that ingestion was reopened on" "
 meddled "nor ones that a switch made live" "live inventory table" "$change; for s in storage ingestion archive processing; do f \$s 'del(.maintenance, .rebuild, .processing.paused) | .inventory = {tableGeneration: 2, retainedGenerations: [1]}'; done"
 meddled "nor goes over a stack at an earlier stage than its own" "the configuration" "$change; f processing '.rebuild.restore.stage = \"observations\"'"
 meddled "nor over an installation that was made again" "the storage stack is not the one this began with" 'echo storage > "$DEPLOYED/again"'
+# Reopened and paused again before anyone looked, nothing deployed shows it: the fresh tables do.
+folder() { sed -n 's/.*--clean-up \([^ ]*\)$/\1/p' <<<"$out"; }
+from_inventory() { # from_inventory SETTING: a drill that fails in its inventory stage, that setting made then
+  sdep; STUB_INV_RC=1 STUB_WHEN='REBUILD inventory *' STUB_DO="echo 'export $1' > \"\$DEPLOYED/env\"" srun; F=$(folder)
+}
+came() { # came NAME TEXT SETTING
+  from_inventory "$3"
+  [[ $rc -eq 1 && "$out" == *"FAIL nothing came into the fresh tables since the freeze"*"$2"*"NOTHING WAS CLEANED UP"* ]] && kept && ! grep -q 'config.json -s cdk deploy\|delete-table' "$AWS_LOG" &&
+    ok "$1" || bad "$1 ($rc): $(grep -v '^ok' <<<"$out" | tail -8)"
+  srun --clean-up "$F"
+  [[ $rc -eq 1 && "$out" == *"NOTHING WAS CLEANED UP"* ]] && ! grep -q 'cdk deploy\|delete-table' "$AWS_LOG" && ok "nor does --clean-up go over it" || bad "clean-up over $3 ($rc): $out"
+}
+came "a clean-up never deletes fresh tables that a report came into" "muster-dev-observations-g2 holds 4 item(s) of reports received since the freeze" 'STUB_CAME_IN="0 3 1"'
+came "nor ones that a source or collector was changed in" "muster-dev-control-g2 holds an administrative change made since the freeze" STUB_ADMIN=SOURCEREGISTRY
+came "nor ones that a schema was activated in" "muster-dev-control-g2 holds an administrative change made since the freeze" STUB_ADMIN=SCHEMA
+# What cannot be read is not "nothing".
+for unread in STUB_CAME_IN=denied STUB_CAME_IN= STUB_CAME_IN=None STUB_ADMIN=denied STUB_TABLE_DENIED=muster-dev-observations-g2 STUB_TABLE_DENIED=muster-dev-control-g2; do
+  from_inventory "$unread"
+  [[ $rc -eq 1 && "$out" == *"FAIL whether anything came into the fresh tables can be read"* ]] && kept && ! grep -q 'config.json -s cdk deploy\|delete-table' "$AWS_LOG" || bad "unread $unread ($rc): $out"
+  rm "$DEPLOYED/env"; srun --clean-up "$F"
+  [[ $rc -eq 0 && "$(deploys)" == "config.json " && -z "$(scratch)" ]] && original storage && ok "fresh tables that cannot be read are kept until they can: $unread" || bad "read again, $unread ($rc): $out"
+done
+sdep; STUB_INV_RC=1 STUB_WHEN='REBUILD inventory *' STUB_DO='echo soon > "$(echo "$MUSTER_RESTORE_STATE"/*/frozen-at)"' srun
+[[ $rc -eq 1 && "$out" == *"cannot read when the freeze ended"* ]] && kept && ! grep -q 'config.json -s cdk deploy' "$AWS_LOG" && ok "nor without the time of the freeze" || bad "no freeze time ($rc): $out"
+# Before the inventory stage nothing uses the fresh tables: there is nothing to look for.
+sdep; STUB_COPY_RC=1 STUB_CAME_IN=denied STUB_ADMIN=denied srun; [[ $rc -eq 1 && -z "$(scratch)" ]] && original storage && ! kept && ok "a drill that stopped before the inventory stage does not look" || bad "before the inventory stage ($rc): $out"
 # A failed first deploy says nothing of the later stages.
 sdep; STUB_FAIL=freeze STUB_WHEN='PNPM freeze.json *cdk deploy*' STUB_DO='jq ".processing.paused = true | .maintenance = {ingestion: true, configuration: true} | .rebuild = {enabled: true, shards: 4, targetGeneration: 2, mode: \"restore\", restore: {stage: \"observations\", observationsGeneration: 2, controlGeneration: 2}}" "$DEPLOYED/storage.json" > "$DEPLOYED/t"; for s in storage ingestion archive processing; do cp "$DEPLOYED/t" "$DEPLOYED/$s.json"; done' srun
 [[ $rc -eq 1 && "$out" == *"NOTHING WAS CLEANED UP"* ]] && ! grep -q 'config.json -s cdk deploy' "$AWS_LOG" && ok "a drill that only tried to freeze does not clean up a later stage" || bad "smoke freeze only ($rc): $out"
@@ -103,15 +129,34 @@ sdep; STUB_FAIL=freeze srun
 # A clean-up that stopped part way is this drill's own work too.
 sdep; STUB_COPY_RC=1 STUB_WHEN='PNPM config.json *cdk deploy*' STUB_DO='cp "$MUSTER_CONFIG" "$DEPLOYED/storage.json"; exit 1' srun
 [[ $rc -eq 1 && $(grep -c 'config.json -s cdk deploy' "$AWS_LOG") == 2 && "$out" == *"ok   the original configuration is deployed again"* ]] && original processing && ok "and finishes one that stopped part way" || bad "smoke partial clean-up ($rc): $out"
+sdep; STUB_INV_RC=1 STUB_WHEN='PNPM config.json *cdk deploy*' STUB_DO='cp "$MUSTER_CONFIG" "$DEPLOYED/storage.json"; exit 1' srun
+[[ $rc -eq 1 && $(grep -c 'config.json -s cdk deploy' "$AWS_LOG") == 2 && "$out" == *"ok   the original configuration is deployed again"* ]] && original processing && ! kept && ok "also when the fresh tables are gone already" || bad "partial clean-up, tables gone ($rc): $out"
 
 # ---- --clean-up: the same checks again, from the folder a drill kept.
-folder() { sed -n 's/.*--clean-up \([^ ]*\)$/\1/p' <<<"$out"; }
 sdep; STUB_FAIL=config srun; F=$(folder)
 [[ $rc -eq 1 && -n "$F" && "$out" == *"see the cdk output below"* ]] || bad "a drill whose clean-up failed ($rc): $out"
 srun --clean-up "$F"
 [[ $rc -eq 0 && "$(deploys)" == "config.json " && "$out" == *"the clean-up is complete; you can delete $F"* && -z "$(scratch)" && -d "$F" ]] && original storage && original processing && original ingestion &&
   ok "--clean-up finishes a clean-up, and leaves the folder it was given" || bad "clean-up ($rc): $out"
+[[ "$(ls "$TMPD/tmp")" == "$(basename "$F")" ]] && ok "and nothing else of its own" || bad "clean-up left: $(ls "$TMPD/tmp")"
 srun --clean-up "$F"; [[ $rc -eq 0 && -z "$(deploys)" ]] && ok "and once more finds nothing to do" || bad "clean-up twice ($rc): $out"
+# The command it prints works as printed, spaces in the names included.
+sdep; mkdir -p "$TMPD/tmp/a b"; cp "$TMPD/s.json" "$TMPD/tmp/a b/s.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"
+out=$(STUB_FAIL=config TMPDIR="$TMPD/tmp/a b" bash "$SMOKE" "$TMPD/tmp/a b/s.json" 2>&1); command=$(sed -n 's/^  \(bash scripts.*\)/\1/p' <<<"$out"); : > "$AWS_LOG"
+out=$(cd "$TMPD/tree" && eval "$command" 2>&1); rc=$?
+[[ $rc -eq 0 && "$(deploys)" == "config.json " && "$out" == *"the clean-up is complete"* ]] && ok "the command it prints finishes the clean-up as it is" || bad "printed command ($rc): $command: $out"
+# What goes back is the configuration that was checked, not one edited in the folder meanwhile.
+sdep; STUB_FAIL=config srun; F=$(folder)
+STUB_WHEN='cloudformation describe-stacks *--query*' STUB_DO="echo '{\"environment\": \"edited\"}' > '$F/config.json'" srun --clean-up "$F"
+[[ $rc -eq 0 && "$(jq -r .environment "$F/config.json")" == edited ]] && original storage && original processing && ok "an edit in the folder during a clean-up is not deployed" || bad "edited meanwhile ($rc): $out"
+sdep; STUB_FAIL=config srun; F=$(folder); S=$(echo "$F"/state/*); jq '.inventory.tableGeneration = 2' "$S/base.json" > "$TMPD/t"; cp "$TMPD/t" "$S/base.json"; srun --clean-up "$F"
+[[ $rc -eq 2 && "$out" == *"ran on another configuration"* && -z "$(deploys)" ]] && ok "nor does it go on from other stages than that configuration's" || bad "edited base ($rc): $out"
+# A folder that lost the record of what was deployed is not a finished clean-up.
+sdep; STUB_FAIL=config srun; F=$(folder); rm "$F"/state/*/deployed; srun --clean-up "$F"
+[[ $rc -eq 2 && "$out" == *"has no record of what the drill deployed"*"MAY STILL BE PAUSED"* && "$out" != *"complete"* && -z "$(deploys)" ]] && ok "--clean-up without that record says so, and does not call it complete" || bad "clean-up without a record ($rc): $out"
+# A scratch table that someone deleted by hand is no reason to fail for ever.
+sdep; STUB_TAG_DENIED=1 srun; F=$(folder); rm "$DEPLOYED"/tables/*; sed -i 's/"asked": *[0-9]*/"asked": 1700000000/' "$F"/state/*/scratch.json; srun --clean-up "$F"
+[[ $rc -eq 0 && "$out" == *"the clean-up is complete"* ]] && ok "a scratch table that is gone already is no copy left" || bad "scratch table gone ($rc): $out"
 # It is no way round the check that stopped the first one.
 sdep; STUB_WHEN='PNPM *control-copy-cli*' STUB_DO='echo storage > "$DEPLOYED/unlisted"' srun; F=$(folder); rm "$DEPLOYED/unlisted"
 jq "$switched" "$TMPD/s.json" > "$OTHER"; tee "$DEPLOYED"/{storage,ingestion,archive,processing}.json < "$OTHER" > /dev/null; srun --clean-up "$F"

@@ -77,12 +77,9 @@ CONFIG_FILE=$(installation_own_file "$CONFIG")
 TMP=$(mktemp -d) && [[ -n $TMP && -d $TMP && $TMP != / ]] || { echo "smoke-rebuild: cannot create a temporary directory" >&2; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
 cp "$CONFIG" "$TMP/original.json" || die "cannot read $CONFIG_FILE"
-installation_config "$TMP/original.json" "$TMP/config.json" || die "$CONFIG_FILE is not valid: $INSTALLATION_WHY"
-CONFIG="$TMP/config.json"
-PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG_FILE has no namePrefix"
-ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG_FILE has no environment"
-REGION=$(jq -er .region "$CONFIG") || die "$CONFIG_FILE has no region"
-ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG_FILE has no account"
+CONFIG="$TMP/original.json"
+# Both of these come before this checkout's code runs, the configuration's own reader included.
+ENVIRONMENT=$(jq -er .environment "$CONFIG" 2>/dev/null) || die "$CONFIG_FILE is not valid: it has no environment"
 case "$ENVIRONMENT" in
   dev | test) ;;
   *) [[ "${SMOKE_CONFIRM:-}" == "$ENVIRONMENT" ]] ||
@@ -100,6 +97,12 @@ if ! jq -e '(.environment == "dev" or .environment == "test") and .removalPolicy
     "$(jq -r 'if (.deployRepository | type) == "string" then .deployRepository else "" end' "$CONFIG")" != "$MUSTER_DEPLOY_REPOSITORY" ]]; then
   die "$CONFIG_FILE is a checked configuration (INV-DEP1): run this as scripts/deploy.sh $CONFIG_FILE run $(basename "${BASH_SOURCE[0]}") ..."
 fi
+installation_config "$CONFIG" "$TMP/config.json" || die "$CONFIG_FILE is not valid: $INSTALLATION_WHY"
+CONFIG="$TMP/config.json"
+PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG_FILE has no namePrefix"
+ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG_FILE has no environment"
+REGION=$(jq -er .region "$CONFIG") || die "$CONFIG_FILE has no region"
+ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG_FILE has no account"
 [[ $(jq -r '.processing.enabled // false' "$CONFIG") == true ]] || die "$CONFIG_FILE does not have processing.enabled; there is nothing to rebuild"
 [[ $(jq -r '.processing.paused // false' "$CONFIG") != true ]] || die "$CONFIG_FILE already pauses processing; deploy it unpaused first"
 [[ $(jq -r '.rebuild.enabled // false' "$CONFIG") != true ]] || die "$CONFIG_FILE already enables a rebuild; finish or remove it first"
@@ -149,7 +152,7 @@ if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" 
   else
     LEFTOVERS+=("table $TARGET exists, and its tags cannot be read; $NOT_OURS")
   fi
-elif ! grep -qF "(ResourceNotFoundException) when calling the DescribeTable operation" <<<"$left"; then
+elif ! aws_missing DescribeTable ResourceNotFoundException "$TARGET" "$left"; then
   die "cannot tell whether $TARGET exists: ${left:0:160}"
 fi
 RUNNER_LOGS="$(log_group rebuild)"
@@ -205,14 +208,14 @@ deploy() { # deploy NAME: that result, storage and processing only; the other st
     --app "$TMP/$1.out" --require-approval never --progress events) > "$TMP/deploy.log" 2>&1
 }
 
-# gone NAME OPERATION ERROR COMMAND...: pass when the read fails with that operation's own not-found
-# error only; any other failure (denied, throttled, another service's) proves nothing.
+# gone CHECK OPERATION ERROR NAME COMMAND...: pass when the read fails with that operation's own answer
+# that NAME does not exist; any other failure (denied, throttled, another call's) proves nothing.
 gone() {
-  local name=$1 said="($3) when calling the $2 operation" out
-  shift 3
+  local name=$1 operation=$2 error=$3 of=$4 out
+  shift 4
   if out=$("$@" 2>&1); then
     check "$name" failed "it still exists"
-  elif grep -qF "$said" <<<"$out"; then
+  elif aws_missing "$operation" "$error" "$of" "$out"; then
     check "$name" ok
   else
     check "$name" failed "could not tell: ${out:0:160}"
@@ -253,16 +256,16 @@ restore() {
   installation_wait storage processing || echo "smoke-rebuild: the stacks are still busy after 30 minutes" >&2
   installation_at "$TMP" config && check "what is deployed is the original configuration" ok ||
     check "what is deployed is the original configuration" failed "${INSTALLATION_WHY//$'\n'/; }"
-  gone "the rebuild function is gone" GetFunction ResourceNotFoundException \
+  gone "the rebuild function is gone" GetFunction ResourceNotFoundException "$PREFIX-$ENVIRONMENT-rebuild" \
     aws lambda get-function --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-rebuild"
-  [[ -n "$REBUILD_ROLE" ]] && gone "the rebuild role is gone" GetRole NoSuchEntity aws iam get-role --role-name "$REBUILD_ROLE"
+  [[ -n "$REBUILD_ROLE" ]] && gone "the rebuild role is gone" GetRole NoSuchEntity "$REBUILD_ROLE" aws iam get-role --role-name "$REBUILD_ROLE"
   if [[ $(jq -r .removalPolicy "$CONFIG") == destroy ]]; then
     if table_status=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" \
       --query Table.TableStatus --output text 2>&1); then
       [[ "$table_status" == DELETING ]] && check "the target table $TARGET is deleted, or on its way" ok ||
         check "the target table $TARGET is deleted" failed "it is $table_status"
     else
-      grep -qF "(ResourceNotFoundException) when calling the DescribeTable operation" <<<"$table_status" && check "the target table $TARGET is deleted" ok ||
+      aws_missing DescribeTable ResourceNotFoundException "$TARGET" "$table_status" && check "the target table $TARGET is deleted" ok ||
         check "the target table $TARGET is deleted" failed "could not tell: ${table_status:0:160}"
     fi
   else

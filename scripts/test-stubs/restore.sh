@@ -41,7 +41,8 @@ stub_when "$*"
 [[ -z "${STUB_WARNING:-}" ]] || echo "Warning: this version of the AWS CLI is old" >&2
 count() { local n; n=$(($(cat "$STUBS/$1" 2>/dev/null || echo 0) + 1)); echo "$n" > "$STUBS/$1"; echo "$n"; }
 opt() { local a prev=''; for a in "${args[@]}"; do [[ $prev == "$1" ]] && { echo "$a"; return; }; prev=$a; done; }
-no_table() { printf '\naws: [ERROR]: %s\n' "${STUB_NOT_FOUND:-An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found}" >&2; exit 254; }
+# The whole answer, as AWS gives it (seen on 2026-12-24). STUB_NOT_FOUND: another text, before the name.
+no_table() { printf '\naws: [ERROR]: %s: Table: %s not found\n' "${STUB_NOT_FOUND:-An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found}" "${STUB_NOT_FOUND_NAME:-$(opt --table-name)}" >&2; exit 254; }
 denied() { echo "An error occurred (AccessDeniedException) when calling the $1 operation" >&2; exit 254; }
 args=("$@")
 restoring() { jq -e '.rebuild.enabled == true and .rebuild.mode == "restore"' "$DEPLOYED/processing.json" >/dev/null; }
@@ -69,7 +70,7 @@ case "$*" in
   "lambda get-function-configuration "*) stub_settings "$@" ;;
   "lambda get-function "*muster-dev-rebuild*)
     jq -e '.rebuild.enabled == true' "$DEPLOYED/processing.json" >/dev/null && echo '{}' && exit 0
-    echo "An error occurred (ResourceNotFoundException) when calling the GetFunction operation" >&2; exit 254 ;;
+    echo "An error occurred (ResourceNotFoundException) when calling the GetFunction operation: Function not found: arn:aws:lambda:example-region-1:123456789012:function:$(opt --function-name)" >&2; exit 254 ;;
   "dynamodb describe-table "*)
     name=$(opt --table-name) query=$(opt --query)
     [[ "$name" != "${STUB_TABLE_DENIED:-}" ]] || denied DescribeTable
@@ -98,6 +99,17 @@ case "$*" in
   *describe-continuous-backups*PointInTimeRecoveryStatus*) echo "${STUB_PITR:-ENABLED}" ;;
   *describe-continuous-backups*) date -u -d "@$(($(date +%s) + ${STUB_LATEST:-600}))" +%Y-%m-%dT%H:%M:%S.789000+00:00 ;;
   "dynamodb update-table "*) echo '{}' ;;
+  # What the drill's clean-up looks for in the fresh tables: STUB_CAME_IN=COUNTS, one for each page
+  # of reports received since the freeze; STUB_ADMIN=1, an administrative change since then.
+  *"scan"*"receivedAt > :t"*)
+    [[ "$*" == *--consistent-read* && "$(opt --table-name)" == muster-dev-observations-g* && "$(opt --expression-attribute-values)" =~ ^\{\":t\":\{\"S\":\"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\"\}\}$ ]] || { echo "UNKNOWN $*" >> "$UNKNOWN"; exit 99; }
+    [[ "${STUB_CAME_IN:-}" != denied ]] || denied Scan
+    tr ' ' '\n' <<<"${STUB_CAME_IN-0}" ;;
+  "dynamodb get-item "*SOURCEREGISTRY*|"dynamodb get-item "*SCHEMA*)
+    [[ "${STUB_ADMIN:-}" != denied ]] || denied GetItem
+    [[ -z "${STUB_ADMIN:-}" || "$(opt --table-name)" != muster-dev-control-g* || "$*" != *"$STUB_ADMIN"* ]] || { echo '{"Item":{"version":{"S":"changed"}}}'; exit 0; }
+    # No schema was ever activated: the CLI then prints nothing at all.
+    [[ "$*" == *SCHEMA* ]] || echo '{"Item":{"version":{"S":"1"}}}' ;;
   "dynamodb get-item "*) echo '{"Item":{"cutoff":{"S":"2026-01-01T00:00:00.000Z"},"counts":{"M":{"occurrences":{"N":"50"}}}}}' ;;
   *"s3api list-objects-v2"*) [[ "$*" == *"--expected-bucket-owner 123456789012"* ]] || { echo "AccessDenied: no expected bucket owner" >&2; exit 254; }; echo "${STUB_OCCURRENCES:-1000}" ;;
   "dynamodb restore-table-to-point-in-time "*)

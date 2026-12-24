@@ -53,6 +53,16 @@ for stack in ingestion archive processing; do
   fresh_state; STUB_ABSENT="$stack web" run "$TMPD/cfg.json" --run-id s19 --yes
   refuses "a deployment without its $stack stack is refused" "the $stack stack does not exist, and the configuration has one"
 done
+# So must the web interface's and the evidence copy's stacks, when the configuration has them.
+cfg '.web = {hosting: true}'; fresh_state; STUB_ABSENT=web run "$TMPD/cfg.json" --run-id s29 --yes
+refuses "a deployment without its web stack is refused" "the web stack does not exist, and the configuration has one"
+cfg '.evidenceCopy = {enabled: true, region: "example-region-2"}'; fresh_state; STUB_ABSENT=evidence-copy run "$TMPD/cfg.json" --run-id s30 --yes
+refuses "a deployment without its evidence-copy stack is refused" "the evidence-copy stack does not exist, and the configuration has one"
+fresh_state; run "$TMPD/cfg.json" --run-id s31 --yes --until inventory
+[[ $rc -eq 0 ]] && ok "with it, the restore runs" || bad "with an evidence copy ($rc): $out"
+# A web stack left from before hosting was switched off is no reason to refuse: no deploy touches it.
+cfg; fresh_state; STUB_ABSENT=evidence-copy run "$TMPD/cfg.json" --run-id s32 --yes --until inventory
+[[ $rc -eq 0 ]] && ok "a web stack that the configuration no longer has is left alone" || bad "a left-over web stack ($rc): $out"
 # The tables a stack's functions really use, not only those the storage stack calls live: a stack
 # deployed at another time can still write to the ones before.
 for stack in ingestion archive processing; do
@@ -63,6 +73,8 @@ fresh_state; STUB_BOUND='ingestion=.Resources.Read.Properties.Environment.Variab
 refuses "one function on another table is enough" "its functions use [muster-dev-inventory-g3]"
 fresh_state; STUB_BOUND='archive=.Resources.Archiver.Properties.Environment.Variables.MUSTER_CONTROL_TABLE = {"Fn::ImportValue": "x"}' run "$TMPD/cfg.json" --run-id s22 --yes
 refuses "a table named by a reference cannot be judged" "cannot read which tables stack muster-dev-archive uses"
+fresh_state; STUB_BOUND='archive=del(.Resources.Archiver.Properties.Environment.Variables.MUSTER_CONTROL_TABLE)' run "$TMPD/cfg.json" --run-id s28 --yes
+refuses "nor does a template that leaves one table out agree" "control table in use: the configuration gives the archive stack [muster-dev-control], its functions use []"
 for change in '{}' '.Resources = {}' 'null'; do
   fresh_state; STUB_BOUND="ingestion=$change" run "$TMPD/cfg.json" --run-id s23 --yes
   refuses "a template that names no table ($change) is not taken for agreement" "cannot read which tables stack muster-dev-ingestion uses"
@@ -70,7 +82,8 @@ done
 fresh_state; STUB_UNTEMPLATED=processing run "$TMPD/cfg.json" --run-id s24 --yes
 refuses "a template that cannot be read is refused" "cannot read which tables stack muster-dev-processing uses"
 # A partial list of tables is not a shorter one, and g1 is a bare name.
-for change in 'del(.StackResourceSummaries[0].ResourceType)' 'del(.StackResourceSummaries[0].ResourceStatus)' 'del(.StackResourceSummaries[0].PhysicalResourceId)' '.StackResourceSummaries = []' 'null'; do
+for change in 'del(.StackResourceSummaries[0].ResourceType)' '.StackResourceSummaries[0].ResourceType = ""' \
+  '.StackResourceSummaries += [{ResourceType: "", PhysicalResourceId: "muster-dev-observations-g5", ResourceStatus: "UPDATE_COMPLETE"}]' '.StackResourceSummaries[0].ResourceStatus = ""' 'del(.StackResourceSummaries[0].ResourceStatus)' 'del(.StackResourceSummaries[0].PhysicalResourceId)' '.StackResourceSummaries = []' 'null'; do
   fresh_state; STUB_RESOURCES=$change run "$TMPD/cfg.json" --run-id s25 --yes
   refuses "a partial list of the stack's tables is no list: $change" "cannot read what stack muster-dev-storage holds"
 done
@@ -141,8 +154,12 @@ fresh_state; STUB_WHEN='PNPM observations.json *cdk diff*' STUB_DO='echo storage
 # And right before each step that writes to the fresh tables.
 fresh_state; STUB_WHEN='cloudwatch get-metric-statistics *decisionarchive*' STUB_DO='cp "$OTHER" "$DEPLOYED/storage.json"' OTHER="$TMPD/other-switch.json" run "$TMPD/cfg.json" --run-id i14 --yes
 [[ $rc -eq 2 && "$out" == *"not where run i14 left it"* ]] && ! grep -q 'restore-table' "$AWS_LOG" && ok "a deploy that came in during the last wait stops the recovery" || bad "before the recovery ($rc): $out"
+fresh_state; STUB_WHEN='dynamodb describe-continuous-backups *LatestRestorableDateTime*' STUB_DO='cp "$OTHER" "$DEPLOYED/storage.json"' OTHER="$TMPD/other-switch.json" run "$TMPD/cfg.json" --run-id i15 --yes
+[[ $rc -eq 2 && "$out" == *"not where run i15 left it"* ]] && ! grep -q 'restore-table' "$AWS_LOG" && ok "so does one that came in while the recovery point was waited for" || bad "waiting for the recovery point ($rc): $out"
+fresh_state; STUB_WHEN='dynamodb describe-table *control-pitr*' STUB_DO='cp "$OTHER" "$DEPLOYED/storage.json"' OTHER="$TMPD/other-switch.json" run "$TMPD/cfg.json" --run-id i16 --yes
+[[ $rc -eq 2 && "$out" == *"not where run i16 left it"* ]] && ! grep -q 'tag-resource' "$AWS_LOG" && ok "one that came in during the recovery stops the tagging of its table" || bad "during the recovery ($rc): $out"
 fresh_state; STUB_WHEN='dynamodb list-tags-of-resource *' STUB_DO='cp "$OTHER" "$DEPLOYED/storage.json"' OTHER="$TMPD/other-switch.json" run "$TMPD/cfg.json" --run-id i9 --yes
-[[ $rc -eq 2 && "$out" == *"not where run i9 left it"* ]] && ! grep -q 'control-copy-cli' "$AWS_LOG" && ok "a deploy that came in during the recovery stops the control copy" || bad "before the copy ($rc): $out"
+[[ $rc -eq 2 && "$out" == *"not where run i9 left it"* ]] && ! grep -q 'control-copy-cli' "$AWS_LOG" && ok "one that came in during the tagging stops the control copy" || bad "before the copy ($rc): $out"
 fresh_state; STUB_WHEN='PNPM *control-copy-cli*' STUB_DO='cp "$OTHER" "$DEPLOYED/storage.json"' OTHER="$TMPD/other-switch.json" run "$TMPD/cfg.json" --run-id i10 --yes
 [[ $rc -eq 2 && "$out" == *"not where run i10 left it"* ]] && ! grep -q '^REBUILD' "$AWS_LOG" && ok "a deploy that came in during the control copy stops the runner" || bad "before the runner ($rc): $out"
 fresh_state; STUB_WHEN='REBUILD observations *' STUB_DO='echo "{}" > "$DEPLOYED/ingestion.json"' run "$TMPD/cfg.json" --run-id i11 --yes
@@ -206,6 +223,9 @@ fresh_state; run "$TMPD/cfg.json" --run-id j8 --yes; run "$TMPD/cfg.json" --run-
 [[ $rc -eq 0 && "$out" == *"switched"* ]] && unchanged && ok "a finished run can be run again, and changes nothing" || bad "finished again ($rc): $out"
 now_at {storage,ingestion,archive,processing}='j8/switch:.inventory={tableGeneration:3,retainedGenerations:[1,2]}'; run "$TMPD/cfg.json" --run-id j8 --yes
 [[ "$out" != *"restore: switched"* ]] && stopped_at "a finished run does not hand back its switch.json after a later switch" "switch.json is out of date"
+# The switch must be there whole, whatever the run's record says of the last deploy.
+fresh_state; run "$TMPD/cfg.json" --run-id j11 --yes; echo "inventory switch" > "$(state j11)/deployed"; deployed_at j11 inventory; run "$TMPD/cfg.json" --run-id j11 --yes
+[[ "$out" != *"restore: switched"* ]] && stopped_at "nor one of a switch that is not, or only partly, deployed" "switch.json is out of date"
 # With the switched file in place, the run is still the same run.
 fresh_state; run "$TMPD/cfg.json" --run-id j9 --yes; cp "$(state j9)/switch.json" "$TMPD/cfg2.json"; run "$TMPD/cfg2.json" --run-id j9 --yes
 [[ $rc -eq 0 && "$out" == *"$TMPD/cfg2.json is that configuration already"* ]] && unchanged && ok "a run that wrote your file is recognized by it" || bad "switched file ($rc): $out"
@@ -225,6 +245,10 @@ damaged "nor are two in one file" "cannot read this run's fresh generations" 'ca
 for line in '' 'freeze' 'inventory' 'observations base' 'base; ls' 'nowhere'; do
   damaged "a record of the deployment that says '$line' is not followed" "" "echo '$line' > \$D/deployed"
 done
+# Without the record of its deploys it would pass for a new run, and get the ids of whatever stacks
+# are there now.
+damaged "a run that lost its record of what it deployed is not taken for a new one" "its record of what it deployed" 'rm $D/deployed; cp $D/run.json "$TMPD/was"'
+cmp -s "$TMPD/was" "$D/run.json" && ok "and its other record stays as it was" || bad "run.json was written again"
 # A run an older version of this script started has no run.json: it is not taken for a new one.
 fresh_state; mkdir -p "$(state old)"; cp "$TMPD/cfg.json" "$(state old)/base.json"; cp "$TMPD/cfg.json" "$(state old)/freeze.json"; echo muster-dev-control-pitr-old > "$(state old)/scratch-created"
 before=$(cd "$(state old)" && cksum *); run "$TMPD/cfg.json" --run-id old --yes

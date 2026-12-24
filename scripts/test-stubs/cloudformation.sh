@@ -70,9 +70,15 @@ stub_template() {
         else {} end)} | '"${2:-.}" "$DEPLOYED/$1.json"
 }
 stub_cfn() {
-  : "${STUB_ABSENT=web evidence-copy}"
-  local name='' prev='' a short status=UPDATE_COMPLETE tags id outputs live
-  for a in "$@"; do [[ $prev == --stack-name ]] && name=$a; prev=$a; done
+  # A web or an evidence-copy stack is there when the ingestion stack's configuration has one.
+  if [[ -z ${STUB_ABSENT+set} ]]; then
+    case "$*" in
+      *-web*) jq -e '.web.hosting == true' "$DEPLOYED/ingestion.json" >/dev/null || STUB_ABSENT=web ;;
+      *-evidence-copy*) jq -e '.evidenceCopy.enabled == true' "$DEPLOYED/ingestion.json" >/dev/null || STUB_ABSENT=evidence-copy ;;
+    esac
+  fi
+  local name='' prev='' a short status=UPDATE_COMPLETE tags id outputs live region=''
+  for a in "$@"; do [[ $prev == --stack-name ]] && name=$a; [[ $prev == --region ]] && region=$a; prev=$a; done
   # The clean-ups' wait lists every stack's status.
   if [[ -z $name ]]; then
     local n words
@@ -98,7 +104,7 @@ stub_cfn() {
     exit 254
   fi
   # A stack deleted and made again has a new id: $DEPLOYED/again lists those.
-  id="arn:aws:cloudformation:example-region-1:123456789012:stack/$name/${short:0:1}1"
+  id="arn:aws:cloudformation:$region:123456789012:stack/$name/${short:0:1}1"
   ! stub_marked again "$short" || id+=again
   if [[ $2 == list-stack-resources ]]; then
     ! stub_marked unlisted "$short" || { echo "An error occurred (Throttling) when calling the ListStackResources operation" >&2; exit 254; }

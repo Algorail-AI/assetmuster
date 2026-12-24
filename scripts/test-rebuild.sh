@@ -59,12 +59,13 @@ case "$*" in
   *describe-table*Table.TableArn*)
     # smoke-rebuild's check for a target table an earlier cycle left behind.
     [[ -n "${STUB_TARGET_ERR:-}" ]] && { echo "An error occurred (AccessDeniedException) when calling the DescribeTable operation" >&2; exit 254; }
+    name=$(sed 's/.*--table-name \([^ ]*\).*/\1/' <<<"$*")
     [[ -n "${STUB_TARGET_LEFT:-}" ]] && { echo "arn:aws:dynamodb:example-region-1:123456789012:table/muster-dev-inventory-g2"; exit 0; }
-    echo "An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found" >&2; exit 254 ;;
+    echo "An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found: Table: ${STUB_GONE_TARGET:-$name} not found" >&2; exit 254 ;;
   *describe-table*Table.TableStatus*)
     source "$TEST_STUBS/cloudformation.sh"
     name=$(sed 's/.*--table-name \([^ ]*\).*/\1/' <<<"$*"); ! stub_tables | grep -qxF "$name" || { echo ACTIVE; exit 0; }
-    echo "An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found" >&2; exit 254 ;;
+    echo "An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found: Table: ${STUB_GONE_TABLE:-$name} not found" >&2; exit 254 ;;
   *describe-log-groups*) echo "${STUB_RUNNER_LOGS:-0}" ;;
   *describe-table*) echo "${STUB_ITEMS:-1000}" ;;
   *"lambda invoke"*)
@@ -91,8 +92,8 @@ case "$*" in
     esac ;;
   "events describe-rule "*) echo ENABLED ;;
   "lambda get-function-configuration "*) stub_settings "$@" ;;
-  "lambda get-function "*) echo "An error occurred (ResourceNotFoundException) when calling the GetFunction operation" >&2; exit 254 ;;
-  "iam get-role "*) echo "An error occurred (NoSuchEntity) when calling the GetRole operation" >&2; exit 254 ;;
+  "lambda get-function "*) echo "An error occurred (ResourceNotFoundException) when calling the GetFunction operation: Function not found: arn:aws:lambda:example-region-1:123456789012:function:${STUB_GONE_FUNCTION:-muster-dev-rebuild}" >&2; exit 254 ;;
+  "iam get-role "*) echo "An error occurred (NoSuchEntity) when calling the GetRole operation: The role with name ${STUB_GONE_ROLE:-muster-dev-rebuild-role} cannot be found." >&2; exit 254 ;;
   *) echo "UNKNOWN $*" >> "$UNKNOWN"; echo "stub aws: unknown call: $*" >&2; exit 99 ;;
 esac
 EOF
@@ -343,6 +344,13 @@ scfg dev; TMPDIR="$TMPD/tmp" STUB_PART=paused STUB_STATE=Enabled STUB_RESERVED=1
 scfg dev; TMPDIR="$TMPD/tmp" STUB_WHEN='PNPM config.json *cdk deploy*' STUB_DO='cp "$MUSTER_CONFIG" "$DEPLOYED/storage.json"; exit 1' srun
 [[ $(grep -c 'config.json -s cdk deploy' "$AWS_LOG") == 2 && "$out" == *"ok   the original configuration is deployed again"* ]] && cmp -s <(jq -S . "$DEPLOYED/processing.json") <(jq -S . "$TMPD/s.json") &&
   ok "smoke-rebuild finishes a put-back that stopped part way" || bad "smoke half back ($rc): $out"
+# Only that very function, role and table being gone counts, not another one's not-found answer.
+rm -rf "$TMPD/tmp"; mkdir -p "$TMPD/tmp"
+scfg dev; TMPDIR="$TMPD/tmp" STUB_GONE_FUNCTION=muster-dev-rebuild2 STUB_GONE_ROLE=other STUB_GONE_TABLE=muster-dev-inventory-g21 srun
+[[ $rc -eq 1 && "$out" == *"FAIL the rebuild function is gone"*"could not tell"*"FAIL the rebuild role is gone"*"could not tell"*"FAIL the target table muster-dev-inventory-g2 is deleted"*"could not tell"* ]] &&
+  ok "smoke-rebuild takes only an answer about its own runner and table for their being gone" || bad "smoke gone ($rc): $out"
+scfg dev; STUB_GONE_TARGET=muster-dev-inventory-g21 srun
+[[ $rc -eq 2 && "$out" == *"cannot tell whether muster-dev-inventory-g2 exists"* ]] && ok "also before it starts" || bad "smoke gone before ($rc): $out"
 rm -rf "$TMPD/tmp"; mkdir -p "$TMPD/tmp"
 scfg dev; jq '.inventory = {tableGeneration: 3, retainedGenerations: [1]}' "$TMPD/s.json" > "$TMPD/other.json"
 TMPDIR="$TMPD/tmp" STUB_INTRUDER="$TMPD/other.json" srun

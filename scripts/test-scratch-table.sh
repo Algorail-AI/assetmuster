@@ -27,6 +27,13 @@ sed -i 's/ [0-9]*$/ 1700000000/' "$(state c7)/scratch-unproven"; STUB_TAG_DENIED
 fresh_state; STUB_UNSEEN_ROUNDS=3 run "$TMPD/cfg.json" --run-id c12 --yes
 [[ $rc -eq 0 && $(grep -c 'restore-table-to-point-in-time' "$AWS_LOG") == 1 && "$out" == *"waiting for the recovery of"* && -z "$(scratch)" ]] &&
   ok "a scratch table too new to be seen is waited for" || bad "unseen, proven ($rc): $out"
+# The time that counts is that of AWS's answer, or of its loss: a script stopped between its record and
+# its request can have sent the request long after the record was made.
+LONG_AGO='for f in "$MUSTER_RESTORE_STATE"/*/scratch.json; do jq ".asked = 1700000000" "$f" > "$DEPLOYED/t" && cp "$DEPLOYED/t" "$f"; done'
+fresh_state; STUB_RECOVERY=unseen STUB_WHEN='dynamodb restore-table-to-point-in-time *' STUB_DO="$LONG_AGO" run "$TMPD/cfg.json" --run-id c17 --yes
+[[ $rc -eq 1 && "$out" == *"was asked for by this run a few minutes ago without an answer, and cannot be seen yet"* ]] && ok "a request sent long after its record was made is still named when its answer is lost" || bad "late request, lost ($rc): $out"
+fresh_state; STUB_UNSEEN_ROUNDS=3 STUB_WHEN='dynamodb restore-table-to-point-in-time *' STUB_DO="$LONG_AGO" run "$TMPD/cfg.json" --run-id c18 --yes
+[[ $rc -eq 0 && $(grep -c 'restore-table-to-point-in-time' "$AWS_LOG") == 1 && -z "$(scratch)" ]] && ok "and its table is waited for when it is answered" || bad "late request, answered ($rc): $out"
 # However the script ends, it says that the scratch table is still there.
 jq "$switched" "$TMPD/cfg.json" > "$TMPD/other-switch.json"
 fresh_state; STUB_INTRUDER=inventory:$TMPD/other-switch.json run "$TMPD/cfg.json" --run-id c8 --yes
@@ -81,7 +88,7 @@ STUB_STATUS=done STUB_DELETED_ID=another run "$TMPD/cfg.json" --run-id d0 --yes
 # AWS's answer to the request must name the source and the second asked for, and the table's id.
 n=0
 for edit in '.RestoreSummary.SourceTableArn = "arn:aws:dynamodb:example-region-1:123456789012:table/other"' \
-  '.RestoreSummary.RestoreDateTime = "2026-01-01T00:00:00+00:00"' '.RestoreSummary.RestoreDateTime |= sub("\\.000000"; ".900000")' 'del(.RestoreSummary)' 'del(.TableId)' '.TableName = "other"'; do
+  '.RestoreSummary.RestoreDateTime = "2026-01-01T00:00:00+00:00"' '.RestoreSummary.RestoreDateTime |= sub("\\.000000"; ".900000")' '.RestoreSummary.RestoreDateTime |= sub("\\.000000"; ",900000")' 'del(.RestoreSummary)' 'del(.TableId)' '.TableName = "other"'; do
   n=$((n + 1)); fresh_state; STUB_ANSWER="$edit" run "$TMPD/cfg.json" --run-id "a$n" --yes
   [[ $rc -eq 1 && "$out" == *"AWS's answer does not say"* && "$out" == *"$(scratch) may be a scratch table"* ]] && ! grep -q 'control-copy-cli\|tag-resource' "$AWS_LOG" &&
     ok "an answer that does not prove the recovery is not relied on: $edit" || bad "answer $edit ($rc): $(tail -4 <<<"$out")"
@@ -113,6 +120,11 @@ fresh_state; run "$TMPD/cfg.json" --run-id c15 --yes --until inventory; echo '{'
 # Only DescribeTable's own answer says that a table does not exist.
 fresh_state; STUB_NOT_FOUND='An error occurred (ResourceNotFoundException) when calling the GetSecretValue operation: no such secret' run "$TMPD/cfg.json" --run-id c16 --yes
 [[ $rc -eq 2 && "$out" == *"cannot choose fresh table generations"* ]] && unchanged && ok "another service's not-found error says nothing of a table" || bad "other not found ($rc): $out"
+# Nor does the same answer about another table, one whose name only begins or ends the same included.
+for name in muster-dev-other muster-dev-observations-g21 my-muster-dev-observations-g2; do
+  fresh_state; STUB_NOT_FOUND_NAME=$name run "$TMPD/cfg.json" --run-id c19 --yes
+  [[ $rc -eq 2 && "$out" == *"cannot choose fresh table generations"* ]] && unchanged && ok "that $name does not exist says nothing of muster-dev-observations-g2" || bad "not found $name ($rc): $out"
+done
 # The operator's own recovered table is never deleted.
 fresh_state; STUB_OTHER_TABLES=muster-dev-control-recovered run "$TMPD/cfg.json" --run-id c6 --yes --control-source muster-dev-control-recovered
 [[ $rc -eq 0 ]] && ! grep -q 'delete-table\|tag-resource' "$AWS_LOG" && ok "a table given with --control-source is never tagged or deleted" || bad "control source ($rc): $out"
