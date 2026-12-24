@@ -2014,10 +2014,11 @@ There are two cases, and the script says which one you have.
 no. The script says to run it again with the same `--run-id`. Fix the cause and do that. It goes on
 from its last finished step, once it has checked that the deployment is still where the run left it.
 
-**The run stopped**: the script says `STOPPED in its observations stage` or `STOPPED in its inventory
-stage`, and why, for example that an archived file does not match its digest. The runner refused to guess. A stopped run stays stopped: running it
-again with the same `--run-id` returns the same answer, even after you have fixed the cause. Do not
-delete a table, a log group or any evidence. What you can do depends on where it stopped:
+**The run stopped**: the script says `STOPPED in its observations stage` or `STOPPED in its
+inventory stage`, and why, for example that an archived file does not match its digest. The runner
+refused to guess. A stopped run stays stopped: running it again with the same `--run-id` returns
+the same answer, even after you have fixed the cause. Do not delete a table, a log group or any
+evidence. What you can do depends on where it stopped:
 
 - **In the observations stage** (step 4), ingestion, administration and processing are all still
   paused, and your original tables are still the live ones, unchanged. If they are sound, you can go
@@ -2027,16 +2028,19 @@ delete a table, a log group or any evidence. What you can do depends on where it
      refuses it first, and prints the `--allow storage/<logical ID>:remove` for each fresh table.
      Check that they name only the fresh generations, then run it with them. Under
      `removalPolicy: retain` the fresh tables leave the stack but are not deleted; a later restore
-     passes over their numbers.
+     passes over their numbers. The runner's log group, `/muster/<env>/rebuild`, stays too, and a
+     later restore cannot make its runner beside it: before that restore, save the group's log
+     events somewhere safe (they say why the run stopped), then delete it on the proof that
+     [Rebuilding the inventory](#rebuilding-the-inventory) describes.
   2. `scripts/deploy.sh <config> deploy --all`, with the configuration you started from, reopens
      everything. It is refused if you skip the first one.
 
-  Collectors retry what was refused during the pause. The scratch table the script named is then yours to delete. Fix the
-  cause, and start a new restore with a new `--run-id`. If the original tables were lost or damaged,
-  there is nothing to go back to: leave everything as it is.
-- **In the inventory stage** (step 6), ingestion has already reopened, and new reports are
-  going into the fresh tables. **Do not go back to the original configuration:** the original tables
-  do not have those reports. There is no supported way forward from here yet. Leave everything as it
+  Collectors retry what was refused during the pause. The scratch table the script named is then
+  yours to delete. Fix the cause, and start a new restore with a new `--run-id`. If the original
+  tables were lost or damaged, there is nothing to go back to: leave everything as it is.
+- **In the inventory stage** (step 6), ingestion has already reopened, and new reports are going
+  into the fresh tables. **Do not go back to the original configuration:** the original tables do
+  not have those reports. There is no supported way forward from here yet. Leave everything as it
   is, keep the state folder, and do not remove any generation from the configuration.
 
 **`make smoke-restore`** runs the whole cycle in dev or test and throws it away
