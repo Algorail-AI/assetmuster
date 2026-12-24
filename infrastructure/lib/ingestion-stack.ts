@@ -721,11 +721,6 @@ export class IngestionStack extends Stack {
     cfnStage.addPropertyOverride('RouteSettings', adminRouteSettings);
 
     Validations.of(this).acknowledge({
-      id: 'AwsSolutions-APIG4',
-      reason:
-        'Every route has an authorizer (collector token verifier, people-pool JWT, or IAM); the default stage has none because it has no routes without one.',
-    });
-    Validations.of(this).acknowledge({
       id: 'AwsSolutions-COG3',
       reason:
         'Threat protection is enabled with the PLUS feature plan; the rule predates the featurePlan property.',

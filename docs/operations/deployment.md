@@ -186,7 +186,9 @@ package registry works if you set `npm_config_registry` (and, behind a proxy, `H
 
 Options reaching CDK are limited to stack names, `--all`, `--exclusively`, `--require-approval`,
 `--profile` and, for `destroy`, `--force`. `--allow`, `--adopt`, `--switch` and `--rebuild-run`
-go to the deployed-state check only. Running CDK yourself skips these checks: they guard against
+go to the deployed-state check only. `--refresh-site`, for a deploy that includes the web
+stack, copies the web build to the site again and checks what the site serves (see
+[the web interface guide](web-interface.md#when-a-web-stack-update-fails)). Running CDK yourself skips these checks: they guard against
 mistakes, and AWS permissions remain what limits who can deploy.
 
 Bootstrapping creates the staging bucket and roles CDK deploys through, in the account and region

@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { App, Aspects, Tags, Validations } from 'aws-cdk-lib';
+import { App, Aspects, DefaultStackSynthesizer, Tags, Validations } from 'aws-cdk-lib';
 import { AwsSolutionsChecks } from 'cdk-nag';
 import { AlarmNotifications } from './alarm-notifications.js';
 import { ArchiveStack } from './archive-stack.js';
@@ -8,7 +8,7 @@ import { EvidenceCopyStack } from './evidence-copy-stack.js';
 import { IngestionStack } from './ingestion-stack.js';
 import { ProcessingStack } from './processing-stack.js';
 import { StorageStack } from './storage-stack.js';
-import { WebStack } from './web-stack.js';
+import { WebStack, webAssetPrefix } from './web-stack.js';
 
 export interface MusterApp {
   app: App;
@@ -34,13 +34,17 @@ export interface MusterApp {
  * Shared by the CDK entry point and the tests so both synthesize the same thing.
  */
 /** Feature flags the stacks rely on. cdk.json carries the same set for the CLI; tests build a bare App. */
-const REQUIRED_CONTEXT: Record<string, boolean | string> = {
+export const REQUIRED_CONTEXT: Record<string, boolean | string> = {
   '@aws-cdk/aws-s3:serverAccessLogsUseBucketPolicy': true,
   '@aws-cdk/aws-iam:minimizePolicies': true,
   '@aws-cdk/core:enablePartitionLiterals': false,
   // The web stack reads the API and sign-in addresses from the ingestion stack. Strong references
   // (CloudFormation exports) stop the ingestion stack dropping them while the web stack uses them.
   '@aws-cdk/core:defaultCrossStackReferences': 'strong',
+  // The web deployment helper's policy (web-stack.ts) is written for CDK's Python handler,
+  // which copies with the AWS CLI. This flag would swap in another handler that needs other
+  // permissions; its immutable role would make that fail, so keep it off.
+  '@aws-cdk/aws-s3-deployment:modernResource': false,
 };
 
 /**
@@ -57,6 +61,8 @@ function tagInstallation(app: App, config: DeploymentConfig) {
 export interface BuildOptions {
   /** The built web interface. Defaults to frontend/dist in this repository. */
   webAssetsPath?: string;
+  /** scripts/deploy.sh --refresh-site's marker: the web deployment copies the build again. */
+  refreshSite?: string;
 }
 
 export function buildApp(
@@ -101,9 +107,14 @@ export function buildApp(
     web = new WebStack(app, stackName('web'), {
       config,
       env,
+      // The site build, config.json and this stack's function code go under their own prefix in
+      // CDK's asset bucket, so the deployment helper can be allowed to read those and nothing
+      // else there (web-stack.ts).
+      synthesizer: new DefaultStackSynthesizer({ bucketPrefix: webAssetPrefix(config) }),
       ingestion,
       assetsPath:
         options.webAssetsPath ?? fileURLToPath(new URL('../../frontend/dist', import.meta.url)),
+      ...(options.refreshSite === undefined ? {} : { refreshSite: options.refreshSite }),
     });
     web.addDependency(ingestion);
   }

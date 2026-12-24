@@ -32,6 +32,32 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
     hash in their names, so they are cached.
 - **The files, plus a generated `config.json`.** Each deploy copies the build, removes files
   from earlier builds, and clears the CloudFront cache.
+  - CDK's deployment helper does the copying. It is a function in the web stack that runs only
+    while CloudFormation deploys.
+  - The web stack's uploads go under their own prefix in CDK's asset bucket,
+    `<namePrefix>-<environment>-web/`: the build, the generated `config.json`, and the stack's
+    own function code. The stack's template goes there too, as a `.json` file.
+  - **What IAM allows the helper.** It runs as a role of its own, which CDK cannot add to, with
+    no managed policy. It may:
+    - read `.zip` objects under that prefix, and nothing else in the asset bucket;
+    - list the site bucket, and write and delete files in it;
+    - create and read cache invalidations on this distribution;
+    - write to its own log group, `/muster/<environment>/websitefiles`, kept for
+      `logging.retentionDays`.
+  - **What that leaves.** Anyone allowed to invoke the helper (`lambda:InvokeFunction`) can
+    change the site's code. The helper replaces text in the files it copies wherever its request
+    says, so they could alter `index.html` or the script, or put an older build back. The
+    browser would run that code as the site's own. Treat that permission as write access to the
+    site, and keep it to administrators. CDK's own helper role allowed the same. What the helper
+    can read under the prefix is the site's own builds and open-source function code (CDK's
+    helper and Muster's own), so nothing private; code of your own that you add to the web
+    stack would be readable the same way.
+  - If your CDK bootstrap bucket uses a customer-managed KMS key, the helper cannot read the
+    build. CDK's own helper role could not either. Bootstrap with the default encryption.
+  - Versions before this one let Lambda create the helper's log group, with no expiry:
+    `/aws/lambda/<namePrefix>-<environment>-web-CustomCDKBucketDeploy…`. Upgrading leaves it
+    behind. Delete it, or give it a retention period, with `aws logs delete-log-group` or
+    `aws logs put-retention-policy`.
 - **A log bucket** for the distribution's access logs and the site bucket's, kept for
   `logging.retentionDays`.
   - The distribution's logs arrive under `cloudfront-v2/`, one folder per distribution and hour.
@@ -117,6 +143,53 @@ first time takes two passes:
 After that, one `scripts/deploy.sh <config> deploy --all` builds and updates everything. The address stays the
 same unless the web stack is deleted.
 
+### When a web stack update fails
+
+Version upgrades that first move the uploads under the prefix have one rough edge. The helper
+copies the new build early in the update. If a later part of that update fails, CloudFormation
+rolls back. Its rollback cannot read the earlier build, which was uploaded without the prefix,
+so the stack stops in `UPDATE_ROLLBACK_FAILED`.
+
+To finish the rollback, skip the helper's resource. The site may then hold the newer build while
+the stack describes the older one. Then copy the build you mean to run back onto the site.
+
+Run each command with the profile you deploy with and the configuration's region, and name the
+stack by its full ID, so every step reaches the installation that failed:
+
+```bash
+CONFIG=infrastructure/config/<env>.json
+AWSARGS=(--profile <your deploy profile> --region "$(jq -r .region "$CONFIG")")
+STACK=$(aws "${AWSARGS[@]}" cloudformation describe-stacks --stack-name <namePrefix>-<environment>-web \
+  --query 'Stacks[0].StackId' --output text)
+echo "$STACK"   # the account in it must be the configuration's
+# Every failure, and the stack's own steps, newest first (see below).
+aws "${AWSARGS[@]}" cloudformation describe-stack-events --stack-name "$STACK" --max-items 500 \
+  --query "StackEvents[?contains(ResourceStatus, 'FAILED') || ResourceType=='AWS::CloudFormation::Stack'].[Timestamp,LogicalResourceId,ResourceType,ResourceStatus,ResourceStatusReason]" \
+  --output text
+aws "${AWSARGS[@]}" cloudformation continue-update-rollback --stack-name "$STACK" --resources-to-skip <that logical ID>
+aws "${AWSARGS[@]}" cloudformation wait stack-rollback-complete --stack-name "$STACK"
+scripts/deploy.sh "$CONFIG" deploy <namePrefix>-<environment>-web --profile <your deploy profile> --refresh-site
+```
+
+The events come newest first. Read down to the stack's own `UPDATE_ROLLBACK_IN_PROGRESS` line,
+where the rollback began (raise `--max-items` if the list stops before it). Above that line, the
+only failure must be the web deployment (`Custom::CDKBucketDeployment`), failing to copy the
+earlier build from CDK's asset bucket: its logical ID is the one to skip. If anything else
+failed during the rollback, do not skip it: find out why first. Below that line is what made
+the update fail in the first place; put that right before you deploy again.
+
+For a checked configuration, add `--commit <ref>` before the configuration to deploy the commit
+you mean, as for any rollback. That commit must have `--refresh-site` (this version or later):
+an older build ignores the request, and `deploy.sh` refuses it rather than deploy without the
+copy. To go back to an older interface, deploy a commit that has both, such as a revert on
+main.
+
+`--refresh-site` makes the deploy copy the build to the site even when nothing else changed. It
+checks, before deploying, that the build carries its request. It then fetches the site's
+`index.html` and one hashed file the build names, and compares them with the build it uploaded. If they differ, cannot be fetched, or the stack gives no address, it says
+so and exits with code 2, after the deploy. Use it whenever you doubt the site holds the build
+the stack describes.
+
 ### Checking the access logs
 
 After the first deployment with standard logging (version 2), or after upgrading to it, check
@@ -172,7 +245,8 @@ For a few administrators, this is close to nothing. The CloudFront free tier cov
 million requests a month, and the bucket holds under a megabyte. The access logs are a few
 kilobytes per visit: CloudFront charges nothing extra to deliver them to S3, and their storage
 and requests cost under $0.05 a month at a small deployment's load. The function that sets the
-delivery up runs only during deploys. There is deliberately no WAF in front of the static files: a web ACL costs at
+delivery up, and the deployment helper, run only during deploys; the helper's log group holds
+a few kilobytes per deploy, under $0.01 a month. There is deliberately no WAF in front of the static files: a web ACL costs at
 least $5 a month, and the files contain no data.
 
 ## Signing in for the first time

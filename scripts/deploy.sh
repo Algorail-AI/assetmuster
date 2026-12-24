@@ -11,7 +11,12 @@
 # VALUE, --profile NAME and, for destroy, --force (-f). Nothing else reaches CDK: no other app,
 # build, output or context. The deployed-state check's overrides are OPTIONS too, for it alone:
 # --allow STACK/LOGICAL-ID:OPERATION and --adopt STACK-ID for deploy and destroy, and
-# --switch inventory:FROM:TO with --rebuild-run RUN-ID for deploy (scripts/check-deployed.sh). bootstrap takes no target: it bootstraps the account and region the
+# --switch inventory:FROM:TO with --rebuild-run RUN-ID for deploy (scripts/check-deployed.sh).
+# --refresh-site, for a deploy that includes the web stack, makes the web deployment copy this
+# build to the site even when nothing else changed, then fetches the site's index.html and one
+# hashed file it names and compares them with the build just uploaded (docs/operations/
+# web-interface.md says when: after a web rollback CloudFormation had to complete by skipping
+# that copy). bootstrap takes no target: it bootstraps the account and region the
 # configuration names (with --copy, the evidence copy's). CDK reads the app even to bootstrap, so
 # bootstrap synthesizes the main app first, as deploy does. diff compares templates only, so it
 # changes nothing in AWS.
@@ -93,7 +98,10 @@ jq -e 'type == "object"' "$CONFIG" >/dev/null 2>&1 || die "$ORIG_CONFIG is not a
 # ---- What reaches CDK: a short list of options, checked one by one. The stacks named, --all,
 # --exclusively and --profile also reach the deployed-state check (SELECT); its overrides reach it
 # alone (CHECK_ARGS).
-CDK_ARGS=() SCRIPT='' SCRIPT_ARGS=() SELECT=() CHECK_ARGS=()
+CDK_ARGS=() SCRIPT='' SCRIPT_ARGS=() SELECT=() CHECK_ARGS=() REFRESH=0
+# The stacks named, and --all: what this deploy covers, apart from any option's value.
+TARGETS=()
+unset MUSTER_REFRESH_SITE
 profile_ok() { [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] || die "--profile takes a profile name"; }
 approval_ok() { [[ $1 =~ ^(never|any-change|broadening)$ ]] || die "--require-approval takes never, any-change or broadening"; }
 # check_opt OPTION VALUE: an override for the deployed-state check, in the form it takes.
@@ -116,16 +124,17 @@ case $COMMAND in
   diff | deploy | destroy)
     while [[ $# -gt 0 ]]; do
       case $1 in
-        --all | --exclusively | -e) CDK_ARGS+=("$1") SELECT+=("$1") ;;
+        --all | --exclusively | -e) CDK_ARGS+=("$1") SELECT+=("$1"); [[ $1 != --all ]] || TARGETS+=("$1") ;;
         --force | -f) [[ $COMMAND == destroy ]] || die "$1 is for destroy only"; CDK_ARGS+=("$1") ;;
         --require-approval) approval_ok "${2:-}"; CDK_ARGS+=("$1" "$2"); shift ;;
         --require-approval=*) approval_ok "${1#*=}"; CDK_ARGS+=("$1") ;;
         --profile) profile_ok "${2:-}"; CDK_ARGS+=("$1" "$2") SELECT+=("$1" "$2"); shift ;;
         --profile=*) profile_ok "${1#*=}"; CDK_ARGS+=("$1") SELECT+=(--profile "${1#*=}") ;;
         --allow | --adopt | --switch | --rebuild-run) check_opt "$1" "${2:-}"; shift ;;
+        --refresh-site) [[ $COMMAND == deploy ]] || die "--refresh-site is for deploy"; REFRESH=1 ;;
         --allow=* | --adopt=* | --switch=* | --rebuild-run=*) check_opt "${1%%=*}" "${1#*=}" ;;
-        -*) die "$1 is not passed to CDK (allowed: --all, --exclusively, --require-approval, --profile, --force for destroy; and for the deployed-state check --allow, --adopt, --switch, --rebuild-run)" ;;
-        *) [[ $1 =~ ^[A-Za-z0-9*][A-Za-z0-9*-]*$ ]] || die "not a stack name: $1"; CDK_ARGS+=("$1") SELECT+=("$1") ;;
+        -*) die "$1 is not passed to CDK (allowed: --all, --exclusively, --require-approval, --profile, --force for destroy, --refresh-site for deploy; and for the deployed-state check --allow, --adopt, --switch, --rebuild-run)" ;;
+        *) [[ $1 =~ ^[A-Za-z0-9*][A-Za-z0-9*-]*$ ]] || die "not a stack name: $1"; CDK_ARGS+=("$1") SELECT+=("$1") TARGETS+=("$1") ;;
       esac
       shift
     done
@@ -184,6 +193,86 @@ DISPOSABLE=0
 [[ $COMMAND == bootstrap ]] && APP=$APP_MAIN
 WEB=0
 [[ $APP == "$APP_MAIN" && $(jq -r '.web.hosting == true' "$CONFIG") == true ]] && WEB=1
+WEB_STACK="$(jq -r '.namePrefix // "muster"' "$CONFIG")-$ENVIRONMENT-web"
+if [[ $REFRESH -eq 1 ]]; then
+  [[ $WEB -eq 1 ]] || die "--refresh-site needs web.hosting in the configuration (and not --copy)"
+  command -v curl >/dev/null || die "--refresh-site needs curl, to fetch what the site serves afterwards"
+  # The web stack must be in this deploy: --all, or named (as a stack, not as a profile, say).
+  in_targets() { local a; for a in ${TARGETS[@]+"${TARGETS[@]}"}; do [[ $a == "$1" ]] && return 0; done; return 1; }
+  in_targets --all || in_targets "$WEB_STACK" || die "--refresh-site needs $WEB_STACK in this deploy: name it, or use --all"
+  # A value of its own each time, which the web deployment carries as one extra property
+  # (bin/muster.ts), so CloudFormation updates it and the helper copies the build again.
+  REFRESH_ID=$(date -u +%Y%m%dT%H%M%SZ)-$(od -An -N2 -tx2 /dev/urandom | tr -d ' \n')
+  [[ $REFRESH_ID =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$ ]] || die "cannot make a refresh marker; nothing deployed"
+  note "the web deployment copies this build to the site again (marker $REFRESH_ID)"
+fi
+SYNTH_ENV=()
+[[ $REFRESH -eq 0 ]] || SYNTH_ENV=(MUSTER_REFRESH_SITE="$REFRESH_ID")
+
+# web_sources: the web deployment's two sources in the synthesized result, as its template names
+# them: site (the staged build) and generated (its config.json).
+web_sources() {
+  OUT="$TMP/out"
+  mapfile -t tpls < <(grep -l '"Custom::CDKBucketDeployment"' "$OUT"/*.template.json || true)
+  [[ ${#tpls[@]} -eq 1 ]] || die "expected one web deployment in the synthesized templates, found ${#tpls[@]}; nothing deployed"
+  manifest=${tpls[0]%.template.json}.assets.json
+  # Each source is the bucket and object the template names; the asset list says which staged
+  # folder CDK uploads to exactly that place. Read into a variable first: a failure inside <(...)
+  # would not reach the || below.
+  sources=$(jq -r '[.Resources[] | select(.Type == "Custom::CDKBucketDeployment")]
+    | if length == 1 then .[0].Properties else error("deployments") end
+    | [.SourceBucketNames, .SourceObjectKeys]
+    | if all(.[]; type == "array" and length == 2 and all(.[]; type == "string"))
+      then .[0][0], .[1][0], .[0][1], .[1][1] else error("sources") end' "${tpls[0]}") ||
+    die "cannot read the web deployment's sources; nothing deployed"
+  mapfile -t src <<<"$sources"
+  [[ ${#src[@]} -eq 4 ]] || die "cannot read the web deployment's sources; nothing deployed"
+  site='' generated=''
+  for i in 0 2; do
+    dir=$(jq -r --arg b "${src[$i]}" --arg k "${src[$((i + 1))]}" '[.files[]
+      | select(any(.destinations[]; .bucketName == $b and .objectKey == $k))]
+      | if length == 1 and .[0].source.packaging == "zip" then .[0].source.path else empty end' "$manifest") || dir=''
+    [[ $dir =~ ^asset\.[0-9a-f]+$ && -d $OUT/$dir ]] || die "the web deployment names an upload that was not staged; nothing deployed"
+    if [[ -f $OUT/$dir/index.html ]]; then site=$OUT/$dir; else generated=$OUT/$dir; fi
+  done
+  [[ -n $site && -n $generated ]] || die "the web deployment's sources are not the site and its config.json; nothing deployed"
+}
+
+# refresh_marked: after web_sources, the web deployment must carry this run's marker. A commit
+# from before --refresh-site ignores it, and CloudFormation would skip an unchanged deployment.
+refresh_marked() {
+  [[ $(jq -r --arg m "$REFRESH_ID" '[.Resources[] | select(.Type == "Custom::CDKBucketDeployment")
+    | .Properties.MusterRefreshSite == $m] == [true]' "${tpls[0]}") == true ]] ||
+    die "this build's web deployment does not carry the --refresh-site marker (a commit from before --refresh-site?); nothing deployed"
+}
+
+# served FOLDER plain|checked: after a --refresh-site deploy, the site must serve this build. For
+# a checked configuration, the AWS step and the fetch run in the cleaned environment (in_env), the
+# fetch with no AWS setting, no function and no curl setting of yours.
+# index.html is never cached and the helper waited for its invalidation; the hashed file is
+# fetched by its own name. Both are compared with the build CDK uploaded, byte for byte.
+served() {
+  local dir=$1 region url file f prof=() prev='' run_aws=(command) run_get=(command)
+  [[ $2 != checked ]] || run_aws=(in_env aws) run_get=(in_env base)
+  region=$(jq -r '.region // ""' "$CONFIG")
+  # The profile CDK deployed with, if one was named.
+  for f in ${SELECT[@]+"${SELECT[@]}"}; do [[ $prev == --profile ]] && prof=(--profile "$f"); prev=$f; done
+  url=$(cd "$dir" && "${run_aws[@]}" aws ${prof[@]+"${prof[@]}"} cloudformation describe-stacks --region "$region" \
+    --stack-name "$WEB_STACK" --query "Stacks[0].Outputs[?OutputKey=='WebUrl'].OutputValue | [0]" --output json) ||
+    die "deployed, but cannot read the site's address from $WEB_STACK, to check what it serves"
+  url=$(jq -r 'if type == "string" then . else "" end' <<<"$url" 2>/dev/null) || url=''
+  [[ $url =~ ^https://[A-Za-z0-9.-]+$ ]] || die "deployed, but $WEB_STACK gives no site address to check"
+  file=$(grep -oE '/assets/[A-Za-z0-9._-]+\.(js|css)' "$site/index.html" | head -n 1) || file=''
+  [[ -n $file && -f $site$file ]] || die "deployed, but this build's index.html names no hashed file to check"
+  for f in /index.html "$file"; do
+    rm -f "$TMP/served"
+    "${run_get[@]}" curl -q -fsS --proto =https --max-time 60 -o "$TMP/served" "$url$f" ||
+      die "deployed, but cannot fetch $url$f to check what the site serves"
+    cmp -s "$TMP/served" "$site$f" ||
+      die "deployed, but $url$f is not this build's: the site serves another build (docs/operations/web-interface.md, When a web stack update fails)"
+  done
+  note "the site at $url serves this build"
+}
 if [[ $COPY -eq 1 ]]; then
   [[ $(jq -r '.evidenceCopy.enabled == true' "$CONFIG") == true ]] || die "$ORIG_CONFIG does not enable evidenceCopy; --copy has nothing to work on"
 fi
@@ -231,8 +320,10 @@ if [[ $DISPOSABLE -eq 1 && $COMMAND != bootstrap ]]; then
     [[ ${HOME:-} == /* ]] || die "HOME is not set to a full path: CDK reads its own settings from your home folder, and so must this script"
     cdk_profile "$ROOT/infrastructure/cdk.json" "$HOME/.cdk.json"
   fi
-  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk synth --quiet --app "$APP" \
-    --output "$TMP/out" >&2) || die "synthesis failed; nothing deployed"
+  (cd "$ROOT/infrastructure" && { [[ $REFRESH -eq 0 ]] || export MUSTER_REFRESH_SITE="$REFRESH_ID"; } &&
+    MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk synth --quiet --app "$APP" --output "$TMP/out" >&2) ||
+    die "synthesis failed; nothing deployed"
+  [[ $REFRESH -eq 0 ]] || { web_sources && refresh_marked; }
   if [[ $COMMAND == deploy || $COMMAND == destroy ]]; then
     (cd "$ROOT/infrastructure" && bash "$CHECK" "$TMP/out" "$CONFIG" "$COMMAND" --app "$APPK" ${SELECT[@]+"${SELECT[@]}"} \
       ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"}) ||
@@ -240,7 +331,9 @@ if [[ $DISPOSABLE -eq 1 && $COMMAND != bootstrap ]]; then
   fi
   (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk "$COMMAND" --app "$TMP/out" \
     ${CDK_ARGS[@]+"${CDK_ARGS[@]}"}) && rc=0 || rc=$?
-  exit "$rc"
+  [[ $rc -eq 0 && $REFRESH -eq 1 ]] || exit "$rc"
+  served "$ROOT/infrastructure" plain
+  exit 0
 fi
 
 # ---- A checked configuration, or a bootstrap.
@@ -460,36 +553,15 @@ if [[ $COMMAND == run ]]; then
   exit "$rc"
 fi
 
-(cd "$TMP/src/infrastructure" && in_env base MUSTER_CONFIG="$CONFIG" pnpm -s exec cdk synth --quiet \
+# --refresh-site's marker, and nothing else new, reaches the app.
+(cd "$TMP/src/infrastructure" && in_env base MUSTER_CONFIG="$CONFIG" ${SYNTH_ENV[@]+"${SYNTH_ENV[@]}"} pnpm -s exec cdk synth --quiet \
   --app "$APP" --output "$TMP/out" >&2) || die "synthesis failed; nothing deployed"
 
 # The web files the deployment uploads, as its template names them, must be exactly the fresh
 # build; the deployment's other source must be its generated config.json alone.
 if [[ $WEB -eq 1 ]]; then
-  OUT="$TMP/out"
-  mapfile -t tpls < <(grep -l '"Custom::CDKBucketDeployment"' "$OUT"/*.template.json || true)
-  [[ ${#tpls[@]} -eq 1 ]] || die "expected one web deployment in the synthesized templates, found ${#tpls[@]}; nothing deployed"
-  manifest=${tpls[0]%.template.json}.assets.json
-  # Each source is the bucket and object the template names; the asset list says which staged
-  # folder CDK uploads to exactly that place. Read into a variable first: a failure inside <(...)
-  # would not reach the || below.
-  sources=$(jq -r '[.Resources[] | select(.Type == "Custom::CDKBucketDeployment")]
-    | if length == 1 then .[0].Properties else error("deployments") end
-    | [.SourceBucketNames, .SourceObjectKeys]
-    | if all(.[]; type == "array" and length == 2 and all(.[]; type == "string"))
-      then .[0][0], .[1][0], .[0][1], .[1][1] else error("sources") end' "${tpls[0]}") ||
-    die "cannot read the web deployment's sources; nothing deployed"
-  mapfile -t src <<<"$sources"
-  [[ ${#src[@]} -eq 4 ]] || die "cannot read the web deployment's sources; nothing deployed"
-  site='' generated=''
-  for i in 0 2; do
-    dir=$(jq -r --arg b "${src[$i]}" --arg k "${src[$((i + 1))]}" '[.files[]
-      | select(any(.destinations[]; .bucketName == $b and .objectKey == $k))]
-      | if length == 1 and .[0].source.packaging == "zip" then .[0].source.path else empty end' "$manifest") || dir=''
-    [[ $dir =~ ^asset\.[0-9a-f]+$ && -d $OUT/$dir ]] || die "the web deployment names an upload that was not staged; nothing deployed"
-    if [[ -f $OUT/$dir/index.html ]]; then site=$OUT/$dir; else generated=$OUT/$dir; fi
-  done
-  [[ -n $site && -n $generated ]] || die "the web deployment's sources are not the site and its config.json; nothing deployed"
+  web_sources
+  [[ $REFRESH -eq 0 ]] || refresh_marked
   [[ -f $generated/config.json && ! -L $generated/config.json &&
     $(find "$generated" -mindepth 1 -print0 | tr -cd '\0' | wc -c) -eq 1 ]] ||
     die "the web deployment's generated source holds more than a config.json file; nothing deployed"
@@ -526,4 +598,7 @@ if [[ $COMMAND == bootstrap ]]; then
 else
   cdk_aws "$COMMAND" --app "$TMP/out" ${CDK_ARGS[@]+"${CDK_ARGS[@]}"} && rc=0 || rc=$?
 fi
-exit "$rc"
+[[ $rc -eq 0 && $REFRESH -eq 1 ]] || exit "$rc"
+
+served "$TMP/src/infrastructure" checked
+exit 0

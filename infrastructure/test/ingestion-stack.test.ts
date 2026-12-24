@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
+import { HttpLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/app.js';
@@ -131,9 +133,11 @@ describe('ingestion stack', () => {
       const iamKey = key.replace(' /v1/', ' /iam/v1/');
       expect(byKey[iamKey]?.AuthorizationType, iamKey).toBe('AWS_IAM');
     }
-    // Nothing else: every route is one of these, and none is open.
+    // Nothing else: every route is one of these, and none is open. The types are named, so a
+    // route with no authorization type at all fails too.
     expect(routes).toHaveLength(2 + adminKeys.length * 2);
-    expect(routes.every((r) => r.AuthorizationType !== 'NONE')).toBe(true);
+    for (const r of routes)
+      expect(['CUSTOM', 'JWT', 'AWS_IAM'], r.RouteKey).toContain(r.AuthorizationType);
     template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
       DefaultRouteSettings: { ThrottlingRateLimit: 100, ThrottlingBurstLimit: 200 },
       AccessLogSettings: Match.objectLike({ DestinationArn: Match.anyValue() }),
@@ -911,4 +915,21 @@ describe('the read alarms runbook', () => {
     for (const query of queries)
       expect(query).toMatch(/^\| stats count\(\*\) as \w+ by personId, iamCaller, ip(,|$)/m);
   });
+});
+
+describe('route authorization check', () => {
+  // cdk-nag's AwsSolutions-APIG4 is not acknowledged anywhere: a route added without an
+  // authorizer must fail synth. Without this test, an acknowledgment brought back later would
+  // pass unnoticed, since every route today has one.
+  it('reports a route that has no authorizer', () => {
+    const { ingestion, nag } = buildApp(parseConfig(base));
+    expect(nagFindings(nag, ingestion)).toEqual([]);
+    ingestion.api.addRoutes({
+      path: '/v1/open',
+      methods: [apigwv2.HttpMethod.GET],
+      integration: new HttpLambdaIntegration('OpenIntegration', ingestion.readFunction),
+    });
+    // Exactly one report: the route just added.
+    expect(nagFindings(nag, ingestion)).toEqual([expect.stringMatching(/^AwsSolutions-APIG4: /)]);
+  }, 120_000);
 });

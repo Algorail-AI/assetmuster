@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
@@ -54,6 +56,13 @@ describe('web stack', () => {
 
   it('passes every cdk-nag AwsSolutions rule', () => {
     expect(findings).toEqual([]);
+  });
+
+  it("deletes the deployment helper's log group with the stack, under destroy", () => {
+    template.hasResource('AWS::Logs::LogGroup', {
+      Properties: { LogGroupName: '/muster/test/websitefiles' },
+      DeletionPolicy: 'Delete',
+    });
   });
 
   it('still passes cdk-nag when the account and region are known (as in a real deployment)', () => {
@@ -216,6 +225,201 @@ describe('web stack', () => {
   it('outputs the address to add to the sign-in and CORS lists', () => {
     template.hasOutput('WebUrl', Match.anyValue());
   });
+
+  it('gives the deployment helper a role of its own, scoped to this site', () => {
+    const id = (type: string, props: Record<string, unknown>) => {
+      const found = Object.keys(template.findResources(type, { Properties: props }));
+      expect(found, type).toHaveLength(1);
+      return found[0]!;
+    };
+    const roleId = id('AWS::IAM::Role', {
+      Description: 'Muster web interface file deployment (CDK BucketDeployment helper)',
+    });
+    const siteId = id('AWS::S3::Bucket', {
+      WebsiteConfiguration: Match.absent(),
+      LoggingConfiguration: Match.anyValue(),
+    });
+    const logsId = id('AWS::Logs::LogGroup', { LogGroupName: '/muster/test/websitefiles' });
+    const distributionId = id('AWS::CloudFront::Distribution', {});
+    type Statement = { Action: string | string[]; Resource: unknown };
+    type Resource = {
+      Type: string;
+      Properties: Record<string, unknown> & { PolicyDocument?: { Statement: Statement[] } };
+      DependsOn?: string[];
+    };
+    const resources = template.toJSON().Resources as Record<string, Resource>;
+
+    // The helper function runs as that role, logs to its own group, and the role has no managed
+    // or inline policy: only the one policy below.
+    const helperFns = Object.entries(resources).filter(([k]) =>
+      k.startsWith('CustomCDKBucketDeployment'),
+    );
+    expect(helperFns).toHaveLength(1);
+    const helperFn = helperFns[0]![1];
+    expect(helperFn.Properties.Role).toEqual({ 'Fn::GetAtt': [roleId, 'Arn'] });
+    expect(helperFn.Properties.LoggingConfig).toEqual({ LogGroup: { Ref: logsId } });
+    // CDK's Python handler, which copies with the AWS CLI from its layer: the handler the policy
+    // below is written for (app.ts pins @aws-cdk/aws-s3-deployment:modernResource off).
+    expect(helperFn.Properties.Runtime).toMatch(/^python/);
+    expect(JSON.stringify(helperFn.Properties.Layers)).toContain('AwsCliLayer');
+    expect(resources[roleId]!.Properties.ManagedPolicyArns).toBeUndefined();
+    expect(resources[roleId]!.Properties.Policies).toBeUndefined();
+    const attached = Object.entries(resources).filter(
+      ([, r]) =>
+        r.Type === 'AWS::IAM::Policy' && JSON.stringify(r.Properties.Roles).includes(`"${roleId}"`),
+    );
+    expect(attached).toHaveLength(1);
+    const [policyId, policy] = attached[0]!;
+
+    const siteArn = { 'Fn::GetAtt': [siteId, 'Arn'] };
+    const statements = policy.Properties.PolicyDocument!.Statement;
+    expect(statements).toEqual([
+      {
+        Action: 's3:GetObject',
+        Effect: 'Allow',
+        Resource: {
+          'Fn::Join': [
+            '',
+            [
+              'arn:',
+              { Ref: 'AWS::Partition' },
+              ':s3:::',
+              { 'Fn::Sub': 'cdk-hnb659fds-assets-${AWS::AccountId}-us-east-1' },
+              '/muster-test-web/*.zip',
+            ],
+          ],
+        },
+      },
+      { Action: 's3:ListBucket', Effect: 'Allow', Resource: siteArn },
+      {
+        Action: ['s3:AbortMultipartUpload', 's3:DeleteObject', 's3:PutObject'],
+        Effect: 'Allow',
+        Resource: { 'Fn::Join': ['', [siteArn, '/*']] },
+      },
+      {
+        Action: ['cloudfront:CreateInvalidation', 'cloudfront:GetInvalidation'],
+        Effect: 'Allow',
+        Resource: {
+          'Fn::Join': [
+            '',
+            [
+              'arn:',
+              { Ref: 'AWS::Partition' },
+              ':cloudfront::',
+              { Ref: 'AWS::AccountId' },
+              ':distribution/',
+              { Ref: distributionId },
+            ],
+          ],
+        },
+      },
+      {
+        Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+        Effect: 'Allow',
+        Resource: { 'Fn::GetAtt': [logsId, 'Arn'] },
+      },
+    ]);
+    // No wildcard action, no bare '*' resource, and no bucket policy grants the helper anything.
+    for (const st of statements) {
+      for (const a of [st.Action].flat()) expect(a, a).not.toContain('*');
+      expect(st.Resource).not.toBe('*');
+    }
+    for (const bp of Object.values(template.findResources('AWS::S3::BucketPolicy')))
+      expect(JSON.stringify(bp)).not.toContain(roleId);
+
+    // The copy runs only once its policy is in place.
+    const deployments = Object.values(template.findResources('Custom::CDKBucketDeployment'));
+    expect(deployments[0]!.DependsOn).toContain(policyId);
+  });
+});
+
+describe('web deployment helper log group, under retain', () => {
+  // Kept on delete and replacement, but removed when the update that creates it rolls back: a
+  // group left behind would stop the next try, which creates it by name again.
+  it('is removed only when the update that creates it rolls back', () => {
+    const template = Template.fromStack(
+      buildApp(
+        parseConfig({
+          ...base,
+          removalPolicy: 'retain',
+          region: 'us-east-1',
+          web: { hosting: true },
+        }),
+        undefined,
+        { webAssetsPath: assets },
+      ).web!,
+    );
+    template.hasResource('AWS::Logs::LogGroup', {
+      Properties: { LogGroupName: '/muster/test/websitefiles' },
+      DeletionPolicy: 'RetainExceptOnCreate',
+      UpdateReplacePolicy: 'Retain',
+    });
+  }, 120_000);
+});
+
+describe('web stack --refresh-site marker', () => {
+  const synth = (refreshSite?: string) =>
+    Template.fromStack(
+      buildApp(
+        parseConfig({ ...base, region: 'us-east-1', web: { hosting: true } }),
+        undefined,
+        refreshSite === undefined
+          ? { webAssetsPath: assets }
+          : { webAssetsPath: assets, refreshSite },
+      ).web!,
+    ).toJSON() as {
+      Resources: Record<string, { Type: string; Properties: Record<string, unknown> }>;
+    };
+
+  it('changes only one property of the web deployment', () => {
+    const plain = synth();
+    const marked = synth('20261223T120000Z-0a1b');
+    const [id, copy] = Object.entries(marked.Resources).find(
+      ([, r]) => r.Type === 'Custom::CDKBucketDeployment',
+    )!;
+    expect(copy.Properties.MusterRefreshSite).toBe('20261223T120000Z-0a1b');
+    delete copy.Properties.MusterRefreshSite;
+    expect(plain.Resources[id]!.Properties.MusterRefreshSite).toBeUndefined();
+    expect(marked).toEqual(plain);
+  }, 120_000);
+
+  it('refuses anything but a marker deploy.sh makes', () => {
+    for (const bad of [
+      '',
+      'yes',
+      '20261223T120000Z',
+      '20261223T120000Z-0A1B',
+      '20261223T120000Z-0a1b\n',
+    ])
+      expect(() => synth(bad), JSON.stringify(bad)).toThrow(/not a refresh marker/);
+  }, 120_000);
+});
+
+describe('web stack assets', () => {
+  it("go under the stack's own prefix in CDK's asset bucket: the template as .json, the rest as .zip", () => {
+    const built = buildApp(
+      parseConfig({ ...base, region: 'us-east-1', web: { hosting: true } }),
+      undefined,
+      { webAssetsPath: assets },
+    );
+    const assembly = built.app.synth();
+    const manifest = JSON.parse(
+      readFileSync(join(assembly.directory, `${built.web!.artifactId}.assets.json`), 'utf8'),
+    ) as { files: Record<string, { destinations: Record<string, { objectKey: string }> }> };
+    const keys = Object.values(manifest.files).flatMap((f) =>
+      Object.values(f.destinations).map((d) => d.objectKey),
+    );
+    expect(keys.length).toBeGreaterThan(3);
+    for (const key of keys) expect(key).toMatch(/^muster-test-web\/[0-9a-f]{64}\.(zip|json)$/);
+    // Only the stack's template is .json: everything the helper may read is .zip.
+    expect(keys.filter((k) => k.endsWith('.json'))).toHaveLength(1);
+    // The other stacks keep CDK's default layout.
+    const ingestion = JSON.parse(
+      readFileSync(join(assembly.directory, `${built.ingestion.artifactId}.assets.json`), 'utf8'),
+    ) as typeof manifest;
+    for (const f of Object.values(ingestion.files))
+      for (const d of Object.values(f.destinations)) expect(d.objectKey).not.toContain('/');
+  }, 120_000);
 });
 
 describe('web.hosting configuration', () => {
