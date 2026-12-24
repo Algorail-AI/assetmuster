@@ -472,17 +472,19 @@ the runner holding no grant on a live table in the observations stage:
   switch never lifts a pause the operator set.
   *Since 2026-12-24 (#138, batch 4a)* the configuration must also be what is deployed: every stack
   with this installation's tags and settled, the same table generations with the same ones live,
-  processing running and no runner. The fresh generations' numbers are chosen once, past every
+  nothing paused (read from the two functions' settings and the processing stack) and no runner. The fresh generations' numbers are chosen once, past every
   table that exists, and saved with the run.
 - **Resume reconciles with what is deployed.** An inventory-stage or switch deploy that went
   through without its step being recorded is recognised (the deployed stage, or the fresh
   inventory live with the runner gone) and deployed again to finish, instead of refused.
-  *Since 2026-12-24* the storage and processing stacks are each compared with the stage the run
+  *Since 2026-12-24* the storage, ingestion and processing stacks are each compared with the stage the run
   reached and the next one, on resume and again after the answer to each deploy's question; any
   other state is another deploy's, and stops the script.
 - **A stop is told apart from an interruption.** *Since 2026-12-24* the script reads the run's own
   status when the runner fails: an interrupted run resumes with its run id, and a stopped one is
-  reported as final.
+  reported as final, with the stage it stopped in. From the observations stage the operator can go
+  back to the original tables in two deploys (the freeze configuration, then the original); from the
+  inventory stage there is no way back yet.
 - **The control copy's source** is a point-in-time recovery of the control table from a moment
   after the freeze, into a scratch table, or a table the operator recovered (`--control-source`)
   when the control table itself is gone. The scratch table is tagged with its run, since no stack

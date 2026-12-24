@@ -70,7 +70,7 @@ CONFIG=$(realpath "${1:-${MUSTER_CONFIG:-$ROOT/infrastructure/config/dev.json}}"
 for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
 # The file to name in messages: deploy.sh passes a checked copy, and your own file's name.
-CONFIG_FILE=${MUSTER_CONFIG_ORIGINAL:-$CONFIG}
+CONFIG_FILE=$(installation_own_file "$CONFIG")
 CONFIG_SUM=$(cksum < "$CONFIG")
 PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG_FILE has no namePrefix"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG_FILE has no environment"
@@ -96,6 +96,8 @@ fi
 [[ $(jq -r '.processing.enabled // false' "$CONFIG") == true ]] || die "$CONFIG_FILE does not have processing.enabled; there is nothing to rebuild"
 [[ $(jq -r '.processing.paused // false' "$CONFIG") != true ]] || die "$CONFIG_FILE already pauses processing; deploy it unpaused first"
 [[ $(jq -r '.rebuild.enabled // false' "$CONFIG") != true ]] || die "$CONFIG_FILE already enables a rebuild; finish or remove it first"
+# Every AWS call here follows the deployment's endpoint policy.
+[[ $(jq -r '.fipsEndpoints // false' "$CONFIG") == true ]] && export AWS_USE_FIPS_ENDPOINT=true
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "no AWS credentials"
 [[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG_FILE is for $ACCOUNT"
 LIVE_GEN=$(jq -r '.inventory.tableGeneration // 1' "$CONFIG")
@@ -191,26 +193,16 @@ CONFIG="$TMP/config.json"
 jq --argjson g "$TARGET_GEN" '.processing.paused = true | .rebuild = ((.rebuild // {}) + {enabled: true, targetGeneration: $g, shards: (.rebuild.shards // 4)})' \
   "$CONFIG" > "$TMP/paused.json" || die "cannot write the paused configuration"
 
-deploy() { # deploy CONFIG: storage and processing only; the other stacks do not change
-  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$1" pnpm -s cdk deploy "${STACKS[@]}" --exclusively \
-    --require-approval never --progress events) > "$TMP/deploy.log" 2>&1
+# made NAME: synthesize $TMP/NAME.json, once, into $TMP/NAME.out. Before the last check of what is
+# deployed, so that nothing slow comes between that check and the deploy.
+made() {
+  [[ ! -e "$TMP/$1.made" ]] || return 0
+  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$TMP/$1.json" pnpm -s cdk synth --quiet --output "$TMP/$1.out") > "$TMP/deploy.log" 2>&1 &&
+    : > "$TMP/$1.made"
 }
-
-# settle: wait until neither stack has an operation in progress (an interrupted `cdk deploy`
-# leaves CloudFormation finishing its update on its own). Up to 30 minutes.
-settle() {
-  local stack st
-  for _ in $(seq 1 180); do
-    local busy=0
-    for stack in "${STACKS[@]}"; do
-      st=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$stack" \
-        --query 'Stacks[0].StackStatus' --output text 2>/dev/null) || st=UNKNOWN
-      [[ "$st" == *_IN_PROGRESS ]] && busy=1
-    done
-    [[ $busy -eq 0 ]] && return 0
-    sleep 10
-  done
-  return 1
+deploy() { # deploy NAME: that result, storage and processing only; the other stacks do not change
+  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$TMP/$1.json" pnpm -s cdk deploy "${STACKS[@]}" --exclusively \
+    --app "$TMP/$1.out" --require-approval never --progress events) > "$TMP/deploy.log" 2>&1
 }
 
 # gone NAME COMMAND...: pass when the read fails with the service's own not-found error only;
@@ -231,9 +223,10 @@ restore() {
   local attempt at table_status state reserved worker
   echo "--- restore: deploy $CONFIG_FILE again"
   for attempt in 1 2 3; do
-    settle || echo "smoke-rebuild: the stacks are still busy after 30 minutes" >&2
+    installation_wait storage processing || echo "smoke-rebuild: the stacks are still busy after 30 minutes" >&2
     # Only over this cycle's own work: deploying the original over anything else could drop it.
     at=2
+    made config || echo "smoke-rebuild: the original configuration could not be synthesized" >&2
     if installation_owned "$CONFIG"; then installation_at "$TMP" config paused && at=0 || at=$?; fi
     if [[ $at -eq 1 ]]; then
       check "the deployment is still where this cycle left it" failed "${INSTALLATION_WHY//$'\n'/; }"
@@ -241,15 +234,14 @@ restore() {
       echo "smoke-rebuild: PROCESSING MAY STILL BE PAUSED. Find out what changed it first." >&2
       return 1
     fi
-    : > "$TMP/deploy.log"
-    if [[ $at -eq 0 ]] && deploy "$CONFIG"; then
+    if [[ $at -eq 0 && -e "$TMP/config.made" ]] && deploy config; then
       check "the original configuration is deployed again" ok
       break
     fi
     if [[ $attempt -eq 3 ]]; then
       check "the original configuration is deployed again" failed "see the messages above and the cdk output below"
       tail -40 "$TMP/deploy.log"
-      echo "smoke-rebuild: PROCESSING MAY STILL BE PAUSED. Finish by hand:" >&2
+      echo "smoke-rebuild: PROCESSING MAY STILL BE PAUSED. Finish by hand (it is refused first, with the --allow for $TARGET to add):" >&2
       echo "  scripts/deploy.sh $CONFIG_FILE deploy ${STACKS[*]} --exclusively" >&2
       return 1
     fi
@@ -306,7 +298,8 @@ on_exit() {
   if [[ $PAUSED -eq 1 ]]; then restore || { status=1 back=0; }; fi
   echo
   echo "smoke-rebuild: $PASS passed, $FAIL failed"
-  [[ $FAIL -eq 0 && $status -eq 0 ]] || status=1
+  # A refusal before anything was paused stays a refusal.
+  [[ $FAIL -eq 0 && $status -eq 0 ]] || [[ $FAIL -eq 0 && $status -eq 2 && $PAUSED -eq 0 ]] || status=1
   if [[ $back -eq 1 ]]; then
     rm -rf "$TMP"
   else
@@ -324,8 +317,13 @@ if [[ $(jq -r '.web.hosting // false' "$CONFIG") == true && ! -f "$ROOT/frontend
 fi
 
 echo "--- pause processing and enable the rebuild runner"
+made paused || { tail -40 "$TMP/deploy.log"; die "the paused configuration could not be synthesized; nothing was changed"; }
+# Read again: the checks, the web build and the synthesis above take minutes, and a switch that came
+# in meanwhile would be undone by this deploy, its live tables with it.
+installation_owned "$CONFIG" && installation_at "$TMP" config ||
+  die "what is deployed changed since the first check, or cannot be read again: ${INSTALLATION_WHY:-(above)}; nothing was changed"
 PAUSED=1
-if deploy "$TMP/paused.json"; then
+if deploy paused; then
   check "deployed paused, with the runner and $TARGET" ok
   # Paused, the decision-archive sweep keeps running: the rebuild waits for it to drain the
   # decision shards (ADR-0017 section 13, step 3).

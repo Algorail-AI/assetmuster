@@ -69,7 +69,7 @@ CONFIG=$(realpath "${1:-${MUSTER_CONFIG:-$ROOT/infrastructure/config/dev.json}}"
 for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
 # The file to name in messages: deploy.sh passes a checked copy, and your own file's name.
-CONFIG_FILE=${MUSTER_CONFIG_ORIGINAL:-$CONFIG}
+CONFIG_FILE=$(installation_own_file "$CONFIG")
 CONFIG_SUM=$(cksum < "$CONFIG")
 PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG_FILE has no namePrefix"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG_FILE has no environment"
@@ -119,20 +119,6 @@ jq '.rebuild = ((.rebuild // {}) + {shards: (.rebuild.shards // 4)})' "$CONFIG" 
   die "cannot write the test configuration"
 SHARDS=$(jq -r .rebuild.shards "$TMP/base.json")
 
-# settle: wait until no stack of the deployment has an operation in progress (an interrupted
-# deploy leaves CloudFormation finishing on its own). Up to 30 minutes.
-settle() {
-  local st s own=''
-  # By exact name: another installation's stacks can begin the same way.
-  for s in storage ingestion archive processing web evidence-copy; do own+="${own:+ || }StackName=='$PREFIX-$ENVIRONMENT-$s'"; done
-  for _ in $(seq 1 180); do
-    st=$(aws cloudformation describe-stacks --region "$REGION" \
-      --query "Stacks[?$own].StackStatus" --output text 2>/dev/null) || st=UNKNOWN
-    [[ "$st" != *_IN_PROGRESS* && "$st" != UNKNOWN ]] && return 0
-    sleep 10
-  done
-  return 1
-}
 # gone NAME COMMAND...: pass when the read fails with the service's own not-found error, or the
 # table is already being deleted; any other failure (denied, throttled) proves nothing.
 gone() {
@@ -149,10 +135,13 @@ gone() {
 table() { aws dynamodb describe-table --region "$REGION" --table-name "$1" --query Table.TableStatus --output text; }
 
 cleanup() {
-  local attempt at state reserved worker name left rc t
+  local attempt at state reserved worker name left rc t made=0
   echo "--- clean up: deploy $CONFIG_FILE again"
   for attempt in 1 2 3; do
-    settle || echo "smoke-restore: the stacks are still busy after 30 minutes" >&2
+    installation_wait storage ingestion archive processing web evidence-copy ||
+      echo "smoke-restore: the stacks are still busy after 30 minutes" >&2
+    # Synthesized first, so nothing slow comes between the check and the deploy.
+    [[ $made -eq 1 ]] || { (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s cdk synth --quiet --output "$TMP/original.out") > "$TMP/deploy.log" 2>&1 && made=1; }
     # Only over this run's own work: deploying the original over anything else could drop it.
     at=2
     if installation_owned "$CONFIG"; then installation_at "$STATE" base freeze observations inventory && at=0 || at=$?; fi
@@ -162,16 +151,18 @@ cleanup() {
       echo "smoke-restore: INGESTION AND PROCESSING MAY STILL BE PAUSED. Find out what changed it first." >&2
       return 1
     fi
-    : > "$TMP/deploy.log"
-    if [[ $at -eq 0 ]] && (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s cdk deploy --all --require-approval never) > "$TMP/deploy.log" 2>&1; then
+    if [[ $at -eq 0 && $made -eq 1 ]] &&
+      (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s cdk deploy --all --app "$TMP/original.out" --require-approval never) > "$TMP/deploy.log" 2>&1; then
       check "the original configuration is deployed again" ok
       break
     fi
     if [[ $attempt -eq 3 ]]; then
       check "the original configuration is deployed again" failed "see the messages above and the cdk output below"
       tail -40 "$TMP/deploy.log"
-      echo "smoke-restore: INGESTION AND PROCESSING MAY STILL BE PAUSED. Finish by hand:" >&2
-      echo "  scripts/deploy.sh $CONFIG_FILE deploy --all" >&2
+      # Not deploy.sh: its check refuses to take the drill's tables out of service.
+      echo "smoke-restore: INGESTION AND PROCESSING MAY STILL BE PAUSED. Once the cause is fixed, and if nobody has deployed since," >&2
+      echo "smoke-restore: put $CONFIG_FILE back by running the drill's last step again, in $ROOT/infrastructure:" >&2
+      echo "  MUSTER_CONFIG=$CONFIG pnpm cdk deploy --all" >&2
       return 1
     fi
     echo "smoke-restore: the clean-up deploy failed (attempt $attempt); retrying once the stacks settle" >&2
@@ -205,10 +196,7 @@ cleanup() {
     --query ReservedConcurrentExecutions --output text 2>/dev/null)
   [[ -n "$reserved" && "$reserved" != 0 && "$reserved" != None ]] && check "the worker may run again (reserved concurrency $reserved)" ok ||
     check "the worker may run again" failed "reserved concurrency ${reserved:-unknown}"
-  local env
-  env=$(aws lambda get-function-configuration --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-ingest" \
-    --query 'Environment.Variables' --output json 2>/dev/null)
-  [[ -n "$env" ]] && ! jq -e 'has("MUSTER_MAINTENANCE_INGESTION")' <<<"$env" >/dev/null &&
+  state=$(installation_pause) && jq -e '.ingestion == false' <<<"$state" >/dev/null &&
     check "ingestion is open again" ok || check "ingestion is open again" failed "the ingest function is still paused, or unreadable"
   sweep_state "decisionarchive" "decision-archive" 1 ENABLED "the decision-archive sweep runs again"
   sweep_state "projectionsweep" "projection-sweep" 1 ENABLED "the projection sweep runs again"
@@ -231,7 +219,8 @@ on_exit() {
   trap - EXIT
   before=$FAIL
   if [[ -f "$STATE/changing" ]]; then
-    cleanup || status=1
+    # When it gave up early, a scratch table may be left: a full copy of the control data.
+    cleanup || { status=1; scratch_left | sed 's/^/smoke-restore: /' >&2; }
   else
     echo "smoke-restore: the restore deployed nothing, so there is nothing to clean up"
   fi
@@ -252,7 +241,8 @@ trap 'exit 130' INT TERM
 echo "smoke-restore: $PREFIX-$ENVIRONMENT, account $ACCOUNT, $REGION; run $RUN_ID, $SHARDS shards"
 echo "--- restore into fresh tables (up to the switch)"
 # Each line gets the epoch second it was printed, for the rate.
-bash "$ROOT/scripts/restore.sh" "$TMP/base.json" --run-id "$RUN_ID" --yes --hold-ingestion --until inventory --confirm 2>&1 |
+MUSTER_CONFIG="$TMP/base.json" MUSTER_CONFIG_ORIGINAL="$CONFIG_FILE" \
+  bash "$ROOT/scripts/restore.sh" "$TMP/base.json" --run-id "$RUN_ID" --yes --hold-ingestion --until inventory --confirm 2>&1 |
   while IFS= read -r line; do printf '%s %s\n' "$(date +%s)" "$line"; done | tee "$TMP/restore.log" | cut -d' ' -f2-
 rc=${PIPESTATUS[0]}
 if [[ $rc -eq 0 ]]; then

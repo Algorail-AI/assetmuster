@@ -325,7 +325,7 @@ in `scripts/installation.sh`): run it from `main`'s latest commit instead.
 or CDK run by hand, a second deploy that starts after its check (CDK's approval prompt included),
 or the scripts that run CDK themselves: `restore.sh`, `smoke-rebuild.sh` and `smoke-restore.sh`.
 Those three make checks of their own: that every stack carries this installation's tags and is
-settled, and that the tables, the rebuild runner and the pause are what the configuration, or the
+settled, and that the tables, the rebuild runner and every pause are what the configuration, or the
 run's last step, left. They read that again right before each deploy, but two of them, or one and a
 deploy, can still pass their checks at the same moment.
 **Run one deploy at a time** for an installation. A CloudFormation stack policy would be enforced
@@ -1941,16 +1941,17 @@ configuration, where `bash scripts/restore.sh <config> --run-id …` also works.
 **The file must be what is deployed.** Before it changes anything, the script compares your
 configuration with the deployed stacks, and refuses unless every stack carries this installation's
 tags and has no deploy under way, the storage stack holds exactly the table generations the file
-names with the same ones live, processing is running, and no rebuild runner is deployed. A file from
-before an earlier restore's switch would otherwise put the old tables back in service and drop the
-live ones. If it refuses, nothing was changed: bring the file up to date (after a restore, that is
-its `switch.json`), or finish the rebuild or restore under way. A stack deployed before Muster
+names with the same ones live, ingestion, administration and processing are running, and no rebuild
+runner is deployed. A file from before an earlier restore's switch would otherwise put the old
+tables back in service and drop the live ones. If it refuses, nothing was changed: bring the file up
+to date (after a restore, that is its `switch.json`), or finish the work under way. A stack deployed before Muster
 tagged its stacks gets the tags from its next ordinary deploy.
 
 The script builds every stage's configuration itself; you never edit one by hand. Before freezing
 anything it checks every stage's configuration with the deployment's own validator, and that the
 control table has point-in-time recovery. Before each deploy it shows the change preview and asks;
-after your answer it reads the deployed stacks again, and stops if anyone changed them meanwhile.
+after your answer it reads the deployed stacks again, and stops if the tables, the runner or a pause
+are no longer as the run left them.
 Its steps, each skipped once done, so re-running with the same `--run-id` resumes:
 
 1. **Freeze.** Pauses ingestion (collectors get `503` and retry), administration, the worker,
@@ -2013,21 +2014,27 @@ There are two cases, and the script says which one you have.
 no. The script says to run it again with the same `--run-id`. Fix the cause and do that. It goes on
 from its last finished step, once it has checked that the deployment is still where the run left it.
 
-**The run stopped**: the script says `STOPPED in phase …` and why, for example that an archived file
-does not match its digest. The runner refused to guess. A stopped run stays stopped: running it
+**The run stopped**: the script says `STOPPED in its observations stage` or `STOPPED in its inventory
+stage`, and why, for example that an archived file does not match its digest. The runner refused to guess. A stopped run stays stopped: running it
 again with the same `--run-id` returns the same answer, even after you have fixed the cause. Do not
 delete a table, a log group or any evidence. What you can do depends on where it stopped:
 
 - **In the observations stage** (step 4), ingestion, administration and processing are all still
   paused, and your original tables are still the live ones, unchanged. If they are sound, you can go
-  back to them: deploy the configuration you started from, with
-  `scripts/deploy.sh <config> deploy --all`. The [deployed-state check](#the-deployed-state-check)
-  refuses it first and prints the `--allow storage/<logical ID>:remove` for each fresh table; check
-  that they name only the fresh generations, then run it with them. Collectors retry what was
-  refused during the pause. The scratch table the script named is then yours to delete. Fix the
+  back to them, in two deploys:
+  1. `scripts/deploy.sh <state folder>/freeze.json deploy --all` removes the fresh tables and the
+     runner, with everything still paused. The [deployed-state check](#the-deployed-state-check)
+     refuses it first, and prints the `--allow storage/<logical ID>:remove` for each fresh table.
+     Check that they name only the fresh generations, then run it with them. Under
+     `removalPolicy: retain` the fresh tables leave the stack but are not deleted; a later restore
+     passes over their numbers.
+  2. `scripts/deploy.sh <config> deploy --all`, with the configuration you started from, reopens
+     everything. It is refused if you skip the first one.
+
+  Collectors retry what was refused during the pause. The scratch table the script named is then yours to delete. Fix the
   cause, and start a new restore with a new `--run-id`. If the original tables were lost or damaged,
   there is nothing to go back to: leave everything as it is.
-- **In the inventory stage or later** (step 6), ingestion has already reopened, and new reports are
+- **In the inventory stage** (step 6), ingestion has already reopened, and new reports are
   going into the fresh tables. **Do not go back to the original configuration:** the original tables
   do not have those reports. There is no supported way forward from here yet. Leave everything as it
   is, keep the state folder, and do not remove any generation from the configuration.

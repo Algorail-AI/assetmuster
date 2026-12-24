@@ -107,6 +107,14 @@ function made(config: object) {
   const counted = ['observations', 'control', 'inventory'].map(generations);
   expect(counted.flat()).toHaveLength(names.length); // every table belongs to a family
   const p = built.processing && outputs(template(built.processing));
+  const functions = Object.values(template(built.ingestion).findResources('AWS::Lambda::Function'));
+  const paused = (name: string, setting: string) => {
+    const [fn, ...others] = functions.filter((f) => f.Properties.FunctionName === name);
+    const settings = fn?.Properties.Environment.Variables as Record<string, unknown>;
+    expect(others).toHaveLength(0);
+    expect(settings.MUSTER_ENVIRONMENT).toBe('dev'); // what installation_pause looks for
+    return settings[setting] === 'true';
+  };
   return {
     storage: {
       live: {
@@ -120,6 +128,10 @@ function made(config: object) {
         inventory: counted[2],
         unknown: [],
       },
+    },
+    ingestion: {
+      ingestion: paused('muster-dev-ingest', 'MUSTER_MAINTENANCE_INGESTION'),
+      configuration: paused('muster-dev-admin', 'MUSTER_MAINTENANCE_CONFIGURATION'),
     },
     processing: p
       ? {

@@ -18,16 +18,33 @@
 # able to delete tables could put another table under the same random name. scratch_delete compares
 # the id in the delete's own answer, which says so if it ever happens but cannot undo it.
 
-SCRATCH_WHY='' # why the last check refused
+SCRATCH_WHY=''    # why the last check refused
+SCRATCH_ANSWER='' # the last AWS call's answer, and what it said beside it
+SCRATCH_SAID=''
+SCRATCH_TABLE=''  # the last description read
 
 scratch_field() { jq -r --arg k "$1" '.[$k] // empty | tostring' "$STATE/scratch.json" 2>/dev/null; }
 scratch_name() { scratch_field name; }
 
+# scratch_aws ARGS...: run the AWS CLI for JSON, and give its exit code. A failure of this machine's
+# (no room for the temporary file, say) is a failure like any other, never an answer. The CLI's
+# warnings are kept apart, so one beside a good answer does not spoil it.
+scratch_aws() {
+  local said rc
+  SCRATCH_ANSWER='' SCRATCH_SAID='cannot create a temporary file'
+  said=$(mktemp) || return 1
+  SCRATCH_ANSWER=$(aws "$@" --output json 2>"$said") && rc=0 || rc=$?
+  SCRATCH_SAID=$(cat "$said")
+  rm -f "$said"
+  return "$rc"
+}
+
 # scratch_epoch TIME: whole seconds since 1970, from the CLI's ISO 8601 time or epoch seconds.
+# Nothing else is a time: `date` takes an empty text for midnight today.
 scratch_epoch() {
   local t=$1
   [[ "$t" =~ ^[0-9]+(\.[0-9]+)?$ ]] && { echo "${t%%.*}"; return 0; }
-  date -u -d "$t" +%s 2>/dev/null
+  [[ "$t" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2} ]] && date -u -d "$t" +%s 2>/dev/null
 }
 
 # scratch_save JQ-EDIT [JQ-ARGS...]: change scratch.json, whole or not at all.
@@ -46,16 +63,18 @@ scratch_disown() {
   rm -f "$STATE/scratch.json"
 }
 
-# scratch_describe TABLE: print its description. 0 printed, 1 no such table, 2 unreadable.
+# scratch_describe TABLE: its description, in SCRATCH_TABLE. 0 read, 1 no such table (AWS said so),
+# 2 unreadable.
 scratch_describe() {
-  local out
-  if out=$(aws dynamodb describe-table --region "$REGION" --table-name "$1" --output json 2>&1); then
-    jq -ce '.Table | select((.TableId | type) == "string" and (.TableArn | type) == "string")' <<<"$out" 2>/dev/null && return 0
+  SCRATCH_TABLE=''
+  if scratch_aws dynamodb describe-table --region "$REGION" --table-name "$1"; then
+    SCRATCH_TABLE=$(jq -ce --arg n "$1" '.Table | select(.TableName == $n and (.TableId | type) == "string" and (.TableArn | type) == "string")' \
+      <<<"$SCRATCH_ANSWER" 2>/dev/null) && return 0
     SCRATCH_WHY="cannot read $1's description"
     return 2
   fi
-  [[ "$out" == *"(ResourceNotFoundException)"* ]] && { SCRATCH_WHY="$1 does not exist"; return 1; }
-  SCRATCH_WHY="cannot read $1: ${out:0:300}"
+  [[ "$SCRATCH_SAID" == *"(ResourceNotFoundException)"* ]] && { SCRATCH_WHY="$1 does not exist"; return 1; }
+  SCRATCH_WHY="cannot read $1: ${SCRATCH_SAID:0:300}"
   return 2
 }
 
@@ -72,28 +91,27 @@ scratch_recovered() {
 # that second (epoch), into a new, randomly named table. 0 asked and its id saved; 1 not, or not
 # known (SCRATCH_WHY): the name is then in scratch-unproven, and is never used.
 scratch_request() {
-  local source=$1 second=$2 token name described answer id
+  local source=$1 second=$2 token name described id
   shift 2
   # Never two at once: whatever is there was not finished, or could not be proven.
   scratch_disown || { SCRATCH_WHY="cannot write in $STATE"; return 1; }
   token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
   [[ "$token" =~ ^[0-9a-f]{32}$ ]] || { SCRATCH_WHY="cannot make a random name"; return 1; }
   name="$PREFIX-$ENVIRONMENT-control-pitr-$token"
-  # Not in a pipe or a substitution that would lose SCRATCH_WHY.
-  scratch_describe "$source" > "$STATE/scratch-source.json" || return 1
-  described=$(cat "$STATE/scratch-source.json")
-  rm -f "$STATE/scratch-source.json"
+  scratch_describe "$source" || return 1
+  described=$SCRATCH_TABLE
   scratch_save '{name: $n, run: $r, sourceName: $s, sourceId: $d.TableId, sourceArn: $d.TableArn, second: $t}' \
     --arg n "$name" --arg r "$RUN_ID" --arg s "$source" --argjson d "$described" --argjson t "$second" ||
     { SCRATCH_WHY="cannot save the scratch table's name in $STATE"; return 1; }
-  if ! answer=$(aws dynamodb restore-table-to-point-in-time --region "$REGION" --source-table-name "$source" \
+  if ! scratch_aws dynamodb restore-table-to-point-in-time --region "$REGION" --source-table-name "$source" \
     --target-table-name "$name" --restore-date-time "$(date -u -d "@$second" +%Y-%m-%dT%H:%M:%SZ)" \
-    --billing-mode-override PAY_PER_REQUEST "$@" --output json 2>&1); then
-    SCRATCH_WHY="the recovery of $source was refused, or its answer was lost: ${answer:0:300}"
+    --billing-mode-override PAY_PER_REQUEST "$@"; then
+    # Named here, because a table whose request got no answer may not be visible yet.
+    SCRATCH_WHY="the recovery of $source into $name was refused, or its answer was lost: ${SCRATCH_SAID:0:300}"
     scratch_disown
     return 1
   fi
-  described=$(jq -ce --arg n "$name" '.TableDescription | select(.TableName == $n and (.TableId | type) == "string")' <<<"$answer" 2>/dev/null)
+  described=$(jq -ce --arg n "$name" '.TableDescription | select(.TableName == $n and (.TableId | type) == "string")' <<<"$SCRATCH_ANSWER" 2>/dev/null)
   if [[ -z "$described" ]] || ! scratch_recovered "$described"; then
     SCRATCH_WHY="the recovery into $name began, but AWS's answer does not say it is of $source at the second asked for"
     scratch_disown
@@ -112,15 +130,15 @@ scratch_request() {
 # recovery has finished too. 0 yes; 1 no such table; 2 it could not be read; 3 it is not
 # (SCRATCH_WHY says for all).
 scratch_mine() {
-  local name now rc
-  name=$(scratch_name)
-  [[ -n "$name" && -n $(scratch_field tableId) && $(scratch_field run) == "$RUN_ID" ]] ||
+  local name id now
+  name=$(scratch_name) id=$(scratch_field tableId)
+  # What was saved must be of a scratch table: this installation's name for one, never the source.
+  [[ -n "$id" && "$id" != "$(scratch_field sourceId)" && $(scratch_field run) == "$RUN_ID" &&
+    "$name" == "$PREFIX-$ENVIRONMENT-control-pitr-"* && "${name#"$PREFIX-$ENVIRONMENT-control-pitr-"}" =~ ^[0-9a-f]{32}$ ]] ||
     { SCRATCH_WHY="this run holds no proof of a scratch table"; return 3; }
-  scratch_describe "$name" > "$STATE/scratch-now.json" && rc=0 || rc=$?
-  now=$(cat "$STATE/scratch-now.json" 2>/dev/null)
-  rm -f "$STATE/scratch-now.json"
-  [[ $rc -eq 0 ]] || return "$rc"
-  if [[ $(jq -r .TableId <<<"$now") != "$(scratch_field tableId)" ]]; then
+  scratch_describe "$name" || return
+  now=$SCRATCH_TABLE
+  if [[ $(jq -r .TableId <<<"$now") != "$id" ]]; then
     SCRATCH_WHY="$name is another table now: its id is not the one this run was given"
     return 3
   fi
@@ -181,15 +199,15 @@ scratch_tag() {
 # scratch_delete: delete it, on every proof above and its tags. 0 deleted (or already gone), 1 left
 # as it is (SCRATCH_WHY).
 scratch_delete() {
-  local name answer rc
+  local name rc
   name=$(scratch_name)
   scratch_mine active && rc=0 || rc=$?
   if [[ $rc -eq 1 ]]; then rm -f "$STATE/scratch.json"; return 0; fi
   [[ $rc -eq 0 ]] || return 1
   scratch_tagged || { SCRATCH_WHY="$name does not carry this run's tags"; return 1; }
-  answer=$(aws dynamodb delete-table --region "$REGION" --table-name "$name" --output json 2>&1) ||
-    { SCRATCH_WHY="cannot delete $name: ${answer:0:300}"; return 1; }
-  if [[ $(jq -r '.TableDescription.TableId // empty' <<<"$answer" 2>/dev/null) != "$(scratch_field tableId)" ]]; then
+  scratch_aws dynamodb delete-table --region "$REGION" --table-name "$name" ||
+    { SCRATCH_WHY="cannot delete $name: ${SCRATCH_SAID:0:300}"; return 1; }
+  if [[ $(jq -r '.TableDescription.TableId // empty' <<<"$SCRATCH_ANSWER" 2>/dev/null) != "$(scratch_field tableId)" ]]; then
     SCRATCH_WHY="THE TABLE DELETED AS $name WAS NOT THE ONE THIS RUN MADE: another took its name after the last check. Recover it from its point-in-time backup if it had one, and find out who made it"
     return 1
   fi
@@ -203,7 +221,7 @@ scratch_left() {
   [[ -z "$name" ]] || echo "the scratch table $name still exists: a full copy of the control data, until it is deleted"
   [[ -f "$STATE/scratch-unproven" ]] || return 0
   while IFS= read -r name; do
-    scratch_describe "$name" > /dev/null && rc=0 || rc=$?
+    scratch_describe "$name" && rc=0 || rc=$?
     [[ $rc -eq 1 ]] || echo "$name may be a scratch table this run asked for, but there is no proof, so the script never uses or deletes it: find out what it is, and delete it yourself if it is one"
   done < "$STATE/scratch-unproven"
 }

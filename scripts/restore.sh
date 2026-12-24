@@ -108,19 +108,18 @@ die() {
 fail() {
   echo "restore: $*" >&2
   echo "restore: fix the cause, then re-run with --run-id $RUN_ID to resume" >&2
-  scratch_note
   exit 1
 }
 # stop_or_fail MESSAGE: after the runner failed. A run it stopped on purpose (evidence that does not
 # match, say) stays stopped, so re-running the same id only returns the same stop.
 stop_or_fail() {
-  local summary reason
-  if summary=$(run_status) && reason=$(jq -er '.stopped | objects | "in phase \(.phase): \(.reason)"' <<<"$summary" 2>/dev/null); then
+  local summary reason stage=observations
+  ! done_step inventory-deployed || stage=inventory
+  if summary=$(run_status) && reason=$(jq -er --arg s "$stage" '.stopped | objects | "in its \($s) stage (phase \(.phase)): \(.reason)"' <<<"$summary" 2>/dev/null); then
     echo "restore: run $RUN_ID STOPPED $reason" >&2
     echo "restore: a stopped run stays stopped: running it again with the same --run-id gives this same answer." >&2
     echo "restore: change and delete nothing yet. \"Restoring from the evidence\" in docs/operations/deployment.md" >&2
-    echo "restore: says which tables hold your data now, and what is safe to do next." >&2
-    scratch_note
+    echo "restore: says which tables hold your data now, and what is safe to do next in the $stage stage." >&2
     exit 1
   fi
   fail "$1"
@@ -130,6 +129,14 @@ scratch_note() { # a scratch table holds a full copy of the control data: never 
   [[ -n "${STATE:-}" ]] || return 0
   while IFS= read -r line; do [[ -z "$line" ]] || echo "restore: $line" >&2; done < <(scratch_left)
 }
+# However the script ends, a refusal and an interrupt included, that note comes last.
+SNAP='' SYNTH_OUT=''
+on_exit() {
+  [[ -z $SNAP ]] || rm -f "$SNAP"
+  [[ -z $SYNTH_OUT ]] || rm -rf "$SYNTH_OUT"
+  scratch_note
+}
+trap on_exit EXIT
 usage() { sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'; }
 
 CONFIG=""
@@ -161,11 +168,9 @@ for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is requi
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
 CONFIG=$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")
 # The operator's own file: the one named here, unless deploy.sh passed its checked copy.
-OWN=${MUSTER_CONFIG_ORIGINAL:-$CONFIG}
+OWN=$(installation_own_file "$CONFIG")
 # Every check reads one private copy of the file, the copy the stages are then built from, so
 # an edit made during the run can never split what was checked from what is deployed.
-SNAP=''
-trap '[[ -z $SNAP ]] || rm -f "$SNAP"' EXIT
 SNAP=$(mktemp) && [[ -n $SNAP && -f $SNAP ]] || die "cannot create a temporary file"
 cp "$CONFIG" "$SNAP" || die "cannot read $CONFIG"
 PREFIX=$(jq -er .namePrefix "$SNAP") || die "$OWN has no namePrefix"
@@ -221,7 +226,7 @@ if ! changing; then
   if [[ -n "$differences" ]]; then
     echo "restore: $OWN is not what is deployed:" >&2
     sed 's/^/restore:   /' <<<"$differences" >&2
-    die "a restore from it could put old tables back in service, or drop live ones. Bring the file up to date (after a restore, that is its switch.json), or finish the rebuild or restore under way; nothing was changed"
+    die "a restore from it could put old tables back in service, drop live ones, or lift a pause. Bring the file up to date (after a restore, that is its switch.json), or finish the work under way; nothing was changed"
   fi
 fi
 
@@ -229,15 +234,13 @@ fi
 # configuration's own, the first that no table has, so a table an earlier run left is never filled.
 gen() { jq -r --arg t "$1" '.[$t].tableGeneration // 1' "$BASE"; }
 table_status() { # prints the table's status, "missing", or fails
-  local out
-  if out=$(aws dynamodb describe-table --region "$REGION" --table-name "$1" --query Table.TableStatus --output text 2>&1); then
-    echo "$out"
-  elif [[ "$out" == *"(ResourceNotFoundException)"* ]]; then
-    echo missing
-  else
-    echo "restore: cannot read $1: ${out:0:300}" >&2
-    return 1
-  fi
+  local rc
+  scratch_describe "$1" && rc=0 || rc=$?
+  case $rc in
+    0) jq -er '.TableStatus | strings' <<<"$SCRATCH_TABLE" ;;
+    1) echo missing ;;
+    *) echo "restore: $SCRATCH_WHY" >&2; return 1 ;;
+  esac
 }
 fresh() { # fresh FAMILY: prints the generation, or fails
   local g last status
@@ -365,8 +368,7 @@ long_runner_quiet() {
   long_runner_state "$fn" "$label" "$step"
   first=$LONG_RUN_STATE
   read -r _ since <<<"$first"
-  [[ "$since" =~ ^[0-9.]+$ ]] && since="@${since%%.*}"
-  since=$(date -u -d "$since" +%s 2>/dev/null) || die "cannot read when the $label last changed ($first)"
+  since=$(scratch_epoch "$since") || die "cannot read when the $label last changed ($first)"
   wait_for=$((since + seconds - $(date -u +%s)))
   if [[ $wait_for -gt 0 ]]; then
     echo "restore: waiting $(((wait_for + 59) / 60)) minutes, until $((seconds / 60)) minutes after $step $verb the $label, for a run that started before it to end"
@@ -403,8 +405,6 @@ expect_stage() {
   sed 's/^/restore:   /' <<<"$INSTALLATION_WHY" >&2
   die "another deploy, or another run, changed it; nothing more was changed. Find out what did before you go on"
 }
-SYNTH_OUT=''
-trap '[[ -z $SYNTH_OUT ]] || rm -rf "$SYNTH_OUT"' EXIT
 # deploy STEP PREVIOUS: synthesize the step's configuration once, preview that, ask, check that the
 # deployment is still at the previous step (or part way into this one), and deploy that.
 deploy() {
@@ -464,7 +464,7 @@ fi
 # a recovered table: check before anything is frozen.
 if [[ -z "$CONTROL_SOURCE" ]] && ! done_step copied; then
   pitr=$(aws dynamodb describe-continuous-backups --region "$REGION" --table-name "$LIVE_CTL_TABLE" \
-    --query 'ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus' --output text 2>&1) ||
+    --query 'ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus' --output text) ||
     die "cannot read $LIVE_CTL_TABLE's point-in-time recovery; if the table is lost, recover it yourself and pass --control-source"
   [[ "$pitr" == ENABLED ]] ||
     die "$LIVE_CTL_TABLE has no point-in-time recovery ($pitr); recover the control table yourself and pass --control-source"
@@ -626,7 +626,7 @@ if ! done_step copied; then
       fi
     fi
     if [[ -z $(scratch_name) ]]; then
-      frozen=$(date -u -d "$(cat "$STATE/frozen-at")" +%s) || fail "cannot read when the freeze was deployed"
+      frozen=$(scratch_epoch "$(cat "$STATE/frozen-at" 2>/dev/null)") || fail "cannot read when the freeze was deployed ($STATE/frozen-at)"
       # Recover from a moment after the freeze, so the copy holds every configuration change.
       RECOVER_TO=''
       past_freeze() {
@@ -700,7 +700,6 @@ if ! done_step inventory-stage; then
 fi
 if [[ "$UNTIL" == inventory ]]; then
   echo "restore: the inventory stage is done; stopping before the switch, as --until asked"
-  scratch_note
   exit 0
 fi
 
@@ -738,6 +737,5 @@ name=$(scratch_name)
 if [[ -n "$name" && "$name" != "$CONTROL_SOURCE" ]] && ask "delete the scratch table $name?"; then
   if scratch_delete; then echo "restore: $name deleted"; else echo "restore: $name was not deleted: $SCRATCH_WHY" >&2; fi
 fi
-scratch_note
 echo "restore: done. The original tables are kept as retained generations; once you have checked the"
 echo "restore: result, remove them from retainedGenerations (with removalPolicy destroy that deletes them)."

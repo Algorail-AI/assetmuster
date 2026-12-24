@@ -18,7 +18,9 @@ mkdir -p "$TMPD/bin"
 cat > "$TMPD/bin/aws" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$AWS_LOG"
+[[ -z "${FIPS_LOG:-}" ]] || echo "${AWS_USE_FIPS_ENDPOINT:-no} $*" >> "$FIPS_LOG"
 source "$TEST_STUBS/cloudformation.sh"
+stub_when "$*"
 case "$*" in
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
   "cloudformation describe-stacks "*|"cloudformation list-stack-resources "*) stub_cfn "$@" ;;
@@ -83,6 +85,7 @@ case "$*" in
             else echo '{"errorMessage":"shard boom"}' > "$out"; echo '{"StatusCode":200,"FunctionError":"Unhandled"}'; fi ;;
     esac ;;
   "events describe-rule "*) echo ENABLED ;;
+  "lambda get-function-configuration "*) stub_settings "$@" ;;
   "lambda get-function "*) echo "An error occurred (ResourceNotFoundException) when calling the GetFunction operation" >&2; exit 254 ;;
   "iam get-role "*) echo "An error occurred (NoSuchEntity) when calling the GetRole operation" >&2; exit 254 ;;
   *) echo "UNKNOWN $*" >> "$UNKNOWN"; echo "stub aws: unknown call: $*" >&2; exit 99 ;;
@@ -90,7 +93,10 @@ esac
 EOF
 cat > "$TMPD/bin/pnpm" <<'EOF'
 #!/usr/bin/env bash
-echo "PNPM ${MUSTER_CONFIG:+$(basename "$MUSTER_CONFIG") }$*" >> "$AWS_LOG"
+source "$TEST_STUBS/cloudformation.sh"
+call="PNPM ${MUSTER_CONFIG:+$(basename "$MUSTER_CONFIG") }$*"
+echo "$call" >> "$AWS_LOG"; stub_when "$call"
+[[ "$*" != *"cdk synth"* || "${STUB_SYNTH_FAIL:-}" != "$(basename "$MUSTER_CONFIG" .json)" ]] || exit 1
 if [[ "$*" == *"cdk deploy"* ]]; then
   cp "$MUSTER_CONFIG" "$DEPLOYED/storage.json"
   [[ "${STUB_PART:-}" != "$(basename "$MUSTER_CONFIG" .json)" ]] || exit 1
@@ -115,7 +121,7 @@ cfg() { # cfg ENVIRONMENT [jq-edit]
 }
 run() {
   rm -f "$INVOKES" "$TMPD_STUB"/*; : > "$AWS_LOG"
-  tee "$DEPLOYED/storage.json" < "$TMPD/cfg.json" > "$DEPLOYED/processing.json"
+  tee "$DEPLOYED"/{storage,ingestion,processing}.json < "$TMPD/cfg.json" > /dev/null
   out=$(bash "$SCRIPT" "$@" 2>&1); rc=$?
 }
 
@@ -238,7 +244,7 @@ cfg dev
 
 # ---- smoke-rebuild.sh: refusals happen before any deploy.
 # deployed [EDIT]: the stacks are as s.json, so edited, leaves them.
-deployed() { jq "${1:-.}" "$TMPD/s.json" | tee "$DEPLOYED/storage.json" > "$DEPLOYED/processing.json"; }
+deployed() { rm -f "$DEPLOYED"/*; jq "${1:-.}" "$TMPD/s.json" | tee "$DEPLOYED"/{storage,ingestion,processing}.json > /dev/null; }
 srun() { rm -f "$INVOKES" "$TMPD_STUB"/*; : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }
 scfg() { jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012", removalPolicy: "destroy", processing: {enabled: true}}' | jq "${2:-.}" > "$TMPD/s.json"; deployed; }
 out=$(bash "$SMOKE" --help); [[ $? -eq 0 && "$out" == *"whole cycle"* ]] && ok "smoke-rebuild --help prints usage" || bad "smoke-rebuild --help"
@@ -329,6 +335,27 @@ scfg dev; jq '.inventory = {tableGeneration: 3, retainedGenerations: [1]}' "$TMP
 TMPDIR="$TMPD/tmp" STUB_INTRUDER="$TMPD/other.json" srun
 [[ $rc -eq 1 && "$out" == *"NOTHING WAS PUT BACK"* ]] && cmp -s "$DEPLOYED/storage.json" "$TMPD/other.json" && kept && ! grep -q 'config.json -s cdk deploy' "$AWS_LOG" &&
   ok "smoke-rebuild does not deploy over someone else's deploy, and keeps its files" || bad "smoke intruder ($rc): $out"
+# Nor over stacks it cannot read, or that are no longer this installation's.
+for mark in unreadable:storage unlisted:storage foreign:archive; do
+  scfg dev; TMPDIR="$TMPD/tmp" STUB_WHEN='PNPM paused.json *cdk deploy*' STUB_DO="echo ${mark#*:} > \"\$DEPLOYED/${mark%:*}\"" srun
+  [[ $rc -eq 1 && "$out" == *"PROCESSING MAY STILL BE PAUSED. Finish by hand"* ]] && kept && ! grep -q 'config.json -s cdk deploy' "$AWS_LOG" &&
+    ok "smoke-rebuild puts nothing back while a stack is $mark" || bad "smoke $mark ($rc): $out"
+done
+# What is deployed is read again right before the first deploy, once nothing slow is left to do.
+scfg dev; TMPDIR="$TMPD/tmp" STUB_WHEN='PNPM paused.json *cdk synth*' STUB_DO='tee "$DEPLOYED"/{storage,processing}.json < "$OTHER" > /dev/null' OTHER="$TMPD/other.json" srun
+[[ $rc -eq 2 && "$out" == *"what is deployed changed since the first check"*"nothing was changed"* ]] && cmp -s "$DEPLOYED/storage.json" "$TMPD/other.json" && ! grep -q 'cdk deploy' "$AWS_LOG" &&
+  ok "smoke-rebuild deploys nothing over a switch that came in after its first check" || bad "smoke late switch ($rc): $out"
+scfg dev; STUB_WHEN='PNPM paused.json *cdk synth*' STUB_DO='echo archive > "$DEPLOYED/foreign"' srun
+[[ $rc -eq 2 && "$out" == *"cannot be read again"* ]] && ! grep -q 'cdk deploy' "$AWS_LOG" && ok "nor once a stack is another installation's" || bad "smoke late owner ($rc): $out"
+scfg dev; STUB_SYNTH_FAIL=paused srun
+[[ $rc -eq 2 && "$out" == *"could not be synthesized; nothing was changed"* ]] && ! grep -q 'cdk deploy' "$AWS_LOG" && ok "smoke-rebuild pauses nothing it could not synthesize" || bad "smoke synth ($rc): $out"
+# Each deploy uses the result that was synthesized before its check.
+scfg dev; srun
+awk '/-s cdk synth / { match($0, /--output [^ ]+/); s[++n] = substr($0, RSTART + 9, RLENGTH - 9) } /-s cdk deploy / { d++; if (index($0, "--app " s[d] " ") == 0) bad = 1 } END { exit !(n == 2 && d == 2 && !bad) }' "$AWS_LOG" &&
+  ok "smoke-rebuild deploys what it synthesized before the check" || bad "smoke assemblies: $(grep 'cdk ' "$AWS_LOG")"
+# With fipsEndpoints, every AWS call uses them.
+: > "$TMPD/fips.log"; scfg dev '.fipsEndpoints = true'; out=$(FIPS_LOG="$TMPD/fips.log" bash "$SMOKE" --preflight "$TMPD/s.json" 2>&1)
+[[ -s "$TMPD/fips.log" ]] && ! grep -q '^no ' "$TMPD/fips.log" && ok "smoke-rebuild uses the FIPS endpoints throughout" || bad "smoke fips: $(grep '^no ' "$TMPD/fips.log" | head -3)"
 
 [[ ! -s "$UNKNOWN" ]] && ok "every AWS call the scripts made is one these tests know" || bad "unknown AWS calls: $(sort -u "$UNKNOWN" | head -5)"
 if [[ $fails -eq 0 ]]; then echo "PASS rebuild scripts"; else echo "FAIL rebuild scripts ($fails)"; exit 1; fi

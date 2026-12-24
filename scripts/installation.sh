@@ -16,6 +16,18 @@ RECOVERY_VERSION=1
 
 installation_say() { echo "installation: $*" >&2; }
 
+# installation_own_file CONFIG: the operator's own file, to name in messages and offer to update.
+# scripts/deploy.sh hands a script its checked copy, which it also names in MUSTER_CONFIG, and the
+# operator's file in MUSTER_CONFIG_ORIGINAL. That name counts for that very copy only: left over in
+# the environment beside any other file, it would name the wrong one.
+installation_own_file() {
+  if [[ -n "${MUSTER_CONFIG_ORIGINAL:-}" && -n "${MUSTER_CONFIG:-}" && "$1" -ef "$MUSTER_CONFIG" ]]; then
+    printf '%s\n' "$MUSTER_CONFIG_ORIGINAL"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
 # installation_table FAMILY GENERATION: that table's name, as infrastructure/lib/config.ts makes it.
 installation_table() {
   if [[ $2 == 1 && $1 != inventory ]]; then echo "$PREFIX-$ENVIRONMENT-$1"; else echo "$PREFIX-$ENVIRONMENT-$1-g$2"; fi
@@ -67,6 +79,21 @@ installation_settled() {
     "IMPORT_COMPLETE", "IMPORT_ROLLBACK_COMPLETE"; . == $s)' <<<"$1" >/dev/null
 }
 
+# installation_wait SUFFIX...: wait until none of those stacks has an operation in progress (an
+# interrupted deploy leaves CloudFormation finishing on its own), up to 30 minutes. A read that
+# fails says nothing, so it is waited out too. 0 none has, 1 gave up.
+installation_wait() {
+  local suffix own='' states
+  # By exact name: another installation's stacks can begin the same way.
+  for suffix in "$@"; do own+="${own:+ || }StackName=='$PREFIX-$ENVIRONMENT-$suffix'"; done
+  for _ in {1..180}; do
+    states=$(aws cloudformation describe-stacks --region "$REGION" --query "Stacks[?$own].StackStatus" --output text 2>/dev/null) &&
+      [[ "$states" != *_IN_PROGRESS* ]] && return 0
+    sleep 10
+  done
+  return 1
+}
+
 # installation_owned CONFIG: every stack `cdk deploy --all` would touch, where it exists, is this
 # installation's and settled. 0 yes, 2 no or unreadable (said on stderr).
 installation_owned() {
@@ -89,16 +116,36 @@ installation_owned() {
   done
 }
 
+# installation_pause: whether ingestion and administration are paused, as JSON, from the settings the
+# two functions run with now. Each answer must hold the function's own MUSTER_ENVIRONMENT, so one
+# without its settings is not taken for "not paused". 0 printed, 2 not (said on stderr).
+installation_pause() {
+  local ingest admin
+  ingest=$(aws lambda get-function-configuration --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-ingest" \
+    --query 'Environment.Variables.[MUSTER_ENVIRONMENT, MUSTER_MAINTENANCE_INGESTION]' --output json) &&
+    admin=$(aws lambda get-function-configuration --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-admin" \
+      --query 'Environment.Variables.[MUSTER_ENVIRONMENT, MUSTER_MAINTENANCE_CONFIGURATION]' --output json) &&
+    jq -cen --argjson i "$ingest" --argjson a "$admin" --arg e "$ENVIRONMENT" \
+      'select($i[0] == $e and $a[0] == $e) | {ingestion: ($i[1] == "true"), configuration: ($a[1] == "true")}' 2>/dev/null || {
+    installation_say "cannot read whether ingestion and administration are paused"
+    return 2
+  }
+}
+
 # installation_state: what is deployed, as JSON: the storage stack's id, its live tables and every
-# table it holds by family and generation, and the processing stack's pause and rebuild runner
-# (null when there is no processing stack). 0 printed, 2 not (said on stderr).
+# table it holds by family and generation; whether ingestion and administration are paused (null
+# when there is no ingestion stack); and the processing stack's pause and rebuild runner (null when
+# there is no processing stack). 0 printed, 2 not (said on stderr).
 installation_state() {
-  local storage processing tables rc
+  local storage ingestion processing tables rc
   storage=$(installation_stack storage) && rc=0 || rc=$?
   if [[ $rc -ne 0 ]]; then
     [[ $rc -ne 1 ]] || installation_say "stack $PREFIX-$ENVIRONMENT-storage does not exist"
     return 2
   fi
+  ingestion=$(installation_stack ingestion) && rc=0 || rc=$?
+  [[ $rc -ne 2 ]] || return 2
+  if [[ $rc -eq 0 ]]; then ingestion=$(installation_pause) || return 2; else ingestion=null; fi
   processing=$(installation_stack processing) && rc=0 || rc=$?
   [[ $rc -ne 2 ]] || return 2
   [[ $rc -eq 0 ]] || processing=null
@@ -107,7 +154,7 @@ installation_state() {
     installation_say "cannot list the tables of stack $PREFIX-$ENVIRONMENT-storage"
     return 2
   fi
-  jq -ce -n --arg b "$PREFIX-$ENVIRONMENT-" --argjson s "$storage" --argjson p "$processing" --argjson r "$tables" '
+  jq -ce -n --arg b "$PREFIX-$ENVIRONMENT-" --argjson s "$storage" --argjson p "$processing" --argjson i "$ingestion" --argjson r "$tables" '
     def out($st; $k): [$st.Outputs[]? | select(.OutputKey == $k) | .OutputValue][0] // null;
     # Generation 1 of observations and control keeps the bare name; every other table ends in -gN.
     def generation: . as $n | first(
@@ -121,6 +168,7 @@ installation_state() {
     | {storage: {id: $s.StackId,
         live: {observations: out($s; "ObservationsTableName"), control: out($s; "ControlTableName"), inventory: out($s; "InventoryTableName")},
         tables: (reduce ("observations", "control", "inventory", "unknown") as $f ({}; .[$f] = ([$t[] | select(.f == $f) | .g] | sort)))},
+       ingestion: $i,
        processing: (if $p == null then null else {paused: out($p; "Paused"), runner: (out($p; "RebuildFunctionName") != null),
          target: out($p; "RebuildTargetTable"), mode: out($p; "RebuildMode"),
          stage: out($p; "RestoreStage"), control: out($p; "RestoreControlTable")} end)}' 2>/dev/null || {
@@ -145,6 +193,7 @@ installation_wanted() {
           control: (held("control") + (if $restore.stage == "observations" then [$restore.controlGeneration] else [] end) | unique),
           inventory: (held("inventory") + (if $runner then [.rebuild.targetGeneration] else [] end) | unique),
           unknown: []}},
+       ingestion: {ingestion: (.maintenance.ingestion == true), configuration: (.maintenance.configuration == true)},
        processing: (if .processing.enabled != true then null else {
          paused: (if .processing.paused == true then "true" else "false" end), runner: $runner,
          target: (if $runner then name("inventory"; .rebuild.targetGeneration) else null end),
@@ -153,7 +202,7 @@ installation_wanted() {
          control: (if $restore == null then null else name("control"; $restore.controlGeneration) end)} end)}' "$1"
 }
 
-# installation_differences STATE WANTED [storage|processing]: one line for each way what is deployed
+# installation_differences STATE WANTED [storage|ingestion|processing]: one line for each way what is deployed
 # differs from what a configuration gives; nothing when they agree.
 installation_differences() {
   jq -rn --argjson d "$1" --argjson w "$2" --arg only "${3:-}" '
@@ -161,7 +210,8 @@ installation_differences() {
     def runner: if . == null then "no processing stack" elif .runner | not then "no rebuild runner"
       else "a \(.mode // "?") runner" + (if .stage then " in its \(.stage) stage" else "" end) + " filling \(.target // "?")"
         + (if .control then ", its run recorded in \(.control)" else "" end) end;
-    (if $only == "processing" then empty else
+    def part($p): $only == "" or $only == $p;
+    (if part("storage") | not then empty else
       (("observations", "control", "inventory") as $f
         | select($d.storage.tables[$f] != $w.storage.tables[$f])
         | "\($f) generations: the configuration names \($w.storage.tables[$f] | list), the storage stack has \($d.storage.tables[$f] | list)"),
@@ -169,7 +219,12 @@ installation_differences() {
         | select($d.storage.live[$f] != $w.storage.live[$f])
         | "live \($f) table: the configuration says \($w.storage.live[$f]), the deployed one is \($d.storage.live[$f] // "unreadable")"),
       (select($d.storage.tables.unknown != []) | "the storage stack has tables this version does not know: \($d.storage.tables.unknown | list)") end),
-    (if $only == "storage" then empty else
+    (if part("ingestion") | not then empty else
+      # An ingestion stack that does not exist takes nothing in.
+      (("ingestion", "configuration") as $k
+        | select($d.ingestion != null and $d.ingestion[$k] != $w.ingestion[$k])
+        | "maintenance.\($k): the configuration says \($w.ingestion[$k]), the deployed function runs with \($d.ingestion[$k])") end),
+    (if part("processing") | not then empty else
       # A processing stack that does not exist yet holds nothing to lose: the next deploy makes it.
       (select($d.processing != null or $w.processing.runner)
         | select(($d.processing | del(.paused)?) != ($w.processing | del(.paused)?))
@@ -178,8 +233,8 @@ installation_differences() {
         | "processing.paused: the configuration says \($w.processing.paused), the deployed stack \($d.processing.paused // "does not say")") end)'
 }
 
-# installation_at DIR STAGE...: whether the storage and the processing stack are each exactly as one
-# of the configurations DIR/STAGE.json leaves it. A deploy that stopped part way leaves one stack a
+# installation_at DIR STAGE...: whether the storage, ingestion and processing stacks are each exactly
+# as one of the configurations DIR/STAGE.json leaves it. A deploy that stopped part way leaves one stack a
 # stage behind the other, so each is compared on its own. 0 yes; 1 no (INSTALLATION_WHY says how
 # the first that is not differs from the first stage named); 2 cannot tell (said on stderr).
 INSTALLATION_WHY=''
@@ -188,7 +243,7 @@ installation_at() {
   shift
   INSTALLATION_WHY=''
   now=$(installation_state) || return 2
-  for stack in storage processing; do
+  for stack in storage ingestion processing; do
     found=0 INSTALLATION_WHY=''
     for stage in "$@"; do
       if ! wanted=$(installation_wanted "$dir/$stage.json"); then
