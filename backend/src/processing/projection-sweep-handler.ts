@@ -46,7 +46,7 @@ function fromEnvironment() {
       { objectReadTimeoutMs: OBJECT_READ_TIMEOUT_MS },
     ),
     hardStop,
-    metrics: processingEmfWriter(config.environment),
+    metrics: processingEmfWriter(config),
     log: createLogger({ service: 'projectionsweep' }),
     now: () => new Date(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

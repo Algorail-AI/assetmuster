@@ -42,8 +42,9 @@ Set `web.hosting: true` in the deployment configuration, with `region` set expli
     - read `.zip` objects under that prefix, and nothing else in the asset bucket;
     - list the site bucket, and write and delete files in it;
     - create and read cache invalidations on this distribution;
-    - write to its own log group, `/muster/<environment>/websitefiles`, kept for
-      `logging.retentionDays`.
+    - write to its own log group, `/muster/<environment>/websitefiles`
+      ([with a prefix other than `muster`](deployment.md#log-group-names-and-sharing-an-account),
+      `/muster/<namePrefix>/<environment>/websitefiles`), kept for `logging.retentionDays`.
   - **What that leaves.** Anyone allowed to invoke the helper (`lambda:InvokeFunction`) can
     change the site's code. The helper replaces text in the files it copies wherever its request
     says, so they could alter `index.html` or the script, or put an older build back. The
@@ -222,7 +223,8 @@ scripts/check-web-logs.sh infrastructure/config/<env>.json
 If no record arrives, the delivery may have failed after the deploy: a missing record means a
 lost log, not lost evidence. Look at the delivery with
 `aws logs describe-deliveries --region us-east-1` (the partition's global region; its source is
-`<namePrefix>-<environment>-web-…`), and at the `/muster/<environment>/weblogdelivery` log group.
+`<namePrefix>-<environment>-web-…`), and at the `/muster/<environment>/weblogdelivery` log group
+(`/muster/<namePrefix>/<environment>/weblogdelivery` with a prefix other than `muster`).
 
 **Older logs.** Legacy files under `cloudfront/` that hold sign-in codes expire with the
 bucket's lifecycle rule, after `logging.retentionDays`. To be rid of them sooner, delete the

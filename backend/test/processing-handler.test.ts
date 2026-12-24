@@ -55,7 +55,7 @@ describe('processing metrics', () => {
     const { count, processingEmfWriter } = await import('../src/processing/metrics.js');
     const lines: string[] = [];
     const write = processingEmfWriter(
-      'dev',
+      { prefix: 'muster', environment: 'dev' },
       (l) => lines.push(l),
       () => 7,
     );
@@ -69,9 +69,14 @@ describe('processing metrics', () => {
       _aws: {
         Timestamp: 7,
         CloudWatchMetrics: [
-          { Namespace: 'Muster/Processing', Metrics: [{ Name: 'ResolvedNew', Unit: 'Count' }] },
+          {
+            Namespace: 'Muster/Processing',
+            Dimensions: [['Prefix', 'Environment']],
+            Metrics: [{ Name: 'ResolvedNew', Unit: 'Count' }],
+          },
         ],
       },
+      Prefix: 'muster',
       Environment: 'dev',
       ResolvedNew: 3,
     });

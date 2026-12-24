@@ -9,6 +9,7 @@ import {
   ListObjectsV2Command,
   S3Client,
 } from '@aws-sdk/client-s3';
+import { INSTALLATION_DIMENSIONS, type Installation } from '../installation.js';
 import { createLogger, type Logger } from '../logging.js';
 import { at, evidenceBucket, type EvidenceBucket } from '../store/evidence-bucket.js';
 import {
@@ -22,19 +23,20 @@ import {
 export const EVIDENCE_COPY_METRIC_NAMESPACE = 'Muster/EvidenceCopy';
 export const EVIDENCE_COPY_HEALTHY = 'EvidenceCopyHealthy';
 
-export function emfLine(environment: string, healthy: boolean, now: number): string {
+export function emfLine(installation: Installation, healthy: boolean, now: number): string {
   return JSON.stringify({
     _aws: {
       Timestamp: now,
       CloudWatchMetrics: [
         {
           Namespace: EVIDENCE_COPY_METRIC_NAMESPACE,
-          Dimensions: [['Environment']],
+          Dimensions: [INSTALLATION_DIMENSIONS],
           Metrics: [{ Name: EVIDENCE_COPY_HEALTHY, Unit: 'Count' }],
         },
       ],
     },
-    Environment: environment,
+    Prefix: installation.prefix,
+    Environment: installation.environment,
     [EVIDENCE_COPY_HEALTHY]: healthy ? 1 : 0,
   });
 }
@@ -78,7 +80,7 @@ export function s3Ports(
 export interface CheckDeps {
   ports: CopyCheckPorts;
   target: CopyCheckTarget;
-  environment: string;
+  installation: Installation;
   write: (line: string) => void;
   log: Logger;
 }
@@ -98,7 +100,7 @@ export function createHandler(deps: CheckDeps) {
         statuses: {},
       };
     }
-    deps.write(emfLine(deps.environment, result.healthy, deps.ports.now()));
+    deps.write(emfLine(deps.installation, result.healthy, deps.ports.now()));
     if (result.healthy) deps.log.info('evidence copy healthy', { ...result });
     else deps.log.error('evidence copy not healthy', { ...result });
     return result;
@@ -122,7 +124,10 @@ export const handler = async () => {
       ruleId: required('MUSTER_COPY_RULE_ID'),
       destinationArn: required('MUSTER_COPY_BUCKET_ARN'),
     },
-    environment: required('MUSTER_ENVIRONMENT'),
+    installation: {
+      prefix: required('MUSTER_PREFIX'),
+      environment: required('MUSTER_ENVIRONMENT'),
+    },
     write: (l) => process.stdout.write(l + '\n'),
     log: createLogger({ service: 'evidence-copy-check' }),
   });

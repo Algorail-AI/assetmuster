@@ -17,6 +17,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/log-names.sh
+source "$ROOT/scripts/log-names.sh" || exit 2
 die() {
   echo "remerge-now: $*" >&2
   exit 2
@@ -78,7 +80,7 @@ elif [[ $(jq -r '.newerEngine // 0' "$OUT/report.json") != 0 ]]; then
 elif [[ $(jq -r .passes "$OUT/report.json") == 0 ]]; then
   echo "remerge-now: the run ran out of time part-way; run it again to continue"
 elif [[ $(jq -r .failed "$OUT/report.json") != 0 ]]; then
-  echo "remerge-now: $(jq -r .failed "$OUT/report.json") asset(s) failed to merge; see the log group /muster/$ENVIRONMENT/remerge"
+  echo "remerge-now: $(jq -r .failed "$OUT/report.json") asset(s) failed to merge; see the log group $(log_group remerge)"
 else
   echo "remerge-now: assets were merged; the next run confirms nothing is left"
 fi

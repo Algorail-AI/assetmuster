@@ -17,7 +17,10 @@ import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import type { Construct } from 'constructs';
 import {
   controlTableName,
+  installationSettings,
   inventoryTableName,
+  logGroupName,
+  metricDimensions,
   observationsTableName,
   type DeploymentConfig,
 } from './config.js';
@@ -101,7 +104,7 @@ export class ProcessingStack extends Stack {
       'processing/handler.ts',
       config,
       {
-        MUSTER_ENVIRONMENT: config.environment,
+        ...installationSettings(config),
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_INVENTORY_TABLE: inventory.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
@@ -154,7 +157,7 @@ export class ProcessingStack extends Stack {
         metric: new cloudwatch.Metric({
           namespace: PROCESSING_METRIC_NAMESPACE,
           metricName,
-          dimensionsMap: { Environment: config.environment },
+          dimensionsMap: metricDimensions(config),
           statistic: 'Sum',
           period: Duration.hours(1),
         }),
@@ -413,7 +416,7 @@ export class ProcessingStack extends Stack {
       'processing/todo-sweep-handler.ts',
       config,
       {
-        MUSTER_ENVIRONMENT: config.environment,
+        ...installationSettings(config),
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_INVENTORY_TABLE: inventory.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
@@ -474,14 +477,13 @@ export class ProcessingStack extends Stack {
       new cloudwatch.Metric({
         namespace: PROCESSING_METRIC_NAMESPACE,
         metricName,
-        dimensionsMap: { Environment: config.environment },
+        dimensionsMap: metricDimensions(config),
         statistic,
         period: Duration.minutes(15),
       });
     new cloudwatch.Alarm(this, 'AlarmTodoSweepHeartbeat', {
       alarmName: name('processing-todo-heartbeat'),
-      alarmDescription:
-        'The to-do sweep has completed no run in three 15-minute intervals (stopped schedule, paused pipeline, permission failure, or crash). Reports the stream drops are not being decided. See the log group /muster/<env>/todosweep.',
+      alarmDescription: `The to-do sweep has completed no run in three 15-minute intervals (stopped schedule, paused pipeline, permission failure, or crash). Reports the stream drops are not being decided. See the log group ${logGroupName(config, 'todosweep')}.`,
       metric: metric('TodoSweepRuns', 'SampleCount'),
       threshold: 1,
       comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
@@ -526,7 +528,7 @@ export class ProcessingStack extends Stack {
       'processing/remerge-handler.ts',
       config,
       {
-        MUSTER_ENVIRONMENT: config.environment,
+        ...installationSettings(config),
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_INVENTORY_TABLE: inventory.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
@@ -566,7 +568,7 @@ export class ProcessingStack extends Stack {
       new cloudwatch.Metric({
         namespace: PROCESSING_METRIC_NAMESPACE,
         metricName,
-        dimensionsMap: { Environment: config.environment },
+        dimensionsMap: metricDimensions(config),
         statistic,
         period: Duration.hours(1),
       });
@@ -624,7 +626,7 @@ export class ProcessingStack extends Stack {
       'processing/decision-archive-handler.ts',
       config,
       {
-        MUSTER_ENVIRONMENT: config.environment,
+        ...installationSettings(config),
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
         ...evidenceSettings(storage.evidenceBucket.bucketName),
@@ -712,14 +714,13 @@ export class ProcessingStack extends Stack {
       new cloudwatch.Metric({
         namespace: PROCESSING_METRIC_NAMESPACE,
         metricName,
-        dimensionsMap: { Environment: config.environment },
+        dimensionsMap: metricDimensions(config),
         statistic,
         period: Duration.minutes(5),
       });
     new cloudwatch.Alarm(this, 'AlarmDecisionArchiveHeartbeat', {
       alarmName: name('processing-decision-archive-heartbeat'),
-      alarmDescription:
-        'The decision-archive sweep has completed no run in three 5-minute intervals (stopped schedule, an evidence restore in progress, permission failure, or crash). Decisions the stream did not copy to S3 are not being copied. See the log group /muster/<env>/decisionarchive.',
+      alarmDescription: `The decision-archive sweep has completed no run in three 5-minute intervals (stopped schedule, an evidence restore in progress, permission failure, or crash). Decisions the stream did not copy to S3 are not being copied. See the log group ${logGroupName(config, 'decisionarchive')}.`,
       metric: metric('DecisionArchiveSweepRuns', 'SampleCount'),
       threshold: 1,
       comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
@@ -763,7 +764,7 @@ export class ProcessingStack extends Stack {
       'processing/projection-sweep-handler.ts',
       config,
       {
-        MUSTER_ENVIRONMENT: config.environment,
+        ...installationSettings(config),
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_INVENTORY_TABLE: inventory.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
@@ -802,14 +803,13 @@ export class ProcessingStack extends Stack {
       new cloudwatch.Metric({
         namespace: PROCESSING_METRIC_NAMESPACE,
         metricName,
-        dimensionsMap: { Environment: config.environment },
+        dimensionsMap: metricDimensions(config),
         statistic,
         period: Duration.minutes(15),
       });
     new cloudwatch.Alarm(this, 'AlarmProjectionSweepHeartbeat', {
       alarmName: name('processing-projection-heartbeat'),
-      alarmDescription:
-        'The projection sweep has completed no run in three 15-minute intervals (stopped schedule, paused pipeline, permission failure, or crash). Assets the stream did not project stay out of date. See the log group /muster/<env>/projectionsweep.',
+      alarmDescription: `The projection sweep has completed no run in three 15-minute intervals (stopped schedule, paused pipeline, permission failure, or crash). Assets the stream did not project stay out of date. See the log group ${logGroupName(config, 'projectionsweep')}.`,
       metric: metric('ProjectionSweepRuns', 'SampleCount'),
       threshold: 1,
       comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
@@ -1022,7 +1022,7 @@ export class ProcessingStack extends Stack {
       'rebuild/handler.ts',
       config,
       {
-        MUSTER_ENVIRONMENT: config.environment,
+        ...installationSettings(config),
         MUSTER_OBSERVATIONS_TABLE: observations.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
         ...evidenceSettings(storage.evidenceBucket.bucketName),

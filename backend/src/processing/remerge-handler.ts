@@ -29,7 +29,7 @@ function fromEnvironment() {
       control: config.controlTable,
       evidenceBucket: config.evidenceBucket,
     }),
-    metrics: processingEmfWriter(config.environment),
+    metrics: processingEmfWriter(config),
     log: createLogger({ service: 'remerge' }),
     now: () => new Date(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

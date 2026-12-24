@@ -25,7 +25,12 @@ import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import type { Construct } from 'constructs';
 import { clearanceVariable } from '@muster/shared';
-import type { DeploymentConfig } from './config.js';
+import {
+  installationSettings,
+  logGroupName,
+  metricDimensions,
+  type DeploymentConfig,
+} from './config.js';
 import { auditRetention, musterFunction } from './function.js';
 import { People } from './people.js';
 import type { StorageStack } from './storage-stack.js';
@@ -149,7 +154,7 @@ export const EXPORT_THROTTLE = { ThrottlingRateLimit: 1, ThrottlingBurstLimit: 3
  * user's path may hold a quote, and AWS does not promise to escape values substituted into this
  * JSON.
  */
-const accessLogFields = (environment: string) => ({
+const accessLogFields = (config: Pick<DeploymentConfig, 'namePrefix' | 'environment'>) => ({
   requestId: '$context.requestId',
   ip: '$context.identity.sourceIp',
   personId: '$context.authorizer.claims.sub',
@@ -161,7 +166,9 @@ const accessLogFields = (environment: string) => ({
   integrationStatus: '$context.integrationStatus',
   protocol: '$context.protocol',
   responseLength: '$context.responseLength',
-  environment,
+  // The gateway-refusals metric's dimensions (metricDimensions).
+  prefix: config.namePrefix,
+  environment: config.environment,
 });
 
 /** Where the gateway-refusals count is published, beside Muster/Archive and Muster/Processing. */
@@ -241,7 +248,7 @@ export class IngestionStack extends Stack {
     // Tables by name, never by import: an evidence restore or rebuild switches generations.
     const tables = liveTables(this, config);
     const commonEnv = {
-      MUSTER_ENVIRONMENT: config.environment,
+      ...installationSettings(config),
       MUSTER_OBSERVATIONS_TABLE: tables.observations.tableName,
       MUSTER_CONTROL_TABLE: tables.control.tableName,
       ...evidenceSettings(storage.evidenceBucket.bucketName),
@@ -605,7 +612,7 @@ export class IngestionStack extends Stack {
     // ----- API -------------------------------------------------------------------------
     // Who called what, for every request: kept as an audit record.
     const accessLogs = new logs.LogGroup(this, 'ApiAccessLogs', {
-      logGroupName: `/muster/${config.environment}/api-access`,
+      logGroupName: logGroupName(config, 'api-access'),
       retention: auditRetention(config),
       removalPolicy,
     });
@@ -641,7 +648,7 @@ export class IngestionStack extends Stack {
       throttle: { rateLimit: 100, burstLimit: 200 },
       accessLogSettings: {
         destination: new apigwv2.LogGroupLogDestination(accessLogs),
-        format: AccessLogFormat.custom(JSON.stringify(accessLogFields(config.environment))),
+        format: AccessLogFormat.custom(JSON.stringify(accessLogFields(config))),
       },
     });
     // Verifies the collector's Cognito access token (signature, issuer, expiry, scope) and
@@ -738,7 +745,7 @@ export class IngestionStack extends Stack {
         `{ $.status = "429" && $.integrationStatus = "-" && (${READ_ROUTE_KEYS.map((k) => `$.routeKey = "${k}"`).join(' || ')}) }`,
       ),
       metricValue: '1',
-      dimensions: { Environment: '$.environment' },
+      dimensions: { Prefix: '$.prefix', Environment: '$.environment' },
     });
     new cloudwatch.Alarm(this, 'AlarmReadGatewayRefusals', {
       alarmName: name('read-gateway-refusals'),
@@ -747,7 +754,7 @@ export class IngestionStack extends Stack {
       metric: new cloudwatch.Metric({
         namespace: READ_METRIC_NAMESPACE,
         metricName: 'GatewayRefusals',
-        dimensionsMap: { Environment: config.environment },
+        dimensionsMap: metricDimensions(config),
         statistic: 'Sum',
         period: Duration.minutes(5),
       }),

@@ -76,7 +76,7 @@ function fromEnvironment() {
       control: config.controlTable,
       evidenceBucket: config.evidenceBucket,
     }),
-    metrics: processingEmfWriter(config.environment),
+    metrics: processingEmfWriter(config),
     observationHotDays: config.observationHotDays,
     now: () => new Date(),
   });

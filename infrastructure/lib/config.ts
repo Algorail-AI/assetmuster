@@ -292,11 +292,47 @@ export function observationsStreamParameter(config: DeploymentConfig, generation
   return `/${config.namePrefix}/${config.environment}/observations/g${generation}/stream-arn`;
 }
 
+/**
+ * The log group of one function or service. The default prefix keeps the names Muster has always
+ * used, `/muster/<environment>/<suffix>`, so its groups and their audit lines stay where they are;
+ * any other prefix gets `/muster/<prefix>/<environment>/<suffix>`. The two forms differ in depth
+ * (no part may hold a slash), so installations sharing an account never share a log group.
+ * scripts/log-names.sh holds the same rule for the scripts; a test compares the two.
+ */
+export function logGroupName(
+  config: Pick<DeploymentConfig, 'namePrefix' | 'environment'>,
+  suffix: string,
+): string {
+  const { namePrefix, environment } = config;
+  return namePrefix === DEFAULT_NAME_PREFIX
+    ? `/muster/${environment}/${suffix}`
+    : `/muster/${namePrefix}/${environment}/${suffix}`;
+}
+
+/**
+ * The dimensions every metric Muster publishes carries, and every alarm on one names, so that one
+ * installation's data never answers for another's in the same account.
+ */
+export function metricDimensions(
+  config: Pick<DeploymentConfig, 'namePrefix' | 'environment'>,
+): Record<'Prefix' | 'Environment', string> {
+  return { Prefix: config.namePrefix, Environment: config.environment };
+}
+
+/** The settings that tell a function which installation it belongs to. */
+export function installationSettings(
+  config: Pick<DeploymentConfig, 'namePrefix' | 'environment'>,
+): Record<string, string> {
+  return { MUSTER_PREFIX: config.namePrefix, MUSTER_ENVIRONMENT: config.environment };
+}
+
 /** The inventory table of one generation: `<prefix>-<env>-inventory-g<generation>`. */
 export function inventoryTableName(config: DeploymentConfig, generation: number): string {
   return `${config.namePrefix}-${config.environment}-inventory-g${generation}`;
 }
 
+/** The prefix whose log groups keep the names that leave the prefix out. */
+const DEFAULT_NAME_PREFIX = 'muster';
 const NAME_PREFIX = /^[a-z][a-z0-9-]{1,19}$/;
 const ENVIRONMENT = /^[a-z][a-z0-9-]{1,15}$/;
 

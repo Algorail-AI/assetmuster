@@ -18,7 +18,7 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import type * as s3 from 'aws-cdk-lib/aws-s3';
 import * as cr from 'aws-cdk-lib/custom-resources';
 import type { Construct } from 'constructs';
-import type { DeploymentConfig } from './config.js';
+import { logGroupName, type DeploymentConfig } from './config.js';
 import { musterFunction, retentionFor } from './function.js';
 
 // The fields each record keeps, and those it must never carry: shared with the handler, which
@@ -223,7 +223,7 @@ export function webAccessLogs(
   const removalPolicy =
     config.removalPolicy === 'retain' ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
   const frameworkLogs = new logs.LogGroup(scope, 'WebLogDeliveryProviderLogs', {
-    logGroupName: `/muster/${config.environment}/weblogdeliveryprovider`,
+    logGroupName: logGroupName(config, 'weblogdeliveryprovider'),
     retention: retentionFor(config.logging.retentionDays),
     removalPolicy,
   });

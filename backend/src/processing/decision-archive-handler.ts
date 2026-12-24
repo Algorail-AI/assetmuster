@@ -47,7 +47,7 @@ function fromEnvironment() {
     // The age read runs after the work, so it uses the bookkeeping client. It reads no S3.
     ageStore: new DynamoProcessingStore(bookkeeping, workS3, tables),
     hardStop,
-    metrics: processingEmfWriter(config.environment),
+    metrics: processingEmfWriter(config),
     log: createLogger({ service: 'decisionarchive' }),
     now: () => new Date(),
     budget: DEFAULT_DECISION_ARCHIVE_BUDGET,

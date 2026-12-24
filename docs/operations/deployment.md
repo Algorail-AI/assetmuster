@@ -320,6 +320,40 @@ or the scripts that run CDK themselves: `restore.sh`, `smoke-rebuild.sh` and `sm
 **Run one deploy at a time** for an installation. A CloudFormation stack policy would be enforced
 by AWS, but CDK cannot lift one for a single deliberate change, so Muster does not use one yet.
 
+### Log group names, and sharing an account
+
+Several installations can share an account and region if each has its own `namePrefix` and
+`environment` pair. Every fixed name, metric and alarm then belongs to one of them.
+
+**Log groups.** With the default prefix, `muster`, they are `/muster/<env>/…`. With any other
+prefix they are `/muster/<prefix>/<env>/…`. **This guide writes the default form; with another
+prefix, put yours in**, in commands too. The sign-in events' group always holds the prefix:
+`/aws/vendedlogs/<prefix>/<env>/people-auth-events`.
+
+**Metrics.** Everything Muster publishes (`Muster/Archive`, `Muster/EvidenceCopy`,
+`Muster/Processing`, `Muster/Read`) has two dimensions, `Prefix` and `Environment`. A query must
+give both: with one missing or wrong, CloudWatch answers with no data, not an error.
+
+**Upgrading from a version whose metrics had only `Environment`:**
+
+- **Every installation: some alarms fire once.** Each alarm on Muster's metrics starts on a new,
+  empty series. The ones that watch for silence (`archive-heartbeat`, `evidence-copy-stopped` and
+  the four `processing-…-heartbeat` alarms) go to ALARM until their job has reported for long
+  enough: up to about three hours. With `alarms.topicArn` set, they notify. One still in ALARM
+  after four hours is real. The old series stay readable under `Environment` alone until CloudWatch
+  expires them.
+- **Only with a prefix other than `muster`: the log groups move.** The deploy makes new groups and
+  writes there. What happens to the old ones, under `/muster/<env>/`, depends on `removalPolicy`:
+  - `destroy` deletes them. If you need their lines, [audit records](#audit-records) above all,
+    export them first (`aws logs create-export-task`) and check the export. Lines written after
+    the export are lost.
+  - `retain` keeps them, outside the stacks, with their retention. Export and delete them when you
+    no longer need them. CloudWatch can take 12 hours to make new lines exportable, so export at
+    least 12 hours after the last write, and check the export before deleting. An old group left
+    in place would stop a later installation that needs its name. If the upgrade fails and rolls
+    back, the new groups it made can stay behind too: delete them before trying again, or it stops
+    because they exist.
+
 ## First-time setup after deploy
 
 With the web interface hosted, an administrator can do all of this in the browser: Schema →
@@ -515,7 +549,7 @@ the caller's address, who made it (`personId` or `iamCaller`; see
 [What Muster records about people](#what-muster-records-about-people)), the route (`routeKey`, the
 route's template, such as `GET /v1/assets/{assetId}`), the status, Lambda's own status
 (`integrationStatus`: 429 when Lambda refused to run the function, `-` when the gateway answered
-without calling it), and the environment's name. It records no query string. What each call changed
+without calling it), and the installation's prefix and environment. It records no query string. What each call changed
 appears in the admin function's log as `audit` lines naming the actor: `user:<sub>` with the
 username for a person, where `<sub>` is the access log's `personId`, or the IAM ARN for the
 `/iam/v1` routes.
@@ -570,7 +604,7 @@ Leave `adminApi.iamRoutes` unset or `true` through the upgrade. Collector routes
 
 Muster's audit records are log lines in CloudWatch Logs:
 
-| What | Log group |
+| What | Log group ([with a prefix other than `muster`](#log-group-names-and-sharing-an-account), `/muster/<prefix>/<env>/…`) |
 |---|---|
 | What each administration call changed: `audit` lines naming the actor | `/muster/<env>/admin` |
 | Every CSV export that passed sign-in and role checks, started, finished or refused: `audit` lines | `/muster/<env>/export` (and `/muster/<env>/read`, which runs the same code) |
@@ -736,7 +770,7 @@ environment.
 4. [Remove](#remove) it: `scripts/deploy.sh infrastructure/config/sat.json destroy --all`. With
    `removalPolicy` `destroy` it removes everything: the stacks, tables, buckets (emptied first,
    which takes a few minutes after a run), user pools, functions, alarms and the function log
-   groups `/muster/test/...`.
+   groups `/muster/<prefix>/test/...`.
 
 The script always deletes its collector. If cleanup can't finish, the run fails and says what to
 delete by hand. It leaves two disabled sources (`smoke-test-a`, `smoke-test-b`; there is no source
@@ -1503,7 +1537,8 @@ aws dynamodb update-table --region REGION --table-name <prefix>-<env>-inventory-
 aws dynamodb delete-table --region REGION --table-name <prefix>-<env>-inventory-gN
 ```
 
-The log group needs its own proof; the table's does not cover it. All three commands must succeed.
+The log group needs its own proof; the table's does not cover it. (With a prefix other than
+`muster` it is `/muster/<prefix>/<env>/rebuild`; see [Log group names](#log-group-names-and-sharing-an-account).) All three commands must succeed.
 The first must print `0`: the processing stack no longer holds the log group (a deploy that
 stopped halfway can leave the runner deployed, and then its logs are not a leftover). The third's
 first line must equal the second's output, and its second line must start with `RebuildLogs`:
@@ -1939,7 +1974,8 @@ something the configuration keeps (see [The deployed-state check](#the-deployed-
   delivery source (statement `WebAccessLogDelivery`). That source's name was unique to the
   deleted stack, so only someone who deliberately made a source of that name in this account
   could write there; if you keep the bucket, remove that statement from its policy;
-- the log groups under `/muster/<env>/`, and `/aws/vendedlogs/<prefix>/<env>/people-auth-events`;
+- the log groups under `/muster/<env>/` (with a prefix other than `muster`,
+  `/muster/<prefix>/<env>/`), and `/aws/vendedlogs/<prefix>/<env>/people-auth-events`;
 - with `encryption.customerManagedKey`, the data key.
 
 So that nothing else is deleted, record their exact names **before** `cdk destroy`, and delete
@@ -2004,15 +2040,17 @@ done 3< "$RECORD"
 #    deployment helper's). These only list; delete each one that is this deployment's by its
 #    exact name, with the functions above.
 aws dynamodb list-tables --region "$REGION" --query "TableNames[?starts_with(@, '$P-')]" --output text
-for prefix in "/muster/$ENV/" "/aws/lambda/$P-"; do
-  aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$prefix" \
-    --query 'logGroups[].logGroupName' --output text
+LOGS=$(jq -er 'if .namePrefix == "muster" then "/muster/\(.environment)/"
+  else "/muster/\(.namePrefix)/\(.environment)/" end' "$CONFIG")
+for prefix in "$LOGS" "/aws/lambda/$P-"; do   # a deeper name is another installation's: left out
+  aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$prefix" --output json |
+    jq -r --arg p "$prefix" '.logGroups[].logGroupName | select(ltrimstr($p) | contains("/") | not)'
 done
 ```
 
 Step 4 matches names by prefix, so it can also list another deployment's resources: one whose
-`<prefix>-<env>` starts the same way (`muster-prod` and `muster-prod-test`), or another
-deployment with the same `environment` name. That is why it only lists.
+`<prefix>-<env>` starts the same way (`muster-prod` and `muster-prod-test`). That is why it only
+lists.
 
 **A copy in this account** is part of the stacks above, in the copy's region: before step 2, add
 its record with `--region COPY-REGION --stack-name "$P-evidence-copy"` (`>> "$RECORD"`).

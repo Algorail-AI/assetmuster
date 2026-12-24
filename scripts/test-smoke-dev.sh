@@ -212,12 +212,12 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
 
 (
   lib
-  alarm() { printf '{"AlarmName":"m-dev-read-%s","Namespace":"%s","MetricName":"%s","Dimensions":[{"Name":"%s","Value":"%s"}]}' "$@"; }
+  alarm() { printf '{"AlarmName":"m-dev-read-%s","Namespace":"%s","MetricName":"%s","Dimensions":[{"Name":"%s","Value":"%s"}%s]}' "$1" "$2" "$3" "$4" "$5" "${6:-}"; }
   throttles=$(alarm throttles AWS/Lambda Throttles FunctionName m-dev-read)
-  gateway=$(alarm gateway-refusals Muster/Read GatewayRefusals Environment dev)
+  gateway=$(alarm gateway-refusals Muster/Read GatewayRefusals Environment dev ',{"Name":"Prefix","Value":"m"}')
   units=$(alarm inventory-units AWS/DynamoDB ConsumedReadCapacityUnits TableName m-dev-inventory-g2)
   set_alarms() { printf '{"MetricAlarms":[%s]}' "$(IFS=,; echo "$*")" > "$TMPD/alarms.json"; }
-  okay() { read_alarms_ok m-dev dev m-dev-read m-dev-inventory-g2 "$TMPD/alarms.json"; }
+  okay() { read_alarms_ok m dev m-dev-read m-dev-inventory-g2 "$TMPD/alarms.json"; }
   set_alarms "$throttles" "$gateway" "$units"
   okay || exit 1
   # Each must fail: the wrong function, a retired generation, another environment, an alarm
@@ -228,13 +228,18 @@ lib() { SMOKE_LIB_ONLY=1 source "$SMOKE"; }
   okay && exit 3
   set_alarms "$throttles" "${gateway/\"dev\"/\"test\"}" "$units"
   okay && exit 4
+  # Another installation's refusals in the same environment, and a series with no prefix.
+  set_alarms "$throttles" "${gateway/\"Value\":\"m\"/\"Value\":\"other\"}" "$units"
+  okay && exit 9
+  set_alarms "$throttles" "$(alarm gateway-refusals Muster/Read GatewayRefusals Environment dev)" "$units"
+  okay && exit 10
   set_alarms "$throttles" "$units"
   okay && exit 5
   # A missing stack output reads as None or nothing; it fails even if an alarm names the same.
   set_alarms "$(alarm throttles AWS/Lambda Throttles FunctionName None)" "$gateway" "$units"
-  read_alarms_ok m-dev dev None m-dev-inventory-g2 "$TMPD/alarms.json" && exit 6
+  read_alarms_ok m dev None m-dev-inventory-g2 "$TMPD/alarms.json" && exit 6
   set_alarms "$throttles" "$gateway" "${units/m-dev-inventory-g2/}"
-  read_alarms_ok m-dev dev m-dev-read "" "$TMPD/alarms.json" && exit 7
+  read_alarms_ok m dev m-dev-read "" "$TMPD/alarms.json" && exit 7
   echo 'not json' > "$TMPD/alarms.json"
   okay && exit 8
   true
@@ -1117,13 +1122,38 @@ sat_case() {
 ) || bad "saturation verdict: a case above failed"
 (
   lib
-  ENVIRONMENT=dev
+  PREFIX=m ENVIRONMENT=dev beat='[{"t":60,"v":1}]'
   sat_metric() { [[ "$2" == ValidationFailures ]] && { echo '[{"t":60,"v":1},{"t":120,"v":2}]'; return 0; }; echo '[]'; }
-  [[ $(sat_counters 0 600) == '{"Corruption":0,"ValidationFailures":3,"ArchiveMismatches":0,"MissingMarkers":0}' ]] || exit 1
+  [[ $(sat_counters 0 600 "$beat") == '{"Corruption":0,"ValidationFailures":3,"ArchiveMismatches":0,"MissingMarkers":0}' ]] || exit 1
   sat_metric() { [[ "$2" == ArchiveMismatches ]] && return 1; echo '[]'; }
-  ! sat_counters 0 600 >/dev/null
-) && ok "integrity counters: a missing datapoint is zero, the datapoints are summed, a failed read fails" ||
+  ! sat_counters 0 600 "$beat" >/dev/null || exit 2
+  # No data anywhere is a wrong query or a stopped job, not a clean run.
+  sat_metric() { echo '[]'; }
+  sat_counters 0 600 "$beat" >/dev/null || exit 3
+  for none in '[]' null '' '[{"t":60,"v":0}]'; do ! sat_counters 0 600 "$none" >/dev/null || exit 4; done
+) && ok "integrity counters: a missing datapoint is zero, the datapoints are summed, a failed read or no heartbeat fails" ||
   bad "sat_counters (case $?)"
+(
+  lib
+  # A CloudWatch that, like the real one, answers only for the series' exact dimensions.
+  REGION=example-region-1 ENVIRONMENT=dev
+  aws() {
+    printf '%s\n' "$*" >> "$TMPD/dims.calls"
+    [[ " $* " == *" --dimensions Name=Prefix,Value=other Name=Environment,Value=dev --statistics Sum "* ]] &&
+      echo '{"Datapoints":[{"Timestamp":"2026-12-24T00:00:00Z","Sum":1}]}' || echo '{"Datapoints":[]}'
+  }
+  beats() { sat_metric Muster/Processing TodoSweepRuns "$(sat_dims)" Sum 0 600; }
+  PREFIX=other; hb=$(beats); [[ $(jq length <<<"$hb") == 1 ]] || exit 1
+  sat_counters 0 600 "$hb" >/dev/null || exit 2
+  PREFIX=muster; hb=$(beats); [[ "$hb" == '[]' ]] || exit 3
+  ! sat_counters 0 600 "$hb" >/dev/null || exit 4
+  # The log queries follow the prefix too.
+  : > "$TMPD/dims.calls"
+  PREFIX=other; sat_sweep_events 0 "$TMPD/ev.json"; PREFIX=muster; sat_sweep_events 0 "$TMPD/ev.json"
+  grep -q -- '--log-group-name /muster/other/dev/todosweep ' "$TMPD/dims.calls" &&
+    grep -q -- '--log-group-name /muster/dev/todosweep ' "$TMPD/dims.calls"
+) && ok "metric and log reads name this installation's prefix; another's data does not count" ||
+  bad "installation series (case $?)"
 (
   lib
   sleep() { :; }

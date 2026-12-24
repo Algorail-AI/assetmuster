@@ -17,6 +17,8 @@ export interface BackendConfig {
   maxBatchSize: number;
   /** Days an observation stays in DynamoDB before expiry (S3 archive is permanent). */
   observationHotDays: number;
+  /** The deployment's name prefix; with `environment`, what its metrics are published under. */
+  prefix: string;
   environment: string;
   /** Archive sweep budgets (ADR-0011 decision 4). */
   sweep: SweepBudget;
@@ -51,6 +53,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     peopleClientIds: (env.MUSTER_PEOPLE_CLIENT_IDS ?? '').split(',').filter(Boolean),
     maxBatchSize: num('MUSTER_MAX_BATCH_SIZE', 500),
     observationHotDays: num('MUSTER_OBSERVATION_HOT_DAYS', 400),
+    prefix: env.MUSTER_PREFIX ?? 'unknown',
     environment: env.MUSTER_ENVIRONMENT ?? 'unknown',
     sweep: {
       ...DEFAULT_SWEEP_BUDGET,

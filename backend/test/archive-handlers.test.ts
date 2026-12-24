@@ -155,14 +155,14 @@ describe('archiver handler', () => {
 });
 
 describe('emfWriter', () => {
-  it('writes one embedded-metric-format line with an environment dimension', () => {
+  it('writes one embedded-metric-format line with the prefix and environment dimensions', () => {
     const lines: string[] = [];
     emfWriter(
-      'dev',
+      { prefix: 'muster', environment: 'dev' },
       (l) => lines.push(l),
       () => 42,
     )({ Confirmations: 3, Failures: 0 });
-    emfWriter('dev', (l) => lines.push(l))({});
+    emfWriter({ prefix: 'muster', environment: 'dev' }, (l) => lines.push(l))({});
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0]!)).toEqual({
       _aws: {
@@ -170,7 +170,7 @@ describe('emfWriter', () => {
         CloudWatchMetrics: [
           {
             Namespace: ARCHIVE_METRIC_NAMESPACE,
-            Dimensions: [['Environment']],
+            Dimensions: [['Prefix', 'Environment']],
             Metrics: [
               { Name: 'Confirmations', Unit: 'Count' },
               { Name: 'Failures', Unit: 'Count' },
@@ -178,6 +178,7 @@ describe('emfWriter', () => {
           },
         ],
       },
+      Prefix: 'muster',
       Environment: 'dev',
       Confirmations: 3,
       Failures: 0,

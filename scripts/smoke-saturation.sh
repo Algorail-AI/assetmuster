@@ -180,24 +180,27 @@ sat_batch() {
 # as [{t, stream, message}], written to FILE (a run's log is far larger than one command-line
 # argument may be); fails, leaving FILE as "null", when the log cannot be read.
 sat_sweep_events() {
-  aws logs filter-log-events --region "$REGION" --log-group-name "/muster/$ENVIRONMENT/todosweep" \
+  aws logs filter-log-events --region "$REGION" --log-group-name "$(log_group todosweep)" \
     --start-time "$1" --filter-pattern '?START ?finished ?decided' --output json 2>/dev/null |
     jq -ce '[.events[]? | {t: .timestamp, stream: .logStreamName, message}]' > "$2" && return 0
   echo null > "$2"
   return 1
 }
 
-# sat_metric NAMESPACE METRIC DIMENSION STAT FROM TO: one-minute datapoints as [{t, v}], t the
-# minute's start in epoch seconds; fails when the read fails.
+# sat_metric NAMESPACE METRIC DIMENSIONS STAT FROM TO: one-minute datapoints as [{t, v}], t the
+# minute's start in epoch seconds; fails when the read fails. DIMENSIONS is every dimension of the
+# series, separated by spaces: CloudWatch answers a partial set with no data, not an error.
 sat_metric() {
+  local dims
+  read -ra dims <<<"$3"
   aws cloudwatch get-metric-statistics --region "$REGION" --namespace "$1" --metric-name "$2" \
-    --dimensions "$3" --statistics "$4" --period 60 \
+    --dimensions "${dims[@]}" --statistics "$4" --period 60 \
     --start-time "$(date -u -d "@$5" +%Y-%m-%dT%H:%M:%SZ)" --end-time "$(date -u -d "@$6" +%Y-%m-%dT%H:%M:%SZ)" \
     --output json 2>/dev/null |
     jq -ce --arg s "$4" '[.Datapoints[]? | {t: (.Timestamp | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601), v: .[$s]}] | sort_by(.t)'
 }
 
-# sat_metric_until NAMESPACE METRIC DIMENSION STAT FROM TO FIRST-MINUTE LAST-MINUTE DEADLINE:
+# sat_metric_until NAMESPACE METRIC DIMENSIONS STAT FROM TO FIRST-MINUTE LAST-MINUTE DEADLINE:
 # sat_metric, read again every 30 seconds until it has a datapoint for every minute from
 # FIRST-MINUTE to LAST-MINUTE or the deadline passes (a metric can be published minutes late).
 # Prints the last read; fails only when a read fails.
@@ -213,12 +216,19 @@ sat_metric_until() {
   echo "$got"
 }
 
-# sat_counters FROM TO: {NAME: sum} of the integrity counters over the run. A counter with no
-# datapoint was never emitted, so it reads as zero; a failed read fails.
+# sat_dims: the dimensions of this installation's own metrics (metricDimensions in
+# infrastructure/lib/config.ts).
+sat_dims() { echo "Name=Prefix,Value=$PREFIX Name=Environment,Value=$ENVIRONMENT"; }
+
+# sat_counters FROM TO HEARTBEATS: {NAME: sum} of the integrity counters over the run. A counter
+# is published only when something goes wrong, so one with no datapoint reads as zero, but only
+# once HEARTBEATS (sat_metric's list for TodoSweepRuns, read with the same dimensions) holds a
+# positive datapoint: a wrong dimension also reads as no data. Fails without one, or on a failed read.
 sat_counters() {
+  jq -e 'type == "array" and any(.[]; .v > 0)' <<<"${3:-null}" >/dev/null 2>&1 || return 1
   local name out counters="{}"
   for name in "${SAT_INTEGRITY[@]}"; do
-    out=$(sat_metric Muster/Processing "$name" "Name=Environment,Value=$ENVIRONMENT" Sum "$1" "$2") || return 1
+    out=$(sat_metric Muster/Processing "$name" "$(sat_dims)" Sum "$1" "$2") || return 1
     counters=$(jq -ce --arg n "$name" --argjson d "$out" '. + {($n): ([$d[].v] | add // 0)}' <<<"$counters") || return 1
   done
   echo "$counters"
@@ -469,8 +479,9 @@ saturation_check() {
   sleep "$SAT_SETTLE"
 
   from=$((t0 - 60))
-  local fn_dim="Name=FunctionName,Value=$PROCESSING" env_dim="Name=Environment,Value=$ENVIRONMENT" counters
+  local fn_dim="Name=FunctionName,Value=$PROCESSING" own_dims counters
   local ia conc thr hb settle_deadline=$(($(date +%s) + SAT_SETTLE)) minutes
+  own_dims=$(sat_dims)
   events=ok
   sat_sweep_events $((from * 1000)) "$TMP/sat-events.json" || events=null
   # Every minute of the load is read, and the verdict picks the interval's minutes out of it. All
@@ -481,10 +492,10 @@ saturation_check() {
   ia=$(sat_metric_until AWS/Lambda IteratorAge "$fn_dim" Maximum "$from" "$to" ${minutes:-0 0} "$settle_deadline") || ia=null
   conc=$(sat_metric AWS/Lambda ConcurrentExecutions "$fn_dim" Maximum "$from" "$to") || conc=null
   thr=$(sat_metric AWS/Lambda Throttles "$fn_dim" Sum "$from" "$to") || thr=null
-  hb=$(sat_metric Muster/Processing TodoSweepRuns "$env_dim" Sum "$from" "$to") || hb=null
-  counters=$(sat_counters "$from" "$to") || counters=null
+  hb=$(sat_metric Muster/Processing TodoSweepRuns "$own_dims" Sum "$from" "$to") || hb=null
+  counters=$(sat_counters "$from" "$to" "$hb") || counters=null
   for name in "${SAT_REPORTED[@]}"; do
-    out=$(sat_metric Muster/Processing "$name" "$env_dim" Sum "$from" "$to") &&
+    out=$(sat_metric Muster/Processing "$name" "$own_dims" Sum "$from" "$to") &&
       echo "     $name over the run: $(jq '[.[].v] | add // 0' <<<"$out")"
   done
   verdict=$(sat_input "$TMP/sat-events.json" "$ia" "$conc" "$thr" "$hb" "$counters" | sat_verdict) ||

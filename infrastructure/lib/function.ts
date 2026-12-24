@@ -6,7 +6,7 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import type { Construct } from 'constructs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { DeploymentConfig } from './config.js';
+import { logGroupName, type DeploymentConfig } from './config.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BACKEND_SRC = join(HERE, '..', '..', 'backend', 'src');
@@ -31,7 +31,7 @@ export function musterFunction(
   const removalPolicy =
     config.removalPolicy === 'retain' ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
   const logGroup = new logs.LogGroup(scope, `${id}Logs`, {
-    logGroupName: `/muster/${config.environment}/${id.toLowerCase()}`,
+    logGroupName: logGroupName(config, id.toLowerCase()),
     retention: options.audit ? auditRetention(config) : retentionFor(config.logging.retentionDays),
     removalPolicy,
   });

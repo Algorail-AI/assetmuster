@@ -3,6 +3,8 @@
  * CloudWatch turns into metrics, one total per deployment per name. The worker, the three
  * processing sweeps (to-do, decision archive, projection) and the re-merge pass emit these.
  */
+import { INSTALLATION_DIMENSIONS, type Installation } from '../installation.js';
+
 export const PROCESSING_METRIC_NAMESPACE = 'Muster/Processing';
 
 export const ProcessingMetric = {
@@ -45,7 +47,7 @@ export function count(tally: ProcessingMetrics, name: ProcessingMetricName, by =
 }
 
 export function processingEmfWriter(
-  environment: string,
+  installation: Installation,
   write: (line: string) => void = (l) => process.stdout.write(l + '\n'),
   now: () => number = Date.now,
 ): ProcessingMetricsWriter {
@@ -59,7 +61,7 @@ export function processingEmfWriter(
           CloudWatchMetrics: [
             {
               Namespace: PROCESSING_METRIC_NAMESPACE,
-              Dimensions: [['Environment']],
+              Dimensions: [INSTALLATION_DIMENSIONS],
               Metrics: names.map((Name) => ({
                 Name,
                 Unit: Name.endsWith('Seconds') ? 'Seconds' : 'Count',
@@ -67,7 +69,8 @@ export function processingEmfWriter(
             },
           ],
         },
-        Environment: environment,
+        Prefix: installation.prefix,
+        Environment: installation.environment,
         ...values,
       }),
     );

@@ -4,6 +4,8 @@
  * overall total per deployment, with no per-shard dimension (ADR-0011: per-shard metrics would
  * cost 16 times as much; per-shard detail goes to logs).
  */
+import { INSTALLATION_DIMENSIONS, type Installation } from '../installation.js';
+
 export const ARCHIVE_METRIC_NAMESPACE = 'Muster/Archive';
 
 export const ArchiveMetric = {
@@ -30,7 +32,7 @@ const UNITS: Record<ArchiveMetricName, string> = {
 export type MetricsWriter = (values: Partial<Record<ArchiveMetricName, number>>) => void;
 
 export function emfWriter(
-  environment: string,
+  installation: Installation,
   write: (line: string) => void = (l) => process.stdout.write(l + '\n'),
   now: () => number = Date.now,
 ): MetricsWriter {
@@ -44,12 +46,13 @@ export function emfWriter(
           CloudWatchMetrics: [
             {
               Namespace: ARCHIVE_METRIC_NAMESPACE,
-              Dimensions: [['Environment']],
+              Dimensions: [INSTALLATION_DIMENSIONS],
               Metrics: names.map((Name) => ({ Name, Unit: UNITS[Name] })),
             },
           ],
         },
-        Environment: environment,
+        Prefix: installation.prefix,
+        Environment: installation.environment,
         ...values,
       }),
     );

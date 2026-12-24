@@ -181,7 +181,10 @@ describe('archive stack', () => {
       AlarmName: 'muster-test-archive-heartbeat',
       MetricName: 'SweepHeartbeat',
       Namespace: 'Muster/Archive',
-      Dimensions: [{ Name: 'Environment', Value: 'test' }],
+      Dimensions: [
+        { Name: 'Environment', Value: 'test' },
+        { Name: 'Prefix', Value: 'muster' },
+      ],
       Statistic: 'SampleCount',
       Period: 3600,
       EvaluationPeriods: 3,

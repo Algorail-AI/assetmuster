@@ -75,7 +75,7 @@ function fromEnvironment() {
     observations: new DynamoArchiveStore(doc, config.observationsTable),
     evidence: new S3ArchiveEvidence(new S3Client({}), config.evidenceBucket),
     checkpoints: new DynamoSweepCheckpoints(doc, config.controlTable),
-    metrics: emfWriter(config.environment),
+    metrics: emfWriter(config),
     budget: config.sweep,
     now: () => new Date(),
   });

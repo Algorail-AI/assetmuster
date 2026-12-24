@@ -48,7 +48,7 @@ function fromEnvironment() {
       { objectReadTimeoutMs: OBJECT_READ_TIMEOUT_MS },
     ),
     hardStop,
-    metrics: processingEmfWriter(config.environment),
+    metrics: processingEmfWriter(config),
     log: createLogger({ service: 'todosweep' }),
     now: () => new Date(),
     observationHotDays: config.observationHotDays,

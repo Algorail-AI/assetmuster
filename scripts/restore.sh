@@ -414,7 +414,8 @@ if ! done_step drained; then
     done
     # A decision committed but still not copied is not in the evidence: the restore decides that
     # occurrence again, and the result may differ (ADR-0018 section 4). The decision-archive
-    # sweep's log (/muster/<env>/decisionarchive) and the archive-mismatches alarm say why.
+    # sweep's log (its group, `decisionarchive`, is named in scripts/log-names.sh) and the
+    # archive-mismatches alarm say why.
     d=$(pending D) || fail "cannot count the decisions pending archival"
     [[ "$d" == 0 ]] && echo "restore: every decision is in S3" ||
       echo "restore: WARNING: $d decisions committed but not copied to S3; the restore decides those occurrences again (ADR-0018 section 4)" >&2

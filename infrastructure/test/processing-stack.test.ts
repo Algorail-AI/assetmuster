@@ -398,7 +398,10 @@ describe('the to-do sweep (ADR-0017 sections 2 and 12)', () => {
       AlarmName: 'muster-dev-processing-todo-heartbeat',
       Namespace: 'Muster/Processing',
       MetricName: 'TodoSweepRuns',
-      Dimensions: [{ Name: 'Environment', Value: 'dev' }],
+      Dimensions: [
+        { Name: 'Environment', Value: 'dev' },
+        { Name: 'Prefix', Value: 'muster' },
+      ],
       Statistic: 'SampleCount',
       Period: 900,
       Threshold: 1,
@@ -534,7 +537,10 @@ describe('the decision-archive and projection sweeps (ADR-0017 sections 10 to 12
     template.hasResourceProperties('AWS::CloudWatch::Alarm', {
       AlarmName: 'muster-dev-processing-decision-archive-heartbeat',
       MetricName: 'DecisionArchiveSweepRuns',
-      Dimensions: [{ Name: 'Environment', Value: 'dev' }],
+      Dimensions: [
+        { Name: 'Environment', Value: 'dev' },
+        { Name: 'Prefix', Value: 'muster' },
+      ],
       Statistic: 'SampleCount',
       Period: 300,
       Threshold: 1,

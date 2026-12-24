@@ -227,7 +227,7 @@ describe('evidence copy check handler', () => {
       createHandler({
         ports: ports([], rules).p,
         target,
-        environment: 'dev',
+        installation: { prefix: 'muster', environment: 'dev' },
         write: (l) => lines.push(l),
         log: createLogger({}, (l) => logs.push(l)),
       })();
@@ -236,9 +236,10 @@ describe('evidence copy check handler', () => {
     expect(lines.map((l) => JSON.parse(l).EvidenceCopyHealthy)).toEqual([1, 0]);
     expect(JSON.parse(lines[0]!)._aws.CloudWatchMetrics[0]).toEqual({
       Namespace: 'Muster/EvidenceCopy',
-      Dimensions: [['Environment']],
+      Dimensions: [['Prefix', 'Environment']],
       Metrics: [{ Name: 'EvidenceCopyHealthy', Unit: 'Count' }],
     });
+    expect(JSON.parse(lines[0]!)).toMatchObject({ Prefix: 'muster', Environment: 'dev' });
     expect(logs.map((l) => JSON.parse(l).level)).toEqual(['info', 'error']);
   });
 
@@ -251,7 +252,7 @@ describe('evidence copy check handler', () => {
     const r = await createHandler({
       ports: p,
       target,
-      environment: 'dev',
+      installation: { prefix: 'muster', environment: 'dev' },
       write: (l) => lines.push(l),
       log: createLogger({}, () => {}),
     })();
@@ -263,7 +264,9 @@ describe('evidence copy check handler', () => {
       statuses: {},
     });
     expect(JSON.parse(lines[0]!).EvidenceCopyHealthy).toBe(0);
-    expect(emfLine('x', true, 1)).toContain('"EvidenceCopyHealthy":1');
+    expect(emfLine({ prefix: 'muster', environment: 'dev' }, true, 1)).toContain(
+      '"EvidenceCopyHealthy":1',
+    );
   });
 });
 
