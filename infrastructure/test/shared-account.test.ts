@@ -38,8 +38,8 @@ interface Installation {
   exports: string[];
 }
 
-function build(namePrefix: string): Installation {
-  const { app } = buildApp(parseConfig({ ...base, namePrefix }), undefined, {
+function build(namePrefix: string, extra: Record<string, unknown> = {}): Installation {
+  const { app } = buildApp(parseConfig({ ...base, namePrefix, ...extra }), undefined, {
     webAssetsPath: assets,
   });
   const out: Installation = { resources: [], exports: [] };
@@ -69,14 +69,21 @@ const LOCAL = new Set([
   'AWS::CloudWatch::Alarm MetricName',
 ]);
 
-/** Every fixed name a template gives a resource, as `type property value`. */
-const names = (i: Installation) =>
+/**
+ * Every fixed name a template gives a resource, as `type property value`. A name built from the
+ * account or region is fixed too: both installations share those.
+ */
+const names = (i: Pick<Installation, 'resources'>) =>
   i.resources.flatMap(({ resource: { Type, Properties = {} } }) =>
-    Object.entries(Properties)
+    Object.entries({
+      ...Properties,
+      // The one name CloudFormation nests.
+      ...(Properties.ResponseHeadersPolicyConfig as object | undefined),
+    })
       .filter(([key, v]) => /(^Name|Name|^Domain)$/.test(key) && !LOCAL.has(`${Type} ${key}`) && v)
       .map(([key, v]) => `${Type} ${key} ${JSON.stringify(v)}`)
       // A reference to another resource of the same stack is not a fixed name.
-      .filter((n) => !/"(Ref|Fn::GetAtt)":"?(?!AWS::)/.test(n)),
+      .filter((n) => !/"Ref":"(?!AWS::)|"Fn::GetAtt"/.test(n)),
   );
 
 const ofType = (i: Installation, type: string) =>
@@ -100,6 +107,10 @@ describe('two installations sharing an account, region and environment name', ()
       'CloudWatch::Alarm',
       'SSM::Parameter',
       'Events::Rule',
+      'S3::Bucket',
+      'Cognito::UserPool',
+      'Cognito::UserPoolDomain',
+      'CloudFront::ResponseHeadersPolicy',
     ])
       expect(
         an.some((n) => n.startsWith(`AWS::${type} `)),
@@ -108,6 +119,32 @@ describe('two installations sharing an account, region and environment name', ()
     expect(an.filter((n) => bn.includes(n))).toEqual([]);
     expect(a.exports.length).toBeGreaterThan(0);
     expect(a.exports.filter((n) => b.exports.includes(n))).toEqual([]);
+  });
+
+  it('share no name with a customer-managed key either (its alias)', () => {
+    const keyed = { encryption: { customerManagedKey: true }, evidenceCopy: undefined };
+    const [an, bn] = [names(build('muster', keyed)), names(build('other', keyed))];
+    expect(an.some((n) => n.startsWith('AWS::KMS::Alias '))).toBe(true);
+    expect(an.filter((n) => bn.includes(n))).toEqual([]);
+  }, 240_000);
+
+  it('would see a shared name, one built from the account or nested included', () => {
+    const seen = (Type: string, Properties: Record<string, unknown>) =>
+      names({ resources: [{ stack: 's', id: 'r', resource: { Type, Properties } }] });
+    expect(
+      seen('AWS::S3::Bucket', { BucketName: { 'Fn::Sub': 'logs-${AWS::AccountId}' } }),
+    ).toHaveLength(1);
+    expect(
+      seen('AWS::S3::Bucket', {
+        BucketName: { 'Fn::Join': ['-', ['logs', { Ref: 'AWS::AccountId' }]] },
+      }),
+    ).toHaveLength(1);
+    expect(
+      seen('AWS::CloudFront::ResponseHeadersPolicy', {
+        ResponseHeadersPolicyConfig: { Name: 'x' },
+      }),
+    ).toHaveLength(1);
+    expect(seen('AWS::Lambda::Url', { TargetFunctionName: { Ref: 'Fn' } })).toEqual([]);
   });
 
   it('keep the default prefix’s log names, and put any other prefix under its own folder', () => {

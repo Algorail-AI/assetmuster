@@ -4,6 +4,7 @@
  * does, and returns the run's report.
  */
 import { loadConfig } from '../config.js';
+import { installation } from '../installation.js';
 import { createLogger } from '../logging.js';
 import { DynamoSweepCheckpoints } from '../store/dynamo.js';
 import { processingEmfWriter } from './metrics.js';
@@ -46,7 +47,7 @@ function fromEnvironment() {
       { objectReadTimeoutMs: OBJECT_READ_TIMEOUT_MS },
     ),
     hardStop,
-    metrics: processingEmfWriter(config),
+    metrics: processingEmfWriter(installation()),
     log: createLogger({ service: 'projectionsweep' }),
     now: () => new Date(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

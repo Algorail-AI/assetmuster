@@ -495,11 +495,13 @@ saturation_check() {
   hb=$(sat_metric Muster/Processing TodoSweepRuns "$own_dims" Sum "$from" "$to") || hb=null
   counters=$(sat_counters "$from" "$to" "$hb") || counters=null
   for name in "${SAT_REPORTED[@]}"; do
-    out=$(sat_metric Muster/Processing "$name" "$own_dims" Sum "$from" "$to") &&
-      echo "     $name over the run: $(jq '[.[].v] | add // 0' <<<"$out")"
+    out=$(sat_metric Muster/Processing "$name" "$own_dims" Sum "$from" "$to")
+    expect $? "$name can be read" && echo "     $name over the run: $(jq '[.[].v] | add // 0' <<<"$out")"
   done
   verdict=$(sat_input "$TMP/sat-events.json" "$ia" "$conc" "$thr" "$hb" "$counters" | sat_verdict) ||
     verdict='{"pass":false,"failures":["the verdict could not be computed"]}'
+  [[ "$thr" != null ]]
+  expect $? "the worker's Throttles can be read"
   [[ "$events" != null ]]
   expect $? "the to-do sweep's log can be read"
   jq -r '.failures[] | "     - " + .' <<<"$verdict"

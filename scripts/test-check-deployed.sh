@@ -466,6 +466,15 @@ check deploy --all; passes "making a resource retained needs no override"
 fixture muster qa; new web '.Resources.Site.Properties.BucketName = "muster-qa-site"'
 check deploy --all; refuses "renaming a bucket" "would rename its bucket Site, which replaces it; if that is intended, name it with --allow web/Site:rename"
 check deploy --all --allow web/Site:rename; passes "the same, named"
+renamed='.Resources.WorkerLogs.Properties.LogGroupName = "/muster/other/qa/worker"'
+fixture muster qa; new processing "$renamed"
+check deploy --all; passes "renaming a log group retained on both sides keeps the old one"
+fixture muster qa; new processing "$renamed"' | .Resources.WorkerLogs.UpdateReplacePolicy = "Delete"'; dep processing '.Resources.WorkerLogs.UpdateReplacePolicy = "Delete"'
+check deploy --all
+refuses "renaming a log group that is not retained" "muster-qa-processing would rename log groups, which deletes the old ones and every line in them: WorkerLogs (/muster/qa/worker); if that is intended, name it with --allow processing/LogGroups:rename"
+check deploy --all --allow processing/LogGroups:rename; passes "the same, named"
+fixture muster qa; new processing "$renamed"; dep processing '.Resources.WorkerLogs.UpdateReplacePolicy = "Delete"'
+check deploy --all; refuses "a log group retained only by the new template" "would rename log groups"
 fixture muster qa; new evidence-copy '.Resources.Copy.Properties.BucketName = "muster-qa-evidence-copy-2"'
 check deploy --all --allow evidence-copy/Copy:rename
 refuses "renaming the copy bucket, even with --allow" "would rename its copy bucket Copy (muster-qa-evidence-copy), which replaces it with an empty one" "matches nothing"

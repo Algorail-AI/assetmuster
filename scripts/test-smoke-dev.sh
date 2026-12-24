@@ -1135,18 +1135,30 @@ sat_case() {
   bad "sat_counters (case $?)"
 (
   lib
-  # A CloudWatch that, like the real one, answers only for the series' exact dimensions.
+  # A CloudWatch that, like the real one, answers only for a series' exact dimensions, each its
+  # own argument. The two installations' counters differ, so reading the wrong one shows.
   REGION=example-region-1 ENVIRONMENT=dev
   aws() {
+    local i dims=() v=''
     printf '%s\n' "$*" >> "$TMPD/dims.calls"
-    [[ " $* " == *" --dimensions Name=Prefix,Value=other Name=Environment,Value=dev --statistics Sum "* ]] &&
-      echo '{"Datapoints":[{"Timestamp":"2026-12-24T00:00:00Z","Sum":1}]}' || echo '{"Datapoints":[]}'
+    for ((i = 1; i <= $#; i++)); do
+      [[ ${!i} == --dimensions ]] || continue
+      for ((i++; i <= $#; i++)); do [[ ${!i} == --* ]] && break; dims+=("${!i}"); done
+      break
+    done
+    if [[ ${#dims[@]} -eq 2 && ${dims[1]} == Name=Environment,Value=dev ]]; then
+      case ${dims[0]} in Name=Prefix,Value=other) v=7 ;; Name=Prefix,Value=muster) v=3 ;; esac
+    fi
+    [[ -n "$v" ]] && echo "{\"Datapoints\":[{\"Timestamp\":\"2026-12-24T00:00:00Z\",\"Sum\":$v}]}" || echo '{"Datapoints":[]}'
   }
-  beats() { sat_metric Muster/Processing TodoSweepRuns "$(sat_dims)" Sum 0 600; }
-  PREFIX=other; hb=$(beats); [[ $(jq length <<<"$hb") == 1 ]] || exit 1
-  sat_counters 0 600 "$hb" >/dev/null || exit 2
-  PREFIX=muster; hb=$(beats); [[ "$hb" == '[]' ]] || exit 3
-  ! sat_counters 0 600 "$hb" >/dev/null || exit 4
+  totals() { # totals PREFIX: its heartbeat, then its counters
+    PREFIX=$1; local hb; hb=$(sat_metric Muster/Processing TodoSweepRuns "$(sat_dims)" Sum 0 600)
+    echo "$(jq '.[0].v' <<<"$hb") $(sat_counters 0 600 "$hb")"
+  }
+  each() { echo "$1 {\"Corruption\":$1,\"ValidationFailures\":$1,\"ArchiveMismatches\":$1,\"MissingMarkers\":$1}"; }
+  [[ $(totals other) == "$(each 7)" ]] || exit 1
+  [[ $(totals muster) == "$(each 3)" ]] || exit 2
+  [[ $(totals nobody) == "null " ]] || exit 3
   # The log queries follow the prefix too.
   : > "$TMPD/dims.calls"
   PREFIX=other; sat_sweep_events 0 "$TMPD/ev.json"; PREFIX=muster; sat_sweep_events 0 "$TMPD/ev.json"

@@ -55,7 +55,7 @@ describe('processing metrics', () => {
     const { count, processingEmfWriter } = await import('../src/processing/metrics.js');
     const lines: string[] = [];
     const write = processingEmfWriter(
-      { prefix: 'muster', environment: 'dev' },
+      { prefix: 'other', environment: 'dev' },
       (l) => lines.push(l),
       () => 7,
     );
@@ -76,7 +76,7 @@ describe('processing metrics', () => {
           },
         ],
       },
-      Prefix: 'muster',
+      Prefix: 'other',
       Environment: 'dev',
       ResolvedNew: 3,
     });

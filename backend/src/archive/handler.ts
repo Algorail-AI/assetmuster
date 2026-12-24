@@ -7,6 +7,7 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { S3Client } from '@aws-sdk/client-s3';
 import type { DynamoDBBatchResponse, DynamoDBStreamEvent } from 'aws-lambda';
 import { loadConfig } from '../config.js';
+import { installation } from '../installation.js';
 import { createLogger, type Logger } from '../logging.js';
 import { documentClient, DynamoArchiveStore, DynamoSweepCheckpoints } from '../store/dynamo.js';
 import { S3ArchiveEvidence } from '../store/evidence.js';
@@ -75,7 +76,7 @@ function fromEnvironment() {
     observations: new DynamoArchiveStore(doc, config.observationsTable),
     evidence: new S3ArchiveEvidence(new S3Client({}), config.evidenceBucket),
     checkpoints: new DynamoSweepCheckpoints(doc, config.controlTable),
-    metrics: emfWriter(config),
+    metrics: emfWriter(installation()),
     budget: config.sweep,
     now: () => new Date(),
   });

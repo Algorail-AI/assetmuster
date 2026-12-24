@@ -12,6 +12,7 @@
 #   --allow STACK/LOGICAL-ID:remove     remove a table, bucket or user pool from a stack
 #   --allow STACK/LOGICAL-ID:deletable  let a retained resource be deleted with its stack
 #   --allow STACK/LOGICAL-ID:rename     give a bucket another name (which replaces it)
+#   --allow STACK/LogGroups:rename      rename a stack's log groups, deleting the old ones
 #   --allow storage/EvidenceCopy:redirect   replicate evidence elsewhere, or stop replicating it
 #   --allow ingestion/IamRoutes:enable      serve the IAM administration routes again
 #   --switch inventory:FROM:TO --rebuild-run RUN-ID   make a rebuilt inventory generation live
@@ -30,7 +31,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 die() { echo "check-deployed: $*" >&2; exit 2; }
-usage() { sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 for tool in aws jq; do command -v "$tool" >/dev/null || die "$tool is required"; done
 
 [[ $# -ge 3 ]] || usage

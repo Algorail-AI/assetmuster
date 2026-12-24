@@ -227,7 +227,7 @@ describe('evidence copy check handler', () => {
       createHandler({
         ports: ports([], rules).p,
         target,
-        installation: { prefix: 'muster', environment: 'dev' },
+        installation: { prefix: 'other', environment: 'dev' },
         write: (l) => lines.push(l),
         log: createLogger({}, (l) => logs.push(l)),
       })();
@@ -239,7 +239,7 @@ describe('evidence copy check handler', () => {
       Dimensions: [['Prefix', 'Environment']],
       Metrics: [{ Name: 'EvidenceCopyHealthy', Unit: 'Count' }],
     });
-    expect(JSON.parse(lines[0]!)).toMatchObject({ Prefix: 'muster', Environment: 'dev' });
+    expect(JSON.parse(lines[0]!)).toMatchObject({ Prefix: 'other', Environment: 'dev' });
     expect(logs.map((l) => JSON.parse(l).level)).toEqual(['info', 'error']);
   });
 
@@ -252,7 +252,7 @@ describe('evidence copy check handler', () => {
     const r = await createHandler({
       ports: p,
       target,
-      installation: { prefix: 'muster', environment: 'dev' },
+      installation: { prefix: 'other', environment: 'dev' },
       write: (l) => lines.push(l),
       log: createLogger({}, () => {}),
     })();
@@ -264,7 +264,7 @@ describe('evidence copy check handler', () => {
       statuses: {},
     });
     expect(JSON.parse(lines[0]!).EvidenceCopyHealthy).toBe(0);
-    expect(emfLine({ prefix: 'muster', environment: 'dev' }, true, 1)).toContain(
+    expect(emfLine({ prefix: 'other', environment: 'dev' }, true, 1)).toContain(
       '"EvidenceCopyHealthy":1',
     );
   });

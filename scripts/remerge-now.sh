@@ -46,6 +46,12 @@ output() {
   aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
     --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
 }
+# `muster-qa` with `dev` and `muster` with `qa-dev` give one stack name: the tags say whose it is.
+OWNER=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+  --query "Stacks[0].[Tags[?Key=='muster:prefix']|[0].Value, Tags[?Key=='muster:environment']|[0].Value]" \
+  --output text 2>/dev/null) || OWNER=""
+[[ -z "$OWNER" || "$OWNER" == "$PREFIX"$'\t'"$ENVIRONMENT" ]] ||
+  die "stack $PREFIX-$ENVIRONMENT-processing is not tagged as prefix $PREFIX, environment $ENVIRONMENT; nothing run"
 FUNCTION=$(output RemergeFunctionName 2>/dev/null) || FUNCTION=""
 [[ -n "$FUNCTION" && "$FUNCTION" != None ]] ||
   die "no re-merge pass in $PREFIX-$ENVIRONMENT-processing; is processing enabled and deployed?"

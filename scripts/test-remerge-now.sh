@@ -19,6 +19,7 @@ cat > "$TMPD/bin/aws" <<'EOF'
 echo "$*" >> "$AWS_LOG"
 case "$*" in
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
+  *muster:prefix*) printf '%b\n' "${STUB_OWNER-muster\\tdev}" ;;
   *RemergeFunctionName*) echo "${STUB_FUNCTION-muster-dev-remerge}" ;;
   *Paused*) echo "${STUB_PAUSED:-false}" ;;
   *"lambda invoke"*)
@@ -59,6 +60,12 @@ run
 STUB_ACCOUNT=999999999999 run
 [[ $rc -eq 2 && "$out" == *"not 123456789012"* ]] && ! grep -q "lambda invoke\|describe-stacks" "$AWS_LOG" &&
   ok "credentials for another account are refused before anything is read or invoked" || bad "account (rc=$rc)"
+
+for owner in 'mus\tter-dev' 'None\tdev' 'muster\tNone'; do
+  STUB_OWNER=$owner run
+  [[ $rc -eq 2 && "$out" == *"is not tagged as prefix muster, environment dev"* ]] && ! grep -q "lambda invoke" "$AWS_LOG" &&
+    ok "another installation's stack of the same name is refused ($owner)" || bad "owner $owner (rc=$rc): $out"
+done
 
 STUB_REPORT='not json' run
 [[ $rc -eq 1 && "$out" == *"report is not what the pass returns"* ]] && ok "a report that is not the pass's fails" ||

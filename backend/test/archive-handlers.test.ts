@@ -158,11 +158,11 @@ describe('emfWriter', () => {
   it('writes one embedded-metric-format line with the prefix and environment dimensions', () => {
     const lines: string[] = [];
     emfWriter(
-      { prefix: 'muster', environment: 'dev' },
+      { prefix: 'other', environment: 'dev' },
       (l) => lines.push(l),
       () => 42,
     )({ Confirmations: 3, Failures: 0 });
-    emfWriter({ prefix: 'muster', environment: 'dev' }, (l) => lines.push(l))({});
+    emfWriter({ prefix: 'other', environment: 'dev' }, (l) => lines.push(l))({});
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0]!)).toEqual({
       _aws: {
@@ -178,7 +178,7 @@ describe('emfWriter', () => {
           },
         ],
       },
-      Prefix: 'muster',
+      Prefix: 'other',
       Environment: 'dev',
       Confirmations: 3,
       Failures: 0,

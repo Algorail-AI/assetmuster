@@ -8,6 +8,7 @@
  * and any call that needed one would fail closed.
  */
 import { loadConfig } from '../config.js';
+import { installation } from '../installation.js';
 import { createLogger } from '../logging.js';
 import { DynamoPendingIndex, DynamoSweepCheckpoints } from '../store/dynamo.js';
 import {
@@ -47,7 +48,7 @@ function fromEnvironment() {
     // The age read runs after the work, so it uses the bookkeeping client. It reads no S3.
     ageStore: new DynamoProcessingStore(bookkeeping, workS3, tables),
     hardStop,
-    metrics: processingEmfWriter(config),
+    metrics: processingEmfWriter(installation()),
     log: createLogger({ service: 'decisionarchive' }),
     now: () => new Date(),
     budget: DEFAULT_DECISION_ARCHIVE_BUDGET,

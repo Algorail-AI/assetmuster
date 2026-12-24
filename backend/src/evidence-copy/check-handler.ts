@@ -9,7 +9,7 @@ import {
   ListObjectsV2Command,
   S3Client,
 } from '@aws-sdk/client-s3';
-import { INSTALLATION_DIMENSIONS, type Installation } from '../installation.js';
+import { INSTALLATION_DIMENSIONS, installation, type Installation } from '../installation.js';
 import { createLogger, type Logger } from '../logging.js';
 import { at, evidenceBucket, type EvidenceBucket } from '../store/evidence-bucket.js';
 import {
@@ -23,7 +23,7 @@ import {
 export const EVIDENCE_COPY_METRIC_NAMESPACE = 'Muster/EvidenceCopy';
 export const EVIDENCE_COPY_HEALTHY = 'EvidenceCopyHealthy';
 
-export function emfLine(installation: Installation, healthy: boolean, now: number): string {
+export function emfLine(of: Installation, healthy: boolean, now: number): string {
   return JSON.stringify({
     _aws: {
       Timestamp: now,
@@ -35,8 +35,8 @@ export function emfLine(installation: Installation, healthy: boolean, now: numbe
         },
       ],
     },
-    Prefix: installation.prefix,
-    Environment: installation.environment,
+    Prefix: of.prefix,
+    Environment: of.environment,
     [EVIDENCE_COPY_HEALTHY]: healthy ? 1 : 0,
   });
 }
@@ -124,10 +124,7 @@ export const handler = async () => {
       ruleId: required('MUSTER_COPY_RULE_ID'),
       destinationArn: required('MUSTER_COPY_BUCKET_ARN'),
     },
-    installation: {
-      prefix: required('MUSTER_PREFIX'),
-      environment: required('MUSTER_ENVIRONMENT'),
-    },
+    installation: installation(),
     write: (l) => process.stdout.write(l + '\n'),
     log: createLogger({ service: 'evidence-copy-check' }),
   });
