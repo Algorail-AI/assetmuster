@@ -4,10 +4,15 @@
 # control data that no stack owns, so it is used and deleted only on proof that this run made it.
 #
 # The caller sets PREFIX, ENVIRONMENT, REGION and RUN_ID, and STATE, the run's state folder. There:
-#   scratch.json      the table this run asked for: its random name, the table it was recovered from
-#                     and to which second, all saved before the request, and its own id, from the
-#                     answer. Without that id the table is never used or deleted.
+#   scratch.json      the table this run asked for: its random name, the table to recover and to
+#                     which second, all saved before the request, and the new table's id, saved from
+#                     AWS's answer once that answer names the same source and second. Without that
+#                     id the table is never used or deleted.
 #   scratch-unproven  names this run asked for without getting an answer, or can no longer prove.
+#
+# The id is what proves it afterwards: DynamoDB gives each table its own and never changes it, and
+# it says where a table was recovered from only until the recovery has finished (seen on 2026-12-24:
+# RestoreSummary is gone from the description of the finished table).
 #
 # DynamoDB has no delete that names a table's id, so between the last check and the delete someone
 # able to delete tables could put another table under the same random name. scratch_delete compares
@@ -54,6 +59,15 @@ scratch_describe() {
   return 2
 }
 
+# scratch_recovered DESCRIPTION: whether its RestoreSummary names the source and the second this run
+# asked for.
+scratch_recovered() {
+  local at
+  at=$(jq -r '.RestoreSummary.RestoreDateTime // empty' <<<"$1")
+  [[ -n "$at" && $(scratch_epoch "$at") == "$(scratch_field second)" &&
+    $(jq -r '.RestoreSummary.SourceTableArn // empty' <<<"$1") == "$(scratch_field sourceArn)" ]]
+}
+
 # scratch_request SOURCE-TABLE SECOND [AWS-ARGS...]: ask for a recovery of SOURCE-TABLE as it was at
 # that second (epoch), into a new, randomly named table. 0 asked and its id saved; 1 not, or not
 # known (SCRATCH_WHY): the name is then in scratch-unproven, and is never used.
@@ -79,17 +93,24 @@ scratch_request() {
     scratch_disown
     return 1
   fi
-  id=$(jq -er '.TableDescription.TableId | strings' <<<"$answer" 2>/dev/null)
-  if [[ -z "$id" ]] || ! scratch_save '.tableId = $i' --arg i "$id"; then
-    SCRATCH_WHY="the recovery into $name began, but its table id could not be saved"
+  described=$(jq -ce --arg n "$name" '.TableDescription | select(.TableName == $n and (.TableId | type) == "string")' <<<"$answer" 2>/dev/null)
+  if [[ -z "$described" ]] || ! scratch_recovered "$described"; then
+    SCRATCH_WHY="the recovery into $name began, but AWS's answer does not say it is of $source at the second asked for"
+    scratch_disown
+    return 1
+  fi
+  id=$(jq -r .TableId <<<"$described")
+  if ! scratch_save '.tableId = $i' --arg i "$id"; then
+    SCRATCH_WHY="the recovery into $name began, but its table id could not be saved in $STATE"
     scratch_disown
     return 1
   fi
 }
 
-# scratch_mine [active]: whether the table under the saved name is the one this run asked for: its
-# id, the table it came from, the second it was recovered to and, with `active`, a finished
-# recovery. 0 yes; 1 no such table; 2 it could not be read; 3 it is not (SCRATCH_WHY says for all).
+# scratch_mine [active]: whether the table under the saved name is the one this run asked for, by
+# its id and, while AWS still reports them, its source and second; with `active`, whether its
+# recovery has finished too. 0 yes; 1 no such table; 2 it could not be read; 3 it is not
+# (SCRATCH_WHY says for all).
 scratch_mine() {
   local name now rc
   name=$(scratch_name)
@@ -103,12 +124,11 @@ scratch_mine() {
     SCRATCH_WHY="$name is another table now: its id is not the one this run was given"
     return 3
   fi
-  if [[ $(jq -r '.RestoreSummary.SourceTableArn // empty' <<<"$now") != "$(scratch_field sourceArn)" ||
-    $(scratch_epoch "$(jq -r '.RestoreSummary.RestoreDateTime // empty' <<<"$now")") != "$(scratch_field second)" ]]; then
+  if jq -e '.RestoreSummary != null' <<<"$now" >/dev/null && ! scratch_recovered "$now"; then
     SCRATCH_WHY="$name does not say it was recovered from $(scratch_field sourceName) at the second this run asked for"
     return 3
   fi
-  if [[ ${1:-} == active ]] && ! jq -e '.TableStatus == "ACTIVE" and .RestoreSummary.RestoreInProgress == false' <<<"$now" >/dev/null; then
+  if [[ ${1:-} == active ]] && ! jq -e '.TableStatus == "ACTIVE" and (.RestoreSummary.RestoreInProgress // false) == false' <<<"$now" >/dev/null; then
     SCRATCH_WHY="the recovery into $name has not finished (it is $(jq -r '.TableStatus // "unreadable"' <<<"$now"))"
     return 3
   fi

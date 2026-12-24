@@ -69,10 +69,12 @@ case "$*" in
   "dynamodb describe-table "*)
     name=$(opt --table-name) query=$(opt --query)
     [[ "$name" != "${STUB_TABLE_DENIED:-}" ]] || denied DescribeTable
-    if [[ -f "$DEPLOYED/tables/$name.json" ]]; then # a recovered table: active from its second look
+    # A recovered table: active from its second look, and then, as in AWS, no longer saying where it
+    # was recovered from.
+    if [[ -f "$DEPLOYED/tables/$name.json" ]]; then
       [[ $(count "look-$name") -lt ${STUB_SCRATCH_ROUNDS:-2} ]] ||
-        { jq '.TableStatus = "ACTIVE" | .RestoreSummary.RestoreInProgress = false' "$DEPLOYED/tables/$name.json" > "$STUBS/t" && cp "$STUBS/t" "$DEPLOYED/tables/$name.json"; }
-      table=$(jq -c 'del(.tags)' "$DEPLOYED/tables/$name.json")
+        { jq '.TableStatus = "ACTIVE" | del(.RestoreSummary)' "$DEPLOYED/tables/$name.json" > "$STUBS/t" && cp "$STUBS/t" "$DEPLOYED/tables/$name.json"; }
+      table=$(jq -c --arg o "${STUB_RECOVERING_AS:-}" 'del(.tags) | if $o != "" then .RestoreSummary.SourceTableArn = $o else . end' "$DEPLOYED/tables/$name.json")
     else
       [[ -z "${STUB_OBS_GONE:-}" || "$name" != muster-dev-observations ]] || no_table
       { stub_tables; tr ' ' '\n' <<<"${STUB_OTHER_TABLES:-}"; } | grep -qxF -- "$name" || no_table
@@ -102,7 +104,7 @@ case "$*" in
         RestoreSummary: {SourceTableArn: "arn:aws:dynamodb:example-region-1:123456789012:table/\($s)", RestoreDateTime: $t, RestoreInProgress: true}}' \
       > "$DEPLOYED/tables/$name.json"
     [[ "${STUB_RECOVERY:-}" != lost ]] || { echo "Read timeout on endpoint URL" >&2; exit 255; }
-    jq -c '{TableDescription: del(.tags)}' "$DEPLOYED/tables/$name.json" ;;
+    jq -c "{TableDescription: (del(.tags) | ${STUB_ANSWER:-.})}" "$DEPLOYED/tables/$name.json" ;; # STUB_ANSWER: a change to the answer
   "dynamodb tag-resource "*)
     [[ -z "${STUB_TAG_DENIED:-}" ]] || denied TagResource
     arn=$(opt --resource-arn); f="$DEPLOYED/tables/${arn##*/}.json"
@@ -488,15 +490,26 @@ while IFS='~' read -r edit why; do
     ok "a scratch table is left alone: $why" || bad "unproven deletion $edit ($rc): $(grep 'pitr' <<<"$out")"
 done <<'EDITS'
 .TableId = "another"~its id is not the one this run was given
-.RestoreSummary.SourceTableArn = "arn:aws:dynamodb:example-region-1:123456789012:table/other"~does not say it was recovered from muster-dev-control
-.RestoreSummary.RestoreDateTime = "2026-01-01T00:00:00+00:00"~at the second this run asked for
-del(.RestoreSummary)~does not say it was recovered
+.RestoreSummary = {SourceTableArn: "arn:aws:dynamodb:example-region-1:123456789012:table/other", RestoreDateTime: "2026-01-01T00:00:00+00:00", RestoreInProgress: false}~does not say it was recovered from muster-dev-control
+.TableStatus = "UPDATING"~has not finished (it is UPDATING)
 .tags = []~does not carry this run's tags
 .tags |= map(if .Key == "muster:restore-run" then .Value = "other" else . end)~does not carry this run's tags
 EDITS
 fresh_state; run "$TMPD/cfg.json" --run-id d0 --yes --until inventory
 STUB_STATUS=done STUB_DELETED_ID=another run "$TMPD/cfg.json" --run-id d0 --yes
 [[ "$out" == *"WAS NOT THE ONE THIS RUN MADE"* ]] && ok "a delete that hit another table says so" || bad "deleted id: $out"
+# AWS's answer to the request must name the source and the second asked for, and the table's id.
+n=0
+for edit in '.RestoreSummary.SourceTableArn = "arn:aws:dynamodb:example-region-1:123456789012:table/other"' \
+  '.RestoreSummary.RestoreDateTime = "2026-01-01T00:00:00+00:00"' 'del(.RestoreSummary)' 'del(.TableId)' '.TableName = "other"'; do
+  n=$((n + 1)); fresh_state; STUB_ANSWER="$edit" run "$TMPD/cfg.json" --run-id "a$n" --yes
+  [[ $rc -eq 1 && "$out" == *"AWS's answer does not say"* && "$out" == *"$(scratch) may be a scratch table"* ]] && ! grep -q 'control-copy-cli\|tag-resource' "$AWS_LOG" &&
+    ok "an answer that does not prove the recovery is not relied on: $edit" || bad "answer $edit ($rc): $(tail -4 <<<"$out")"
+done
+# While AWS still reports them, a changed source is noticed too.
+fresh_state; STUB_SCRATCH_ROUNDS=99 STUB_TAG_DENIED=1 STUB_RECOVERING_AS=other run "$TMPD/cfg.json" --run-id a9 --yes
+[[ $rc -eq 1 && "$out" == *"does not say it was recovered from muster-dev-control"* ]] && ! grep -q 'control-copy-cli\|tag-resource' "$AWS_LOG" &&
+  ok "a recovery that reports another source is not waited for" || bad "another source ($rc): $(tail -4 <<<"$out")"
 # Another table under the saved name, before the copy.
 fresh_state; STUB_TAG_DENIED=1 run "$TMPD/cfg.json" --run-id c4 --yes; first=$(scratch); edit_table '.TableId = "another"'
 run "$TMPD/cfg.json" --run-id c4 --yes --until inventory

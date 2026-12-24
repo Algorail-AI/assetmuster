@@ -1979,10 +1979,10 @@ Its steps, each skipped once done, so re-running with the same `--run-id` resume
    freeze, into a scratch table `<prefix>-<env>-control-pitr-<random>` (tagged with the run),
    copied into the fresh control table. No stack owns the scratch table: it holds a full copy of
    the control data until you delete it, and the script reminds you whenever it stops with it
-   still there. The script uses, tags and deletes that table only while its id, the table it came
-   from and the second it was recovered to are the ones the run saved. When AWS's answer to the
-   request was lost, it cannot prove the table is its own: it leaves that one alone, names it, and
-   makes another. Find out what a table it names is before you delete it yourself. If the control
+   still there. The script uses, tags and deletes that table only while its table id is the one AWS
+   gave for this run's own request, in an answer that named the source and the second asked for.
+   When that answer was lost, it cannot prove the table is its own: it leaves that one alone, names
+   it, and makes another. Find out what a table it names is before you delete it yourself. If the control
    table itself was lost, recover it yourself (from a backup or a
    deleted table's recovery point) and pass `--control-source <that table>`.
 4. **Observations stage.** The runner puts every hot observation, still-hot decision and to-do

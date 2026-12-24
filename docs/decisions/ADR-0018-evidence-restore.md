@@ -487,9 +487,10 @@ the runner holding no grant on a live table in the observations stage:
   after the freeze, into a scratch table, or a table the operator recovered (`--control-source`)
   when the control table itself is gone. The scratch table is tagged with its run, since no stack
   owns it, and every exit that leaves it behind says so. *Since 2026-12-24* its name is random, and
-  it is used or deleted only while its table id, its source and the second it was recovered to are
-  those the run saved; a request whose answer was lost proves nothing, so that table is reported
-  and another made. DynamoDB cannot delete by table id, so a table swapped in between the last
+  it is used or deleted only while its table id is the one in AWS's answer to the run's own request,
+  an answer that must name the source and the second asked for (DynamoDB stops reporting those two
+  once the recovery has finished; the id never changes). A request whose answer was lost proves
+  nothing, so that table is reported and another made. DynamoDB cannot delete by table id, so a table swapped in between the last
   check and the delete would be deleted; the script compares the id in the delete's answer and says
   so.
 - **Warm throughput is not the default** (the maintainer chose this on 2026-10-20). The script

@@ -34,8 +34,8 @@
 #      until the sweep's concurrency metric is quiet, before the control copy.
 #   3. Control copy: a point-in-time recovery of the control table into a scratch table (or
 #      --control-source, a table you recovered yourself), copied into the fresh control table. The
-#      scratch table has a random name, and is used and deleted only while its id, its source and
-#      the second it was recovered to are the ones this run saved (scripts/scratch-table.sh).
+#      scratch table has a random name, and is used and deleted only while its id is the one AWS
+#      gave for this run's own request (scripts/scratch-table.sh).
 #   4. Observations stage: scripts/rebuild.sh puts the evidence back.
 #   5. Inventory stage: deployed only once the run shows the observations stage finished, with
 #      the fresh observations and control tables live and ingestion resumed.
