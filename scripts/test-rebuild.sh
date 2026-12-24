@@ -340,6 +340,10 @@ mkdir -p "$TMPD/tmp"; kept() { compgen -G "$TMPD/tmp/*/paused.json" >/dev/null; 
 scfg dev; TMPDIR="$TMPD/tmp" STUB_PART=paused STUB_STATE=Enabled STUB_RESERVED=1 STUB_TODOSWEEP_RESERVED=1 STUB_PROJSWEEP_RESERVED=1 srun
 [[ $rc -eq 1 && "$out" == *"ok   the original configuration is deployed again"* && "$out" == *" passed, 1 failed"* ]] && cmp -s <(jq -S . "$DEPLOYED/storage.json") <(jq -S . "$TMPD/s.json") && ! kept &&
   ok "smoke-rebuild puts the original back after a paused deploy that stopped part way" || bad "smoke partial ($rc): $out"
+scfg dev; TMPDIR="$TMPD/tmp" STUB_WHEN='PNPM config.json *cdk deploy*' STUB_DO='cp "$MUSTER_CONFIG" "$DEPLOYED/storage.json"; exit 1' srun
+[[ $(grep -c 'config.json -s cdk deploy' "$AWS_LOG") == 2 && "$out" == *"ok   the original configuration is deployed again"* ]] && cmp -s <(jq -S . "$DEPLOYED/processing.json") <(jq -S . "$TMPD/s.json") &&
+  ok "smoke-rebuild finishes a put-back that stopped part way" || bad "smoke half back ($rc): $out"
+rm -rf "$TMPD/tmp"; mkdir -p "$TMPD/tmp"
 scfg dev; jq '.inventory = {tableGeneration: 3, retainedGenerations: [1]}' "$TMPD/s.json" > "$TMPD/other.json"
 TMPDIR="$TMPD/tmp" STUB_INTRUDER="$TMPD/other.json" srun
 [[ $rc -eq 1 && "$out" == *"NOTHING WAS PUT BACK"* ]] && cmp -s "$DEPLOYED/storage.json" "$TMPD/other.json" && kept && ! grep -q 'config.json -s cdk deploy' "$AWS_LOG" &&

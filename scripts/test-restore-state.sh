@@ -139,6 +139,8 @@ fresh_state; STUB_WHEN='PNPM observations.json *cdk diff*' STUB_DO='echo archive
 fresh_state; STUB_WHEN='PNPM observations.json *cdk diff*' STUB_DO='echo storage > "$DEPLOYED/unlisted"' run "$TMPD/cfg.json" --run-id i8 --yes
 [[ $rc -eq 2 && "$out" == *"cannot tell what is deployed"* && "$(deploys)" == "freeze.json " ]] && ok "tables that can no longer be listed stop the next deploy" || bad "unlisted later ($rc): $out"
 # And right before each step that writes to the fresh tables.
+fresh_state; STUB_WHEN='cloudwatch get-metric-statistics *decisionarchive*' STUB_DO='cp "$OTHER" "$DEPLOYED/storage.json"' OTHER="$TMPD/other-switch.json" run "$TMPD/cfg.json" --run-id i14 --yes
+[[ $rc -eq 2 && "$out" == *"not where run i14 left it"* ]] && ! grep -q 'restore-table' "$AWS_LOG" && ok "a deploy that came in during the last wait stops the recovery" || bad "before the recovery ($rc): $out"
 fresh_state; STUB_WHEN='dynamodb list-tags-of-resource *' STUB_DO='cp "$OTHER" "$DEPLOYED/storage.json"' OTHER="$TMPD/other-switch.json" run "$TMPD/cfg.json" --run-id i9 --yes
 [[ $rc -eq 2 && "$out" == *"not where run i9 left it"* ]] && ! grep -q 'control-copy-cli' "$AWS_LOG" && ok "a deploy that came in during the recovery stops the control copy" || bad "before the copy ($rc): $out"
 fresh_state; STUB_WHEN='PNPM *control-copy-cli*' STUB_DO='cp "$OTHER" "$DEPLOYED/storage.json"' OTHER="$TMPD/other-switch.json" run "$TMPD/cfg.json" --run-id i10 --yes
