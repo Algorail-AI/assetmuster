@@ -1,0 +1,3 @@
+# The version of the recovery scripts' safeguards, and the checksum of the scripts it is for.
+# scripts/test-recovery-version.sh says when and how to change it.
+1 3d6be04ffb3788e26dc4a491427dbf067ac8381e7ac8350581ce79771f78c26c

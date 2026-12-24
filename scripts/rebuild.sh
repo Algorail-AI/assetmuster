@@ -6,7 +6,7 @@
 # in your environment. Only these credentials can run a rebuild: nothing in Muster may invoke the
 # rebuild function.
 #
-#   scripts/rebuild.sh path/to/config.json [--run-id ID] [--confirm]
+#   bash scripts/rebuild.sh path/to/config.json [--run-id ID] [--confirm]
 #
 # Before you run it, deploy with the pipeline quiesced and the runner enabled:
 #   "processing": { "enabled": true, "paused": true },

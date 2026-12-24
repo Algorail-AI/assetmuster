@@ -472,14 +472,17 @@ the runner holding no grant on a live table in the observations stage:
   switch never lifts a pause the operator set.
   *Since 2026-12-24 (#138, batch 4a)* the configuration must also be what is deployed: every stack
   with this installation's tags and settled, the same table generations with the same ones live,
-  nothing paused (read from the two functions' settings and the processing stack) and no runner. The fresh generations' numbers are chosen once, past every
+  nothing paused (read from the two functions' settings and the processing stack), no runner, and
+  every function on the live tables (read from the deployed templates). The fresh generations' numbers are chosen once, past every
   table that exists, and saved with the run.
 - **Resume reconciles with what is deployed.** An inventory-stage or switch deploy that went
   through without its step being recorded is recognised (the deployed stage, or the fresh
   inventory live with the runner gone) and deployed again to finish, instead of refused.
-  *Since 2026-12-24* the storage, ingestion and processing stacks are each compared with the stage the run
-  reached and the next one, on resume and again after the answer to each deploy's question; any
-  other state is another deploy's, and stops the script.
+  *Since 2026-12-24* the run records each deploy before it begins and once it is confirmed, with the ids of
+  the stacks it began with. On resume, and again after the answer to each deploy's question, the
+  storage, ingestion, archive and processing stacks must be those very stacks, at the recorded stage;
+  only when a deploy was begun and not confirmed may each be, as a whole, at the one or the other,
+  and none past the storage stack. Any other state is another deploy's, and stops the script.
 - **A stop is told apart from an interruption.** *Since 2026-12-24* the script reads the run's own
   status when the runner fails: an interrupted run resumes with its run id, and a stopped one is
   reported as final, with the stage it stopped in. From the observations stage the operator can go

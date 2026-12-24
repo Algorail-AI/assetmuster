@@ -1490,7 +1490,7 @@ deployed runner's (and, when resuming, the run's).
    "rebuild":    { "enabled": true, "targetGeneration": 2 }
    ```
 2. **Run it,** from the repository's top folder, with the configuration you deployed in step 1:
-   `scripts/rebuild.sh infrastructure/config/dev.json --run-id my-run`. It checks that the
+   `bash scripts/rebuild.sh infrastructure/config/dev.json --run-id my-run`. It checks that the
    processing and storage stacks are this installation's (by their tags) and that the pipeline is
    quiet, waits until 15 minutes have passed since the pause (the Lambda maximum, so no worker
    run started before it can still be running) and until 16 minutes have passed since the pause
@@ -1566,14 +1566,19 @@ disposable one runs it from a fresh copy of the checked-out commit, on `main` (s
 
 Under `removalPolicy: retain`, discarding a rebuild (by hand or by `make smoke`) removes the
 runner and its role, but leaves two things for you to delete: the target table and the runner's
-log group, `/muster/<env>/rebuild`. `make smoke` refuses to start while either exists, because
-its next cycle would create both again. Before anything else, `make smoke` checks that every stack
-is this installation's, by its tags, and that your configuration's table generations
-(observations, control and inventory) and live tables are exactly the deployed storage stack's,
-with processing running and no rebuild runner deployed; it refuses if they differ. So an
-out-of-date configuration file can never make it redeploy without a live table, or point at the
-live table as a leftover. At the end it puts your configuration back only over its own work: if
-another deploy changed the stacks meanwhile, it stops and says so. Run
+log group, `/muster/<env>/rebuild`. The rebuild cycle refuses to start while either exists, because
+it would create both again.
+
+The quick smoke test runs first. Then, before the rebuild cycle changes anything, it checks that
+every stack is this installation's, by its tags, and settled, and that these are what your
+configuration gives: the table generations (observations, control and inventory), which ones are
+live and which ones each stack's functions use, no pause of ingestion, administration or
+processing, and no rebuild runner. It refuses if one differs. So an out-of-date configuration file
+can never make it redeploy without a live table, or point at the live table as a leftover. At the
+end it puts your configuration back only over its own work: if one of those things was changed
+meanwhile, or the stacks were deleted and made again, it stops and says so. **It compares nothing
+else.** Another deploy that changed only an alarm or a retention period in the meantime is not
+noticed, and your configuration goes over it. Run
 `scripts/deploy.sh <config> run smoke-rebuild.sh --preflight` to see those checks on their own; it
 changes nothing.
 
@@ -1940,18 +1945,24 @@ configuration, where `bash scripts/restore.sh <config> --run-id …` also works.
 
 **The file must be what is deployed.** Before it changes anything, the script compares your
 configuration with the deployed stacks, and refuses unless every stack carries this installation's
-tags and has no deploy under way, the storage stack holds exactly the table generations the file
-names with the same ones live, ingestion, administration and processing are running, and no rebuild
+tags and has no deploy under way, no stack the file needs is missing, the storage stack holds
+exactly the table generations the file names with the same ones live, the functions of every other
+stack use those live tables, ingestion, administration and processing are running, and no rebuild
 runner is deployed. A file from before an earlier restore's switch would otherwise put the old
 tables back in service and drop the live ones. If it refuses, nothing was changed: bring the file up
 to date (after a restore, that is its `switch.json`), or finish the work under way. A stack deployed before Muster
 tagged its stacks gets the tags from its next ordinary deploy.
 
+**Use an up-to-date `deploy.sh`.** With `--commit`, it runs an older commit's recovery scripts only
+if they have the same safeguards as `main`'s latest (`RECOVERY_VERSION` in
+`scripts/installation.sh`). A checkout from before that number existed (2026-12-24) starts them
+without asking. So update your checkout to `main`'s latest commit before any `run`.
+
 The script builds every stage's configuration itself; you never edit one by hand. Before freezing
 anything it checks every stage's configuration with the deployment's own validator, and that the
 control table has point-in-time recovery. Before each deploy it shows the change preview and asks;
 after your answer it reads the deployed stacks again, and stops if the tables, the runner or a pause
-are no longer as the run left them.
+are no longer as the run left them, or a stack was deleted and made again.
 Its steps, each skipped once done, so re-running with the same `--run-id` resumes:
 
 1. **Freeze.** Pauses ingestion (collectors get `503` and retry), administration, the worker,
@@ -2028,30 +2039,71 @@ evidence. What you can do depends on where it stopped:
      refuses it first, and prints the `--allow storage/<logical ID>:remove` for each fresh table.
      Check that they name only the fresh generations, then run it with them. Under
      `removalPolicy: retain` the fresh tables leave the stack but are not deleted; a later restore
-     passes over their numbers. The runner's log group, `/muster/<env>/rebuild`, stays too, and a
+     passes over their numbers. The runner's log group, `/muster/<env>/rebuild` (with a prefix other
+     than `muster`, `/muster/<prefix>/<env>/rebuild`), stays too, and a
      later restore cannot make its runner beside it: before that restore, save the group's log
      events somewhere safe (they say why the run stopped), then delete it on the proof that
      [Rebuilding the inventory](#rebuilding-the-inventory) describes.
   2. `scripts/deploy.sh <config> deploy --all`, with the configuration you started from, reopens
      everything. It is refused if you skip the first one.
 
-  Collectors retry what was refused during the pause. The scratch table the script named is then
-  yours to delete. Fix the cause, and start a new restore with a new `--run-id`. If the original
-  tables were lost or damaged, there is nothing to go back to: leave everything as it is.
+  Collectors retry what was refused during the pause. Then delete the scratch table, a full copy of
+  the control data, as [below](#deleting-a-scratch-table-yourself). Fix the cause, and start a new
+  restore with a new `--run-id`. If the original tables were lost or damaged, there is nothing to go
+  back to: leave everything as it is.
 - **In the inventory stage** (step 6), ingestion has already reopened, and new reports are going
   into the fresh tables. **Do not go back to the original configuration:** the original tables do
   not have those reports. There is no supported way forward from here yet. Leave everything as it
   is, keep the state folder, and do not remove any generation from the configuration.
 
+**The switch is done, but not everything after it**: the script says so and exits 1. The restored
+tables are live and everything is running. Do what it lists: put `switch.json` over your
+configuration file before your next deploy, or delete the scratch table. Running it again with the
+same `--run-id` tries what is left once more.
+
+**An older version of the script started the run**: it says so, and changes nothing. A run started
+before 2026-12-24 did not record what this version needs to go on safely. Its state folder shows
+how far it came: in the observations stage or before, go back as above; later than that, leave
+everything as it is.
+
+#### Deleting a scratch table yourself
+
+A name is not proof: after a lost answer and a second attempt the script can name two tables, and
+only one of them is proven to be this run's. The proof is the table id in the run's own record.
+Read the record, then the table under the name in it, and its tags:
+
+```bash
+jq '{name, run, tableId}' <state folder>/scratch.json
+ARN=$(aws dynamodb describe-table --region REGION --table-name NAME --query Table.TableArn --output text) &&
+  aws dynamodb describe-table --region REGION --table-name NAME --query Table.TableId --output text &&
+  aws dynamodb list-tags-of-resource --region REGION --resource-arn "$ARN" --query 'Tags[].[Key, Value]' --output text
+```
+
+All three must hold: the record has a `tableId`, the table's id is exactly that one, and its tags
+say `muster:restore-run` with this run's id and `muster:prefix` and `muster:environment` with your
+prefix and environment. Then, and only then:
+
+```bash
+aws dynamodb delete-table --region REGION --table-name NAME
+```
+
+A name the script says it cannot prove, or one in `<state folder>/scratch-unproven`, is not covered
+by this. Find out what that table is first: who made it and when is in CloudTrail, under
+`RestoreTableToPointInTime`.
+
 **`make smoke-restore`** runs the whole cycle in dev or test and throws it away
 (`scripts/smoke-restore.sh`): the restore up to the end of its inventory stage, with ingestion kept
 paused throughout (so nothing lands in tables it discards), a comparison of the restored
 observations and inventory with the live ones, the measured rate per shard, and then your
-configuration deployed again, checking the fresh tables, the scratch table and the runner are gone.
+configuration deployed again, checking the runner is gone and the fresh tables and the scratch table
+are deleted, or being deleted.
 It never makes the switch. It cleans up only what its own run did: when the restore refuses before
-its first deploy, nothing is deployed or deleted; your configuration goes back only over one of the
-run's own stages; and the scratch table is deleted only on the proof above. If the clean-up cannot
-finish, it says so, and keeps the run's state and logs in a folder it names. It takes one to two
+its first deploy, nothing is deployed or deleted; your configuration goes back only over what the
+run's own last deploy left, so never over fresh tables that ingestion was reopened on; and the
+scratch table is deleted only on the proof above. If the clean-up cannot finish, it says so, keeps
+the run's state and logs in a folder it names, and prints the command that finishes it once the
+cause is fixed: the drill again, with `--clean-up` and that folder. That makes every check again.
+Do not deploy your configuration by hand instead: a plain deploy makes none of them. It takes one to two
 hours and pauses dev's ingestion for that long, so it is separate from `make smoke`. It goes
 through `scripts/deploy.sh`, like the rebuild cycle, so elsewhere set `MUSTER_CONFIG` and
 `SMOKE_CONFIRM` and run it from a commit on `main`. It prints the runner's own working time by

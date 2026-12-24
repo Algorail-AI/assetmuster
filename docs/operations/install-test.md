@@ -34,20 +34,27 @@ output stays private: it carries account IDs, role ARNs and bucket names.
    what the smoke test skips in production.
 5. **The restore drill:** `make smoke-restore`, which must run and pass. It needs `removalPolicy`
    `destroy`, so it runs on a second, temporary installation in the same account, not on the
-   production one: `environment` `test`, with its own configuration, `processing.enabled` true, and
-   reports from a collector. Record its result and its rate, then remove that installation with
-   `scripts/deploy.sh <config> destroy --all`, and check that its tables, buckets and log groups are
-   gone.
+   production one: `environment` `test`, with its own configuration, `processing.enabled` true,
+   `backups.pointInTimeRecovery` true (the drill recovers the control table from it), and reports
+   from a collector. Set `MUSTER_CONFIG` to that configuration's full path for the drill: with the
+   production one still set it refuses, and with none set it looks for the dev one. Record its
+   result and its rate, then remove that installation with
+   `scripts/deploy.sh <test config> destroy --all`, and check that its tables, buckets and log
+   groups are gone. Then **set `MUSTER_CONFIG` back to the production configuration** for the rest.
 6. **The evidence-copy drill,** as "Evidence copy" in the guide says:
    - deploy the copy stack in the copy account, then the main app again;
    - run the backfill with `--verify` as the restore reader;
-   - run `make smoke` again, which checks that a fresh file reaches the copy;
+   - run `make smoke-quick`, with `SMOKE_CONFIRM=prod` again, which checks that a fresh file
+     reaches the copy. (Not `make smoke`: its rebuild cycle refuses to start, because under
+     `retain` step 4's left its table and log group behind. To run it again, delete those first as
+     [Rebuilding the inventory](deployment.md#rebuilding-the-inventory) says.)
    - copy back into a scratch bucket and compare it with the live bucket.
 
    Leave the copy unlocked (no `lockDays`), so it can be removed.
 7. **One sign-in by a person.** Create the maintainer as "Managing people" describes, in
    `muster-administrator`. They sign in to the web interface once, enrol an authenticator, and
-   open the inventory. The smoke test cannot sign a person in outside dev and test.
+   open the inventory. The smoke test cannot sign a person in outside dev and test. Where step 3
+   left web hosting out, there is no page to open: record that this step was not run.
 8. **Fix and rerun.** Write the fixes on a branch while the install is still up. From the branch,
    `scripts/deploy.sh <config> diff` previews what a fix would change, without deploying. Once the
    fix is merged, pull `main` and rerun every step it changes from there: the production
