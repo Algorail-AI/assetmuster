@@ -156,11 +156,11 @@ case $COMMAND in
   run)
     [[ $COPY -eq 0 ]] || die "--copy does not apply to run"
     SCRIPT=${1:-}; shift || true
-    # The script reads the configuration file itself, and checks it again: restore.sh takes it as
-    # its argument (and may update it at the end, when you say so), the smoke scripts read it from
-    # MUSTER_CONFIG.
+    # The script gets the copy every check here reads: restore.sh as its argument, the smoke scripts
+    # in MUSTER_CONFIG. Your own file's name goes along in MUSTER_CONFIG_ORIGINAL, for messages and
+    # for restore.sh, which offers to update it at the end if it is still what was read here.
     case $SCRIPT in
-      restore.sh) SCRIPT_ARGS=("$ORIG_CONFIG" "$@") ;;
+      restore.sh) SCRIPT_ARGS=("$CONFIG" "$@") ;;
       smoke-rebuild.sh) [[ $# -eq 0 || ($# -eq 1 && $1 == --preflight) ]] ||
           die "smoke-rebuild.sh takes only --preflight here; its configuration is $ORIG_CONFIG"
         SCRIPT_ARGS=("$@") ;;
@@ -296,10 +296,9 @@ if [[ $DISPOSABLE -eq 1 && $COMMAND != bootstrap ]]; then
     # The file as you wrote it, read by this folder's rules before the script rewrites its copies.
     (cd "$ROOT/infrastructure" && pnpm -s exec tsx bin/check-config.ts "$CONFIG" >&2) ||
       die "$ORIG_CONFIG does not pass this working folder's rules; nothing run"
-    # The script reads the file itself (restore.sh may write the switched configuration back to
-    # it), so it must still be what was read above.
+    # An edit made since then would not be used: stop rather than run without it.
     cmp -s "$ORIG_CONFIG" "$CONFIG" || die "$ORIG_CONFIG changed since this run read it; nothing run"
-    (env -u MUSTER_DEPLOY_ROOT -u MUSTER_DEPLOY_REPOSITORY MUSTER_CONFIG="$ORIG_CONFIG" \
+    (env -u MUSTER_DEPLOY_ROOT -u MUSTER_DEPLOY_REPOSITORY MUSTER_CONFIG="$CONFIG" MUSTER_CONFIG_ORIGINAL="$ORIG_CONFIG" \
       bash "$ROOT/scripts/$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}) && rc=0 || rc=$?
     exit "$rc"
   fi
@@ -489,7 +488,7 @@ in_env() {
         PATH | HTTPS_PROXY | HTTP_PROXY | NO_PROXY | https_proxy | http_proxy | no_proxy | NODE_EXTRA_CA_CERTS | \
           npm_config_registry | NPM_CONFIG_REGISTRY) ;;
         AWS_*) [[ $1 != base ]] || __ie_unset ;;
-        MUSTER_CONFIG | MUSTER_DEPLOY_ROOT | MUSTER_DEPLOY_REPOSITORY | MUSTER_RESTORE_STATE) __ie_unset ;;
+        MUSTER_CONFIG | MUSTER_CONFIG_ORIGINAL | MUSTER_DEPLOY_ROOT | MUSTER_DEPLOY_REPOSITORY | MUSTER_RESTORE_STATE) __ie_unset ;;
         MUSTER_* | SMOKE_CONFIRM | VERIFY_CONFIRM | TERM | LANG | LC_* | TZ | TMPDIR) [[ $1 == ops ]] || __ie_unset ;;
         *) __ie_unset ;;
       esac
@@ -527,6 +526,16 @@ if [[ $WEB -eq 1 ]]; then
 fi
 
 if [[ $COMMAND == run ]]; then
+  # The recovery scripts of an older commit may lack a safeguard main's have now, and would then
+  # act on the deployment without it: only the same version of them runs (scripts/installation.sh).
+  if [[ $COMMIT != "$MAIN" ]]; then
+    recovery_version() { sed -n 's/^RECOVERY_VERSION=\([1-9][0-9]*\)$/\1/p' "$1/scripts/installation.sh" 2>/dev/null; }
+    want=$(recovery_version "$TMP/main") || want=''
+    have=$(recovery_version "$TMP/src") || have=''
+    [[ $want =~ ^[0-9]+$ ]] || die "main's latest commit does not state its recovery scripts' version (scripts/installation.sh); nothing run"
+    [[ $have == "$want" ]] ||
+      die "commit $COMMIT has recovery scripts of version ${have:-0}, and main's latest are version $want: the older ones lack a safeguard; run it from main's latest commit; nothing run"
+  fi
   # The file as you wrote it, read by this commit's rules (main's latest are read above for any
   # other commit). The script then rewrites its own copies, and a key written twice would be gone
   # from them before it checks them. A commit older than the reader is read by main's alone.
@@ -544,11 +553,11 @@ if [[ $COMMAND == run ]]; then
   # copy of the configuration as it starts, as this one does.
   state=${MUSTER_RESTORE_STATE:-${HOME:-/nonexistent}/.muster-restore}
   [[ $state == /* ]] || state="$PWD/$state"
-  # The script reads the file itself (restore.sh may write the switched configuration back to it),
-  # so it must still be what this run read and checked; the script then keeps its own copy.
+  # The script gets the copy read and checked here. An edit made since then would not be used: stop
+  # rather than run without it.
   cmp -s "$ORIG_CONFIG" "$CONFIG" || die "$ORIG_CONFIG changed since this run read it; nothing run"
   note "running $SCRIPT from $TMP/src"
-  (cd "$TMP/src" && in_env ops MUSTER_RESTORE_STATE="$state" MUSTER_CONFIG="$ORIG_CONFIG" \
+  (cd "$TMP/src" && in_env ops MUSTER_RESTORE_STATE="$state" MUSTER_CONFIG="$CONFIG" MUSTER_CONFIG_ORIGINAL="$ORIG_CONFIG" \
     MUSTER_DEPLOY_ROOT="$TMP/src" MUSTER_DEPLOY_REPOSITORY="$WANT" bash "$TMP/src/scripts/$SCRIPT" ${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}) && rc=0 || rc=$?
   exit "$rc"
 fi

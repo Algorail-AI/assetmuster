@@ -21,9 +21,11 @@ case "$*" in
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
   *describe-stacks*)
     [[ -z "${STUB_NOSTACK:-}" ]] || { echo "An error occurred (Throttling)" >&2; exit 254; }
+    [[ -z "${STUB_GONE:-}" ]] || { printf '\naws: [ERROR]: An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id muster-dev-processing does not exist\n' >&2; exit 254; }
     owner=${STUB_OWNER-muster dev}
     jq -n --arg p "${owner% *}" --arg e "${owner#* }" --arg f "${STUB_FUNCTION-muster-dev-remerge}" --arg z "${STUB_PAUSED:-false}" \
-      '{Stacks: [{Tags: [{Key: "muster:prefix", Value: $p}, {Key: "muster:environment", Value: $e}] | map(select(.Value != "-")),
+      '{Stacks: [{StackName: "muster-dev-processing", StackStatus: "UPDATE_COMPLETE",
+        StackId: "arn:aws:cloudformation:example-region-1:123456789012:stack/muster-dev-processing/p1", Tags: [{Key: "muster:prefix", Value: $p}, {Key: "muster:environment", Value: $e}] | map(select(.Value != "-")),
         Outputs: [{OutputKey: "Paused", OutputValue: $z}, {OutputKey: "RemergeFunctionName", OutputValue: $f}] | map(select(.OutputValue != ""))}]}' ;;
   *"lambda invoke"*)
     if [[ -n "${STUB_THROTTLED:-}" ]]; then
@@ -73,6 +75,9 @@ done
 STUB_NOSTACK=1 run
 [[ $rc -eq 2 && "$out" == *"cannot read stack muster-dev-processing"* ]] && ! grep -q "lambda invoke" "$AWS_LOG" &&
   ok "a stack that cannot be read runs nothing" || bad "unreadable stack (rc=$rc): $out"
+STUB_GONE=1 run
+[[ $rc -eq 2 && "$out" == *"does not exist; is processing enabled and deployed?"* ]] && ! grep -q "lambda invoke" "$AWS_LOG" &&
+  ok "a stack that does not exist says so" || bad "no stack (rc=$rc): $out"
 
 STUB_REPORT='not json' run
 [[ $rc -eq 1 && "$out" == *"report is not what the pass returns"* ]] && ok "a report that is not the pass's fails" ||

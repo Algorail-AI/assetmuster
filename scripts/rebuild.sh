@@ -40,6 +40,9 @@
 # Re-running with the same --run-id resumes a run; a stopped run stays stopped (start a new one
 # into a fresh table after fixing the cause).
 #
+# Both stacks must carry this installation's tags (scripts/installation.sh): two installations can
+# give one stack name.
+#
 # An evidence restore (ADR-0018) runs through scripts/restore.sh, which deploys each stage and
 # calls this script once per stage. In restore mode the run's checkpoint is in the fresh control
 # copy, restore.sh makes the estimate, and a stage whose phases are finished exits with 3.
@@ -50,6 +53,8 @@
 set -uo pipefail
 # shellcheck source=scripts/log-names.sh
 source "$(dirname "${BASH_SOURCE[0]}")/log-names.sh" || exit 2
+# shellcheck source=scripts/installation.sh
+source "$(dirname "${BASH_SOURCE[0]}")/installation.sh" || exit 2
 
 QUIESCE_SECONDS=900
 IDLE_SECONDS=300
@@ -99,22 +104,25 @@ CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output
 [[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG is for $ACCOUNT"
 [[ $(jq -r '.fipsEndpoints // false' "$CONFIG") == true ]] && export AWS_USE_FIPS_ENDPOINT=true
 
-output() {
-  aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-$1" \
-    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
+# Each stack is read once, and must carry this installation's tags: everything below that is waited
+# for, read or invoked is named by these two answers. A stack that cannot be read stops the script,
+# so a failed read never passes for "not deployed", which would skip a wait.
+PROCESSING=$(installation_stack processing) && rc=0 || rc=$?
+[[ $rc -ne 1 ]] || die "the rebuild runner is not deployed; deploy $CONFIG (rebuild.enabled) first"
+[[ $rc -eq 0 ]] || die "cannot use the processing stack (above); nothing was changed"
+STORAGE=$(installation_stack storage) || die "cannot use the storage stack; nothing was changed"
+output() { # output processing|storage KEY: the value; fails when that stack has no such output
+  local value
+  if [[ $1 == storage ]]; then value=$(stack_output "$STORAGE" "$2"); else value=$(stack_output "$PROCESSING" "$2"); fi
+  [[ -n "$value" ]] && printf '%s\n' "$value"
 }
-FUNCTION=$(output processing RebuildFunctionName 2>/dev/null) || FUNCTION=""
-[[ -n "$FUNCTION" && "$FUNCTION" != None ]] ||
+FUNCTION=$(output processing RebuildFunctionName) ||
   die "the rebuild runner is not deployed; deploy $CONFIG (rebuild.enabled) first"
 WORKER=$(output processing WorkerFunctionName) || die "cannot read WorkerFunctionName"
-# A missing output reads as None; a failed read must not pass for "not deployed", or the wait
-# for that function would be skipped.
-REMERGE=$(output processing RemergeFunctionName) || die "cannot read RemergeFunctionName"
-[[ "$REMERGE" == None ]] && REMERGE=""
-TODOSWEEP=$(output processing TodoSweepFunctionName) || die "cannot read TodoSweepFunctionName"
-[[ "$TODOSWEEP" == None ]] && TODOSWEEP=""
-PROJECTIONSWEEP=$(output processing ProjectionSweepFunctionName) || die "cannot read ProjectionSweepFunctionName"
-[[ "$PROJECTIONSWEEP" == None ]] && PROJECTIONSWEEP=""
+# Not every version of the stack has these: without one there is nothing to wait for.
+REMERGE=$(output processing RemergeFunctionName) || REMERGE=""
+TODOSWEEP=$(output processing TodoSweepFunctionName) || TODOSWEEP=""
+PROJECTIONSWEEP=$(output processing ProjectionSweepFunctionName) || PROJECTIONSWEEP=""
 TARGET=$(output processing RebuildTargetTable) || die "cannot read RebuildTargetTable"
 # The runner checks every invocation against its deployed shard count; invoking another number
 # would leave shards waiting for ever, so the two must agree before anything starts.
@@ -123,8 +131,7 @@ DEPLOYED=$(output processing RebuildShards) || die "cannot read RebuildShards"
   die "the deployed runner has $DEPLOYED shards but $CONFIG says $SHARDS; deploy $CONFIG first"
 OBS_TABLE=$(output storage ObservationsTableName) || die "cannot read ObservationsTableName"
 BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
-MODE=$(output processing RebuildMode 2>/dev/null) || MODE=""
-[[ -z "$MODE" || "$MODE" == None ]] && MODE=repair
+MODE=$(output processing RebuildMode) || MODE=repair
 [[ "$MODE" == $(jq -r '.rebuild.mode // "repair"' "$CONFIG") ]] ||
   die "the deployed runner is in $MODE mode but $CONFIG says $(jq -r '.rebuild.mode // "repair"' "$CONFIG"); deploy $CONFIG first"
 if [[ "$MODE" == restore ]]; then
@@ -177,7 +184,7 @@ long_runner_state() {
   reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$fn" \
     --query ReservedConcurrentExecutions --output text) || die "cannot read the $label's concurrency"
   [[ "$reserved" == 0 ]] || die "the $label's reserved concurrency is $reserved, not 0; deploy with processing.paused"
-  LONG_RUN_STATE=$(aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+  LONG_RUN_STATE=$(aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$(stack_id "$PROCESSING")" \
     --query "StackResources[?PhysicalResourceId=='$fn' && ResourceType=='AWS::Lambda::Function'].[ResourceStatus, Timestamp]" \
     --output text) || die "cannot read when the $label last changed"
   read -r status _ <<<"$LONG_RUN_STATE"

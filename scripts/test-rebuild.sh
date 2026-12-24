@@ -18,38 +18,13 @@ mkdir -p "$TMPD/bin"
 cat > "$TMPD/bin/aws" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$AWS_LOG"
+source "$TEST_STUBS/cloudformation.sh"
 case "$*" in
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
-  *"Stacks[0].[StackId"*)
-    printf '%s\t%s\t%s\t%s\n' "${STUB_STORAGE_ID:-arn:aws:cloudformation:example-region-1:123456789012:stack/muster-dev-storage/s1}" \
-      "${STUB_LIVE_OBS:-muster-dev-observations}" "${STUB_LIVE_CONTROL:-muster-dev-control}" "${STUB_LIVE_TABLE:-muster-dev-inventory-g1}" ;;
-  *muster-dev-processing*"Stacks[0].StackId"*) echo "arn:aws:cloudformation:example-region-1:123456789012:stack/muster-dev-processing/p1" ;;
+  "cloudformation describe-stacks "*|"cloudformation list-stack-resources "*) stub_cfn "$@" ;;
   *list-tags-of-resource*) printf '%s\t%s\n' "${STUB_TAG_TARGET:-None}" "${STUB_TAG_STACK:-None}" ;;
   *list-tags-log-group*) printf '%s\t%s\n' "${STUB_LOG_STACK:-None}" "${STUB_LOG_LOGICAL:-None}" ;;
-  *RebuildMode*) echo "${STUB_MODE:-None}" ;;
-  *RestoreStage*) echo "${STUB_STAGE:-None}" ;;
-  *RestoreControlTable*) echo "muster-dev-control-g2" ;;
-  *RebuildFunctionName*) echo "${STUB_FUNCTION-muster-dev-rebuild}" ;;
-  *WorkerFunctionName*) echo "muster-dev-processworker" ;;
-  *RebuildTargetTable*) echo "muster-dev-inventory-g2" ;;
-  *RebuildShards*) echo "${STUB_SHARDS:-1}" ;;
-  *ObservationsTableName*) echo "muster-dev-observations" ;;
-  *EvidenceBucketName*) echo "muster-dev-evidence" ;;
-  *ControlTableName*) echo "muster-dev-control" ;;
-  *InventoryTableName*) echo "${STUB_LIVE_TABLE:-muster-dev-inventory-g1}" ;;
-  *list-stack-resources*muster-dev-processing*) echo "${STUB_LOGS_IN_STACK:-0}" ;;
-  *list-stack-resources*)
-    [[ -n "${STUB_STACK_FAIL:-}" ]] && { echo "An error occurred (Throttling) when calling the ListStackResources operation" >&2; exit 254; }
-    printf '%b\n' "${STUB_STACK_TABLES:-muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1}" ;;
-  *"OutputKey=='Paused'"*) echo "${STUB_PAUSED:-true}" ;;
   *list-event-source-mappings*) printf '%s\t%s\n' "${STUB_STATE:-Disabled}" "${STUB_MODIFIED:-2020-01-01T00:00:00.000+00:00}" ;;
-  *RemergeFunctionName*) echo "${STUB_REMERGE:-muster-dev-remerge}" ;;
-  *TodoSweepFunctionName*)
-    [[ -n "${STUB_TODOSWEEP_FAIL:-}" ]] && { echo "An error occurred (Throttling) when calling the DescribeStacks operation: Rate exceeded" >&2; exit 254; }
-    echo "${STUB_TODOSWEEP-muster-dev-todosweep}" ;;
-  *ProjectionSweepFunctionName*)
-    [[ -n "${STUB_PROJSWEEP_FAIL:-}" ]] && { echo "An error occurred (Throttling) when calling the DescribeStacks operation: Rate exceeded" >&2; exit 254; }
-    echo "${STUB_PROJSWEEP-muster-dev-projectionsweep}" ;;
   *get-function-concurrency*projectionsweep*) echo "${STUB_PROJSWEEP_RESERVED:-0}" ;;
   *describe-stack-resources*projectionsweep*) printf 'UPDATE_COMPLETE\t%s\n' "${STUB_PROJSWEEP_CHANGED:-2020-01-01T00:00:00.000+00:00}" ;;
   *get-metric-statistics*projectionsweep*) echo "${STUB_PROJSWEEP_BUSY:-0.0}" ;;
@@ -107,20 +82,42 @@ case "$*" in
             if [[ $n -lt 2 ]]; then echo '{"phase":"config","done":false,"counts":{},"reports":[],"reportCount":0}' > "$out"; echo '{"StatusCode":200}'
             else echo '{"errorMessage":"shard boom"}' > "$out"; echo '{"StatusCode":200,"FunctionError":"Unhandled"}'; fi ;;
     esac ;;
-  *) exit 0 ;;
+  "events describe-rule "*) echo ENABLED ;;
+  "lambda get-function "*) echo "An error occurred (ResourceNotFoundException) when calling the GetFunction operation" >&2; exit 254 ;;
+  "iam get-role "*) echo "An error occurred (NoSuchEntity) when calling the GetRole operation" >&2; exit 254 ;;
+  *) echo "UNKNOWN $*" >> "$UNKNOWN"; echo "stub aws: unknown call: $*" >&2; exit 99 ;;
 esac
 EOF
-printf '#!/usr/bin/env bash\necho "PNPM $*" >> "$AWS_LOG"\nexit 0\n' > "$TMPD/bin/pnpm"
+cat > "$TMPD/bin/pnpm" <<'EOF'
+#!/usr/bin/env bash
+echo "PNPM ${MUSTER_CONFIG:+$(basename "$MUSTER_CONFIG") }$*" >> "$AWS_LOG"
+if [[ "$*" == *"cdk deploy"* ]]; then
+  cp "$MUSTER_CONFIG" "$DEPLOYED/storage.json"
+  [[ "${STUB_PART:-}" != "$(basename "$MUSTER_CONFIG" .json)" ]] || exit 1
+  cp "$MUSTER_CONFIG" "$DEPLOYED/processing.json"
+  # STUB_INTRUDER=FILE: right after the paused deploy, someone else deploys FILE.
+  [[ -z "${STUB_INTRUDER:-}" || "$MUSTER_CONFIG" != */paused.json ]] || tee "$DEPLOYED/storage.json" "$DEPLOYED/processing.json" < "$STUB_INTRUDER" >/dev/null
+fi
+exit 0
+EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TMPD/bin/sleep"
 chmod +x "$TMPD/bin/aws" "$TMPD/bin/pnpm" "$TMPD/bin/sleep"
 mkdir -p "$TMPD/stubstate"
 export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" INVOKES="$TMPD/invokes" TMPD_STUB="$TMPD/stubstate"
+# What is deployed follows the configuration a test starts from (test-stubs/cloudformation.sh).
+export DEPLOYED="$TMPD/deployed" UNKNOWN="$TMPD/unknown-calls" TEST_STUBS="$HERE/test-stubs"
+export STUB_REMERGE=muster-dev-remerge STUB_TODOSWEEP=muster-dev-todosweep STUB_PROJSWEEP=muster-dev-projectionsweep
+mkdir -p "$DEPLOYED"
 cfg() { # cfg ENVIRONMENT [jq-edit]
   jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012",
     removalPolicy: "destroy", processing: {enabled: true, paused: true}, rebuild: {enabled: true, targetGeneration: 2, shards: 1}}' |
     jq "${2:-.}" > "$TMPD/cfg.json"
 }
-run() { rm -f "$INVOKES" "$TMPD_STUB"/*; : > "$AWS_LOG"; out=$(bash "$SCRIPT" "$@" 2>&1); rc=$?; }
+run() {
+  rm -f "$INVOKES" "$TMPD_STUB"/*; : > "$AWS_LOG"
+  tee "$DEPLOYED/storage.json" < "$TMPD/cfg.json" > "$DEPLOYED/processing.json"
+  out=$(bash "$SCRIPT" "$@" 2>&1); rc=$?
+}
 
 bash -n "$SCRIPT" && ok "rebuild.sh parses" || bad "rebuild.sh syntax error"
 bash -n "$SMOKE" && ok "smoke-rebuild.sh parses" || bad "smoke-rebuild.sh syntax error"
@@ -136,6 +133,13 @@ run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"rebuild.enabled"* ]] && ok "a 
 cfg dev
 STUB_ACCOUNT=999999999999 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"account 999999999999"* ]] && ok "another account is refused" || bad "account ($rc)"
 STUB_FUNCTION=None run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"not deployed"* ]] && ok "an undeployed runner is refused" || bad "undeployed ($rc)"
+STUB_ABSENT=processing run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"not deployed"* && ! -f "$INVOKES" ]] && ok "a processing stack that does not exist is refused" || bad "no processing stack ($rc)"
+for stack in processing storage; do
+  STUB_FOREIGN=$stack run "$TMPD/cfg.json"
+  [[ $rc -eq 2 && "$out" == *"stack muster-dev-$stack is not tagged as prefix muster, environment dev"* && ! -f "$INVOKES" ]] &&
+    ok "another installation's $stack stack of the same name is refused" || bad "foreign $stack ($rc): $out"
+done
+STUB_UNREADABLE=storage run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"cannot read stack muster-dev-storage"* && ! -f "$INVOKES" ]] && ok "a storage stack that cannot be read is refused" || bad "unreadable storage ($rc)"
 STUB_PAUSED=false run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"not paused"* ]] && ok "an unpaused pipeline is refused" || bad "unpaused ($rc)"
 STUB_STATE=Enabled run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"is Enabled, not Disabled"* ]] && ok "an enabled stream mapping is refused" || bad "mapping ($rc)"
 STUB_RESERVED=2 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"reserved concurrency is 2"* ]] && ok "a worker that may still run is refused" || bad "reserved ($rc)"
@@ -155,9 +159,9 @@ STUB_TODOSWEEP_STATUS=UPDATE_IN_PROGRESS run "$TMPD/cfg.json"
 STUB_TODOSWEEP_CHANGED=$(date -u +%s) run "$TMPD/cfg.json"
 [[ $rc -eq 0 && "$out" == *"waiting 16 minutes, until 16 minutes after the to-do sweep was paused"* ]] &&
   ok "waits until 16 minutes after the to-do sweep was paused, not just for its metric" || bad "sweep wait ($rc): $out"
-STUB_TODOSWEEP_FAIL=1 run "$TMPD/cfg.json"
-[[ $rc -eq 2 && "$out" == *"cannot read TodoSweepFunctionName"* && ! -f "$INVOKES" ]] &&
-  ok "a failed read of the to-do sweep's name is refused, not taken for 'not deployed'" || bad "sweep read failure ($rc)"
+STUB_UNREADABLE=processing run "$TMPD/cfg.json"
+[[ $rc -eq 2 && "$out" == *"cannot read stack muster-dev-processing"* && "$out" != *"not deployed"* && ! -f "$INVOKES" ]] &&
+  ok "a failed read of the functions' names is refused, not taken for 'not deployed'" || bad "stack read failure ($rc): $out"
 STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_RESERVED_AFTER=1 run "$TMPD/cfg.json"
 [[ $rc -eq 2 && "$out" == *"to-do sweep's reserved concurrency is 1"* && ! -f "$INVOKES" ]] &&
   ok "a to-do sweep unpaused during the wait is refused" || bad "sweep unpaused during wait ($rc)"
@@ -173,8 +177,6 @@ STUB_PROJSWEEP_BUSY=1.0 run "$TMPD/cfg.json"
 [[ $rc -eq 2 && "$out" == *"projection sweep ran in the last"* && ! -f "$INVOKES" ]] && ok "a recently busy projection sweep is refused" || bad "projection busy ($rc)"
 STUB_PROJSWEEP_CHANGED=$(date -u +%s) run "$TMPD/cfg.json"
 [[ $rc -eq 0 && "$out" == *"16 minutes after the projection sweep was paused"* ]] && ok "waits until 16 minutes after the projection sweep was paused" || bad "projection wait ($rc): $out"
-STUB_PROJSWEEP_FAIL=1 run "$TMPD/cfg.json"
-[[ $rc -eq 2 && "$out" == *"cannot read ProjectionSweepFunctionName"* && ! -f "$INVOKES" ]] && ok "a failed read of the projection sweep's name is refused" || bad "projection read failure ($rc)"
 STUB_PROJSWEEP=None run "$TMPD/cfg.json"
 [[ $rc -eq 0 ]] && ! grep -q 'projectionsweep' "$AWS_LOG" && ok "a deployment without the projection sweep skips its checks" || bad "no projection sweep ($rc)"
 # The drain (ADR-0017 section 13, step 3): a repair rebuild starts only once every decision is in S3.
@@ -217,7 +219,7 @@ cfg dev '.rebuild.shards = 0'
 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"rebuild.shards"* ]] && ok "a bad shard count exits 2" || bad "shard count ($rc)"
 
 # ---- Restore mode (ADR-0018): the checkpoint is in the fresh control copy; a finished stage exits 3.
-cfg dev '.rebuild.mode = "restore" | .rebuild.restore = {stage: "observations"}'
+cfg dev '.rebuild.mode = "restore" | .rebuild.restore = {stage: "observations", observationsGeneration: 2, controlGeneration: 2}'
 STUB_MODE=restore STUB_STAGE=observations STUB_ITEMS=50000000 STUB_INVOKE=awaiting run "$TMPD/cfg.json" --run-id rs1
 [[ $rc -eq 3 && "$out" == *"deploy the restore's inventory stage"* && "$out" == *"report parked-without-review: P1"* ]] &&
   ok "a restore stage that is finished exits 3 and names the next stage" || bad "restore awaiting ($rc): $out"
@@ -228,15 +230,17 @@ STUB_MODE=restore STUB_STAGE=observations STUB_UNCOPIED=5 STUB_INVOKE=awaiting r
 [[ $rc -eq 3 ]] && ! grep -q 'index-name byArchivePending' "$AWS_LOG" && ok "a restore's observations stage does not drain (restore.sh owns that)" || bad "restore drain obs ($rc)"
 STUB_MODE=repair run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"in repair mode"* && ! -f "$INVOKES" ]] && ok "a mode that disagrees with the deployed runner exits 2" || bad "restore mode mismatch ($rc)"
 STUB_MODE=restore STUB_STAGE=inventory run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"in the inventory stage"* && ! -f "$INVOKES" ]] && ok "a stage that disagrees with the deployed runner exits 2" || bad "restore stage mismatch ($rc)"
-cfg dev '.rebuild.mode = "restore" | .rebuild.restore = {stage: "inventory"}'
+cfg dev '.rebuild.mode = "restore" | .rebuild.restore = {stage: "inventory", observationsGeneration: 2, controlGeneration: 2}'
 STUB_MODE=restore STUB_STAGE=inventory STUB_TARGET_COUNT=1 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"needs a fresh inventory generation"* && ! -f "$INVOKES" ]] && ok "a restore into a non-empty target is refused" || bad "restore target ($rc)"
 STUB_MODE=restore STUB_STAGE=inventory STUB_UNCOPIED=5 run "$TMPD/cfg.json" --run-id rs3
 [[ $rc -eq 0 ]] && ! grep -q 'index-name byArchivePending' "$AWS_LOG" && ok "a restore's inventory stage does not drain either" || bad "restore drain inv ($rc): $out"
 cfg dev
 
 # ---- smoke-rebuild.sh: refusals happen before any deploy.
-srun() { : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }
-scfg() { jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012", removalPolicy: "destroy", processing: {enabled: true}}' | jq "${2:-.}" > "$TMPD/s.json"; }
+# deployed [EDIT]: the stacks are as s.json, so edited, leaves them.
+deployed() { jq "${1:-.}" "$TMPD/s.json" | tee "$DEPLOYED/storage.json" > "$DEPLOYED/processing.json"; }
+srun() { rm -f "$INVOKES" "$TMPD_STUB"/*; : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }
+scfg() { jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012", removalPolicy: "destroy", processing: {enabled: true}}' | jq "${2:-.}" > "$TMPD/s.json"; deployed; }
 out=$(bash "$SMOKE" --help); [[ $? -eq 0 && "$out" == *"whole cycle"* ]] && ok "smoke-rebuild --help prints usage" || bad "smoke-rebuild --help"
 scfg prod; srun; [[ $rc -eq 2 && "$out" == *"SMOKE_CONFIRM=prod"* ]] && ! grep -q 'cdk deploy' "$AWS_LOG" && ok "smoke-rebuild refuses prod" || bad "smoke prod ($rc)"
 scfg dev '.processing.enabled = false'; srun; [[ $rc -eq 2 && "$out" == *"nothing to rebuild"* ]] && ok "smoke-rebuild refuses without processing" || bad "smoke processing ($rc)"
@@ -248,7 +252,7 @@ scfg prod; SMOKE_CONFIRM=prod srun
 scfg dev; STUB_TARGET_LEFT=1 srun
 [[ $rc -eq 2 && "$out" == *"table muster-dev-inventory-g2 exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses a target table left by an earlier cycle" || bad "smoke left table ($rc): $out"
 scfg dev '.inventory = {tableGeneration: 2, retainedGenerations: [1]}'
-STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 STUB_TARGET_LEFT=1 srun
+STUB_TARGET_LEFT=1 srun
 [[ $rc -eq 2 && "$out" == *"table muster-dev-inventory-g3 exists"* ]] && ok "smoke-rebuild checks the generation it would create" || bad "smoke left table g3 ($rc): $out"
 scfg dev; STUB_TARGET_ERR=1 srun
 [[ $rc -eq 2 && "$out" == *"cannot tell whether muster-dev-inventory-g2 exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses when it cannot read the target table" || bad "smoke table error ($rc): $out"
@@ -284,28 +288,47 @@ scfg dev; STUB_TARGET_LEFT=1 STUB_TAG_TARGET=g2 STUB_TAG_STACK="$P/muster-dev-st
   ok "a proven table and an unproven log group are each reported as what they are" || bad "mixed proof ($rc): $out"
 # The paused deploy redeploys the whole storage stack, so every table family is checked.
 scfg dev '.control = {tableGeneration: 1}'
-STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-control-g2\tmuster-dev-inventory-g1' STUB_LIVE_CONTROL=muster-dev-control-g2 srun
-[[ $rc -eq 2 && "$out" == *"names control generations [1], but stack muster-dev-storage has [1 2]"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+deployed '.control = {tableGeneration: 2, retainedGenerations: [1]}'; srun
+[[ $rc -eq 2 && "$out" == *"control generations: the configuration names [1], the storage stack has [1 2]"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ok "smoke-rebuild refuses a configuration whose control generations lag the deployment" || bad "stale control ($rc): $out"
 scfg dev '.observations = {tableGeneration: 1, retainedGenerations: [2]}'
-STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-observations-g2\tmuster-dev-control\tmuster-dev-inventory-g1' STUB_LIVE_OBS=muster-dev-observations-g2 srun
-[[ $rc -eq 2 && "$out" == *"the live observations table is muster-dev-observations, but the deployed one is muster-dev-observations-g2"* ]] &&
+deployed '.observations = {tableGeneration: 2, retainedGenerations: [1]}'; srun
+[[ $rc -eq 2 && "$out" == *"live observations table: the configuration says muster-dev-observations, the deployed one is muster-dev-observations-g2"* ]] &&
   ok "smoke-rebuild refuses a configuration whose live observations table is not the deployed one" || bad "stale observations ($rc): $out"
 
 # A configuration older than the deployment never names the live table as a leftover: the run
 # stops before choosing a target, and before any deploy.
-scfg dev; STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 STUB_TARGET_LEFT=1 srun
-[[ $rc -eq 2 && "$out" == *"has [1 2]; bring the configuration up to date"* && "$out" != *"table muster-dev-inventory"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+scfg dev; deployed '.inventory = {tableGeneration: 2, retainedGenerations: [1]}'; STUB_TARGET_LEFT=1 srun
+[[ $rc -eq 2 && "$out" == *"has [1 2]"*"bring the configuration up to date"* && "$out" != *"leftover"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ok "smoke-rebuild refuses a configuration that lags the deployed generations" || bad "smoke stale config ($rc): $out"
 scfg dev '.inventory = {tableGeneration: 1, retainedGenerations: [2]}'
-STUB_STACK_TABLES='muster-dev-observations\tmuster-dev-control\tmuster-dev-inventory-g1\tmuster-dev-inventory-g2' STUB_LIVE_TABLE=muster-dev-inventory-g2 srun
+deployed '.inventory = {tableGeneration: 2, retainedGenerations: [1]}'; srun
 [[ $rc -eq 2 && "$out" == *"the deployed one is muster-dev-inventory-g2"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ok "smoke-rebuild refuses a configuration whose live generation is not the deployed one" || bad "smoke live mismatch ($rc): $out"
 scfg dev; : > "$AWS_LOG"; out=$(bash "$SMOKE" --preflight "$TMPD/s.json" 2>&1); rc=$?
 [[ $rc -eq 0 && "$out" == *"preflight passed: the configuration matches every deployed table generation"*"rebuild muster-dev-inventory-g1 into muster-dev-inventory-g2"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ! grep -qE 'update-|put-|delete-|create-|invoke' "$AWS_LOG" && ok "smoke-rebuild --preflight checks and changes nothing" || bad "smoke preflight ($rc): $out"
-scfg dev; STUB_STACK_FAIL=1 srun
+scfg dev; STUB_UNLISTED=storage srun
 [[ $rc -eq 2 && "$out" == *"cannot list the tables of stack muster-dev-storage"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ok "smoke-rebuild stops when it cannot read the deployed tables" || bad "smoke stack read ($rc): $out"
+for stack in storage ingestion archive processing; do
+  scfg dev; STUB_FOREIGN=$stack srun
+  [[ $rc -eq 2 && "$out" == *"stack muster-dev-$stack is not tagged as prefix muster, environment dev"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+    ok "smoke-rebuild refuses another installation's $stack stack of the same name" || bad "smoke foreign $stack ($rc): $out"
+done
+scfg dev; deployed '.processing.paused = true | .rebuild = {enabled: true, targetGeneration: 2}'; srun
+[[ $rc -eq 2 && "$out" == *"but deployed is a repair runner filling muster-dev-inventory-g2"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+  ok "smoke-rebuild refuses while a rebuild runner is deployed" || bad "smoke runner deployed ($rc): $out"
 
+# The original configuration goes back over this cycle's own work, and over nothing else.
+mkdir -p "$TMPD/tmp"; kept() { compgen -G "$TMPD/tmp/*/paused.json" >/dev/null; }
+scfg dev; TMPDIR="$TMPD/tmp" STUB_PART=paused srun
+[[ $rc -eq 1 && "$out" == *"ok   the original configuration is deployed again"* ]] && cmp -s "$DEPLOYED/storage.json" "$TMPD/s.json" && ! kept &&
+  ok "smoke-rebuild puts the original back after a paused deploy that stopped part way" || bad "smoke partial ($rc): $out"
+scfg dev; jq '.inventory = {tableGeneration: 3, retainedGenerations: [1]}' "$TMPD/s.json" > "$TMPD/other.json"
+TMPDIR="$TMPD/tmp" STUB_INTRUDER="$TMPD/other.json" srun
+[[ $rc -eq 1 && "$out" == *"NOTHING WAS PUT BACK"* ]] && cmp -s "$DEPLOYED/storage.json" "$TMPD/other.json" && kept && ! grep -q 'config.json -s cdk deploy' "$AWS_LOG" &&
+  ok "smoke-rebuild does not deploy over someone else's deploy, and keeps its files" || bad "smoke intruder ($rc): $out"
+
+[[ ! -s "$UNKNOWN" ]] && ok "every AWS call the scripts made is one these tests know" || bad "unknown AWS calls: $(sort -u "$UNKNOWN" | head -5)"
 if [[ $fails -eq 0 ]]; then echo "PASS rebuild scripts"; else echo "FAIL rebuild scripts ($fails)"; exit 1; fi
