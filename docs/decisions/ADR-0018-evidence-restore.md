@@ -470,13 +470,28 @@ the runner holding no grant on a live table in the observations stage:
   with the deployment's own validator, and the control table's point-in-time recovery checked,
   before the freeze deploy. A deployment already under a maintenance pause is refused, so the
   switch never lifts a pause the operator set.
+  *Since 2026-12-24 (#138, batch 4a)* the configuration must also be what is deployed: every stack
+  with this installation's tags and settled, the same table generations with the same ones live,
+  processing running and no runner. The fresh generations' numbers are chosen once, past every
+  table that exists, and saved with the run.
 - **Resume reconciles with what is deployed.** An inventory-stage or switch deploy that went
   through without its step being recorded is recognised (the deployed stage, or the fresh
   inventory live with the runner gone) and deployed again to finish, instead of refused.
+  *Since 2026-12-24* the storage and processing stacks are each compared with the stage the run
+  reached and the next one, on resume and again after the answer to each deploy's question; any
+  other state is another deploy's, and stops the script.
+- **A stop is told apart from an interruption.** *Since 2026-12-24* the script reads the run's own
+  status when the runner fails: an interrupted run resumes with its run id, and a stopped one is
+  reported as final.
 - **The control copy's source** is a point-in-time recovery of the control table from a moment
   after the freeze, into a scratch table, or a table the operator recovered (`--control-source`)
   when the control table itself is gone. The scratch table is tagged with its run, since no stack
-  owns it, and every exit that leaves it behind says so.
+  owns it, and every exit that leaves it behind says so. *Since 2026-12-24* its name is random, and
+  it is used or deleted only while its table id, its source and the second it was recovered to are
+  those the run saved; a request whose answer was lost proves nothing, so that table is reported
+  and another made. DynamoDB cannot delete by table id, so a table swapped in between the last
+  check and the delete would be deleted; the script compares the id in the delete's answer and says
+  so.
 - **Warm throughput is not the default** (the maintainer chose this on 2026-10-20). The script
   pre-warms the fresh observations table and its indexes only with `--prewarm` (since
   2026-10-25; before, automatically) and only when its estimate says a cold table would add more
@@ -488,7 +503,8 @@ the runner holding no grant on a live table in the observations stage:
 - **FIPS.** With `fipsEndpoints` set, every AWS call the script and the control copy make uses
   the FIPS endpoints.
 - **The smoke** stops before the switch and keeps ingestion paused through the inventory stage
-  too, so nothing lands in tables it discards; it compares the restored observations (except
+  too, so nothing lands in tables it discards; it cleans up only once the restore has begun to
+  change something, and only over that run's own stages; it compares the restored observations (except
   `archivedAt`, and live items already expired by the cutoff) and inventory with the live ones,
   and measures the evidence pass's rate per shard on the permanent synthetic data set
   (`make seed-dev`, about 21,000 observations; the maintainer chose to keep it in dev).

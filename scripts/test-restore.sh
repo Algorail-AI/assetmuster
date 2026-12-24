@@ -381,8 +381,11 @@ run "$TMPD/cfg.json" --run-id r10 --yes
 [[ $rc -eq 2 && "$out" == *"not where run r10 left it"*"but deployed is no rebuild runner"* ]] && unchanged && ok "without the runner and without the switch, nothing is deployed" || bad "switch guard ($rc): $out"
 
 # ---- What is deployed is compared with the configuration before anything changes.
-refuses() { # refuses NAME TEXT: exit 2, saying TEXT, with nothing changed and nothing marked as begun
-  [[ $rc -eq 2 && "$out" == *"$2"* && -z $(compgen -G "$MUSTER_RESTORE_STATE/*/changing") ]] && unchanged && ok "$1" || bad "$1 ($rc): $(tail -4 <<<"$out")"
+# refuses NAME TEXT: exit 2, saying TEXT, with nothing changed, nothing marked as begun, and no
+# preview made or question asked: the refusal comes first.
+refuses() {
+  [[ $rc -eq 2 && "$out" == *"$2"* && -z $(compgen -G "$MUSTER_RESTORE_STATE/*/changing") ]] && unchanged && ! grep -q 'cdk synth' "$AWS_LOG" &&
+    ok "$1" || bad "$1 ($rc): $(tail -4 <<<"$out")"
 }
 switched='.observations = {tableGeneration: 2, retainedGenerations: [1]} | .control = {tableGeneration: 2, retainedGenerations: [1]} | .inventory = {tableGeneration: 2, retainedGenerations: [1]}'
 cfg
@@ -436,7 +439,8 @@ fresh_state; STUB_OBS_RC=1 run "$TMPD/cfg.json" --run-id g3 --yes; rm -f "$(stat
 # ---- Before each deploy, what is deployed is read again.
 jq '.processing.paused = true' "$TMPD/cfg.json" > "$TMPD/other-freeze.json"; jq "$switched" "$TMPD/cfg.json" > "$TMPD/other-switch.json"
 fresh_state; STUB_INTRUDER=freeze:$TMPD/other-freeze.json run "$TMPD/cfg.json" --run-id i1 --yes
-refuses "a deployment someone else froze while the first question waited is refused" "not where run i1 left it"
+[[ $rc -eq 2 && "$out" == *"not where run i1 left it"* && ! -e "$(state i1)/changing" ]] && unchanged &&
+  ok "a deployment someone else froze while the first question waited is refused" || bad "froze meanwhile ($rc): $(tail -4 <<<"$out")"
 fresh_state; STUB_INTRUDER=observations:$TMPD/other-switch.json run "$TMPD/cfg.json" --run-id i2 --yes
 [[ $rc -eq 2 && "$out" == *"not where run i2 left it"* && "$(deploys)" == "freeze.json " ]] && ok "a deploy that came in during a preview stops the next stage" || bad "intruder ($rc): $out"
 fresh_state; STUB_OBS_RC=1 run "$TMPD/cfg.json" --run-id i3 --yes; cp "$TMPD/other-switch.json" "$DEPLOYED/storage.json"

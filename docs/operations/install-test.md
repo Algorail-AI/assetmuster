@@ -23,26 +23,36 @@ output stays private: it carries account IDs, role ARNs and bucket names.
 3. **Follow [deployment.md](deployment.md) in order:** Prerequisites, Configure (with
    `check-config`), the alarm topic, Deploy (two passes with web hosting), First-time setup, then
    reports from a collector as [the collector guide](../collectors/guide.md) describes. Production
-   settings: `environment` `prod`, `removalPolicy` `retain`, `adminApi.testSignIn` off.
+   settings: `environment` `prod`, `removalPolicy` `retain`, `adminApi.testSignIn` off,
+   `processing.enabled` true and `web.hosting` true (in a partition without CloudFront, record that
+   hosting was left out). Without processing there is no inventory to test, and no rebuild.
    Keep `adminApi.iamRoutes` on, because the setup steps and the smoke test use it.
-4. **The smoke test:** `make smoke` with `MUSTER_CONFIG` set to the configuration's full path,
-   `SMOKE_CONFIRM=prod` and `VERIFY_CONFIRM=prod`. Its rebuild cycle runs through
-   `scripts/deploy.sh`, from a fresh copy of the commit. Record what it skips in production.
-5. **The evidence-copy drill,** as "Evidence copy" in the guide says:
+4. **The smoke test and the rebuild:** `make smoke` with `MUSTER_CONFIG` set to the configuration's
+   full path, `SMOKE_CONFIRM=prod` and `VERIFY_CONFIRM=prod`. Its rebuild cycle runs through
+   `scripts/deploy.sh`, from a fresh copy of the commit. **The rebuild cycle must have run and
+   passed:** a run that skipped it, or `make smoke-quick`, does not count. Record its result, and
+   what the smoke test skips in production.
+5. **The restore drill:** `make smoke-restore`, which must run and pass. It needs `removalPolicy`
+   `destroy`, so it runs on a second, temporary installation in the same account, not on the
+   production one: `environment` `test`, with its own configuration, `processing.enabled` true, and
+   reports from a collector. Record its result and its rate, then remove that installation with
+   `scripts/deploy.sh <config> destroy --all`, and check that its tables, buckets and log groups are
+   gone.
+6. **The evidence-copy drill,** as "Evidence copy" in the guide says:
    - deploy the copy stack in the copy account, then the main app again;
    - run the backfill with `--verify` as the restore reader;
    - run `make smoke` again, which checks that a fresh file reaches the copy;
    - copy back into a scratch bucket and compare it with the live bucket.
 
    Leave the copy unlocked (no `lockDays`), so it can be removed.
-6. **One sign-in by a person.** Create the maintainer as "Managing people" describes, in
+7. **One sign-in by a person.** Create the maintainer as "Managing people" describes, in
    `muster-administrator`. They sign in to the web interface once, enrol an authenticator, and
    open the inventory. The smoke test cannot sign a person in outside dev and test.
-7. **Fix and rerun.** Write the fixes on a branch while the install is still up. From the branch,
+8. **Fix and rerun.** Write the fixes on a branch while the install is still up. From the branch,
    `scripts/deploy.sh <config> diff` previews what a fix would change, without deploying. Once the
    fix is merged, pull `main` and rerun every step it changes from there: the production
    configuration refuses to deploy a branch.
-8. **Remove** everything from a commit on `main`, following its "Remove" section, and sweep both accounts. In the
+9. **Remove** everything from a commit on `main`, following its "Remove" section, and sweep both accounts. In the
    install account nothing of the test may remain but AWS-managed keys, the alarm key pending
    deletion, the Identity Center role, the account's own organization resources, and DynamoDB's
    system backups (AWS deletes them after 35 days). The copy account must match its record from
@@ -50,7 +60,8 @@ output stays private: it carries account IDs, role ARNs and bucket names.
 
 ## 2026-11-28: commit 8893115
 
-The first run, for the first usable release (#87). The install account was new; the copy went to
+The first run, for the first usable release (#87), made before the restore drill was part of the
+test. The install account was new; the copy went to
 another account, in another region.
 
 ### Timeline
