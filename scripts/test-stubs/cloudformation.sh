@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Sourced by the `aws` stand-ins of the operator scripts' tests: CloudFormation's answers for one
-# installation (muster, dev), whose storage, ingestion and processing stacks are as the
-# configurations $DEPLOYED/{storage,ingestion,processing}.json leave them. A test's stand-in for
+# installation (muster, dev), whose storage, ingestion, archive and processing stacks are as the
+# configurations $DEPLOYED/{storage,ingestion,archive,processing}.json leave them. A test's stand-in for
 # `cdk deploy` copies the deployed configuration there, so what is deployed follows the script.
 #
 # This works out the tables and outputs on its own, not through scripts/installation.sh, which it
@@ -11,10 +11,14 @@
 #   STUB_ABSENT, STUB_UNREADABLE, STUB_FOREIGN, STUB_UNTAGGED   stacks (short names, a list) that do
 #       not exist, cannot be read, carry another installation's tags, or none
 #   STUB_UNLISTED   stacks whose resources cannot be listed
-#       Each is also read from a file, $DEPLOYED/{absent,unreadable,foreign,untagged,unlisted}, so
-#       that it can become true part way through a script.
+#   STUB_UNTEMPLATED   stacks whose template cannot be read
+#       Each is also read from a file, $DEPLOYED/{absent,unreadable,foreign,untagged,unlisted,
+#       untemplated}, so that it can become true part way through a script; so is a stack's status,
+#       from $DEPLOYED/status-NAME, and which were deleted and made again, from $DEPLOYED/again.
 #   STUB_STACK_STATUS=NAME=STATUS   one stack's status
 #   STUB_STACK_EDIT=NAME=JQ   a change to that stack's description
+#   STUB_BOUND=NAME=JQ   a change to that stack's template
+#   STUB_RESOURCES=JQ   a change to the list of the storage stack's resources
 #   STUB_LISTS=WORDS   the first answers to the clean-ups' wait: fail, or busy
 #   STUB_SETTINGS=JSON   the ingest and admin functions' settings, or denied
 #   STUB_WHEN=PATTERN STUB_DO=COMMANDS   run once, just before the first call that matches
@@ -33,8 +37,9 @@ stub_tables() { # the tables the storage stack holds, one a line
       names("inventory"; [$c.rebuild.targetGeneration // empty])' "$DEPLOYED/storage.json"
 }
 stub_marked() { # stub_marked KIND STACK
-  local listed="STUB_${1^^}"
-  [[ " ${!listed:-} $(cat "$DEPLOYED/$1" 2>/dev/null) " == *" $2 "* ]]
+  local listed="STUB_${1^^}" more=''
+  [[ ! -s "$DEPLOYED/$1" ]] || more=$(<"$DEPLOYED/$1")
+  [[ " ${!listed:-} $more " == *" $2 "* ]]
 }
 stub_when() { # stub_when CALL
   # shellcheck disable=SC2053 # a pattern on purpose
@@ -49,6 +54,20 @@ stub_settings() { # lambda get-function-configuration, of the ingest or the admi
   [[ "${STUB_SETTINGS:-}" != denied ]] || { echo "An error occurred (AccessDeniedException) when calling the GetFunctionConfiguration operation" >&2; exit 254; }
   [[ -z "${STUB_SETTINGS:-}" ]] || { echo "$STUB_SETTINGS"; return 0; }
   jq -c --arg k "$key" '["dev", (if .maintenance[$k] == true then "true" else null end)]' "$DEPLOYED/ingestion.json"
+}
+# stub_template STACK [JQ]: its functions, with the tables their settings name. The rebuild runner of a
+# restore works on tables that are not live yet, as in the real stack.
+stub_template() {
+  jq --arg s "$1" 'def name($f; $g): "muster-dev-" + $f + if $g == 1 and $f != "inventory" then "" else "-g\($g)" end;
+    def live($f): name($f; .[$f].tableGeneration // 1);
+    def fn($n; $v): {Type: "AWS::Lambda::Function", Properties: {FunctionName: "muster-dev-\($n)", Environment: {Variables: ({MUSTER_ENVIRONMENT: "dev"} + $v)}}};
+    {MUSTER_OBSERVATIONS_TABLE: live("observations"), MUSTER_CONTROL_TABLE: live("control")} as $two | ($two + {MUSTER_INVENTORY_TABLE: live("inventory")}) as $all
+    | {Resources: ({Other: {Type: "AWS::SQS::Queue", Properties: {}}} + if $s == "ingestion" then {Ingest: fn("ingest"; $two), Read: fn("read"; $all), Auth: fn("auth"; {})}
+        elif $s == "archive" then {Archiver: fn("archiver"; $two)}
+        elif $s == "processing" then {Worker: fn("processworker"; $all), Sweep: fn("decisionarchive"; $two)}
+          + (if .rebuild.enabled == true then {Runner: fn("rebuild"; {MUSTER_OBSERVATIONS_TABLE: name("observations"; .rebuild.restore.observationsGeneration // 1),
+              MUSTER_CONTROL_TABLE: name("control"; .rebuild.restore.controlGeneration // 1), MUSTER_REBUILD_LIVE_TABLE: live("inventory")})} else {} end)
+        else {} end)} | '"${2:-.}" "$DEPLOYED/$1.json"
 }
 stub_cfn() {
   : "${STUB_ABSENT=web evidence-copy}"
@@ -69,6 +88,7 @@ stub_cfn() {
   [[ $name != arn:* ]] || { name=${name#*:stack/}; name=${name%%/*}; }
   short=${name#muster-dev-}
   [[ ${STUB_STACK_STATUS:-} != "$short="* ]] || status=${STUB_STACK_STATUS#*=}
+  [[ ! -s "$DEPLOYED/status-$short" ]] || status=$(cat "$DEPLOYED/status-$short")
   if stub_marked unreadable "$short"; then
     printf '\naws: [ERROR]: An error occurred (Throttling) when calling the %s operation: Rate exceeded\n' "$2" >&2
     exit 254
@@ -77,14 +97,24 @@ stub_cfn() {
     printf '\naws: [ERROR]: An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id %s does not exist\n' "$name" >&2
     exit 254
   fi
+  # A stack deleted and made again has a new id: $DEPLOYED/again lists those.
   id="arn:aws:cloudformation:example-region-1:123456789012:stack/$name/${short:0:1}1"
+  ! stub_marked again "$short" || id+=again
   if [[ $2 == list-stack-resources ]]; then
     ! stub_marked unlisted "$short" || { echo "An error occurred (Throttling) when calling the ListStackResources operation" >&2; exit 254; }
     case "$*" in *--query*) echo "${STUB_LOGS_IN_STACK:-0}"; return 0 ;; esac
     stub_tables | jq -Rn --arg dropped "${STUB_DROPPED_TABLES:-}" '[inputs] | {StackResourceSummaries: (
       map({ResourceType: "AWS::DynamoDB::Table", PhysicalResourceId: ., ResourceStatus: "UPDATE_COMPLETE"})
       + ($dropped | split(" ") | map(select(. != "") | {ResourceType: "AWS::DynamoDB::Table", PhysicalResourceId: ., ResourceStatus: "DELETE_SKIPPED"}))
-      + [{ResourceType: "AWS::S3::Bucket", PhysicalResourceId: "muster-dev-evidence", ResourceStatus: "CREATE_COMPLETE"}])}'
+      + [{ResourceType: "AWS::S3::Bucket", PhysicalResourceId: "muster-dev-evidence", ResourceStatus: "CREATE_COMPLETE"}])}
+      | '"${STUB_RESOURCES:-.}"
+    return 0
+  fi
+  if [[ $2 == get-template ]]; then
+    ! stub_marked untemplated "$short" || { echo "An error occurred (Throttling) when calling the GetTemplate operation" >&2; exit 254; }
+    local change=.
+    [[ ${STUB_BOUND:-} != "$short="* ]] || change=${STUB_BOUND#*=}
+    stub_template "$short" "$change"
     return 0
   fi
   case "$*" in *StackStatus*) echo "$status"; return 0 ;; esac
@@ -110,11 +140,11 @@ stub_cfn() {
              RebuildShards: ($shards | dflt(($c.rebuild.shards // 32) | tostring)), RebuildMode: ($mode | dflt($c.rebuild.mode // "repair"))} end
         + if $c.rebuild.enabled != true or $c.rebuild.mode != "restore" then {} else
             {RestoreStage: ($stage | dflt($c.rebuild.restore.stage)),
+             RestoreObservationsTable: ("muster-dev-observations" + if $c.rebuild.restore.observationsGeneration == 1 then "" else "-g\($c.rebuild.restore.observationsGeneration)" end),
              RestoreControlTable: ("muster-dev-control" + if $c.rebuild.restore.controlGeneration == 1 then "" else "-g\($c.rebuild.restore.controlGeneration)" end)} end
         | to_entries | map(select(.value != "None" and .value != "") | {OutputKey: .key, OutputValue: .value})' "$DEPLOYED/processing.json") ;;
   esac
-  local change=.
-  [[ ${STUB_STACK_EDIT:-} != "$short="* ]] || change=${STUB_STACK_EDIT#*=}
-  printf '{"StackName":"%s","StackId":"%s","StackStatus":"%s","Tags":%s,"Outputs":%s}\n' "$name" "$id" "$status" "$tags" "$outputs" |
-    jq -c "{Stacks: [$change]}"
+  local answer
+  printf -v answer '{"StackName":"%s","StackId":"%s","StackStatus":"%s","Tags":%s,"Outputs":%s}' "$name" "$id" "$status" "$tags" "$outputs"
+  if [[ ${STUB_STACK_EDIT:-} == "$short="* ]]; then jq -c "{Stacks: [${STUB_STACK_EDIT#*=}]}" <<<"$answer"; else echo "{\"Stacks\":[$answer]}"; fi
 }

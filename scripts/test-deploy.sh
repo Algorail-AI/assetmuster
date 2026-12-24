@@ -664,7 +664,8 @@ cfg "$C/ops-destroy.json" '.processing = {enabled: true} | .removalPolicy = "des
 cfg "$C/ops-norepo.json" '.processing = {enabled: true} | del(.deployRepository)'
 op() { : > "$LOG"; (cd "$TMP/ops" && env "$@") > "$TMP/out" 2>&1; rc=$?; }
 want="checked configuration (INV-DEP1)" in=(MUSTER_DEPLOY_ROOT="$TMP/ops" MUSTER_DEPLOY_REPOSITORY="$REMOTE")
-refuses() { [[ $rc -ne 0 && $(<"$TMP/out") == *"$want"* && $(calls) == 0 ]] && ok "$1" || bad "$1 ($rc): $(tail -2 "$TMP/out")"; }
+# Reading the configuration's rules, which changes nothing, may come first.
+refuses() { [[ $rc -ne 0 && $(<"$TMP/out") == *"$want"* ]] && ! grep -E '^(PNPM|CDK|RAN|AWS)' "$LOG" | grep -qv 'check-config\.ts' && ok "$1" || bad "$1 ($rc): $(tail -2 "$TMP/out")"; }
 goes_on() { [[ $(<"$TMP/out") != *"$want"* ]] && grep -q '^AWS .* :: sts get-caller-identity' "$LOG" && ok "$1" || bad "$1 ($rc): $(tail -2 "$TMP/out") // $(cat "$LOG")"; }
 op bash "$TMP/ops/scripts/restore.sh" "$C/ops-retain.json" --run-id r1 --yes
 refuses "restore.sh refuses outside a prepared copy, before any AWS call"

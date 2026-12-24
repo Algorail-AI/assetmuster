@@ -12,9 +12,10 @@
 # the AWS credentials in your environment (the same ones `cdk deploy` uses). Takes about 25 to 35
 # minutes, mostly the quiesce wait and two deploys.
 #
-#   make smoke                                     # quick smoke, then this
-#   scripts/smoke-rebuild.sh path/to/config.json   # another deployment configuration
-#   scripts/smoke-rebuild.sh --preflight [config]  # only the read-only checks; changes nothing
+#   make smoke                                                  # quick smoke, then this
+#   scripts/deploy.sh path/to/config.json run smoke-rebuild.sh  # another deployment configuration
+#   scripts/deploy.sh path/to/config.json run smoke-rebuild.sh --preflight
+#                                                # only the read-only checks; changes nothing
 #
 # Safety:
 #   - dev or test only, unless SMOKE_CONFIRM names the environment.
@@ -71,7 +72,13 @@ for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is requi
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
 # The file to name in messages: deploy.sh passes a checked copy, and your own file's name.
 CONFIG_FILE=$(installation_own_file "$CONFIG")
-CONFIG_SUM=$(cksum < "$CONFIG")
+# One private copy, checked first and then used for the rest of the run: editing the file meanwhile
+# changes nothing here, the final deploy of it included.
+TMP=$(mktemp -d) && [[ -n $TMP && -d $TMP && $TMP != / ]] || { echo "smoke-rebuild: cannot create a temporary directory" >&2; exit 1; }
+trap 'rm -rf "$TMP"' EXIT
+cp "$CONFIG" "$TMP/original.json" || die "cannot read $CONFIG_FILE"
+installation_config "$TMP/original.json" "$TMP/config.json" || die "$CONFIG_FILE is not valid: $INSTALLATION_WHY"
+CONFIG="$TMP/config.json"
 PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG_FILE has no namePrefix"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG_FILE has no environment"
 REGION=$(jq -er .region "$CONFIG") || die "$CONFIG_FILE has no region"
@@ -110,16 +117,16 @@ TARGET=$(installation_table inventory "$TARGET_GEN")
 # under removalPolicy destroy, or choose the live inventory table as "the next one" and call it a
 # leftover.
 STORAGE="$PREFIX-$ENVIRONMENT-storage"
-installation_owned "$CONFIG" || die "every stack must be this installation's, with no deploy under way (above); nothing was changed"
-now=$(installation_state) || die "cannot read what is deployed; nothing was changed"
-wanted=$(installation_wanted "$CONFIG") || die "cannot read the table generations in $CONFIG_FILE"
-differences=$(installation_differences "$now" "$wanted") || die "cannot compare $CONFIG_FILE with what is deployed"
-if [[ -n "$differences" ]]; then
+installation_at "$TMP" config && at=0 || at=$?
+[[ $at -ne 2 ]] || die "every stack must be readable and this installation's, with no deploy under way (above); nothing was changed"
+if [[ $at -ne 0 ]]; then
   echo "smoke-rebuild: $CONFIG_FILE is not what is deployed:" >&2
-  sed 's/^/smoke-rebuild:   /' <<<"$differences" >&2
+  sed 's/^/smoke-rebuild:   /' <<<"$INSTALLATION_WHY" >&2
   die "bring the configuration up to date (or finish the rebuild or restore under way) before a rebuild; nothing was changed"
 fi
-STORAGE_ID=$(jq -r .storage.id <<<"$now")
+# From here on, only these very stacks.
+INSTALLATION_IDS=$(jq -c .ids <<<"$INSTALLATION_NOW")
+STORAGE_ID=$(jq -r .ids.storage <<<"$INSTALLATION_NOW")
 # Under removalPolicy retain, an earlier cycle leaves its target table and the runner's log group
 # behind, and this cycle would collide with both. Refuse before pausing anything. Something is
 # called a leftover only on positive proof that an earlier rebuild of this deployment made it:
@@ -142,7 +149,7 @@ if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" 
   else
     LEFTOVERS+=("table $TARGET exists, and its tags cannot be read; $NOT_OURS")
   fi
-elif ! grep -q ResourceNotFoundException <<<"$left"; then
+elif ! grep -qF "(ResourceNotFoundException) when calling the DescribeTable operation" <<<"$left"; then
   die "cannot tell whether $TARGET exists: ${left:0:160}"
 fi
 RUNNER_LOGS="$(log_group rebuild)"
@@ -182,13 +189,6 @@ if [[ $PREFLIGHT -eq 1 ]]; then
 fi
 STACKS=("$PREFIX-$ENVIRONMENT-storage" "$PREFIX-$ENVIRONMENT-processing")
 RUN_ID="smoke-$(date -u +%Y%m%d%H%M%S)"
-TMP=$(mktemp -d) || { echo "smoke-rebuild: cannot create a temporary directory" >&2; exit 1; }
-# The configuration as checked above, kept for the rest of the run: editing the file meanwhile
-# changes nothing here, the final deploy of it included.
-if ! cp "$CONFIG" "$TMP/config.json" || [[ $(cksum < "$TMP/config.json") != "$CONFIG_SUM" ]]; then
-  rm -rf "$TMP"; die "$CONFIG_FILE changed while it was being checked; run again"
-fi
-CONFIG="$TMP/config.json"
 # Four shards: enough to prove the parallel runner, light on a small deployment.
 jq --argjson g "$TARGET_GEN" '.processing.paused = true | .rebuild = ((.rebuild // {}) + {enabled: true, targetGeneration: $g, shards: (.rebuild.shards // 4)})' \
   "$CONFIG" > "$TMP/paused.json" || die "cannot write the paused configuration"
@@ -205,14 +205,14 @@ deploy() { # deploy NAME: that result, storage and processing only; the other st
     --app "$TMP/$1.out" --require-approval never --progress events) > "$TMP/deploy.log" 2>&1
 }
 
-# gone NAME COMMAND...: pass when the read fails with the service's own not-found error only;
-# any other failure (denied, throttled) proves nothing.
+# gone NAME OPERATION ERROR COMMAND...: pass when the read fails with that operation's own not-found
+# error only; any other failure (denied, throttled, another service's) proves nothing.
 gone() {
-  local name=$1 out
-  shift
+  local name=$1 said="($3) when calling the $2 operation" out
+  shift 3
   if out=$("$@" 2>&1); then
     check "$name" failed "it still exists"
-  elif grep -qE 'ResourceNotFoundException|NoSuchEntity' <<<"$out"; then
+  elif grep -qF "$said" <<<"$out"; then
     check "$name" ok
   else
     check "$name" failed "could not tell: ${out:0:160}"
@@ -221,22 +221,25 @@ gone() {
 
 restore() {
   local attempt at table_status state reserved worker
+  local -a stages=(config paused) # what this cycle's own deploys may have left, in order
   echo "--- restore: deploy $CONFIG_FILE again"
   for attempt in 1 2 3; do
     installation_wait storage processing || echo "smoke-rebuild: the stacks are still busy after 30 minutes" >&2
     # Only over this cycle's own work: deploying the original over anything else could drop it.
-    at=2
     made config || echo "smoke-rebuild: the original configuration could not be synthesized" >&2
-    if installation_owned "$CONFIG"; then installation_at "$TMP" config paused && at=0 || at=$?; fi
+    installation_at "$TMP" "${stages[@]}" && at=0 || at=$?
     if [[ $at -eq 1 ]]; then
       check "the deployment is still where this cycle left it" failed "${INSTALLATION_WHY//$'\n'/; }"
       echo "smoke-rebuild: another deploy, or another run, changed the deployment, so NOTHING WAS PUT BACK." >&2
       echo "smoke-rebuild: PROCESSING MAY STILL BE PAUSED. Find out what changed it first." >&2
       return 1
     fi
-    if [[ $at -eq 0 && -e "$TMP/config.made" ]] && deploy config; then
-      check "the original configuration is deployed again" ok
-      break
+    if [[ $at -eq 0 && -e "$TMP/config.made" ]]; then
+      stages=(config paused config) # from here on the stacks may be part way back
+      if deploy config; then
+        check "the original configuration is deployed again" ok
+        break
+      fi
     fi
     if [[ $attempt -eq 3 ]]; then
       check "the original configuration is deployed again" failed "see the messages above and the cdk output below"
@@ -247,16 +250,19 @@ restore() {
     fi
     echo "smoke-rebuild: the restore deploy failed (attempt $attempt); retrying once the stacks settle" >&2
   done
-  gone "the rebuild function is gone" \
+  installation_wait storage processing || echo "smoke-rebuild: the stacks are still busy after 30 minutes" >&2
+  installation_at "$TMP" config && check "what is deployed is the original configuration" ok ||
+    check "what is deployed is the original configuration" failed "${INSTALLATION_WHY//$'\n'/; }"
+  gone "the rebuild function is gone" GetFunction ResourceNotFoundException \
     aws lambda get-function --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-rebuild"
-  [[ -n "$REBUILD_ROLE" ]] && gone "the rebuild role is gone" aws iam get-role --role-name "$REBUILD_ROLE"
+  [[ -n "$REBUILD_ROLE" ]] && gone "the rebuild role is gone" GetRole NoSuchEntity aws iam get-role --role-name "$REBUILD_ROLE"
   if [[ $(jq -r .removalPolicy "$CONFIG") == destroy ]]; then
     if table_status=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" \
       --query Table.TableStatus --output text 2>&1); then
-      [[ "$table_status" == DELETING ]] && check "the target table $TARGET is deleted" ok ||
+      [[ "$table_status" == DELETING ]] && check "the target table $TARGET is deleted, or on its way" ok ||
         check "the target table $TARGET is deleted" failed "it is $table_status"
     else
-      grep -q ResourceNotFoundException <<<"$table_status" && check "the target table $TARGET is deleted" ok ||
+      grep -qF "(ResourceNotFoundException) when calling the DescribeTable operation" <<<"$table_status" && check "the target table $TARGET is deleted" ok ||
         check "the target table $TARGET is deleted" failed "could not tell: ${table_status:0:160}"
     fi
   else
@@ -294,16 +300,16 @@ on_exit() {
   # The restore must finish: further interrupts are ignored, by this shell and by cdk.
   trap '' INT TERM
   trap - EXIT
-  local back=1
-  if [[ $PAUSED -eq 1 ]]; then restore || { status=1 back=0; }; fi
+  local before=$FAIL
+  if [[ $PAUSED -eq 1 ]]; then restore || status=1; fi
   echo
   echo "smoke-rebuild: $PASS passed, $FAIL failed"
   # A refusal before anything was paused stays a refusal.
   [[ $FAIL -eq 0 && $status -eq 0 ]] || [[ $FAIL -eq 0 && $status -eq 2 && $PAUSED -eq 0 ]] || status=1
-  if [[ $back -eq 1 ]]; then
+  if [[ $FAIL -eq $before ]]; then
     rm -rf "$TMP"
   else
-    echo "smoke-rebuild: this cycle's configurations and logs are kept in $TMP; delete that folder once the original is back." >&2
+    echo "smoke-rebuild: putting the original back is not complete. This cycle's configurations and logs are kept in $TMP; delete that folder once it is." >&2
   fi
   exit "$status"
 }
@@ -320,7 +326,7 @@ echo "--- pause processing and enable the rebuild runner"
 made paused || { tail -40 "$TMP/deploy.log"; die "the paused configuration could not be synthesized; nothing was changed"; }
 # Read again: the checks, the web build and the synthesis above take minutes, and a switch that came
 # in meanwhile would be undone by this deploy, its live tables with it.
-installation_owned "$CONFIG" && installation_at "$TMP" config ||
+installation_at "$TMP" config ||
   die "what is deployed changed since the first check, or cannot be read again: ${INSTALLATION_WHY:-(above)}; nothing was changed"
 PAUSED=1
 if deploy paused; then

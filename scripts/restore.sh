@@ -5,17 +5,20 @@
 # NETWORK: yes. Deploys with the CDK, and uses CloudFormation, DynamoDB, Lambda, S3, CloudWatch
 # and STS with the AWS credentials in your environment.
 #
-#   scripts/restore.sh path/to/config.json [--run-id ID] [--control-source TABLE] [--confirm]
-#                      [--prewarm] [--yes] [--hold-ingestion] [--until inventory]
+#   scripts/deploy.sh path/to/config.json run restore.sh [--run-id ID] [--control-source TABLE]
+#                      [--confirm] [--prewarm] [--yes] [--hold-ingestion] [--until inventory]
+#
+# or, for a disposable dev or test configuration, bash scripts/restore.sh path/to/config.json ...
 #
 # The configuration is the deployment's own, as it is before the restore: processing on, no
 # rebuild, no maintenance pause. Every stage's configuration is validated before the first deploy,
 # and point-in-time recovery of the control table checked, so nothing is frozen for a restore
-# that cannot finish. The configuration must also be what is deployed: the same stacks, by their
-# installation tags, holding exactly the table generations it names, with processing running and no
-# rebuild runner. A file from before an earlier restore's switch, say, would put the old tables
-# back and drop the live ones. The same comparison, against the stage the run has reached, comes
-# again right before each deploy. This script builds every stage's configuration from it, shows
+# that cannot finish. The configuration must also be what is deployed: every stack of it, by their
+# installation tags, holding and using exactly the table generations it names, with processing
+# running and no rebuild runner. A file from before an earlier restore's switch, say, would put the
+# old tables back and drop the live ones. The same comparison, against what this run's own last
+# deploy left (scripts/installation.sh says what is compared), comes again right before each deploy
+# and each step that writes. This script builds every stage's configuration from it, shows
 # each deploy's change preview, and asks before each deploy. The steps (each is skipped once done,
 # so re-running with the same --run-id resumes):
 #   1. Freeze: pause ingestion, administration and processing, and wait out their timeouts: 16
@@ -56,15 +59,21 @@
 #                         Chosen when the run starts; a resumed run keeps it.
 #   --until inventory     Stop once the inventory stage is done, before the switch.
 #
-# State (the stage configurations, the fresh generations' numbers and the finished steps) is kept in
-# ${MUSTER_RESTORE_STATE:-~/.muster-restore}/<prefix>-<env>-<run id>/. Its `changing` file exists
-# from just before the first deploy: without it, the run has changed nothing.
+# State is kept in ${MUSTER_RESTORE_STATE:-~/.muster-restore}/<prefix>-<env>-<run id>/:
+#   original.json      your configuration, as it was; base.json is the same, plainly written
+#   <stage>.json       each stage's configuration
+#   run.json           the fresh generations' numbers, --hold-ingestion, and the stacks' ids
+#   deployed           the stage the run's last deploy left and, from just before the next deploy
+#                      until what it left is confirmed, the stage it goes to. Without this file the
+#                      run has changed nothing
+#   steps              the finished steps
 #
 # scripts/deploy.sh hands this script the configuration it checked, and the file to offer to update
 # at the end in MUSTER_CONFIG_ORIGINAL.
 #
-# Exit codes: 0 done (or stopped where --until asked), 1 a step was interrupted or failed (fix the
-# cause and re-run with the same --run-id) or the run itself stopped (it stays stopped: see
+# Exit codes: 0 done (or stopped where --until asked), 1 a step was interrupted or failed, the last
+# ones after the switch included (fix the cause and re-run with the same --run-id), or the run
+# itself stopped (it stays stopped: see
 # "Restoring from the evidence" in docs/operations/deployment.md), 2 usage, setup, or a safety
 # refusal.
 set -uo pipefail
@@ -132,7 +141,7 @@ scratch_note() { # a scratch table holds a full copy of the control data: never 
 # However the script ends, a refusal and an interrupt included, that note comes last.
 SNAP='' SYNTH_OUT=''
 on_exit() {
-  [[ -z $SNAP ]] || rm -f "$SNAP"
+  [[ -z $SNAP ]] || rm -rf "$SNAP"
   [[ -z $SYNTH_OUT ]] || rm -rf "$SYNTH_OUT"
   scratch_note
 }
@@ -171,61 +180,85 @@ CONFIG=$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")
 OWN=$(installation_own_file "$CONFIG")
 # Every check reads one private copy of the file, the copy the stages are then built from, so
 # an edit made during the run can never split what was checked from what is deployed.
-SNAP=$(mktemp) && [[ -n $SNAP && -f $SNAP ]] || die "cannot create a temporary file"
-cp "$CONFIG" "$SNAP" || die "cannot read $CONFIG"
-PREFIX=$(jq -er .namePrefix "$SNAP") || die "$OWN has no namePrefix"
-ENVIRONMENT=$(jq -er .environment "$SNAP") || die "$OWN has no environment"
+SNAP=$(mktemp -d) && [[ -n $SNAP && -d $SNAP && $SNAP != / ]] || die "cannot create a temporary directory"
+cp "$CONFIG" "$SNAP/original.json" || die "cannot read $CONFIG"
 # INV-DEP1: a checked configuration (anything but environment dev or test with removalPolicy
 # destroy) runs only from the fresh copy of a commit on main that scripts/deploy.sh prepares, for
 # the repository this configuration names (one derived from it, as smoke-restore.sh makes,
 # included).
-if ! jq -e '(.environment == "dev" or .environment == "test") and .removalPolicy == "destroy"' "$SNAP" >/dev/null &&
+if ! jq -e '(.environment == "dev" or .environment == "test") and .removalPolicy == "destroy"' "$SNAP/original.json" >/dev/null &&
   [[ "${MUSTER_DEPLOY_ROOT:-}" != "$(cd "$ROOT" && pwd -P)" || -z "${MUSTER_DEPLOY_REPOSITORY:-}" ||
-    "$(jq -r 'if (.deployRepository | type) == "string" then .deployRepository else "" end' "$SNAP")" != "$MUSTER_DEPLOY_REPOSITORY" ]]; then
+    "$(jq -r 'if (.deployRepository | type) == "string" then .deployRepository else "" end' "$SNAP/original.json")" != "$MUSTER_DEPLOY_REPOSITORY" ]]; then
   die "$OWN is a checked configuration (INV-DEP1): run this as scripts/deploy.sh $OWN run $(basename "${BASH_SOURCE[0]}") ..."
 fi
-REGION=$(jq -er .region "$SNAP") || die "$OWN has no region"
-ACCOUNT=$(jq -er .account "$SNAP") || die "$OWN has no account"
-[[ $(jq -r '.processing.enabled // false' "$SNAP") == true ]] || die "$OWN does not have processing.enabled"
-[[ $(jq -r '.rebuild.enabled // false' "$SNAP") != true ]] ||
+# Checked before anything is read from it: the names below go into paths and AWS calls.
+SNAPPED="$SNAP/config.json"
+installation_config "$SNAP/original.json" "$SNAPPED" || die "$OWN is not valid: $INSTALLATION_WHY"
+PREFIX=$(jq -er .namePrefix "$SNAPPED") || die "$OWN has no namePrefix"
+ENVIRONMENT=$(jq -er .environment "$SNAPPED") || die "$OWN has no environment"
+REGION=$(jq -er .region "$SNAPPED") || die "$OWN has no region"
+ACCOUNT=$(jq -er .account "$SNAPPED") || die "$OWN has no account"
+[[ $(jq -r '.processing.enabled // false' "$SNAPPED") == true ]] || die "$OWN does not have processing.enabled"
+[[ $(jq -r '.rebuild.enabled // false' "$SNAPPED") != true ]] ||
   die "$OWN enables a rebuild; name the deployment's configuration as it is before the restore"
-[[ $(jq -r '.processing.paused // false' "$SNAP") != true ]] ||
+[[ $(jq -r '.processing.paused // false' "$SNAPPED") != true ]] ||
   die "$OWN pauses processing; name the deployment's configuration as it is before the restore"
 # The switch reopens ingestion and administration, so a deliberate pause must be lifted by hand.
-[[ $(jq -r '(.maintenance.ingestion // false) or (.maintenance.configuration // false)' "$SNAP") != true ]] ||
+[[ $(jq -r '(.maintenance.ingestion // false) or (.maintenance.configuration // false)' "$SNAPPED") != true ]] ||
   die "$OWN has a maintenance pause on; lift it (or finish that work) before a restore, which reopens both at the switch"
-[[ $(jq -r '.fipsEndpoints // false' "$SNAP") == true ]] && export AWS_USE_FIPS_ENDPOINT=true
+[[ $(jq -r '.fipsEndpoints // false' "$SNAPPED") == true ]] && export AWS_USE_FIPS_ENDPOINT=true
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "no AWS credentials"
 [[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $OWN is for $ACCOUNT"
 
 STATE="${MUSTER_RESTORE_STATE:-$HOME/.muster-restore}/$PREFIX-$ENVIRONMENT-$RUN_ID"
 (umask 077; mkdir -p "$STATE") || die "cannot create $STATE"
-if [[ ! -f "$STATE/base.json" ]]; then
+done_step() { grep -qx "$1" "$STATE/steps" 2>/dev/null; }
+mark() { echo "$1" >> "$STATE/steps" || fail "$1 is done, but cannot be recorded in $STATE/steps"; }
+# A run without its record cannot be judged: its tables, its stacks and how far it went are unknown.
+if [[ ! -e "$STATE/run.json" ]] && [[ -e "$STATE/steps" || -e "$STATE/freeze.json" || -e "$STATE/deployed" ]]; then
+  [[ ! -s "$STATE/scratch-created" ]] || echo "restore: it asked for the scratch table $(tr '\n' ' ' < "$STATE/scratch-created")and nothing proves which table that is now" >&2
+  die "run $RUN_ID has no run.json in $STATE: an older version of this script started it, or the file was lost. It cannot be resumed; nothing was changed. Leave that folder as it is: \"If a restore does not finish\" in docs/operations/deployment.md says how to go back"
+fi
+if [[ ! -f "$STATE/original.json" ]]; then
   # Published with a hard link, which never replaces a file: of two runs started at once with one
   # run ID, the second finds the first one's copy and is compared with it like a resumed run.
-  cp "$SNAP" "$STATE/base.$$.json" && ln "$STATE/base.$$.json" "$STATE/base.json" 2>/dev/null
-  rm -f "$STATE/base.$$.json"
-  [[ -f "$STATE/base.json" ]] || die "cannot save a copy of $CONFIG in $STATE"
+  cp "$SNAP/original.json" "$STATE/original.$$.json" && ln "$STATE/original.$$.json" "$STATE/original.json" 2>/dev/null
+  rm -f "$STATE/original.$$.json"
+  [[ -f "$STATE/original.json" ]] || die "cannot save a copy of $CONFIG in $STATE"
 fi
-# A resumed run keeps the configuration it started from, so its generations do not move.
-cmp -s <(jq -S . "$STATE/base.json") <(jq -S . "$SNAP") ||
-  die "$OWN changed since run $RUN_ID started (its copy is $STATE/base.json)"
-rm -f "$SNAP"; SNAP=''
 BASE="$STATE/base.json"
-done_step() { grep -qx "$1" "$STATE/steps" 2>/dev/null; }
-mark() { echo "$1" >> "$STATE/steps"; }
+installation_plain "$STATE/original.json" > "$STATE/base.$$.json" && mv "$STATE/base.$$.json" "$BASE" || die "cannot write in $STATE"
+# A resumed run keeps the configuration it started from, so its generations do not move. After the
+# switch, your file may already be the switched one.
+same() { cmp -s <(jq -S . "$1") <(jq -S . "$2"); }
+UPDATED=0
+if ! same "$BASE" "$SNAPPED"; then
+  done_step switched && same "$STATE/switch.json" "$SNAPPED" ||
+    die "$OWN changed since run $RUN_ID started (its copy is $STATE/original.json)"
+  UPDATED=1
+fi
+rm -rf "$SNAP"; SNAP=''
 
-changing() { [[ -f "$STATE/changing" ]]; } # this run may have begun to change the deployment
+# Where this run has brought the deployment (`deployed`, above), in STAGES.
+STAGES=()
+changing() { [[ -e "$STATE/deployed" ]]; } # this run may have begun to change the deployment
+read_stages() {
+  local line=base
+  ! changing || line=$(cat "$STATE/deployed") || die "cannot read $STATE/deployed; nothing more was changed"
+  [[ "$line" =~ ^(base|freeze|observations|inventory|switch)(\ (freeze|observations|inventory|switch))?$ ]] ||
+    die "$STATE/deployed does not say where this run left the deployment; nothing more was changed"
+  read -r -a STAGES <<<"$line"
+}
+record_stages() { echo "$*" > "$STATE/deployed.new" && mv "$STATE/deployed.new" "$STATE/deployed" && read_stages; }
+read_stages
 
 # ---- A new run: the configuration must be exactly what is deployed, before anything is frozen.
 if ! changing; then
-  installation_owned "$BASE" || die "cannot restore: every stack must be this installation's, with no deploy under way (above); nothing was changed"
-  now=$(installation_state) || die "cannot read what is deployed; nothing was changed"
-  wanted=$(installation_wanted "$BASE") || die "cannot read the table generations in $OWN"
-  differences=$(installation_differences "$now" "$wanted") || die "cannot compare $OWN with what is deployed"
-  if [[ -n "$differences" ]]; then
+  installation_at "$STATE" base && at=0 || at=$?
+  [[ $at -ne 2 ]] || die "cannot restore: every stack must be readable and this installation's, with no deploy under way (above); nothing was changed"
+  if [[ $at -ne 0 ]]; then
     echo "restore: $OWN is not what is deployed:" >&2
-    sed 's/^/restore:   /' <<<"$differences" >&2
+    sed 's/^/restore:   /' <<<"$INSTALLATION_WHY" >&2
     die "a restore from it could put old tables back in service, drop live ones, or lift a pause. Bring the file up to date (after a restore, that is its switch.json), or finish the work under way; nothing was changed"
   fi
 fi
@@ -255,13 +288,15 @@ fresh() { # fresh FAMILY: prints the generation, or fails
 # Chosen again until the run changes something, and kept from then on.
 if ! changing; then
   o=$(fresh observations) && c=$(fresh control) && i=$(fresh inventory) || die "cannot choose fresh table generations; nothing was changed"
-  jq -n --argjson o "$o" --argjson c "$c" --argjson i "$i" --argjson h "$HOLD" \
-    '{observations: $o, control: $c, inventory: $i, hold: ($h == 1)}' > "$STATE/run.$$.json" &&
+  jq -n --argjson o "$o" --argjson c "$c" --argjson i "$i" --argjson h "$HOLD" --argjson n "$INSTALLATION_NOW" \
+    '{observations: $o, control: $c, inventory: $i, hold: ($h == 1), stacks: $n.ids}' > "$STATE/run.$$.json" &&
     mv "$STATE/run.$$.json" "$STATE/run.json" || die "cannot write in $STATE; nothing was changed"
 fi
-read -r OBS_NEW CTL_NEW INV_NEW SAVED_HOLD < <(jq -er '"\(.observations) \(.control) \(.inventory) \(if .hold then 1 else 0 end)"' "$STATE/run.json" 2>/dev/null) &&
-  [[ "$OBS_NEW $CTL_NEW $INV_NEW" =~ ^[1-9][0-9]{0,5}\ [1-9][0-9]{0,5}\ [1-9][0-9]{0,5}$ ]] ||
-  die "cannot read the fresh generations in $STATE/run.json"
+run=$(jq -ces 'select(length == 1) | .[0] | select(all(.observations, .control, .inventory; type == "number" and . == floor and . >= 1 and . <= 999999)
+  and (.hold | type) == "boolean" and all(.stacks | .storage, .ingestion, .archive, .processing; type == "string" and . != ""))' "$STATE/run.json" 2>/dev/null) ||
+  die "cannot read this run's fresh generations, stacks and --hold-ingestion choice in $STATE/run.json"
+read -r OBS_NEW CTL_NEW INV_NEW SAVED_HOLD < <(jq -r '"\(.observations) \(.control) \(.inventory) \(if .hold then 1 else 0 end)"' <<<"$run")
+INSTALLATION_IDS=$(jq -c .stacks <<<"$run")
 if [[ $HOLD -ne $SAVED_HOLD ]]; then
   [[ $HOLD -eq 0 ]] || die "run $RUN_ID started without --hold-ingestion, and a resumed run keeps that choice"
   echo "restore: run $RUN_ID started with --hold-ingestion, and keeps it"
@@ -315,21 +350,13 @@ output() {
   local stack
   stack=$(installation_stack "$1") && stack_output "$stack" "$2"
 }
-# optional_output STACK KEY: the same, but a stack that does not exist has nothing to say either.
-# Any other failure is a failure: a failed read must not pass for "not deployed", or the wait for
-# that function would be skipped and the recovery boundary set while it may still be writing.
-optional_output() {
-  local stack rc
-  stack=$(installation_stack "$1") && rc=0 || rc=$?
-  [[ $rc -ne 1 ]] || return 0
-  [[ $rc -eq 0 ]] && stack_output "$stack" "$2"
+# function_name KEY LABEL: that function's name, in FUNCTION_NAME, from the stack as this run's last
+# deploy left it. That stack always has it, so without a name nothing says that the function is not
+# writing: a failed or partial read must not pass for "not deployed" and skip the wait for it.
+FUNCTION_NAME=''
+function_name() {
+  FUNCTION_NAME=$(output processing "$1") && [[ -n "$FUNCTION_NAME" ]] || fail "cannot read the $2's name from the processing stack"
 }
-REMERGE=$(optional_output processing RemergeFunctionName) || die "cannot read the processing stack's outputs; try again"
-TODOSWEEP=$(optional_output processing TodoSweepFunctionName) || die "cannot read the processing stack's outputs; try again"
-PROJECTIONSWEEP=$(optional_output processing ProjectionSweepFunctionName) || die "cannot read the processing stack's outputs; try again"
-# The function's name is fixed, so it is the same after the observations-stage deploy. One that
-# did not exist before the restore cannot be running when that deploy has stopped it.
-DECISIONARCHIVE=$(optional_output processing DecisionArchiveFunctionName) || die "cannot read the processing stack's outputs; try again"
 idle() { # idle FUNCTION: 0 when it has not run for five minutes
   local busy
   busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/Lambda \
@@ -393,22 +420,30 @@ ask() { # ask QUESTION: 0 for yes
   read -r -p "restore: $1 [y/N] " answer < /dev/tty
   [[ "$answer" == y || "$answer" == yes ]]
 }
-# expect_stage STAGE...: stop unless the deployment is at one of those stages of this run, or part
-# way between them (base is the configuration the run started from). If it is not, someone else's
+# expect_stage STAGE...: stop unless the deployment is at that stage of this run, or part way
+# from one to the next (base is the configuration the run started from). If it is not, someone else's
 # deploy, or another run's, came between.
 expect_stage() {
   local at
-  installation_owned "$BASE" || die "a stack is not this installation's, or a deploy is under way (above); nothing more was changed"
   installation_at "$STATE" "$@" && return 0 || at=$?
-  [[ $at -eq 1 ]] || die "cannot tell what is deployed (above); nothing more was changed"
+  [[ $at -eq 1 ]] || die "cannot tell what is deployed, or a stack is not this installation's or has a deploy under way (above); nothing more was changed"
   echo "restore: the deployment is not where run $RUN_ID left it (expected: $*):" >&2
   sed 's/^/restore:   /' <<<"$INSTALLATION_WHY" >&2
+  ! done_step switched || die "it changed since run $RUN_ID switched, so $STATE/switch.json is out of date: do not deploy it or copy it over your configuration"
   die "another deploy, or another run, changed it; nothing more was changed. Find out what did before you go on"
 }
 # deploy STEP PREVIOUS: synthesize the step's configuration once, preview that, ask, check that the
-# deployment is still at the previous step (or part way into this one), and deploy that.
+# deployment is still where this run left it, and deploy that. The next stage is accepted, whole or
+# in part, only when this run has tried to deploy it before: until then it would be another's.
 deploy() {
   local file="$STATE/$1.json" previous=$2
+  if [[ "${STAGES[*]}" == "$1" ]]; then
+    expect_stage "$1"
+    echo "restore: the $1 configuration is deployed already"
+    return 0
+  fi
+  [[ "${STAGES[*]}" == "$previous" || "${STAGES[*]}" == "$previous $1" ]] ||
+    die "this run's records in $STATE disagree: the $1 deploy is next, and its last was '${STAGES[*]}'; nothing more was changed"
   SYNTH_OUT=$(mktemp -d) && [[ -n $SYNTH_OUT && -d $SYNTH_OUT && $SYNTH_OUT != / ]] || { fail "cannot create a temporary directory"; exit 1; }
   echo "--- restore: change preview for the $1 deploy ($file)"
   (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$file" pnpm -s cdk synth --quiet --output "$SYNTH_OUT") ||
@@ -417,16 +452,16 @@ deploy() {
   (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$file" pnpm -s cdk diff --all --app "$SYNTH_OUT" --method=template) ||
     fail "the $1 preview failed"
   ask "deploy the $1 configuration?" || { echo "restore: not deployed; re-run with --run-id $RUN_ID when ready" >&2; exit 1; }
-  # After the answer, however long it took. Only a run that has begun deploying may find its next
-  # stage already there: before that, it would be another run's.
-  if changing; then expect_stage "$previous" "$1"; else expect_stage "$previous"; fi
+  expect_stage "${STAGES[@]}" # after the answer, however long it took
   # From here on something may have changed: smoke-restore.sh cleans up only when this exists.
-  : > "$STATE/changing" || die "cannot write in $STATE; nothing was changed by this step"
+  record_stages "$previous" "$1" || die "cannot write in $STATE; nothing was changed by this step"
   (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$file" pnpm -s cdk deploy --all --app "$SYNTH_OUT" --require-approval never) ||
     fail "the $1 deploy failed"
   rm -rf "$SYNTH_OUT"; SYNTH_OUT=''
+  installation_wait storage ingestion archive processing || fail "the stacks are still busy 30 minutes after the $1 deploy"
   installation_at "$STATE" "$1" ||
     fail "the $1 deploy finished, but what is deployed could not be confirmed as what it leaves: ${INSTALLATION_WHY:-(above)}"
+  record_stages "$1" || fail "the $1 deploy is done, but cannot be recorded in $STATE"
 }
 wait_until() { # wait_until WHAT SECONDS COMMAND...: poll every 30 seconds until COMMAND succeeds
   local what=$1 limit=$2 deadline=$((SECONDS + $2))
@@ -451,14 +486,9 @@ if [[ $(jq -r '.web.hosting // false' "$BASE") == true && ! -f "$ROOT/frontend/d
   pnpm --dir "$ROOT" --filter @muster/frontend -s build > "$STATE/web.log" 2>&1 || die "cannot build the web interface (see make web)"
 fi
 echo "restore: observations g$OBS_LIVE -> g$OBS_NEW, control g$CTL_LIVE -> g$CTL_NEW, inventory g$INV_LIVE -> g$INV_NEW"
-# A resumed run goes on only from where it left the deployment: at the last finished deploy, or part
-# or all of the way into the next one. After the switch nothing more is deployed.
-if changing && ! done_step switched; then
-  if done_step inventory-deployed; then expect_stage inventory switch
-  elif done_step fresh; then expect_stage observations inventory
-  elif done_step freeze; then expect_stage freeze observations
-  else expect_stage base freeze; fi
-fi
+# A resumed run goes on only from where it left the deployment. One that switched must still be
+# there, before its switch.json is called what the deployment runs on.
+! changing || expect_stage "${STAGES[@]}"
 
 # The control copy needs point-in-time recovery of the control table, unless the operator brings
 # a recovered table: check before anything is frozen.
@@ -476,12 +506,16 @@ if ! done_step freeze; then
   # Requests and workers that started before the freeze finish within their timeouts. Only then
   # is the recovery boundary set: every change made before it is in the copy.
   sleep "$QUIET_SECONDS"
-  if [[ -n "$REMERGE" ]]; then long_runner_quiet "$REMERGE" "re-merge pass"; fi
-  if [[ -n "$TODOSWEEP" ]]; then long_runner_quiet "$TODOSWEEP" "to-do sweep"; fi
-  if [[ -n "$PROJECTIONSWEEP" ]]; then long_runner_quiet "$PROJECTIONSWEEP" "projection sweep"; fi
-  date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/frozen-at"
+  function_name RemergeFunctionName "re-merge pass"; long_runner_quiet "$FUNCTION_NAME" "re-merge pass"
+  function_name TodoSweepFunctionName "to-do sweep"; long_runner_quiet "$FUNCTION_NAME" "to-do sweep"
+  function_name ProjectionSweepFunctionName "projection sweep"; long_runner_quiet "$FUNCTION_NAME" "projection sweep"
+  date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/frozen-at.new" && mv "$STATE/frozen-at.new" "$STATE/frozen-at" ||
+    fail "cannot record when the freeze ended in $STATE"
   mark freeze
 fi
+# counted: the sum of the counts on standard input, one a line (the CLI gives one for each page).
+# Fails when there is none, or when one is not a count: neither is zero.
+counted() { awk '!/^[0-9]+$/ { bad = 1 } { n += $1 } END { if (bad || NR == 0) exit 1; print n + 0 }'; }
 if ! done_step drained; then
   status=$(table_status "$LIVE_OBS_TABLE") || fail "cannot read the live observations table"
   if [[ "$status" == missing ]]; then
@@ -492,7 +526,7 @@ if ! done_step drained; then
       n=$(aws dynamodb scan --region "$REGION" --table-name "$LIVE_OBS_TABLE" --index-name byArchivePending \
         --select COUNT --filter-expression 'begins_with(archivePending, :s)' \
         --expression-attribute-values "$(jq -cn --arg s "$1" '{":s": {S: $s}}')" --query Count --output text) || return 1
-      awk '{ n += $1 } END { print n + 0 }' <<<"$n"
+      counted <<<"$n"
     }
     # Every acknowledged observation is already in S3; the archiver only confirms it. Waiting for
     # it keeps the restored table in step with the live one, and shows an archiver in trouble.
@@ -518,7 +552,7 @@ if ! done_step drained; then
     d=$(pending D) || fail "cannot count the decisions pending archival"
     [[ "$d" == 0 ]] && echo "restore: every decision is in S3" ||
       echo "restore: WARNING: $d decisions committed but not copied to S3; the restore decides those occurrences again (ADR-0018 section 4)" >&2
-    echo "$d" > "$STATE/uncopied-decisions"
+    echo "$d" > "$STATE/uncopied-decisions" || fail "cannot write in $STATE"
   fi
   mark drained
 fi
@@ -528,7 +562,7 @@ if ! done_step fresh; then
   BUCKET=$(output storage EvidenceBucketName) && [[ -n "$BUCKET" ]] || fail "cannot read EvidenceBucketName"
   objects=$(aws s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --prefix observations/ \
     --query 'length(Contents || `[]`)' --output text) || fail "cannot count the occurrence archives"
-  occurrences=$(awk '{ n += $1 } END { print n + 0 }' <<<"$objects")
+  occurrences=$(counted <<<"$objects") || fail "cannot count the occurrence archives (${objects:0:80})"
   ((SHARDS > AT_ONCE)) &&
     echo "restore: rebuild.shards is $SHARDS, but no more than $AT_ONCE work at once; more than $AT_ONCE adds no speed"
   read -r cost cold warm units < <(awk -v n="$occurrences" -v s="$SHARDS" -v a="$AT_ONCE" -v r="$OCCURRENCES_PER_SHARD_SECOND" \
@@ -603,8 +637,9 @@ fi
 
 # ---- 2b. The decision-archive sweep, stopped by the observations-stage deploy, has finished any
 # run it started before: from here on no decision copy lands while the runner reads the evidence.
-if [[ -n "$DECISIONARCHIVE" ]] && ! done_step archive-stopped; then
-  long_runner_quiet "$DECISIONARCHIVE" "decision-archive sweep" "$ARCHIVE_RUN_SECONDS" "the observations-stage deploy" stopped
+if ! done_step archive-stopped; then
+  function_name DecisionArchiveFunctionName "decision-archive sweep"
+  long_runner_quiet "$FUNCTION_NAME" "decision-archive sweep" "$ARCHIVE_RUN_SECONDS" "the observations-stage deploy" stopped
   mark archive-stopped
 fi
 
@@ -612,20 +647,19 @@ fi
 if ! done_step copied; then
   source=$CONTROL_SOURCE
   if [[ -z "$source" ]]; then
-    # State from an older version names a scratch table and nothing that proves it.
-    if [[ -f "$STATE/scratch-created" ]]; then
-      cat "$STATE/scratch-created" >> "$STATE/scratch-unproven" && rm -f "$STATE/scratch-created" || fail "cannot write in $STATE"
-    fi
     # An earlier attempt's table is used again only on proof that this run made it.
-    if [[ -n $(scratch_name) ]]; then
+    source=$(scratch_name) || { scratch_record; fail "$SCRATCH_WHY"; }
+    if [[ -n "$source" ]]; then
       scratch_mine && rc=0 || rc=$?
       [[ $rc -ne 2 ]] || fail "$SCRATCH_WHY"
-      if [[ $rc -ne 0 ]]; then
+      if [[ $rc -eq 1 || $rc -eq 3 ]]; then
         echo "restore: $SCRATCH_WHY; it is left alone, and another recovery made"
-        scratch_disown || fail "cannot write in $STATE"
+        scratch_disown || fail "$SCRATCH_WHY"
+        source=''
       fi
     fi
-    if [[ -z $(scratch_name) ]]; then
+    if [[ -z "$source" ]]; then
+      expect_stage observations
       frozen=$(scratch_epoch "$(cat "$STATE/frozen-at" 2>/dev/null)") || fail "cannot read when the freeze was deployed ($STATE/frozen-at)"
       # Recover from a moment after the freeze, so the copy holds every configuration change.
       RECOVER_TO=''
@@ -643,17 +677,14 @@ if ! done_step copied; then
         --query 'Table.SSEDescription.KMSMasterKeyArn' --output text) || fail "cannot read $LIVE_CTL_TABLE's encryption"
       [[ -n "$key" && "$key" != None ]] && sse=(--sse-specification-override "Enabled=true,SSEType=KMS,KMSMasterKeyId=$key")
       scratch_request "$LIVE_CTL_TABLE" "$RECOVER_TO" "${sse[@]}" || fail "$SCRATCH_WHY"
-      echo "restore: recovering $LIVE_CTL_TABLE into $(scratch_name)"
+      source=$(scratch_name)
+      echo "restore: recovering $LIVE_CTL_TABLE into $source"
     fi
-    source=$(scratch_name)
-    asked=$SECONDS
     scratch_ready() {
       local rc
-      scratch_mine && rc=0 || rc=$?
-      # A table just asked for can take a moment to be seen at all.
-      [[ $rc -ne 1 || $((SECONDS - asked)) -ge 300 ]] || return 1
-      [[ $rc -eq 0 ]] || fail "$SCRATCH_WHY"
-      scratch_mine active
+      scratch_mine active && return 0 || rc=$?
+      [[ $rc -eq 4 ]] || fail "$SCRATCH_WHY"
+      return 1
     }
     # A recovery takes longer the larger the table; the control table is small.
     wait_until "the recovery of $source" 21600 scratch_ready
@@ -663,6 +694,8 @@ if ! done_step copied; then
   [[ "$source" != "$NEW_CTL_TABLE" ]] || die "--control-source is the fresh control table"
   BUCKET=$(output storage EvidenceBucketName) && [[ -n "$BUCKET" ]] || fail "cannot read EvidenceBucketName"
   expect_stage observations
+  # The copy names the table, so it is proven once more, last of all.
+  [[ -n "$CONTROL_SOURCE" ]] || scratch_mine active || fail "$SCRATCH_WHY"
   (cd "$ROOT" && pnpm -s --filter @muster/backend exec tsx src/rebuild/control-copy-cli.ts \
     "$REGION" "$STATE/observations.json" "$source" "$BUCKET" "$ACCOUNT" "$RUN_ID") > "$STATE/copy.json" ||
     fail "the control copy failed or was refused: $(head -c 600 "$STATE/copy.json")"
@@ -683,9 +716,8 @@ fi
 if ! done_step inventory-deployed; then
   summary=$(run_status) || fail "cannot read run $RUN_ID's status"
   jq -e '.stopped | not' <<<"$summary" >/dev/null || stop_or_fail "run $RUN_ID stopped: $(jq -c .stopped <<<"$summary")"
-  # An earlier inventory deploy that went through (or part of the way) is finished, not refused.
-  deployed=$(output processing RestoreStage) || fail "cannot read which stage is deployed"
-  [[ "$deployed" == inventory ]] || jq -e '.awaiting == "inventory"' <<<"$summary" >/dev/null ||
+  # Once this run has begun deploying that stage, it has seen the run wait for it.
+  [[ "${STAGES[*]}" != observations ]] || jq -e '.awaiting == "inventory"' <<<"$summary" >/dev/null ||
     fail "run $RUN_ID is not waiting for the inventory stage: $(jq -c '{phase, awaiting}' <<<"$summary")"
   deploy inventory observations
   mark inventory-deployed
@@ -708,34 +740,56 @@ if ! done_step switched; then
   if summary=$(run_status); then
     jq -e '.done == true' <<<"$summary" >/dev/null || stop_or_fail "run $RUN_ID is not done: $(jq -c '{phase, stopped}' <<<"$summary")"
   else
-    # The runner goes with the switch deploy: if it is gone and the fresh inventory is live, an
-    # earlier switch went through (or part of the way); deploying it again finishes it.
-    live=$(output storage InventoryTableName) || live=""
-    [[ "$live" == "$PREFIX-$ENVIRONMENT-inventory-g$INV_NEW" ]] || fail "cannot read run $RUN_ID's status"
-    echo "restore: the switch was deployed before; deploying it again to finish"
+    # The runner goes with the switch deploy, which this run begins only once the runner is done. So
+    # if it has begun, the switch went through, or part of the way, and only needs finishing.
+    [[ "${STAGES[*]}" != inventory ]] || fail "cannot read run $RUN_ID's status"
+    echo "restore: the switch was begun before; finishing it"
   fi
   deploy switch inventory
   mark switched
 fi
 echo "restore: switched. The deployment now runs on the configuration in $STATE/switch.json."
+# What the operator asked for after the switch and did not get: the run then ends with exit 1.
+UNFINISHED=()
+# replace_own: put switch.json in the place of the operator's file, whole or not at all, with the
+# file's own permissions.
+replace_own() {
+  local target new
+  target=$(realpath -e "$OWN") && new=$(mktemp "$target.XXXXXX") || return 1
+  cp -p "$target" "$new" && cat "$STATE/switch.json" > "$new" && cmp -s "$STATE/switch.json" "$new" && mv "$new" "$target" && return 0
+  rm -f "$new"
+  return 1
+}
 # Never under --yes: the operator's own file changes only on an answer. The file names the
 # deployment's account, region and ARNs, so it is kept privately (INV-S2), never committed.
 private="keep it with your private configuration, never in a public repository"
-if [[ $YES -eq 0 ]] && ask "write it over $OWN?"; then
+if [[ $UPDATED -eq 1 ]]; then
+  echo "restore: $OWN is that configuration already; $private"
+elif [[ $YES -eq 0 ]] && ask "write it over $OWN?"; then
   # Checked after the answer, byte for byte, so no edit (one made while the question waited, or a
   # change of layout only) is overwritten.
-  if cmp -s "$STATE/base.json" "$OWN"; then
-    cp "$STATE/switch.json" "$OWN" && echo "restore: $OWN updated; $private"
-  else
+  if ! cmp -s "$STATE/original.json" "$OWN"; then
     echo "restore: $OWN changed since this run started, so it is left as it is; merge $STATE/switch.json into it yourself before the next deploy; $private"
+  elif replace_own; then
+    echo "restore: $OWN updated; $private"
+  else
+    UNFINISHED+=("$OWN could not be updated: copy $STATE/switch.json over it yourself before the next deploy; $private")
   fi
 else
   echo "restore: copy $STATE/switch.json over $OWN yourself before the next deploy; $private"
 fi
 # Only on proof that this run made it, and never a table the operator brought.
-name=$(scratch_name)
-if [[ -n "$name" && "$name" != "$CONTROL_SOURCE" ]] && ask "delete the scratch table $name?"; then
-  if scratch_delete; then echo "restore: $name deleted"; else echo "restore: $name was not deleted: $SCRATCH_WHY" >&2; fi
+if ! name=$(scratch_name); then
+  scratch_record
+  UNFINISHED+=("$SCRATCH_WHY")
+elif [[ -n "$name" && "$name" != "$CONTROL_SOURCE" ]] && ask "delete the scratch table $name?"; then
+  if scratch_delete; then echo "restore: $name deleted"; else UNFINISHED+=("$name was not deleted: $SCRATCH_WHY"); fi
+fi
+if [[ ${#UNFINISHED[@]} -gt 0 ]]; then
+  echo "restore: THE SWITCH IS DONE, but not everything after it:" >&2
+  printf 'restore:   %s\n' "${UNFINISHED[@]}" >&2
+  echo "restore: re-run with --run-id $RUN_ID to try those again" >&2
+  exit 1
 fi
 echo "restore: done. The original tables are kept as retained generations; once you have checked the"
 echo "restore: result, remove them from retainedGenerations (with removalPolicy destroy that deletes them)."

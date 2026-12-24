@@ -14,8 +14,10 @@
 # the AWS credentials in your environment. Takes one to two hours: two 15-minute quiesce waits,
 # the point-in-time recovery, and five deploys.
 #
-#   make smoke-restore                              # infrastructure/config/dev.json
-#   scripts/smoke-restore.sh path/to/config.json    # another deployment configuration
+#   make smoke-restore                                                # infrastructure/config/dev.json
+#   scripts/deploy.sh path/to/config.json run smoke-restore.sh        # another configuration
+#   scripts/deploy.sh path/to/config.json run smoke-restore.sh --clean-up FOLDER
+#                                      # finish a clean-up that could not, from the folder it kept
 #
 # Safety:
 #   - dev or test only, unless SMOKE_CONFIRM names the environment; removalPolicy destroy only, so
@@ -26,10 +28,10 @@
 #     configuration is deployed again on success, failure and Ctrl-C, after any interrupted deploy
 #     finishes; further Ctrl-C is ignored while that runs.
 #   - It cleans up only its own work. When restore.sh refused before its first deploy, nothing is
-#     deployed or deleted. Otherwise the original configuration goes back only over one of this
-#     run's own stages, and the scratch table is deleted only on proof that this run made it
-#     (scripts/scratch-table.sh). When clean-up is refused or fails, the run's state and logs are
-#     kept, and it says where.
+#     deployed or deleted. Otherwise the original configuration goes back only over what this run's
+#     own last deploy left, or part of it, and the scratch table is deleted only on proof that this
+#     run made it (scripts/scratch-table.sh). When clean-up is refused or fails, the run's state and
+#     logs are kept, and it says where, and how to finish: --clean-up makes the same checks.
 #   - Afterwards the worker and the archiver read the live observations stream again from its
 #     oldest record (up to 24 hours), which they handle as repeats.
 #
@@ -65,12 +67,27 @@ check() { # check NAME ok|failed [DETAIL]
   fi
 }
 
-CONFIG=$(realpath "${1:-${MUSTER_CONFIG:-$ROOT/infrastructure/config/dev.json}}" 2>/dev/null) || die "no deployment configuration"
+CONFIG=""
+CLEAN_UP=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --clean-up) [[ $# -ge 2 && -n "$2" ]] || die "--clean-up needs the folder the drill kept"; CLEAN_UP=$2; shift 2 ;;
+    -*) die "unknown option $1 (see --help)" ;;
+    *) [[ -z "$CONFIG" ]] || die "one configuration file only"; CONFIG=$1; shift ;;
+  esac
+done
+CONFIG=$(realpath "${CONFIG:-${MUSTER_CONFIG:-$ROOT/infrastructure/config/dev.json}}" 2>/dev/null) || die "no deployment configuration"
 for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
 # The file to name in messages: deploy.sh passes a checked copy, and your own file's name.
 CONFIG_FILE=$(installation_own_file "$CONFIG")
-CONFIG_SUM=$(cksum < "$CONFIG")
+# One private copy, checked first and then used for the rest of the run: editing the file meanwhile
+# changes nothing here, the final deploy of it included.
+TMP=$(mktemp -d) && [[ -n $TMP && -d $TMP && $TMP != / ]] || { echo "smoke-restore: cannot create a temporary directory" >&2; exit 1; }
+trap 'rm -rf "$TMP"' EXIT
+cp "$CONFIG" "$TMP/original.json" || die "cannot read $CONFIG_FILE"
+installation_config "$TMP/original.json" "$TMP/config.json" || die "$CONFIG_FILE is not valid: $INSTALLATION_WHY"
+CONFIG="$TMP/config.json"
 PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG_FILE has no namePrefix"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG_FILE has no environment"
 REGION=$(jq -er .region "$CONFIG") || die "$CONFIG_FILE has no region"
@@ -99,34 +116,44 @@ CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output
 gen() { jq -r --arg t "$1" '.[$t].tableGeneration // 1' "$CONFIG"; }
 LIVE_OBS=$(installation_table observations "$(gen observations)")
 LIVE_INV=$(installation_table inventory "$(gen inventory)")
-RUN_ID="smoke-restore-$(date -u +%Y%m%d%H%M%S)"
-TMP=$(mktemp -d) || { echo "smoke-restore: cannot create a temporary directory" >&2; exit 1; }
-# The configuration as checked above, kept for the rest of the run: editing the file meanwhile
-# changes nothing here, the final deploy of it included.
-if ! cp "$CONFIG" "$TMP/config.json" || [[ $(cksum < "$TMP/config.json") != "$CONFIG_SUM" ]]; then
-  rm -rf "$TMP"; die "$CONFIG_FILE changed while it was being checked; run again"
+if [[ -n "$CLEAN_UP" ]]; then
+  # The folder must be one this drill kept, for this very configuration. It is not deleted: it was
+  # named, not made, here.
+  KEPT=$(realpath -e "$CLEAN_UP" 2>/dev/null) && [[ -d "$KEPT" && -O "$KEPT" ]] || die "no folder of yours at $CLEAN_UP"
+  RUN_ID=$(cat "$KEPT/run-id" 2>/dev/null) && [[ "$RUN_ID" =~ ^smoke-restore-[0-9]{14}$ ]] || die "$KEPT is not a folder this drill kept"
+  cmp -s <(jq -S . "$KEPT/config.json" 2>/dev/null) <(jq -S . "$CONFIG") || die "the drill in $KEPT ran on another configuration than $CONFIG_FILE is now"
+  rm -rf "$TMP"; trap - EXIT
+  TMP=$KEPT CONFIG="$KEPT/config.json"
+  rm -rf "$TMP/original.out" # what an earlier attempt synthesized, perhaps from another commit
+else
+  RUN_ID="smoke-restore-$(date -u +%Y%m%d%H%M%S)"
+  echo "$RUN_ID" > "$TMP/run-id" || die "cannot write in $TMP"
 fi
-CONFIG="$TMP/config.json"
 export MUSTER_RESTORE_STATE="$TMP/state"
 STATE="$MUSTER_RESTORE_STATE/$PREFIX-$ENVIRONMENT-$RUN_ID" # restore.sh's state for this run
+# How to finish a clean-up that could not: through the same checks, from a checkout that is still
+# there (deploy.sh removes its own when it ends).
+if [[ -n "${MUSTER_DEPLOY_ROOT:-}" ]]; then FINISH="scripts/deploy.sh $CONFIG_FILE run smoke-restore.sh --clean-up $TMP"
+else FINISH="bash scripts/smoke-restore.sh $CONFIG_FILE --clean-up $TMP"; fi
 # fresh_table FAMILY: the fresh table restore.sh chose; nothing before it has.
 fresh_table() {
   local g
   g=$(jq -er --arg f "$1" '.[$f] | numbers' "$STATE/run.json" 2>/dev/null) && installation_table "$1" "$g"
 }
 # Four shards: enough to prove the parallel runner, light on a small deployment.
-jq '.rebuild = ((.rebuild // {}) + {shards: (.rebuild.shards // 4)})' "$CONFIG" > "$TMP/base.json" ||
+[[ -n "$CLEAN_UP" ]] || jq '.rebuild = ((.rebuild // {}) + {shards: (.rebuild.shards // 4)})' "$CONFIG" > "$TMP/base.json" ||
   die "cannot write the test configuration"
 SHARDS=$(jq -r .rebuild.shards "$TMP/base.json")
 
-# gone NAME COMMAND...: pass when the read fails with the service's own not-found error, or the
-# table is already being deleted; any other failure (denied, throttled) proves nothing.
+# gone NAME OPERATION COMMAND...: pass when the read fails with that operation's own not-found error,
+# or the table is being deleted; any other failure (denied, throttled, another service's) proves
+# nothing.
 gone() {
-  local name=$1 out
-  shift
+  local name=$1 operation=$2 out
+  shift 2
   if out=$("$@" 2>&1); then
     [[ "$out" == DELETING ]] && check "$name" ok || check "$name" failed "it still exists"
-  elif grep -qE 'ResourceNotFoundException|NoSuchEntity' <<<"$out"; then
+  elif grep -qF "(ResourceNotFoundException) when calling the $operation operation" <<<"$out"; then
     check "$name" ok
   else
     check "$name" failed "could not tell: ${out:0:160}"
@@ -134,51 +161,74 @@ gone() {
 }
 table() { aws dynamodb describe-table --region "$REGION" --table-name "$1" --query Table.TableStatus --output text; }
 
+# The original configuration goes back only over what this run's own last deploy left, whole or part
+# way (restore.sh's record of it, $STATE/deployed), and then over what these attempts left. So never
+# over fresh tables that ingestion was reopened on: no stage of a drill leaves that.
 cleanup() {
-  local attempt at state reserved worker name left rc t made=0
-  echo "--- clean up: deploy $CONFIG_FILE again"
+  local attempt at state reserved worker name left rc t made=0 line
+  local -a stages
+  echo "--- clean up: put $CONFIG_FILE back"
+  if ! INSTALLATION_IDS=$(jq -ce '.stacks | objects' "$STATE/run.json" 2>/dev/null) || ! line=$(cat "$STATE/deployed" 2>/dev/null) ||
+    [[ ! "$line" =~ ^(base|freeze|observations|inventory)(\ (freeze|observations|inventory))?(\ base)?$ ]]; then
+    check "this run's record of what it deployed can be read" failed "see $STATE: nothing was cleaned up"
+    echo "smoke-restore: INGESTION AND PROCESSING MAY STILL BE PAUSED." >&2
+    return 1
+  fi
+  read -r -a stages <<<"$line"
   for attempt in 1 2 3; do
     installation_wait storage ingestion archive processing web evidence-copy ||
       echo "smoke-restore: the stacks are still busy after 30 minutes" >&2
     # Synthesized first, so nothing slow comes between the check and the deploy.
     [[ $made -eq 1 ]] || { (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s cdk synth --quiet --output "$TMP/original.out") > "$TMP/deploy.log" 2>&1 && made=1; }
-    # Only over this run's own work: deploying the original over anything else could drop it.
-    at=2
-    if installation_owned "$CONFIG"; then installation_at "$STATE" base freeze observations inventory && at=0 || at=$?; fi
+    installation_at "$STATE" "${stages[@]}" && at=0 || at=$?
     if [[ $at -eq 1 ]]; then
       check "the deployment is still where this run left it" failed "${INSTALLATION_WHY//$'\n'/; }"
       echo "smoke-restore: another deploy, or another run, changed the deployment, so NOTHING WAS CLEANED UP." >&2
       echo "smoke-restore: INGESTION AND PROCESSING MAY STILL BE PAUSED. Find out what changed it first." >&2
       return 1
     fi
-    if [[ $at -eq 0 && $made -eq 1 ]] &&
-      (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s cdk deploy --all --app "$TMP/original.out" --require-approval never) > "$TMP/deploy.log" 2>&1; then
-      check "the original configuration is deployed again" ok
+    if [[ $at -eq 0 ]] && installation_is "$STATE" base; then
+      check "the original configuration is deployed" ok
       break
     fi
+    if [[ $at -eq 0 && $made -eq 1 ]]; then
+      # Recorded first: from here on the stacks may be part way back.
+      [[ "${stages[-1]}" == base ]] || stages+=(base)
+      if echo "${stages[*]}" > "$STATE/deployed.new" && mv "$STATE/deployed.new" "$STATE/deployed" &&
+        (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$CONFIG" pnpm -s cdk deploy --all --app "$TMP/original.out" --require-approval never) > "$TMP/deploy.log" 2>&1; then
+        check "the original configuration is deployed again" ok
+        break
+      fi
+    fi
     if [[ $attempt -eq 3 ]]; then
-      check "the original configuration is deployed again" failed "see the messages above and the cdk output below"
-      tail -40 "$TMP/deploy.log"
-      # Not deploy.sh: its check refuses to take the drill's tables out of service.
-      echo "smoke-restore: INGESTION AND PROCESSING MAY STILL BE PAUSED. Once the cause is fixed, and if nobody has deployed since," >&2
-      echo "smoke-restore: put $CONFIG_FILE back by running the drill's last step again, in $ROOT/infrastructure:" >&2
-      echo "  MUSTER_CONFIG=$CONFIG pnpm cdk deploy --all" >&2
+      if [[ $at -eq 0 ]]; then
+        check "the original configuration is deployed again" failed "see the cdk output below"
+        tail -40 "$TMP/deploy.log"
+      else
+        check "what is deployed can be read, and is this installation's" failed "see the messages above; nothing was cleaned up"
+      fi
+      echo "smoke-restore: INGESTION AND PROCESSING MAY STILL BE PAUSED." >&2
       return 1
     fi
-    echo "smoke-restore: the clean-up deploy failed (attempt $attempt); retrying once the stacks settle" >&2
+    echo "smoke-restore: the clean-up did not go through (attempt $attempt); trying again once the stacks settle" >&2
   done
-  installation_at "$STATE" base && check "what is deployed is the original configuration" ok ||
+  installation_wait storage ingestion archive processing web evidence-copy || echo "smoke-restore: the stacks are still busy after 30 minutes" >&2
+  if installation_at "$STATE" base; then
+    check "what is deployed is the original configuration" ok
+    echo base > "$STATE/deployed.new" && mv "$STATE/deployed.new" "$STATE/deployed" || check "the clean-up can be recorded" failed "cannot write in $STATE"
+  else
     check "what is deployed is the original configuration" failed "${INSTALLATION_WHY//$'\n'/; }"
+  fi
   for t in observations control inventory; do
-    name=$(fresh_table "$t") && gone "the table $name is deleted" table "$name" ||
+    name=$(fresh_table "$t") && gone "the table $name is deleted, or on its way" DescribeTable table "$name" ||
       check "the fresh $t table is deleted" failed "cannot tell which one it was"
   done
   # A recovery still under way cannot be deleted: wait for it, up to an hour.
-  name=$(scratch_name)
+  name=$(scratch_name) || check "the record of the scratch table can be read" failed "$STATE/scratch.json"
   if [[ -n "$name" ]]; then
     scratch_wait 3600 && rc=0 || rc=$?
     if [[ $rc -eq 1 ]] || { [[ $rc -eq 0 ]] && scratch_tag && scratch_delete; }; then
-      gone "the scratch table $name is deleted" table "$name"
+      gone "the scratch table $name is deleted, or on its way" DescribeTable table "$name"
     else
       check "the scratch table $name is deleted" failed "it was left as it is: $SCRATCH_WHY"
     fi
@@ -186,7 +236,7 @@ cleanup() {
   left=$(scratch_left)
   [[ -z "$left" ]] && check "no copy of the control table is left" ok ||
     check "no copy of the control table is left" failed "${left//$'\n'/; }"
-  gone "the rebuild function is gone" aws lambda get-function --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-rebuild"
+  gone "the rebuild function is gone" GetFunction aws lambda get-function --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-rebuild"
   worker="$PREFIX-$ENVIRONMENT-processworker"
   state=$(aws lambda list-event-source-mappings --region "$REGION" --function-name "$worker" \
     --query 'EventSourceMappings[0].State' --output text 2>/dev/null)
@@ -218,7 +268,7 @@ on_exit() {
   trap '' INT TERM
   trap - EXIT
   before=$FAIL
-  if [[ -f "$STATE/changing" ]]; then
+  if [[ -e "$STATE/deployed" ]]; then
     # When it gave up early, a scratch table may be left: a full copy of the control data.
     cleanup || { status=1; scratch_left | sed 's/^/smoke-restore: /' >&2; }
   else
@@ -229,7 +279,11 @@ on_exit() {
   [[ $status -eq 2 || ($FAIL -eq 0 && $status -eq 0) ]] || status=1
   if [[ $FAIL -gt $before ]]; then
     # The state is the only proof of what this run made; the logs say what went wrong.
-    echo "smoke-restore: clean-up is not complete. The run's state and logs are kept in $TMP; delete that folder once it is." >&2
+    echo "smoke-restore: clean-up is not complete. The run's state and logs are kept in $TMP." >&2
+    echo "smoke-restore: Once the cause is fixed, finish it, through the same checks, with:" >&2
+    echo "  $FINISH" >&2
+  elif [[ -n "$CLEAN_UP" ]]; then
+    echo "smoke-restore: the clean-up is complete; you can delete $TMP"
   else
     rm -rf "$TMP"
   fi
@@ -239,6 +293,7 @@ trap on_exit EXIT
 trap 'exit 130' INT TERM
 
 echo "smoke-restore: $PREFIX-$ENVIRONMENT, account $ACCOUNT, $REGION; run $RUN_ID, $SHARDS shards"
+[[ -z "$CLEAN_UP" ]] || exit 0 # the trap cleans up, and says how that went
 echo "--- restore into fresh tables (up to the switch)"
 # Each line gets the epoch second it was printed, for the rate.
 MUSTER_CONFIG="$TMP/base.json" MUSTER_CONFIG_ORIGINAL="$CONFIG_FILE" \
@@ -255,7 +310,7 @@ if [[ $rc -eq 0 ]]; then
     check "the restore drained the decision shards, then waited for the stopped decision-archive sweep" failed "see the restore output above"
 else
   check "the restore ran to the end of its inventory stage" failed "exit $rc: $(grep -E 'restore:|STOPPED' "$TMP/restore.log" | tail -2 | cut -d' ' -f2- | tr '\n' ' ')"
-  [[ $rc -eq 2 && ! -f "$STATE/changing" ]] && exit 2
+  [[ $rc -eq 2 && ! -e "$STATE/deployed" ]] && exit 2
   exit 1
 fi
 NEW_OBS=$(fresh_table observations) && NEW_CTL=$(fresh_table control) && NEW_INV=$(fresh_table inventory) || {

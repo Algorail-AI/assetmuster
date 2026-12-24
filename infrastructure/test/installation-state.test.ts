@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Template } from 'aws-cdk-lib/assertions';
-import type { Stack } from 'aws-cdk-lib';
+import { App, type Stack } from 'aws-cdk-lib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildApp } from '../lib/app.js';
+import { buildApp as buildWith } from '../lib/app.js';
 import { parseConfig } from '../lib/config.js';
 
 /**
@@ -52,8 +52,17 @@ const freshLive = {
 const configurations: Record<string, object> = {
   'a new installation': base,
   'one without processing': { ...base, processing: { enabled: false } },
+  'one whose account is written as a number': { ...base, account: 123456789012 },
+  'one with a copy of its evidence in the same account': {
+    ...base,
+    evidenceCopy: { enabled: true, region: 'us-west-2', account: '123456789012' },
+  },
   'a freeze': paused,
   'a repair rebuild': { ...paused, rebuild: { enabled: true, targetGeneration: 2 } },
+  'a repair rebuild with its shards set': {
+    ...paused,
+    rebuild: { enabled: true, targetGeneration: 2, shards: 5, mode: 'repair' },
+  },
   'a rebuild switched off again': { ...base, rebuild: { enabled: false, shards: 8 } },
   "a restore's observations stage": {
     ...paused,
@@ -75,6 +84,10 @@ const configurations: Record<string, object> = {
   },
 };
 
+/** The app without the functions' code, which this does not look at: building it takes seconds. */
+const buildApp = (config: ReturnType<typeof parseConfig>) =>
+  buildWith(config, new App({ context: { 'aws:cdk:bundling-stacks': [] } }));
+
 type Outputs = Record<string, string>;
 /** A stack's outputs, with a reference to one of its own tables resolved to the table's name. */
 function outputs(template: Template): Outputs {
@@ -89,6 +102,16 @@ function outputs(template: Template): Outputs {
     ),
   );
 }
+
+/** Run one of the library's functions, as the scripts do. */
+const library = fileURLToPath(new URL('../../scripts/installation.sh', import.meta.url));
+const run = (call: string, args: string[], input = '') =>
+  execFileSync('bash', ['-c', `source "$1" && shift && ${call}`, '_', library, ...args], {
+    env: { PATH: process.env.PATH, PREFIX: 'muster', ENVIRONMENT: 'dev' },
+    encoding: 'utf8',
+    input,
+    maxBuffer: 64 * 1024 * 1024,
+  });
 
 /** What the stacks hold, in the form scripts/installation.sh works out from the configuration. */
 function made(config: object) {
@@ -107,6 +130,9 @@ function made(config: object) {
   const counted = ['observations', 'control', 'inventory'].map(generations);
   expect(counted.flat()).toHaveLength(names.length); // every table belongs to a family
   const p = built.processing && outputs(template(built.processing));
+  // The tables each stack's functions use, read from its template by the script itself.
+  const uses = (stack: Stack) =>
+    JSON.parse(run('installation_bound', [], JSON.stringify(template(stack).toJSON()))) as object;
   const functions = Object.values(template(built.ingestion).findResources('AWS::Lambda::Function'));
   const paused = (name: string, setting: string) => {
     const [fn, ...others] = functions.filter((f) => f.Properties.FunctionName === name);
@@ -130,24 +156,45 @@ function made(config: object) {
       },
     },
     ingestion: {
-      ingestion: paused('muster-dev-ingest', 'MUSTER_MAINTENANCE_INGESTION'),
-      configuration: paused('muster-dev-admin', 'MUSTER_MAINTENANCE_CONFIGURATION'),
+      uses: uses(built.ingestion),
+      maintenance: {
+        ingestion: paused('muster-dev-ingest', 'MUSTER_MAINTENANCE_INGESTION'),
+        configuration: paused('muster-dev-admin', 'MUSTER_MAINTENANCE_CONFIGURATION'),
+      },
     },
-    processing: p
-      ? {
-          paused: p.Paused,
-          runner: 'RebuildFunctionName' in p,
-          target: p.RebuildTargetTable ?? null,
-          mode: p.RebuildMode ?? null,
-          stage: p.RestoreStage ?? null,
-          control: p.RestoreControlTable ?? null,
-        }
-      : null,
+    archive: { uses: uses(built.archive) },
+    processing:
+      built.processing && p
+        ? {
+            uses: uses(built.processing),
+            paused: p.Paused,
+            runner:
+              'RebuildFunctionName' in p
+                ? {
+                    function: functionName(template(built.processing), p.RebuildFunctionName),
+                    target: p.RebuildTargetTable ?? null,
+                    shards: p.RebuildShards ?? null,
+                    mode: p.RebuildMode ?? null,
+                    stage: p.RestoreStage ?? null,
+                    observations: p.RestoreObservationsTable ?? null,
+                    control: p.RestoreControlTable ?? null,
+                  }
+                : null,
+          }
+        : null,
   };
+}
+/** The runner's name: its output is a reference, which this checks is to the one such function. */
+function functionName(template: Template, output: string | undefined): string {
+  const runners = Object.entries(template.findResources('AWS::Lambda::Function'))
+    .map(([id, f]) => ({ id, name: f.Properties.FunctionName as string }))
+    .filter((f) => f.name === 'muster-dev-rebuild');
+  expect(output).toBe(''); // see outputs(): not a table, so not resolved
+  expect(template.toJSON().Outputs.RebuildFunctionName.Value).toEqual({ Ref: runners[0]?.id });
+  return runners[0]?.name ?? '';
 }
 
 describe("the recovery scripts' picture of a configuration", () => {
-  const library = fileURLToPath(new URL('../../scripts/installation.sh', import.meta.url));
   let dir: string;
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), 'muster-installation-'));
@@ -155,15 +202,42 @@ describe("the recovery scripts' picture of a configuration", () => {
   afterAll(() => {
     rmSync(dir, { recursive: true, force: true });
   });
+  const wanted = (text: string): unknown => {
+    const file = join(dir, 'config.json');
+    writeFileSync(file, text);
+    return JSON.parse(run('installation_wanted "$1"', [file]));
+  };
 
   it.each(Object.entries(configurations))('is what the stacks hold: %s', (_, config) => {
-    const file = join(dir, 'config.json');
-    writeFileSync(file, JSON.stringify(config));
-    const wanted = execFileSync(
-      'bash',
-      ['-c', 'source "$1" && installation_wanted "$2"', '_', library, file],
-      { env: { PATH: process.env.PATH, PREFIX: 'muster', ENVIRONMENT: 'dev' }, encoding: 'utf8' },
+    expect(wanted(JSON.stringify(config))).toEqual(made(config));
+  });
+
+  it('does not depend on how a number is spelled', () => {
+    const spelled = JSON.stringify(base).replace(
+      /}$/,
+      ',"observations":{"tableGeneration":1.0},"control":{"tableGeneration":1e0},"inventory":{"tableGeneration":2.0,"retainedGenerations":[1.0]}}',
     );
-    expect(JSON.parse(wanted)).toEqual(made(config));
+    expect(spelled).toContain('1.0');
+    expect(wanted(spelled)).toEqual(made(JSON.parse(spelled) as object));
+  });
+
+  it('tells apart the runner and every other function by its name', () => {
+    const { archive, ingestion, processing } = buildApp(
+      parseConfig(configurations["a restore's observations stage"]!),
+    );
+    const live = { observations: ['muster-dev-observations'], control: ['muster-dev-control'] };
+    for (const stack of [archive, ingestion, processing!]) {
+      const template = JSON.stringify(Template.fromStack(stack).toJSON());
+      // The runner alone works on the fresh tables in this stage.
+      expect(template.includes('muster-dev-observations-g2')).toBe(stack === processing);
+      expect(JSON.parse(run('installation_bound', [], template))).toMatchObject(live);
+    }
+  });
+
+  it('finds every function a restore waits for among the outputs', () => {
+    const { processing } = buildApp(parseConfig(base));
+    // scripts/restore.sh reads these names, and stops when one is missing.
+    for (const key of ['Remerge', 'TodoSweep', 'ProjectionSweep', 'DecisionArchive'])
+      expect(Template.fromStack(processing!).toJSON().Outputs).toHaveProperty(`${key}FunctionName`);
   });
 });

@@ -23,9 +23,10 @@ source "$TEST_STUBS/cloudformation.sh"
 stub_when "$*"
 case "$*" in
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
-  "cloudformation describe-stacks "*|"cloudformation list-stack-resources "*) stub_cfn "$@" ;;
+  "cloudformation describe-stacks "*|"cloudformation list-stack-resources "*|"cloudformation get-template "*) stub_cfn "$@" ;;
   *list-tags-of-resource*) printf '%s\t%s\n' "${STUB_TAG_TARGET:-None}" "${STUB_TAG_STACK:-None}" ;;
   *list-tags-log-group*) printf '%s\t%s\n' "${STUB_LOG_STACK:-None}" "${STUB_LOG_LOGICAL:-None}" ;;
+  *list-event-source-mappings*"[0].State "*) echo "${STUB_STATE:-Disabled}" ;;
   *list-event-source-mappings*) printf '%s\t%s\n' "${STUB_STATE:-Disabled}" "${STUB_MODIFIED:-2020-01-01T00:00:00.000+00:00}" ;;
   *get-function-concurrency*projectionsweep*) echo "${STUB_PROJSWEEP_RESERVED:-0}" ;;
   *describe-stack-resources*projectionsweep*) printf 'UPDATE_COMPLETE\t%s\n' "${STUB_PROJSWEEP_CHANGED:-2020-01-01T00:00:00.000+00:00}" ;;
@@ -59,6 +60,10 @@ case "$*" in
     # smoke-rebuild's check for a target table an earlier cycle left behind.
     [[ -n "${STUB_TARGET_ERR:-}" ]] && { echo "An error occurred (AccessDeniedException) when calling the DescribeTable operation" >&2; exit 254; }
     [[ -n "${STUB_TARGET_LEFT:-}" ]] && { echo "arn:aws:dynamodb:example-region-1:123456789012:table/muster-dev-inventory-g2"; exit 0; }
+    echo "An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found" >&2; exit 254 ;;
+  *describe-table*Table.TableStatus*)
+    source "$TEST_STUBS/cloudformation.sh"
+    name=$(sed 's/.*--table-name \([^ ]*\).*/\1/' <<<"$*"); ! stub_tables | grep -qxF "$name" || { echo ACTIVE; exit 0; }
     echo "An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found" >&2; exit 254 ;;
   *describe-log-groups*) echo "${STUB_RUNNER_LOGS:-0}" ;;
   *describe-table*) echo "${STUB_ITEMS:-1000}" ;;
@@ -94,6 +99,10 @@ EOF
 cat > "$TMPD/bin/pnpm" <<'EOF'
 #!/usr/bin/env bash
 source "$TEST_STUBS/cloudformation.sh"
+# Reading a configuration's rules changes nothing and is not what the tests count: CHECK, not PNPM.
+if [[ "$*" == *check-config.ts* ]]; then
+  echo "CHECK $*" >> "$AWS_LOG"; [[ "${STUB_CHECK_RC:-0}" == 0 ]] || echo "${*: -1}: namePrefix is not valid"; exit "${STUB_CHECK_RC:-0}"
+fi
 call="PNPM ${MUSTER_CONFIG:+$(basename "$MUSTER_CONFIG") }$*"
 echo "$call" >> "$AWS_LOG"; stub_when "$call"
 [[ "$*" != *"cdk synth"* || "${STUB_SYNTH_FAIL:-}" != "$(basename "$MUSTER_CONFIG" .json)" ]] || exit 1
@@ -121,7 +130,7 @@ cfg() { # cfg ENVIRONMENT [jq-edit]
 }
 run() {
   rm -f "$INVOKES" "$TMPD_STUB"/*; : > "$AWS_LOG"
-  tee "$DEPLOYED"/{storage,ingestion,processing}.json < "$TMPD/cfg.json" > /dev/null
+  tee "$DEPLOYED"/{storage,ingestion,archive,processing}.json < "$TMPD/cfg.json" > /dev/null
   out=$(bash "$SCRIPT" "$@" 2>&1); rc=$?
 }
 
@@ -244,7 +253,7 @@ cfg dev
 
 # ---- smoke-rebuild.sh: refusals happen before any deploy.
 # deployed [EDIT]: the stacks are as s.json, so edited, leaves them.
-deployed() { rm -f "$DEPLOYED"/*; jq "${1:-.}" "$TMPD/s.json" | tee "$DEPLOYED"/{storage,ingestion,processing}.json > /dev/null; }
+deployed() { rm -f "$DEPLOYED"/*; jq "${1:-.}" "$TMPD/s.json" | tee "$DEPLOYED"/{storage,ingestion,archive,processing}.json > /dev/null; }
 srun() { rm -f "$INVOKES" "$TMPD_STUB"/*; : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }
 scfg() { jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012", removalPolicy: "destroy", processing: {enabled: true}}' | jq "${2:-.}" > "$TMPD/s.json"; deployed; }
 out=$(bash "$SMOKE" --help); [[ $? -eq 0 && "$out" == *"whole cycle"* ]] && ok "smoke-rebuild --help prints usage" || bad "smoke-rebuild --help"
@@ -323,13 +332,13 @@ for stack in storage ingestion archive processing; do
     ok "smoke-rebuild refuses another installation's $stack stack of the same name" || bad "smoke foreign $stack ($rc): $out"
 done
 scfg dev; deployed '.processing.paused = true | .rebuild = {enabled: true, targetGeneration: 2}'; srun
-[[ $rc -eq 2 && "$out" == *"but deployed is a repair runner filling muster-dev-inventory-g2"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+[[ $rc -eq 2 && "$out" == *"but deployed is a repair runner (muster-dev-rebuild, 32 shards) filling muster-dev-inventory-g2"* ]] && ! grep -q PNPM "$AWS_LOG" &&
   ok "smoke-rebuild refuses while a rebuild runner is deployed" || bad "smoke runner deployed ($rc): $out"
 
 # The original configuration goes back over this cycle's own work, and over nothing else.
 mkdir -p "$TMPD/tmp"; kept() { compgen -G "$TMPD/tmp/*/paused.json" >/dev/null; }
-scfg dev; TMPDIR="$TMPD/tmp" STUB_PART=paused srun
-[[ $rc -eq 1 && "$out" == *"ok   the original configuration is deployed again"* ]] && cmp -s "$DEPLOYED/storage.json" "$TMPD/s.json" && ! kept &&
+scfg dev; TMPDIR="$TMPD/tmp" STUB_PART=paused STUB_STATE=Enabled STUB_RESERVED=1 STUB_TODOSWEEP_RESERVED=1 STUB_PROJSWEEP_RESERVED=1 srun
+[[ $rc -eq 1 && "$out" == *"ok   the original configuration is deployed again"* && "$out" == *" passed, 1 failed"* ]] && cmp -s <(jq -S . "$DEPLOYED/storage.json") <(jq -S . "$TMPD/s.json") && ! kept &&
   ok "smoke-rebuild puts the original back after a paused deploy that stopped part way" || bad "smoke partial ($rc): $out"
 scfg dev; jq '.inventory = {tableGeneration: 3, retainedGenerations: [1]}' "$TMPD/s.json" > "$TMPD/other.json"
 TMPDIR="$TMPD/tmp" STUB_INTRUDER="$TMPD/other.json" srun
@@ -353,6 +362,19 @@ scfg dev; STUB_SYNTH_FAIL=paused srun
 scfg dev; srun
 awk '/-s cdk synth / { match($0, /--output [^ ]+/); s[++n] = substr($0, RSTART + 9, RLENGTH - 9) } /-s cdk deploy / { d++; if (index($0, "--app " s[d] " ") == 0) bad = 1 } END { exit !(n == 2 && d == 2 && !bad) }' "$AWS_LOG" &&
   ok "smoke-rebuild deploys what it synthesized before the check" || bad "smoke assemblies: $(grep 'cdk ' "$AWS_LOG")"
+scfg dev; STUB_CHECK_RC=1 srun
+[[ $rc -eq 2 && "$out" == *"$TMPD/s.json is not valid: namePrefix is not valid"* ]] && ! grep -qv '^CHECK ' "$AWS_LOG" && ok "smoke-rebuild reads nothing from a configuration that is not valid" || bad "smoke invalid ($rc): $out"
+for stack in ingestion archive; do
+  scfg dev; STUB_BOUND="$stack=(.Resources[] | .Properties.Environment.Variables? | select(.MUSTER_OBSERVATIONS_TABLE?) | .MUSTER_OBSERVATIONS_TABLE) = \"muster-dev-observations-g7\"" srun
+  [[ $rc -eq 2 && "$out" == *"observations table in use: the configuration gives the $stack stack [muster-dev-observations], its functions use [muster-dev-observations-g7]"* ]] && ! grep -q PNPM "$AWS_LOG" &&
+    ok "smoke-rebuild refuses while the $stack stack uses another table" || bad "smoke bound $stack ($rc): $out"
+done
+scfg dev; TMPDIR="$TMPD/tmp" STUB_WHEN='PNPM paused.json *cdk deploy*' STUB_DO='echo storage > "$DEPLOYED/again"' srun
+[[ $rc -eq 1 && "$out" == *"NOTHING WAS PUT BACK"* ]] && ! grep -q 'config.json -s cdk deploy' "$AWS_LOG" && ok "smoke-rebuild puts nothing back over an installation that was made again" || bad "smoke again ($rc): $out"
+# A check that fails after the original went back keeps this cycle's files.
+rm -rf "$TMPD/tmp"; mkdir -p "$TMPD/tmp"
+scfg dev; TMPDIR="$TMPD/tmp" STUB_WHEN='PNPM config.json *cdk deploy*' STUB_DO='echo UPDATE_ROLLBACK_FAILED > "$DEPLOYED/status-storage"' srun
+[[ $rc -eq 1 && "$out" == *"FAIL what is deployed is the original configuration"*"kept in $TMPD/tmp/"* ]] && kept && ok "smoke-rebuild keeps its files when it cannot confirm what it put back" || bad "smoke unconfirmed ($rc): $out"
 # With fipsEndpoints, every AWS call uses them.
 : > "$TMPD/fips.log"; scfg dev '.fipsEndpoints = true'; out=$(FIPS_LOG="$TMPD/fips.log" bash "$SMOKE" --preflight "$TMPD/s.json" 2>&1)
 [[ -s "$TMPD/fips.log" ]] && ! grep -q '^no ' "$TMPD/fips.log" && ok "smoke-rebuild uses the FIPS endpoints throughout" || bad "smoke fips: $(grep '^no ' "$TMPD/fips.log" | head -3)"

@@ -73,6 +73,27 @@ installation_stack() {
 stack_output() { jq -r --arg k "$2" '[.Outputs[]? | select(.OutputKey == $k) | .OutputValue][0] // empty' <<<"$1"; }
 stack_id() { jq -r .StackId <<<"$1"; }
 
+# installation_plain FILE: the configuration with every number spelled plainly (1, never 1.0 or 1e0)
+# and the account as text, which is how infrastructure/lib/config.ts reads them. A table's name is
+# made from its generation, so a spelling must not make another name.
+installation_plain() {
+  jq 'walk(if type == "number" then . + 0 else . end) | if (.account | type) == "number" then .account |= tostring else . end' "$1"
+}
+
+# installation_config FILE OUT: check FILE as the CDK app would, then write it to OUT, plainly. Do
+# this before anything is read from it: names from it go into paths and AWS calls, and writing it
+# again would hide a key given twice. 0 written, 1 not valid, 2 not written (INSTALLATION_WHY).
+installation_config() {
+  local said root
+  root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || return 2
+  if ! said=$(cd "$root/infrastructure" && pnpm -s exec tsx bin/check-config.ts "$1" 2>&1); then
+    INSTALLATION_WHY=$(grep -v ': valid$' <<<"$said" | head -3)
+    INSTALLATION_WHY=${INSTALLATION_WHY//"$1: "/}
+    return 1
+  fi
+  installation_plain "$1" > "$2" && [[ -s "$2" ]] || { INSTALLATION_WHY="cannot write $2"; return 2; }
+}
+
 # installation_settled STACK-JSON: whether nothing is in progress and nothing failed half-way.
 installation_settled() {
   jq -e '.StackStatus as $s | any("CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE",
@@ -94,14 +115,65 @@ installation_wait() {
   return 1
 }
 
-# installation_owned CONFIG: every stack `cdk deploy --all` would touch, where it exists, is this
-# installation's and settled. 0 yes, 2 no or unreadable (said on stderr).
-installation_owned() {
-  local suffix region stack rc copy
-  copy=$(jq -r 'if .evidenceCopy.enabled == true and (.evidenceCopy.account // .account) == .account
+# installation_pause: whether ingestion and administration are paused, as JSON, from the settings the
+# two functions run with now. Each answer must be exactly the two settings asked for, with the
+# function's own MUSTER_ENVIRONMENT, so a partial one is not taken for "not paused". 0 printed, 2 not
+# (said on stderr).
+installation_pause() {
+  local ingest admin
+  ingest=$(aws lambda get-function-configuration --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-ingest" \
+    --query 'Environment.Variables.[MUSTER_ENVIRONMENT, MUSTER_MAINTENANCE_INGESTION]' --output json) &&
+    admin=$(aws lambda get-function-configuration --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-admin" \
+      --query 'Environment.Variables.[MUSTER_ENVIRONMENT, MUSTER_MAINTENANCE_CONFIGURATION]' --output json) &&
+    jq -cen --argjson i "$ingest" --argjson a "$admin" --arg e "$ENVIRONMENT" '
+      def paused: select(type == "array" and length == 2 and .[0] == $e and (.[1] == null or .[1] == "true")) | .[1] == "true";
+      [($i | paused), ($a | paused)] | select(length == 2) | {ingestion: .[0], configuration: .[1]}' 2>/dev/null || {
+    installation_say "cannot read whether ingestion and administration are paused"
+    return 2
+  }
+}
+
+# installation_uses STACK-JSON: the live tables that stack's functions are set to use, by family, as
+# JSON. The storage stack says which tables are live; a stack deployed at another time can still
+# write to the ones before. The rebuild runner is left out: its tables are its own outputs. 0
+# printed, 2 not (said on stderr).
+installation_uses() {
+  local template name
+  name=$(jq -r .StackName <<<"$1")
+  # By the stack's id, so the template is that of the stack whose tags were just read.
+  template=$(aws cloudformation get-template --region "$REGION" --stack-name "$(stack_id "$1")" --template-stage Original \
+    --query TemplateBody --output json) &&
+    installation_bound <<<"$template" || {
+    installation_say "cannot read which tables stack $name uses"
+    return 2
+  }
+}
+# installation_bound: the same, from a template on standard input. Every Muster function takes its
+# tables from these settings alone (backend/src/config.ts). A setting that is not a plain name (a
+# reference, say) cannot be judged, and each stack has at least one function that uses observations.
+installation_bound() {
+  jq -ce --arg runner "$PREFIX-$ENVIRONMENT-rebuild" '
+    (if type == "string" then fromjson else . end).Resources
+    | [.[] | select(.Type == "AWS::Lambda::Function") | .Properties | select(.FunctionName != $runner) | .Environment.Variables // {}] as $settings
+    | def names($k): [$settings[] | select(has($k)) | .[$k]] | unique | if all(.[]; type == "string") then . else error("not a name") end;
+      {observations: names("MUSTER_OBSERVATIONS_TABLE"), control: names("MUSTER_CONTROL_TABLE"), inventory: names("MUSTER_INVENTORY_TABLE")}
+    | select(.observations != [])' 2>/dev/null
+}
+
+# installation_state CONFIG: what is deployed, as JSON: each stack's id; the storage stack's live
+# tables and every table it holds, by family and generation; which tables the other stacks use;
+# whether ingestion and administration are paused; and the processing stack's pause and rebuild
+# runner. A stack that does not exist is null. Every stack `cdk deploy --all` of that configuration
+# touches must, where it exists, be this installation's and settled, by the same answers the state
+# is read from. 0 printed, 2 not, or one is not (said on stderr).
+installation_state() {
+  local suffix region stack rc copy paused=null tables
+  local -A stacks uses=([ingestion]=null [archive]=null [processing]=null)
+  # The copy's account is text in the file; the deployment's may be written as a number.
+  copy=$(jq -r 'if .evidenceCopy.enabled == true and (.evidenceCopy.account // .account | tostring) == (.account | tostring)
     then .evidenceCopy.region // .region else "" end' "$1") || return 2
   for suffix in storage ingestion archive processing web evidence-copy; do
-    region=$REGION
+    region=$REGION stacks[$suffix]=null
     if [[ $suffix == evidence-copy ]]; then
       [[ -n $copy ]] || continue
       region=$copy
@@ -113,150 +185,153 @@ installation_owned() {
       installation_say "stack $PREFIX-$ENVIRONMENT-$suffix is $(jq -r .StackStatus <<<"$stack"): wait for its deploy to finish, or repair it, first"
       return 2
     fi
+    stacks[$suffix]=$stack
   done
-}
-
-# installation_pause: whether ingestion and administration are paused, as JSON, from the settings the
-# two functions run with now. Each answer must hold the function's own MUSTER_ENVIRONMENT, so one
-# without its settings is not taken for "not paused". 0 printed, 2 not (said on stderr).
-installation_pause() {
-  local ingest admin
-  ingest=$(aws lambda get-function-configuration --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-ingest" \
-    --query 'Environment.Variables.[MUSTER_ENVIRONMENT, MUSTER_MAINTENANCE_INGESTION]' --output json) &&
-    admin=$(aws lambda get-function-configuration --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-admin" \
-      --query 'Environment.Variables.[MUSTER_ENVIRONMENT, MUSTER_MAINTENANCE_CONFIGURATION]' --output json) &&
-    jq -cen --argjson i "$ingest" --argjson a "$admin" --arg e "$ENVIRONMENT" \
-      'select($i[0] == $e and $a[0] == $e) | {ingestion: ($i[1] == "true"), configuration: ($a[1] == "true")}' 2>/dev/null || {
-    installation_say "cannot read whether ingestion and administration are paused"
-    return 2
-  }
-}
-
-# installation_state: what is deployed, as JSON: the storage stack's id, its live tables and every
-# table it holds by family and generation; whether ingestion and administration are paused (null
-# when there is no ingestion stack); and the processing stack's pause and rebuild runner (null when
-# there is no processing stack). 0 printed, 2 not (said on stderr).
-installation_state() {
-  local storage ingestion processing tables rc
-  storage=$(installation_stack storage) && rc=0 || rc=$?
-  if [[ $rc -ne 0 ]]; then
-    [[ $rc -ne 1 ]] || installation_say "stack $PREFIX-$ENVIRONMENT-storage does not exist"
+  if [[ ${stacks[storage]} == null ]]; then
+    installation_say "stack $PREFIX-$ENVIRONMENT-storage does not exist"
     return 2
   fi
-  ingestion=$(installation_stack ingestion) && rc=0 || rc=$?
-  [[ $rc -ne 2 ]] || return 2
-  if [[ $rc -eq 0 ]]; then ingestion=$(installation_pause) || return 2; else ingestion=null; fi
-  processing=$(installation_stack processing) && rc=0 || rc=$?
-  [[ $rc -ne 2 ]] || return 2
-  [[ $rc -eq 0 ]] || processing=null
-  # By the stack's id, so the tables are those of the stack whose tags were just read.
-  if ! tables=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$(stack_id "$storage")" --output json); then
+  for suffix in ingestion archive processing; do
+    [[ ${stacks[$suffix]} == null ]] || uses[$suffix]=$(installation_uses "${stacks[$suffix]}") || return 2
+  done
+  [[ ${stacks[ingestion]} == null ]] || paused=$(installation_pause) || return 2
+  if ! tables=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$(stack_id "${stacks[storage]}")" --output json); then
     installation_say "cannot list the tables of stack $PREFIX-$ENVIRONMENT-storage"
     return 2
   fi
-  jq -ce -n --arg b "$PREFIX-$ENVIRONMENT-" --argjson s "$storage" --argjson p "$processing" --argjson i "$ingestion" --argjson r "$tables" '
+  jq -ce -n --arg b "$PREFIX-$ENVIRONMENT-" --argjson s "${stacks[storage]}" --argjson i "${stacks[ingestion]}" --argjson a "${stacks[archive]}" \
+    --argjson p "${stacks[processing]}" --argjson iu "${uses[ingestion]}" --argjson au "${uses[archive]}" --argjson pu "${uses[processing]}" \
+    --argjson paused "$paused" --argjson r "$tables" '
     def out($st; $k): [$st.Outputs[]? | select(.OutputKey == $k) | .OutputValue][0] // null;
     # Generation 1 of observations and control keeps the bare name; every other table ends in -gN.
     def generation: . as $n | first(
       (("observations", "control") as $f | select($n == $b + $f) | {f: $f, g: 1}),
       (("observations", "control", "inventory") as $f | select($n | startswith($b + $f + "-g"))
-        | ($n[($b + $f + "-g" | length):]) | select(test("^[1-9][0-9]*$")) | {f: $f, g: tonumber}),
+        | ($n[($b + $f + "-g" | length):]) | select(test("^[1-9][0-9]*$")) | tonumber | select(. > 1 or $f == "inventory") | {f: $f, g: .}),
       {f: "unknown", g: $n});
-    ($r.StackResourceSummaries | if type == "array" then . else error("no resources") end) as $all
+    ($r.StackResourceSummaries | if type == "array" and length > 0 then . else error("no resources") end) as $all
+    | if all($all[]; (.ResourceType | type) == "string" and (.ResourceStatus | type) == "string") then . else error("a partial answer") end
     | [$all[] | select(.ResourceType == "AWS::DynamoDB::Table" and (.ResourceStatus | IN("DELETE_COMPLETE", "DELETE_SKIPPED") | not))
-        | .PhysicalResourceId | generation] as $t
-    | {storage: {id: $s.StackId,
+        | .PhysicalResourceId | if type == "string" then generation else error("a table without a name") end] as $t
+    | {ids: {storage: $s.StackId, ingestion: $i.StackId, archive: $a.StackId, processing: $p.StackId},
+       storage: {
         live: {observations: out($s; "ObservationsTableName"), control: out($s; "ControlTableName"), inventory: out($s; "InventoryTableName")},
         tables: (reduce ("observations", "control", "inventory", "unknown") as $f ({}; .[$f] = ([$t[] | select(.f == $f) | .g] | sort)))},
-       ingestion: $i,
-       processing: (if $p == null then null else {paused: out($p; "Paused"), runner: (out($p; "RebuildFunctionName") != null),
-         target: out($p; "RebuildTargetTable"), mode: out($p; "RebuildMode"),
-         stage: out($p; "RestoreStage"), control: out($p; "RestoreControlTable")} end)}' 2>/dev/null || {
+       ingestion: (if $i == null then null else {uses: $iu, maintenance: $paused} end),
+       archive: (if $a == null then null else {uses: $au} end),
+       processing: (if $p == null then null else {uses: $pu, paused: out($p; "Paused"),
+         runner: ({function: out($p; "RebuildFunctionName"), target: out($p; "RebuildTargetTable"), shards: out($p; "RebuildShards"),
+           mode: out($p; "RebuildMode"), stage: out($p; "RestoreStage"), observations: out($p; "RestoreObservationsTable"),
+           control: out($p; "RestoreControlTable")} | if all(.[]; . == null) then null else . end)} end)}' 2>/dev/null || {
     installation_say "cannot read what stack $PREFIX-$ENVIRONMENT-storage holds"
     return 2
   }
 }
 
 # installation_wanted CONFIG: what a deploy of that configuration leaves, in the same form (without
-# the stack's id). The table names are infrastructure/lib/config.ts's.
+# the stacks' ids). The table names are infrastructure/lib/config.ts's. The app always makes the
+# storage, ingestion and archive stacks, and the processing stack when processing is on.
 installation_wanted() {
-  jq -ce --arg b "$PREFIX-$ENVIRONMENT-" '
+  installation_plain "$1" | jq -ce --arg b "$PREFIX-$ENVIRONMENT-" '
     def name($f; $g): $b + $f + (if $g == 1 and $f != "inventory" then "" else "-g\($g)" end);
     def live($f): .[$f].tableGeneration // 1;
     def held($f): [live($f), (.[$f].retainedGenerations // [])[]];
     (.rebuild.enabled == true) as $runner
     | (if $runner and .rebuild.mode == "restore" then .rebuild.restore else null end) as $restore
+    | {observations: [name("observations"; live("observations"))], control: [name("control"; live("control"))], inventory: [name("inventory"; live("inventory"))]} as $uses
     | {storage: {
-        live: {observations: name("observations"; live("observations")), control: name("control"; live("control")), inventory: name("inventory"; live("inventory"))},
+        live: ($uses | map_values(.[0])),
         tables: {
           observations: (held("observations") + (if $restore.stage == "observations" then [$restore.observationsGeneration] else [] end) | unique),
           control: (held("control") + (if $restore.stage == "observations" then [$restore.controlGeneration] else [] end) | unique),
           inventory: (held("inventory") + (if $runner then [.rebuild.targetGeneration] else [] end) | unique),
           unknown: []}},
-       ingestion: {ingestion: (.maintenance.ingestion == true), configuration: (.maintenance.configuration == true)},
-       processing: (if .processing.enabled != true then null else {
-         paused: (if .processing.paused == true then "true" else "false" end), runner: $runner,
-         target: (if $runner then name("inventory"; .rebuild.targetGeneration) else null end),
-         mode: (if $runner then .rebuild.mode // "repair" else null end),
-         stage: ($restore.stage // null),
-         control: (if $restore == null then null else name("control"; $restore.controlGeneration) end)} end)}' "$1"
+       ingestion: {uses: $uses, maintenance: {ingestion: (.maintenance.ingestion == true), configuration: (.maintenance.configuration == true)}},
+       archive: {uses: ($uses | .inventory = [])},
+       processing: (if .processing.enabled != true then null else {uses: $uses,
+         paused: (if .processing.paused == true then "true" else "false" end),
+         runner: (if $runner | not then null else {function: ($b + "rebuild"),
+           target: name("inventory"; .rebuild.targetGeneration), shards: (.rebuild.shards // 32 | tostring), mode: (.rebuild.mode // "repair"),
+           stage: ($restore.stage // null),
+           observations: (if $restore == null then null else name("observations"; $restore.observationsGeneration) end),
+           control: (if $restore == null then null else name("control"; $restore.controlGeneration) end)} end)} end)}'
 }
 
-# installation_differences STATE WANTED [storage|ingestion|processing]: one line for each way what is deployed
-# differs from what a configuration gives; nothing when they agree.
-installation_differences() {
-  jq -rn --argjson d "$1" --argjson w "$2" --arg only "${3:-}" '
-    def list: "[" + (map(tostring) | join(" ")) + "]";
-    def runner: if . == null then "no processing stack" elif .runner | not then "no rebuild runner"
-      else "a \(.mode // "?") runner" + (if .stage then " in its \(.stage) stage" else "" end) + " filling \(.target // "?")"
-        + (if .control then ", its run recorded in \(.control)" else "" end) end;
-    def part($p): $only == "" or $only == $p;
-    (if part("storage") | not then empty else
-      (("observations", "control", "inventory") as $f
-        | select($d.storage.tables[$f] != $w.storage.tables[$f])
-        | "\($f) generations: the configuration names \($w.storage.tables[$f] | list), the storage stack has \($d.storage.tables[$f] | list)"),
-      (("observations", "control", "inventory") as $f
-        | select($d.storage.live[$f] != $w.storage.live[$f])
-        | "live \($f) table: the configuration says \($w.storage.live[$f]), the deployed one is \($d.storage.live[$f] // "unreadable")"),
-      (select($d.storage.tables.unknown != []) | "the storage stack has tables this version does not know: \($d.storage.tables.unknown | list)") end),
-    (if part("ingestion") | not then empty else
-      # An ingestion stack that does not exist takes nothing in.
-      (("ingestion", "configuration") as $k
-        | select($d.ingestion != null and $d.ingestion[$k] != $w.ingestion[$k])
-        | "maintenance.\($k): the configuration says \($w.ingestion[$k]), the deployed function runs with \($d.ingestion[$k])") end),
-    (if part("processing") | not then empty else
-      # A processing stack that does not exist yet holds nothing to lose: the next deploy makes it.
-      (select($d.processing != null or $w.processing.runner)
-        | select(($d.processing | del(.paused)?) != ($w.processing | del(.paused)?))
-        | "rebuild runner: the configuration gives \($w.processing | runner), but deployed is \($d.processing | runner)"),
-      (select($d.processing != null and $w.processing != null and $d.processing.paused != $w.processing.paused)
-        | "processing.paused: the configuration says \($w.processing.paused), the deployed stack \($d.processing.paused // "does not say")") end)'
-}
-
-# installation_at DIR STAGE...: whether the storage, ingestion and processing stacks are each exactly
-# as one of the configurations DIR/STAGE.json leaves it. A deploy that stopped part way leaves one stack a
-# stage behind the other, so each is compared on its own. 0 yes; 1 no (INSTALLATION_WHY says how
-# the first that is not differs from the first stage named); 2 cannot tell (said on stderr).
+# installation_is DIR STAGE...: whether the deployment, as last read into INSTALLATION_NOW, is what
+# one of the configurations DIR/STAGE.json leaves, or part way from one to the next in the order
+# given. A deploy that stopped part way leaves whole stacks at its new stage and whole stacks at the
+# one before; every other stack depends on storage, which is therefore never behind them. So each
+# stack must be, in everything compared, at one of those stages, and none past the storage stack.
+# With INSTALLATION_IDS set (the `ids` of an earlier state), they must also be those very stacks: a
+# deployment deleted and made again has the same names and tags. 0 yes; 1 no (INSTALLATION_WHY: one
+# line for each difference from the first stage named); 2 cannot tell (said on stderr).
+#
+# Compared: the tables by family and generation, which are live, which each stack uses, the
+# ingestion, administration and processing pauses, and the rebuild runner. Nothing else: an alarm or
+# a retention period changed by another deploy is not noticed.
+INSTALLATION_IDS=''
+INSTALLATION_NOW=''
 INSTALLATION_WHY=''
-installation_at() {
-  local dir=$1 now wanted stack stage found differences
+installation_is() {
+  local dir=$1 stage wanted stages='[]'
   shift
-  INSTALLATION_WHY=''
-  now=$(installation_state) || return 2
-  for stack in storage ingestion processing; do
-    found=0 INSTALLATION_WHY=''
-    for stage in "$@"; do
-      if ! wanted=$(installation_wanted "$dir/$stage.json"); then
-        installation_say "cannot read the table generations in $dir/$stage.json"
-        return 2
-      fi
-      if ! differences=$(installation_differences "$now" "$wanted" "$stack"); then
-        installation_say "cannot compare what is deployed with $dir/$stage.json"
-        return 2
-      fi
-      [[ -n "$differences" ]] || { found=1 INSTALLATION_WHY=''; break; }
-      [[ -n "$INSTALLATION_WHY" ]] || INSTALLATION_WHY=$differences
-    done
-    [[ $found -eq 1 ]] || return 1
+  for stage in "$@"; do
+    if ! wanted=$(installation_wanted "$dir/$stage.json") ||
+      ! stages=$(jq -c --arg n "$stage" --argjson w "$wanted" '. + [{name: $n, wants: $w}]' <<<"$stages"); then
+      installation_say "cannot read the table generations in $dir/$stage.json"
+      return 2
+    fi
   done
+  if ! INSTALLATION_WHY=$(jq -rn --argjson d "$INSTALLATION_NOW" --argjson stages "$stages" --argjson ids "${INSTALLATION_IDS:-null}" '
+    def list: "[" + (map(tostring) | join(" ")) + "]";
+    def runner: if . == null then "no rebuild runner" else "a \(.mode // "?") runner" + (if .stage then " in its \(.stage) stage" else "" end)
+      + " (\(.function // "?"), \(.shards // "?") shards) filling \(.target // "?")"
+      + (if .observations then " from \(.observations)" else "" end) + (if .control then ", its run recorded in \(.control)" else "" end) end;
+    # One line for each way that stack, as deployed, differs from what $w gives.
+    def differences($stack; $w): $d[$stack] as $has | $w[$stack] as $gets
+      | if $stack == "storage" then
+          (("observations", "control", "inventory") as $f
+            | select($has.tables[$f] != $gets.tables[$f])
+            | "\($f) generations: the configuration names \($gets.tables[$f] | list), the storage stack has \($has.tables[$f] | list)"),
+          (("observations", "control", "inventory") as $f
+            | select($has.live[$f] != $gets.live[$f])
+            | "live \($f) table: the configuration says \($gets.live[$f]), the deployed one is \($has.live[$f] // "unreadable")"),
+          (select($has.tables.unknown != []) | "the storage stack has tables this version does not know: \($has.tables.unknown | list)")
+        elif $has == null and $gets == null then empty
+        elif $has == null then "the \($stack) stack does not exist, and the configuration has one"
+        elif $gets == null then "there is a \($stack) stack, and the configuration has none"
+        else
+          (("observations", "control", "inventory") as $f
+            | ($has.uses[$f] - $gets.uses[$f]) | select(. != [])
+            | "\($f) table in use: the configuration gives the \($stack) stack \($gets.uses[$f] | list), its functions use \($has.uses[$f] | list)"),
+          (if $stack == "ingestion" then
+            ("ingestion", "configuration") as $k
+            | select($has.maintenance[$k] != $gets.maintenance[$k])
+            | "maintenance.\($k): the configuration says \($gets.maintenance[$k]), the deployed function runs with \($has.maintenance[$k])"
+          elif $stack == "processing" then
+            (select($has.runner != $gets.runner)
+              | "rebuild runner: the configuration gives \($gets.runner | runner), but deployed is \($has.runner | runner)"),
+            (select($has.paused != $gets.paused)
+              | "processing.paused: the configuration says \($gets.paused), the deployed stack \($has.paused // "does not say")")
+          else empty end)
+        end;
+    [("storage", "ingestion", "archive", "processing") as $s
+      | {stack: $s, at: [range(0; $stages | length) as $i | select([differences($s; $stages[$i].wants)] == []) | $i]}] as $places
+    | [("storage", "ingestion", "archive", "processing") as $s | select($ids != null and $ids[$s] != $d.ids[$s]) | $s] as $others
+    | if $others != [] then "the \($others[]) stack is not the one this began with: it was deleted, or made again, since"
+      elif any($places[]; .at == []) then $places[] | select(.at == []) | differences(.stack; $stages[0].wants)
+      else ($places[0].at | max) as $storage | $places[1:][] | select((.at | min) > $storage)
+        | "the \(.stack) stack is already at \($stages[.at | min].name), and the storage stack only at \($stages[$storage].name): no deploy leaves them so"
+      end' 2>/dev/null); then
+    installation_say "cannot compare what is deployed with the configurations in $dir"
+    return 2
+  fi
+  [[ -z "$INSTALLATION_WHY" ]]
+}
+
+# installation_at DIR STAGE...: read what is deployed into INSTALLATION_NOW, then installation_is.
+installation_at() {
+  INSTALLATION_WHY=''
+  INSTALLATION_NOW=$(installation_state "$1/$2.json") || return 2
+  installation_is "$@"
 }

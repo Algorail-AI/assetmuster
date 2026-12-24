@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Run the operator scripts' tests side by side, one for each processor (at most 4, or JOBS).
+#
+#   scripts/run-script-tests.sh FILE...       `make test-hooks` names every scripts/test-*.sh
+#
+# Each test is a program of its own with its own temporary directory, so they do not depend on one
+# another. A test's output is printed in one piece when it ends. NETWORK: no.
+#
+# Exit codes: 0 every test passed, 1 one failed or did not run, 2 usage or setup.
+set -uo pipefail
+
+[[ $# -gt 0 ]] || { echo "run-script-tests: no test scripts found" >&2; exit 2; }
+for file in "$@"; do [[ -f "$file" ]] || { echo "run-script-tests: no test script $file" >&2; exit 2; }; done
+jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
+[[ "$jobs" =~ ^[1-9][0-9]?$ ]] || { echo "run-script-tests: JOBS must be a number from 1 to 99" >&2; exit 2; }
+[[ -n "${JOBS:-}" || $jobs -le 4 ]] || jobs=4
+DIR=$(mktemp -d) && [[ -n "$DIR" && -d "$DIR" ]] || { echo "run-script-tests: cannot create a temporary directory" >&2; exit 2; }
+trap 'rm -rf "$DIR"' EXIT
+export DIR
+
+# shellcheck disable=SC2317 # called through xargs
+one() {
+  local start=$SECONDS rc log
+  log=$(mktemp "$DIR/log.XXXXXX") || exit 1
+  bash "$1" > "$log" 2>&1 < /dev/null; rc=$?
+  # One at a time, so that two tests' output is never mixed.
+  while ! mkdir "$DIR/printing" 2>/dev/null; do sleep 0.1; done
+  echo "--- $1 (exit $rc, $((SECONDS - start))s)"; cat "$log"
+  echo "$rc $1" >> "$DIR/results"
+  rmdir "$DIR/printing"
+}
+export -f one
+# The largest files first: they tend to take longest, and a long one started last is waited for alone.
+# shellcheck disable=SC2012 # the names are this repository's own
+ls -S -- "$@" | tr '\n' '\0' | xargs -0 -n 1 -P "$jobs" bash -c 'one "$1"' one
+
+passed=$(grep -c '^0 ' "$DIR/results" 2>/dev/null) || passed=0
+if [[ "$passed" -ne $# ]]; then
+  echo "test-hooks: $passed of $# test scripts passed. Failed:" >&2
+  grep -v '^0 ' "$DIR/results" 2>/dev/null | cut -d' ' -f2- | sed 's/^/  /' >&2
+  exit 1
+fi
+echo "test-hooks: $# test script(s) passed"
