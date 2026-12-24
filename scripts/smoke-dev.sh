@@ -128,6 +128,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/log-names.sh
+source "$ROOT/scripts/log-names.sh" || exit 2
 SRC_A=smoke-test-a
 SRC_B=smoke-test-b
 MARKER="Created by scripts/smoke-dev.sh"
@@ -681,7 +683,7 @@ todo_sweep_check() {
     sleep 60
     d=$(SMOKE_PROCESS_SECONDS=0 decision_of "$SRC_A" "$oid" "$i") || d=""
     if [[ -z "$d" && "$(todo_state "$SRC_A" "$oid" "$i")" == "$received" ]] &&
-      [[ "$(handled "/muster/$ENVIRONMENT/processworker" stream "$oid" done "$since")" == missing ]]; then
+      [[ "$(handled "$(log_group processworker)" stream "$oid" done "$since")" == missing ]]; then
       stalled=1
       break
     fi
@@ -708,7 +710,7 @@ todo_sweep_check() {
   decided=$(jq -r '.decidedAt // empty' <<<"${d:-null}" 2>/dev/null)
   [[ "$(todo_state "$SRC_A" "$oid" "$i")" == absent ]]
   expect $? "its to-do is gone"
-  settle "the sweep's log has it, done" found "" -- handled "/muster/$ENVIRONMENT/todosweep" sweep "$oid" done "$since"
+  settle "the sweep's log has it, done" found "" -- handled "$(log_group todosweep)" sweep "$oid" done "$since"
   i_asset=$(jq -r '.assetId // empty' <<<"${d:-null}" 2>/dev/null)
   check "the asset reads back with the report's values" ok \
     "$(asset_where "${i_asset:-none}" '.asset.attributes.deviceName.value == "smoke-todo"')" "$(body)"
@@ -723,7 +725,7 @@ todo_sweep_check() {
   expect $? "the stream consumer's mapping is enabled again" "$(mapping_state "$uuid")"
   code=missing
   for _ in $(seq 1 30); do
-    code=$(handled "/muster/$ENVIRONMENT/processworker" stream "$oid" done "$reenabled")
+    code=$(handled "$(log_group processworker)" stream "$oid" done "$reenabled")
     [[ "$code" == found ]] && break
     sleep 10
   done
@@ -866,7 +868,7 @@ unfinished_check() {
   fi
   jq -e 'has("archivePending") and (has("archivedAt") | not)' <<<"$item" >/dev/null 2>&1
   expect $? "the stream could not copy the decision: it is still waiting in its archive shard" "${item:0:200}"
-  settle "the stream consumer logged it as unfinished" found "" -- handled "/muster/$ENVIRONMENT/processworker" stream "$oid2" unfinished "$since"
+  settle "the stream consumer logged it as unfinished" found "" -- handled "$(log_group processworker)" stream "$oid2" unfinished "$since"
   h=$(get_plain "$INVENTORY_TABLE" "ASSET#$asset" HEAD)
   pending_at=$(jq -r '.projectPendingAt // empty' <<<"$h" 2>/dev/null)
   [[ -n "$pending_at" ]]
@@ -887,7 +889,7 @@ unfinished_check() {
   jq -e '.completed == true and .walkFailures == 0' <<<"${r:-null}" >/dev/null 2>&1
   expect $? "a decision-archive sweep run completes" "${r:0:300}$(head -c 300 "$TMP/sweep.err" 2>/dev/null)"
   settle "the decision-archive sweep's log has it, done" found "" -- \
-    logged "/muster/$ENVIRONMENT/decisionarchive" "decision handled" observationId "$oid2" outcome done "$since"
+    logged "$(log_group decisionarchive)" "decision handled" observationId "$oid2" outcome done "$since"
   item=$(get_plain "$OBS_TABLE" "DECAUTO#$SRC_A#$oid2" "$i2")
   archived_at=$(jq -r '.archivedAt // empty' <<<"$item" 2>/dev/null)
   jq -e 'has("archivedAt") and (has("archivePending") | not) and .ttl == .decision.hotUntil' <<<"$item" >/dev/null 2>&1
@@ -912,7 +914,7 @@ unfinished_check() {
   jq -e '.completed == true and .walkFailures == 0' <<<"${r:-null}" >/dev/null 2>&1
   expect $? "a projection sweep run completes" "${r:0:300}$(head -c 300 "$TMP/sweep.err" 2>/dev/null)"
   settle "the projection sweep merged it (its log says merged, not current)" found "" -- \
-    logged "/muster/$ENVIRONMENT/projectionsweep" "asset projected" assetId "$asset" result merged "$since"
+    logged "$(log_group projectionsweep)" "asset projected" assetId "$asset" result merged "$since"
   h=$(get_plain "$INVENTORY_TABLE" "ASSET#$asset" HEAD)
   jq -e --argjson o "$h0" '(has("projectPendingAt") | not) and (has("projectPendingShard") | not)
     and .foldedGen > $o.foldedGen and .mergeGen > $o.mergeGen' <<<"$h" >/dev/null 2>&1
@@ -937,7 +939,7 @@ unfinished_check() {
     sleep 15 # IAM may still be applying the removal
   done
   check "the stream consumer handles a replay of the report's stream record" ok "$code" "$(head -c 300 "$TMP/replay.json" 2>/dev/null)"
-  settle "it logged the replay as done" found "" -- handled "/muster/$ENVIRONMENT/processworker" stream "$oid2" done "$replayed"
+  settle "it logged the replay as done" found "" -- handled "$(log_group processworker)" stream "$oid2" done "$replayed"
   item=$(get_plain "$OBS_TABLE" "DECAUTO#$SRC_A#$oid2" "$i2")
   h=$(get_plain "$INVENTORY_TABLE" "ASSET#$asset" HEAD)
   [[ -n "$archived_at" && "$(jq -r '.archivedAt // empty' <<<"$item" 2>/dev/null)" == "$archived_at" &&
@@ -1181,18 +1183,19 @@ GET|/v1/review/$ABSENT_REVIEW||$reviewers|404
 ROWS
 }
 
-# read_alarms_ok PREFIX-ENV ENVIRONMENT FUNCTION TABLE ALARMS-JSON: the three read alarms exist
-# and watch this read function, this environment's gateway refusals, and this inventory table. An alarm left on a retired table generation would never fire.
+# read_alarms_ok PREFIX ENVIRONMENT FUNCTION TABLE ALARMS-JSON: the three read alarms exist and
+# watch this read function, this installation's gateway refusals, and this inventory table. An
+# alarm left on a retired table generation would never fire.
 read_alarms_ok() {
-  local p=$1 env=$2 fn=$3 table=$4 file=$5
-  [[ -n "$env" && -n "$fn" && "$fn" != None && -n "$table" && "$table" != None ]] || return 1
-  jq -e --arg p "$p" --arg env "$env" --arg fn "$fn" --arg t "$table" '
+  local prefix=$1 env=$2 fn=$3 table=$4 file=$5
+  [[ -n "$prefix" && -n "$env" && -n "$fn" && "$fn" != None && -n "$table" && "$table" != None ]] || return 1
+  jq -e --arg p "$prefix-$env" --arg prefix "$prefix" --arg env "$env" --arg fn "$fn" --arg t "$table" '
     any(.MetricAlarms[]; .AlarmName == $p + "-read-throttles"
       and .Namespace == "AWS/Lambda" and .MetricName == "Throttles"
       and .Dimensions == [{Name: "FunctionName", Value: $fn}])
     and any(.MetricAlarms[]; .AlarmName == $p + "-read-gateway-refusals"
       and .Namespace == "Muster/Read" and .MetricName == "GatewayRefusals"
-      and .Dimensions == [{Name: "Environment", Value: $env}])
+      and (.Dimensions | sort_by(.Name)) == [{Name: "Environment", Value: $env}, {Name: "Prefix", Value: $prefix}])
     and any(.MetricAlarms[]; .AlarmName == $p + "-read-inventory-units"
       and .Namespace == "AWS/DynamoDB" and .MetricName == "ConsumedReadCapacityUnits"
       and .Dimensions == [{Name: "TableName", Value: $t}])' "$file" >/dev/null
@@ -1601,7 +1604,7 @@ READ_FN=$(output ingestion ReadFunctionName 2>/dev/null) || READ_FN=""
 aws cloudwatch describe-alarms --region "$REGION" --output json --alarm-names \
   "$PREFIX-$ENVIRONMENT-read-throttles" "$PREFIX-$ENVIRONMENT-read-gateway-refusals" \
   "$PREFIX-$ENVIRONMENT-read-inventory-units" > "$TMP/alarms.json" 2> "$TMP/why"
-read_alarms_ok "$PREFIX-$ENVIRONMENT" "$ENVIRONMENT" "$READ_FN" "$INVENTORY_TABLE" "$TMP/alarms.json"
+read_alarms_ok "$PREFIX" "$ENVIRONMENT" "$READ_FN" "$INVENTORY_TABLE" "$TMP/alarms.json"
 expect $? "the read alarms watch $READ_FN and $INVENTORY_TABLE" \
   "$(head -c 300 "$TMP/why"; jq -c '[.MetricAlarms[]? | {AlarmName, Namespace, MetricName, Dimensions}]' "$TMP/alarms.json" 2>/dev/null)"
 
@@ -2125,7 +2128,7 @@ access_line() {
   local i msg
   request_id_ok "$1" || { echo bad-request-id; return; }
   for i in {1..13}; do
-    msg=$(aws logs filter-log-events --region "$REGION" --log-group-name "/muster/$ENVIRONMENT/api-access" \
+    msg=$(aws logs filter-log-events --region "$REGION" --log-group-name "$(log_group api-access)" \
       --start-time "$ACCESS_FROM_MS" --filter-pattern "{ \$.requestId = \"$1\" }" \
       --query 'events[].message' --output json 2>/dev/null | jq -r '.[]' 2>/dev/null)
     if [[ -n "$msg" ]]; then

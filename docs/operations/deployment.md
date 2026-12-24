@@ -280,6 +280,9 @@ printed too, so you see what you allowed.
   `--allow <stack>/<logical ID>:deletable`. A copy bucket is never made deletable.
 - **Renaming a bucket**, which replaces it with an empty one: `--allow <stack>/<logical ID>:rename`.
   A copy bucket is never renamed: the new copy would start without the old one's versions.
+- **Renaming log groups that would not be kept**, which deletes the old ones and every line in them:
+  `--allow <stack>/LogGroups:rename`, one for all of a stack's. See
+  [Log group names](#log-group-names-and-sharing-an-account) for keeping them.
 - **Replicating evidence elsewhere**, or no longer replicating it:
   `--allow storage/EvidenceCopy:redirect` (see [Moving the copy](#moving-the-copy)). "Where" is
   the copy's bucket, its region and its account, read from the replication rule and the
@@ -319,6 +322,86 @@ or CDK run by hand, a second deploy that starts after its check (CDK's approval 
 or the scripts that run CDK themselves: `restore.sh`, `smoke-rebuild.sh` and `smoke-restore.sh`.
 **Run one deploy at a time** for an installation. A CloudFormation stack policy would be enforced
 by AWS, but CDK cannot lift one for a single deliberate change, so Muster does not use one yet.
+
+### Log group names, and sharing an account
+
+Several installations can share an account and region if you choose their names with care.
+Resource names begin with `<prefix>-<env>`, so compare that joined form, not the two settings:
+
+- **No two may be the same.** Prefix `muster-qa` with environment `dev`, and prefix `muster` with
+  environment `qa-dev`, are both `muster-qa-dev`. `deploy.sh` refuses to deploy one over the other.
+- **None may be another's with more added after a hyphen**, such as `muster-dev` and
+  `muster-dev-lab`. Nothing checks this. The key and topic policies under
+  [Alarm notifications](#alarm-notifications) allow every alarm whose name begins with
+  `<prefix>-<env>-`, so they would admit the other's; and a few such pairs give two alarms one name.
+
+`muster-dev`, `muster-prod` and `lab-dev` can share an account.
+
+**Log groups.** With the default prefix, `muster`, they are `/muster/<env>/…`. With any other
+prefix they are `/muster/<prefix>/<env>/…`. **This guide writes the default form; with another
+prefix, put yours in**, in commands too. The sign-in events' group always holds the prefix:
+`/aws/vendedlogs/<prefix>/<env>/people-auth-events`.
+
+**Metrics.** Everything Muster publishes (`Muster/Archive`, `Muster/EvidenceCopy`,
+`Muster/Processing`, `Muster/Read`) has two dimensions, `Prefix` and `Environment`. A query reads
+the one series whose dimensions match exactly. With the wrong prefix it reads another
+installation's, or nothing; with no `Prefix` it reads what versions before this one published, or
+nothing. Neither is an error.
+
+**Upgrading from a version whose metrics had only `Environment`**
+
+Before you deploy, look at any Muster alarm already in ALARM and deal with its cause. Each alarm on
+Muster's metrics starts on a new, empty series, so one that counts faults can go back to OK only
+because its count starts again.
+
+Afterwards, the alarms that watch for silence (`archive-heartbeat`, `evidence-copy-stopped` and the
+four `processing-…-heartbeat` alarms) can go to ALARM until their job has reported for long enough.
+The archive and copy checks need two good clock hours out of three, so up to about three hours.
+One that changes state notifies, if `alarms.topicArn` is set. While processing is paused, the
+to-do, re-merge and projection heartbeats stay in ALARM, as before; the decision-archive sweep
+keeps running, so its alarm does not wait for that. Otherwise, one still in ALARM after four hours is real.
+
+**The same upgrade with a prefix other than `muster`: the log groups move**
+
+The deploy makes new groups and writes there. The old ones, under `/muster/<env>/`, hold your
+[audit records](#audit-records) up to then.
+
+1. **Have the old groups kept.** With `removalPolicy: retain` they are. With `destroy` the deploy
+   would delete them, so the deployed-state check refuses it. To keep them, first set
+   `removalPolicy` to `retain` and deploy that with the version you run now (`--commit`). A `dev`
+   or `test` configuration also needs `adminApi.testSignIn` off and a `deployRepository` for that,
+   since it is no longer disposable. To lose
+   them, add `--allow <stack>/LogGroups:rename` for each stack the refusal names.
+2. **Record the old names**, before you deploy, and keep the list. Only names under `/muster/`
+   move; the sign-in events' group does not, and stays in use:
+   ```bash
+   for s in ingestion archive processing web; do
+     aws cloudformation list-stack-resources --region REGION --stack-name <prefix>-<env>-$s --output text \
+       --query 'StackResourceSummaries[?ResourceType==`AWS::Logs::LogGroup` && starts_with(PhysicalResourceId, `/muster/`)].[PhysicalResourceId]'
+   done > ~/old-log-groups.txt
+   ```
+3. **Deploy at a quiet time**, with [configuration paused](#pausing-ingestion-and-configuration)
+   and no export running. Each function's permission moves to its new group a moment before the
+   function does, so a line written in between can be lost.
+4. **Check that new lines arrive** under `/muster/<prefix>/<env>/`.
+5. **Export the old groups, then delete them.** CloudWatch can take 12 hours to make a line
+   exportable, so wait at least 12 hours after the last line before
+   `aws logs create-export-task`, and check the export. Delete only names on your list, each only
+   once no stack holds it (the command below). They keep
+   their retention if you leave them, but the default-prefix installation for that environment
+   could not then be deployed, nor this one put back to its earlier version.
+
+Whether a stack still holds a group: this must answer that it does not exist.
+
+```bash
+aws cloudformation describe-stack-resources --region REGION --physical-resource-id <group name>
+```
+
+If the deploy fails and rolls back, a stack can leave its new groups behind, and the next try stops
+because they exist. Another stack may have finished, and its groups are in use. So delete a new
+group only when no stack holds it and its `aws:cloudformation:stack-id` tag
+(`aws logs list-tags-log-group`) is one of this installation's stacks. It may hold lines written
+before the rollback: if it holds any, wait and export it as in step 5 first.
 
 ## First-time setup after deploy
 
@@ -515,7 +598,7 @@ the caller's address, who made it (`personId` or `iamCaller`; see
 [What Muster records about people](#what-muster-records-about-people)), the route (`routeKey`, the
 route's template, such as `GET /v1/assets/{assetId}`), the status, Lambda's own status
 (`integrationStatus`: 429 when Lambda refused to run the function, `-` when the gateway answered
-without calling it), and the environment's name. It records no query string. What each call changed
+without calling it), and the installation's prefix and environment. It records no query string. What each call changed
 appears in the admin function's log as `audit` lines naming the actor: `user:<sub>` with the
 username for a person, where `<sub>` is the access log's `personId`, or the IAM ARN for the
 `/iam/v1` routes.
@@ -546,7 +629,7 @@ administrative activity to be recorded.
   and occasionally later. To see the deployed value:
   ```bash
   aws logs describe-log-groups --log-group-name-prefix /muster/<env>/api-access \
-    --query 'logGroups[].retentionInDays'
+    --query 'logGroups[?logGroupName==`/muster/<env>/api-access`].retentionInDays'
   ```
 - **Who can read it:** anyone with CloudWatch Logs read access to `/muster/<env>/api-access` in the
   account.
@@ -570,7 +653,7 @@ Leave `adminApi.iamRoutes` unset or `true` through the upgrade. Collector routes
 
 Muster's audit records are log lines in CloudWatch Logs:
 
-| What | Log group |
+| What | Log group ([with a prefix other than `muster`](#log-group-names-and-sharing-an-account), `/muster/<prefix>/<env>/…`) |
 |---|---|
 | What each administration call changed: `audit` lines naming the actor | `/muster/<env>/admin` |
 | Every CSV export that passed sign-in and role checks, started, finished or refused: `audit` lines | `/muster/<env>/export` (and `/muster/<env>/read`, which runs the same code) |
@@ -736,7 +819,7 @@ environment.
 4. [Remove](#remove) it: `scripts/deploy.sh infrastructure/config/sat.json destroy --all`. With
    `removalPolicy` `destroy` it removes everything: the stacks, tables, buckets (emptied first,
    which takes a few minutes after a run), user pools, functions, alarms and the function log
-   groups `/muster/test/...`.
+   groups `/muster/<prefix>/test/...`.
 
 The script always deletes its collector. If cleanup can't finish, the run fails and says what to
 delete by hand. It leaves two disabled sources (`smoke-test-a`, `smoke-test-b`; there is no source
@@ -1503,7 +1586,8 @@ aws dynamodb update-table --region REGION --table-name <prefix>-<env>-inventory-
 aws dynamodb delete-table --region REGION --table-name <prefix>-<env>-inventory-gN
 ```
 
-The log group needs its own proof; the table's does not cover it. All three commands must succeed.
+The log group needs its own proof; the table's does not cover it. (With a prefix other than
+`muster` it is `/muster/<prefix>/<env>/rebuild`; see [Log group names](#log-group-names-and-sharing-an-account).) All three commands must succeed.
 The first must print `0`: the processing stack no longer holds the log group (a deploy that
 stopped halfway can leave the runner deployed, and then its logs are not a leftover). The third's
 first line must equal the second's output, and its second line must start with `RebuildLogs`:
@@ -1939,7 +2023,8 @@ something the configuration keeps (see [The deployed-state check](#the-deployed-
   delivery source (statement `WebAccessLogDelivery`). That source's name was unique to the
   deleted stack, so only someone who deliberately made a source of that name in this account
   could write there; if you keep the bucket, remove that statement from its policy;
-- the log groups under `/muster/<env>/`, and `/aws/vendedlogs/<prefix>/<env>/people-auth-events`;
+- the log groups under `/muster/<env>/` (with a prefix other than `muster`,
+  `/muster/<prefix>/<env>/`), and `/aws/vendedlogs/<prefix>/<env>/people-auth-events`;
 - with `encryption.customerManagedKey`, the data key.
 
 So that nothing else is deleted, record their exact names **before** `cdk destroy`, and delete
@@ -1953,17 +2038,59 @@ REGION=$(jq -er .region "$CONFIG") && ENV=$(jq -er .environment "$CONFIG") &&
   P=$(jq -er '.namePrefix + "-" + .environment' "$CONFIG") && echo "removing $P in $REGION"
 RECORD=~/$P-retained.txt   # keep it until the removal is finished
 
-# 1. Record what the stacks keep. A stack you never deployed prints an error; ignore it.
-for s in storage ingestion archive processing web; do
-  aws cloudformation list-stack-resources --region "$REGION" --stack-name "$P-$s" --output text \
-    --query 'StackResourceSummaries[?contains([`AWS::DynamoDB::Table`, `AWS::Cognito::UserPool`, `AWS::S3::Bucket`, `AWS::Logs::LogGroup`, `AWS::KMS::Key`], ResourceType)].[ResourceType, PhysicalResourceId]'
-done > "$RECORD"
+# 1. Record what the stacks keep. Only this installation's: another's can have the same stack
+#    names, and its tags tell them apart. STACKS keeps their IDs. record takes a region too, for a
+#    copy. A stack is recorded whole or not at all.
+STACKS=~/$P-stacks.txt
+record() {
+  local region=${2:-$REGION} out id rows
+  if ! out=$(aws cloudformation describe-stacks --region "$region" --stack-name "$1" --output json 2>&1); then
+    [[ $out == *"Stack with id $1 does not exist"* ]] && { echo "$1: not deployed"; return 0; }
+    echo "$1: cannot be read: $out" >&2; return 1
+  fi
+  id=$(jq -er --slurpfile c "$CONFIG" '.Stacks[0] | select(([.Tags[] | {(.Key): .Value}] | add
+      | .["muster:prefix"] == $c[0].namePrefix and .["muster:environment"] == $c[0].environment)) | .StackId' <<<"$out") ||
+    { echo "$1: not this installation's" >&2; return 1; }
+  rows=$(aws cloudformation list-stack-resources --region "$region" --stack-name "$id" --output text \
+    --query 'StackResourceSummaries[?contains([`AWS::DynamoDB::Table`, `AWS::Cognito::UserPool`, `AWS::S3::Bucket`, `AWS::Logs::LogGroup`, `AWS::KMS::Key`], ResourceType)].[ResourceType, PhysicalResourceId]') ||
+    { echo "$1: its resources cannot be listed" >&2; return 1; }
+  [[ -z $rows ]] || echo "$rows" >> "$RECORD"
+  echo "$region $id" >> "$STACKS"
+}
+RECORDED=yes
+if [[ -s $STACKS ]]; then
+  echo "using the record made earlier: $STACKS, $RECORD"
+else
+  : > "$RECORD"
+  for s in storage ingestion archive processing web; do record "$P-$s" || RECORDED=no; done
+fi
+[[ $RECORDED == yes ]] || { rm -f "$STACKS" "$RECORD"; echo "not everything was recorded: go no further" >&2; }
 cat "$RECORD"
 
 # 2. Delete the stacks.
-scripts/deploy.sh "$CONFIG" destroy --all
+[[ $RECORDED == yes ]] && scripts/deploy.sh "$CONFIG" destroy --all
 
-# 3. Delete what the record names. Each line printed says what was deleted.
+# Every recorded stack must be deleted, by its ID (answering no to CDK is not an error), and no
+# stack may have its name now: a later deployment uses the same names for its own tables and logs.
+# CloudFormation forgets a deleted stack after 90 days, so $STACKS.gone keeps the first answer.
+all_gone() {
+  local region id name out
+  [[ -s $STACKS ]] || { echo "no stack was recorded" >&2; return 1; }
+  while read -r region id <&4; do
+    name=${id#*:stack/} name=${name%%/*}
+    out=$(aws cloudformation describe-stacks --region "$region" --stack-name "$name" --output json 2>&1) &&
+      { echo "a stack named $name exists" >&2; return 1; }
+    [[ $out == *"Stack with id $name does not exist"* ]] || { echo "$name cannot be read: $out" >&2; return 1; }
+    cmp -s "$STACKS" "$STACKS.gone" && continue
+    out=$(aws cloudformation describe-stacks --region "$region" --stack-name "$id" \
+      --query 'Stacks[0].StackStatus' --output text)
+    [[ $out == DELETE_COMPLETE ]] || { echo "$id is ${out:-unreadable}, not deleted" >&2; return 1; }
+  done 4< "$STACKS"
+  cp "$STACKS" "$STACKS.gone"
+}
+
+# 3. Delete what the record names, only once every stack is gone. Each line printed says what was
+#    deleted.
 delete_table() {
   aws dynamodb update-table --region "$REGION" --table-name "$1" --no-deletion-protection-enabled >/dev/null &&
     aws dynamodb delete-table --region "$REGION" --table-name "$1" >/dev/null && echo "deleted table $1"
@@ -1989,41 +2116,64 @@ delete_bucket() {  # every version and delete marker, 1,000 per request, then th
 delete_logs() {
   aws logs delete-log-group --region "$REGION" --log-group-name "$1" && echo "deleted log group $1"
 }
-while read -r type id <&3; do
-  case $type in
-    AWS::DynamoDB::Table) delete_table "$id" ;;
-    AWS::Cognito::UserPool) delete_pool "$id" ;;
-    AWS::S3::Bucket) delete_bucket "$id" ;;
-    AWS::Logs::LogGroup) delete_logs "$id" ;;
-    AWS::KMS::Key) echo "kept data key $id (see below)" ;;
-  esac
-done 3< "$RECORD"
+delete_recorded() {
+  all_gone || { echo "nothing deleted" >&2; return 1; }
+  while read -r type id <&3; do
+    case $type in
+      AWS::DynamoDB::Table) delete_table "$id" ;;
+      AWS::Cognito::UserPool) delete_pool "$id" ;;
+      AWS::S3::Bucket) delete_bucket "$id" ;;
+      AWS::Logs::LogGroup) delete_logs "$id" ;;
+      AWS::KMS::Key) echo "kept data key $id (see below)" ;;
+    esac
+  done 3< "$RECORD"
+}
+delete_recorded
 
 # 4. List what no stack held at the end: inventory generations retired from the configuration,
 #    a discarded rebuild's table and log group, and log groups Lambda made itself (the web
 #    deployment helper's). These only list; delete each one that is this deployment's by its
 #    exact name, with the functions above.
 aws dynamodb list-tables --region "$REGION" --query "TableNames[?starts_with(@, '$P-')]" --output text
-for prefix in "/muster/$ENV/" "/aws/lambda/$P-"; do
-  aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$prefix" \
-    --query 'logGroups[].logGroupName' --output text
+LOGS=$(jq -er 'if .namePrefix == "muster" then "/muster/\(.environment)/"
+  else "/muster/\(.namePrefix)/\(.environment)/" end' "$CONFIG")
+for prefix in "$LOGS" "/aws/lambda/$P-"; do   # a deeper name is another installation's: left out
+  aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$prefix" --output json |
+    jq -r --arg p "$prefix" '.logGroups[].logGroupName | select(ltrimstr($p) | contains("/") | not)'
 done
 ```
 
 Step 4 matches names by prefix, so it can also list another deployment's resources: one whose
-`<prefix>-<env>` starts the same way (`muster-prod` and `muster-prod-test`), or another
-deployment with the same `environment` name. That is why it only lists.
+`<prefix>-<env>` starts the same way (`muster-prod` and `muster-prod-test`), or, under
+`/muster/<env>/`, one with another prefix whose groups [moved](#log-group-names-and-sharing-an-account).
+That is why it only lists. Before you delete a log group it shows, see which stack made it: the
+answer must be a stack ID in `$STACKS`. A name is not enough, since names are used again.
 
-**A copy in this account** is part of the stacks above, in the copy's region: before step 2, add
-its record with `--region COPY-REGION --stack-name "$P-evidence-copy"` (`>> "$RECORD"`).
-`delete_bucket` works in any region.
+```bash
+aws logs list-tags-log-group --region "$REGION" --log-group-name NAME \
+  --query 'tags."aws:cloudformation:stack-id"' --output text
+```
 
-**A copy in another account** is removed from that account, with that account's credentials.
-Under `retain` its stack leaves the copy bucket and its access-log bucket, so record them first,
-the same way, with `--region COPY-REGION --stack-name "$P-evidence-copy"`. Then run
-`scripts/deploy.sh --copy infrastructure/config/prod.json destroy`,
-and delete the two recorded buckets with `delete_bucket BUCKET "$(jq -er .evidenceCopy.account
-infrastructure/config/prod.json)"`, which names the copy's account as their owner. A locked copy
+A group Lambda made itself (`/aws/lambda/…`) has no such tag. If this deployment's own groups moved
+in an upgrade and you kept the old ones, they are on the list you made then, not in this one.
+
+**A copy in this account** is part of the stacks above, in the copy's region: before step 2, also
+run `record "$P-evidence-copy" COPY-REGION`, and go on only if it reports no error. Step 3 then
+covers it; `delete_bucket` works in any
+region.
+
+**A copy in another account** is removed from that account, with that account's credentials, in a
+shell of its own. Under `retain` its stack leaves the copy bucket and its access-log bucket. Set
+the same variables, with `RECORD` and `STACKS` naming new files, and define the functions above.
+Then:
+
+1. `record "$P-evidence-copy" COPY-REGION`, going on only if it reports no error;
+2. `scripts/deploy.sh --copy infrastructure/config/prod.json destroy`;
+3. `all_gone`, now and again before any later attempt, and only if it reports nothing, delete the two recorded buckets with
+   `delete_bucket BUCKET "$(jq -er .evidenceCopy.account infrastructure/config/prod.json)"`, which
+   names the copy's account as their owner.
+
+A locked copy
 cannot be emptied until its lock runs out.
 
 **A kept copy is emptied by hand, or kept.** Muster never makes a retained copy bucket deletable:

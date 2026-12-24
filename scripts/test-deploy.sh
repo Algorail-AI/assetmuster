@@ -634,7 +634,7 @@ dep "$C/staging.json" run smoke-restore.sh "$C/dev.json"; refused "smoke-restore
 
 # ---- The real operator scripts refuse a checked configuration outside a prepared copy.
 mkdir -p "$TMP/ops/scripts" "$TMP/ops/infrastructure"
-for s in restore.sh smoke-rebuild.sh smoke-restore.sh; do cp "$HERE/$s" "$TMP/ops/scripts/"; done
+for s in restore.sh smoke-rebuild.sh smoke-restore.sh log-names.sh; do cp "$HERE/$s" "$TMP/ops/scripts/"; done
 cfg "$C/ops-retain.json" '.processing = {enabled: true}'
 cfg "$C/ops-destroy.json" '.processing = {enabled: true} | .removalPolicy = "destroy"'
 cfg "$C/ops-norepo.json" '.processing = {enabled: true} | del(.deployRepository)'

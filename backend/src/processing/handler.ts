@@ -9,6 +9,7 @@ import { S3Client } from '@aws-sdk/client-s3';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import type { DynamoDBBatchResponse, DynamoDBRecord, DynamoDBStreamEvent } from 'aws-lambda';
 import { loadConfig } from '../config.js';
+import { installation } from '../installation.js';
 import { createLogger, type Logger } from '../logging.js';
 import { documentClient } from '../store/dynamo.js';
 import { mapLimit } from '../sweep.js';
@@ -76,7 +77,7 @@ function fromEnvironment() {
       control: config.controlTable,
       evidenceBucket: config.evidenceBucket,
     }),
-    metrics: processingEmfWriter(config.environment),
+    metrics: processingEmfWriter(installation()),
     observationHotDays: config.observationHotDays,
     now: () => new Date(),
   });

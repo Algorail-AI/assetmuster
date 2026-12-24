@@ -111,10 +111,12 @@ SHARDS=$(jq -r .rebuild.shards "$TMP/base.json")
 # settle: wait until no stack of the deployment has an operation in progress (an interrupted
 # deploy leaves CloudFormation finishing on its own). Up to 30 minutes.
 settle() {
-  local st
+  local st s own=''
+  # By exact name: another installation's stacks can begin the same way.
+  for s in storage ingestion archive processing web evidence-copy; do own+="${own:+ || }StackName=='$PREFIX-$ENVIRONMENT-$s'"; done
   for _ in $(seq 1 180); do
     st=$(aws cloudformation describe-stacks --region "$REGION" \
-      --query "Stacks[?starts_with(StackName, '$PREFIX-$ENVIRONMENT-')].StackStatus" --output text 2>/dev/null) || st=UNKNOWN
+      --query "Stacks[?$own].StackStatus" --output text 2>/dev/null) || st=UNKNOWN
     [[ "$st" != *_IN_PROGRESS* && "$st" != UNKNOWN ]] && return 0
     sleep 10
   done

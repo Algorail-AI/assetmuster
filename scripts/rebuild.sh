@@ -48,6 +48,8 @@
 # safety refusal (nothing was changed), 3 a restore finished this stage's phases and waits for
 # the other stage's deploy.
 set -uo pipefail
+# shellcheck source=scripts/log-names.sh
+source "$(dirname "${BASH_SOURCE[0]}")/log-names.sh" || exit 2
 
 QUIESCE_SECONDS=900
 IDLE_SECONDS=300
@@ -227,7 +229,7 @@ if [[ "$MODE" == repair ]]; then
     uncopied=$(decisions_uncopied) || die "cannot count the decisions not yet copied to S3"
     if [[ "$uncopied" == 0 ]]; then echo "rebuild: every decision is in S3"; break; fi
     ((SECONDS < drain_deadline)) ||
-      die "$uncopied decisions are still not copied to S3 after $((DRAIN_SECONDS / 60)) minutes; see the decision-archive sweep's log group /muster/$ENVIRONMENT/decisionarchive and the processing-archive-mismatches alarm (a copy that differs never leaves its shard), then run this again"
+      die "$uncopied decisions are still not copied to S3 after $((DRAIN_SECONDS / 60)) minutes; see the decision-archive sweep's log group $(log_group decisionarchive) and the processing-archive-mismatches alarm (a copy that differs never leaves its shard), then run this again"
     echo "rebuild: waiting for the decision-archive sweep: $uncopied decisions not yet copied to S3"
     sleep "$DRAIN_POLL_SECONDS"
   done

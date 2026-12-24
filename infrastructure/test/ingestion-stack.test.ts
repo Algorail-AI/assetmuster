@@ -164,6 +164,7 @@ describe('ingestion stack', () => {
       integrationStatus: '$context.integrationStatus',
       protocol: '$context.protocol',
       responseLength: '$context.responseLength',
+      prefix: 'muster',
       environment: 'test',
     });
   });
@@ -181,7 +182,10 @@ describe('ingestion stack', () => {
         MetricNamespace: 'Muster/Read',
         MetricName: 'GatewayRefusals',
         MetricValue: '1',
-        Dimensions: [{ Key: 'Environment', Value: '$.environment' }],
+        Dimensions: [
+          { Key: 'Prefix', Value: '$.prefix' },
+          { Key: 'Environment', Value: '$.environment' },
+        ],
       },
     ]);
     // A 429 the gateway gave without calling Lambda, on exactly the read function's routes.
@@ -233,7 +237,10 @@ describe('ingestion stack', () => {
       AlarmName: 'muster-test-read-gateway-refusals',
       Namespace: 'Muster/Read',
       MetricName: 'GatewayRefusals',
-      Dimensions: [{ Name: 'Environment', Value: 'test' }],
+      Dimensions: [
+        { Name: 'Environment', Value: 'test' },
+        { Name: 'Prefix', Value: 'muster' },
+      ],
       Statistic: 'Sum',
       Period: 300,
       Threshold: 1,

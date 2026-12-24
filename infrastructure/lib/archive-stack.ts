@@ -8,7 +8,12 @@ import { SqsDlq } from 'aws-cdk-lib/aws-lambda-event-sources';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import type { Construct } from 'constructs';
-import { EVIDENCE_COPY_RULE_ID, type DeploymentConfig } from './config.js';
+import {
+  EVIDENCE_COPY_RULE_ID,
+  installationSettings,
+  metricDimensions,
+  type DeploymentConfig,
+} from './config.js';
 import { musterFunction } from './function.js';
 import { evidenceGrant, evidenceSettings } from './evidence-access.js';
 import type { StorageStack } from './storage-stack.js';
@@ -71,7 +76,7 @@ export class ArchiveStack extends Stack {
       'archive/handler.ts',
       config,
       {
-        MUSTER_ENVIRONMENT: config.environment,
+        ...installationSettings(config),
         MUSTER_OBSERVATIONS_TABLE: table.tableName,
         MUSTER_CONTROL_TABLE: control.tableName,
         ...evidenceSettings(storage.evidenceBucket.bucketName),
@@ -237,7 +242,7 @@ export class ArchiveStack extends Stack {
       new cloudwatch.Metric({
         namespace: ARCHIVE_METRIC_NAMESPACE,
         metricName,
-        dimensionsMap: { Environment: config.environment },
+        dimensionsMap: metricDimensions(config),
         statistic,
         period: Duration.hours(1),
       });
@@ -330,7 +335,7 @@ export class ArchiveStack extends Stack {
       'evidence-copy/check-handler.ts',
       config,
       {
-        MUSTER_ENVIRONMENT: config.environment,
+        ...installationSettings(config),
         ...evidenceSettings(storage.evidenceBucket.bucketName),
         MUSTER_COPY_RULE_ID: EVIDENCE_COPY_RULE_ID,
         MUSTER_COPY_BUCKET_ARN: `arn:${this.partition}:s3:::${copy.bucketName}`,
@@ -404,7 +409,7 @@ export class ArchiveStack extends Stack {
       metric: new cloudwatch.Metric({
         namespace: EVIDENCE_COPY_METRIC_NAMESPACE,
         metricName: 'EvidenceCopyHealthy',
-        dimensionsMap: { Environment: config.environment },
+        dimensionsMap: metricDimensions(config),
         statistic: 'Minimum',
         period: Duration.hours(1),
       }),

@@ -22,7 +22,7 @@ import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as s3assets from 'aws-cdk-lib/aws-s3-assets';
 import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 import type { Construct } from 'constructs';
-import type { DeploymentConfig } from './config.js';
+import { logGroupName, type DeploymentConfig } from './config.js';
 import { retentionFor } from './function.js';
 import { INGEST_SCOPE, type IngestionStack } from './ingestion-stack.js';
 import { WEB_LOG_PREFIX, webAccessLogs } from './web-logs.js';
@@ -233,7 +233,7 @@ export class WebStack extends Stack {
     // distribution, the basic execution policy) are not made, and the policy below is all it has.
     const prefix = webAssetPrefix(config);
     const helperLogs = new awslogs.LogGroup(this, 'FilesHelperLogs', {
-      logGroupName: `/muster/${config.environment}/websitefiles`,
+      logGroupName: logGroupName(config, 'websitefiles'),
       retention: retentionFor(config.logging.retentionDays),
       // Under retain, kept on delete and replacement, but removed when the update that creates it
       // rolls back (RetainExceptOnCreate): a group left behind would stop the next try, which

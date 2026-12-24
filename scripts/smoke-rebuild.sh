@@ -32,6 +32,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/log-names.sh
+source "$ROOT/scripts/log-names.sh" || exit 2
 PASS=0
 FAIL=0
 PAUSED=0 # 1 once the paused deployment may have started
@@ -151,7 +153,7 @@ if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" 
 elif ! grep -q ResourceNotFoundException <<<"$left"; then
   die "cannot tell whether $TARGET exists: ${left:0:160}"
 fi
-RUNNER_LOGS="/muster/$ENVIRONMENT/rebuild"
+RUNNER_LOGS="$(log_group rebuild)"
 # Counts use JSON output: with text output the CLI applies the query to each page, so a count
 # would print once per page.
 left=$(aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$RUNNER_LOGS" \

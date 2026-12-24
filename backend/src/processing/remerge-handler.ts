@@ -5,6 +5,7 @@
 import { S3Client } from '@aws-sdk/client-s3';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { loadConfig } from '../config.js';
+import { installation } from '../installation.js';
 import { createLogger } from '../logging.js';
 import { documentClient } from '../store/dynamo.js';
 import { processingEmfWriter } from './metrics.js';
@@ -29,7 +30,7 @@ function fromEnvironment() {
       control: config.controlTable,
       evidenceBucket: config.evidenceBucket,
     }),
-    metrics: processingEmfWriter(config.environment),
+    metrics: processingEmfWriter(installation()),
     log: createLogger({ service: 'remerge' }),
     now: () => new Date(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

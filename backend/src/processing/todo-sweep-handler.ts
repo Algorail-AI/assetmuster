@@ -7,6 +7,7 @@
  * run's hard stop, and the bookkeeping's, which do not. Every request is bounded either way.
  */
 import { loadConfig } from '../config.js';
+import { installation } from '../installation.js';
 import { createLogger } from '../logging.js';
 import { DynamoPendingIndex, DynamoSweepCheckpoints } from '../store/dynamo.js';
 import { processingEmfWriter } from './metrics.js';
@@ -48,7 +49,7 @@ function fromEnvironment() {
       { objectReadTimeoutMs: OBJECT_READ_TIMEOUT_MS },
     ),
     hardStop,
-    metrics: processingEmfWriter(config.environment),
+    metrics: processingEmfWriter(installation()),
     log: createLogger({ service: 'todosweep' }),
     now: () => new Date(),
     observationHotDays: config.observationHotDays,

@@ -263,6 +263,18 @@ def tables($s; $sel):
 
 # ---- Rules 2 and 3, for the stacks this deploy changes: nothing stateful leaves, is replaced, or
 # becomes deletable silently.
+# Log groups are renamed together (a name prefix's groups move at once), so one override covers a
+# stack's: a renamed group that is not retained on both sides is deleted with its lines.
+def loggroups($s; $sel):
+  $s.stacks[] | select(.described != null and selected($sel)) | . as $st
+  | (.proposed.Resources // {}) as $new
+  | [.deployed | entries[] | select(.value.Type == "AWS::Logs::LogGroup") | . as $r | ($new[$r.key] // null)
+     | select(. != null and (.Properties.LogGroupName // null) != ($r.value.Properties.LogGroupName // null)
+         and ((replacement | retaining) and ($r.value | replacement | retaining) | not))
+     | "\($r.key)\($r.value | physical)"] as $lost
+  | if ($lost | length) > 0 then
+      {need: "\($st.short)/LogGroups:rename", text: "\($st.name) would rename log groups, which deletes the old ones and every line in them: \($lost | join(", "))"}
+    else empty end;
 def resources($s; $sel):
   $s.stacks[] | select(.described != null and selected($sel)) | . as $st
   | (.proposed.Resources // {}) as $new
@@ -362,7 +374,7 @@ def printable: gsub("[[:cntrl:]]"; "?");
 | ($s.others //= [])
 | . as $s
 | selection($s) as $sel
-| [if $s.command == "deploy" then ownership($s), statuses($s), paused($s), tables($s; $sel), marking($s; $sel), resources($s; $sel), redirect($s; $sel), iam($s; $sel)
+| [if $s.command == "deploy" then ownership($s), statuses($s), paused($s), tables($s; $sel), marking($s; $sel), resources($s; $sel), loggroups($s; $sel), redirect($s; $sel), iam($s; $sel)
    else ownership($s), statuses($s), destroy($s; $sel) end] as $reasons
 | [$reasons[] | .note // empty] as $told
 | [$reasons[] | select(.note == null)] as $reasons

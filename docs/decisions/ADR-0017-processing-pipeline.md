@@ -1093,7 +1093,8 @@ generation it read. Overlapping runs are safe, because every step is conditional
 
 **Re-merge pass**, as in section 7.
 
-**Metrics** (EMF, namespace `Muster/Processing`, no dimensions beyond the metric name), 19
+**Metrics** (EMF, namespace `Muster/Processing`, one total per installation: the only dimensions
+are `Prefix` and `Environment`, so installations sharing an account never share a series), 19
 series:
 - resolutions: new, matched, parked;
 - parked for the source limit;
