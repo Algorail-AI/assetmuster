@@ -2039,33 +2039,54 @@ REGION=$(jq -er .region "$CONFIG") && ENV=$(jq -er .environment "$CONFIG") &&
 RECORD=~/$P-retained.txt   # keep it until the removal is finished
 
 # 1. Record what the stacks keep. Only this installation's: another's can have the same stack
-#    names, and its tags tell them apart. STACKS keeps their IDs. Each takes a region too, for a copy.
-STACKS=~/$P-stacks.txt; : > "$RECORD"; : > "$STACKS"
+#    names, and its tags tell them apart. STACKS keeps their IDs. record takes a region too, for a
+#    copy. A stack is recorded whole or not at all.
+STACKS=~/$P-stacks.txt
 record() {
-  local region=${2:-$REGION} id
-  id=$(aws cloudformation describe-stacks --region "$region" --stack-name "$1" --output json |
-    jq -er --slurpfile c "$CONFIG" '.Stacks[0] | select(([.Tags[] | {(.Key): .Value}] | add
-      | .["muster:prefix"] == $c[0].namePrefix and .["muster:environment"] == $c[0].environment)) | .StackId') ||
-    { echo "$1: not deployed, or not this installation's; not recorded" >&2; return 1; }
-  aws cloudformation list-stack-resources --region "$region" --stack-name "$id" --output text \
-    --query 'StackResourceSummaries[?contains([`AWS::DynamoDB::Table`, `AWS::Cognito::UserPool`, `AWS::S3::Bucket`, `AWS::Logs::LogGroup`, `AWS::KMS::Key`], ResourceType)].[ResourceType, PhysicalResourceId]' \
-    >> "$RECORD" && echo "$region $id" >> "$STACKS"
+  local region=${2:-$REGION} out id rows
+  if ! out=$(aws cloudformation describe-stacks --region "$region" --stack-name "$1" --output json 2>&1); then
+    [[ $out == *"Stack with id $1 does not exist"* ]] && { echo "$1: not deployed"; return 0; }
+    echo "$1: cannot be read: $out" >&2; return 1
+  fi
+  id=$(jq -er --slurpfile c "$CONFIG" '.Stacks[0] | select(([.Tags[] | {(.Key): .Value}] | add
+      | .["muster:prefix"] == $c[0].namePrefix and .["muster:environment"] == $c[0].environment)) | .StackId' <<<"$out") ||
+    { echo "$1: not this installation's" >&2; return 1; }
+  rows=$(aws cloudformation list-stack-resources --region "$region" --stack-name "$id" --output text \
+    --query 'StackResourceSummaries[?contains([`AWS::DynamoDB::Table`, `AWS::Cognito::UserPool`, `AWS::S3::Bucket`, `AWS::Logs::LogGroup`, `AWS::KMS::Key`], ResourceType)].[ResourceType, PhysicalResourceId]') ||
+    { echo "$1: its resources cannot be listed" >&2; return 1; }
+  [[ -z $rows ]] || echo "$rows" >> "$RECORD"
+  echo "$region $id" >> "$STACKS"
 }
-for s in storage ingestion archive processing web; do record "$P-$s"; done
+RECORDED=yes
+if [[ -s $STACKS ]]; then
+  echo "using the record made earlier: $STACKS, $RECORD"
+else
+  : > "$RECORD"
+  for s in storage ingestion archive processing web; do record "$P-$s" || RECORDED=no; done
+fi
+[[ $RECORDED == yes ]] || { rm -f "$STACKS" "$RECORD"; echo "not everything was recorded: go no further" >&2; }
 cat "$RECORD"
 
 # 2. Delete the stacks.
-scripts/deploy.sh "$CONFIG" destroy --all
+[[ $RECORDED == yes ]] && scripts/deploy.sh "$CONFIG" destroy --all
 
-# Every recorded stack must be deleted, by its ID (answering no to CDK is not an error).
+# Every recorded stack must be deleted, by its ID (answering no to CDK is not an error), and no
+# stack may have its name now: a later deployment uses the same names for its own tables and logs.
+# CloudFormation forgets a deleted stack after 90 days, so $STACKS.gone keeps the first answer.
 all_gone() {
-  local region id status
+  local region id name out
   [[ -s $STACKS ]] || { echo "no stack was recorded" >&2; return 1; }
   while read -r region id <&4; do
-    status=$(aws cloudformation describe-stacks --region "$region" --stack-name "$id" \
+    name=${id#*:stack/} name=${name%%/*}
+    out=$(aws cloudformation describe-stacks --region "$region" --stack-name "$name" --output json 2>&1) &&
+      { echo "a stack named $name exists" >&2; return 1; }
+    [[ $out == *"Stack with id $name does not exist"* ]] || { echo "$name cannot be read: $out" >&2; return 1; }
+    cmp -s "$STACKS" "$STACKS.gone" && continue
+    out=$(aws cloudformation describe-stacks --region "$region" --stack-name "$id" \
       --query 'Stacks[0].StackStatus' --output text)
-    [[ $status == DELETE_COMPLETE ]] || { echo "$id is ${status:-unreadable}, not deleted" >&2; return 1; }
+    [[ $out == DELETE_COMPLETE ]] || { echo "$id is ${out:-unreadable}, not deleted" >&2; return 1; }
   done 4< "$STACKS"
+  cp "$STACKS" "$STACKS.gone"
 }
 
 # 3. Delete what the record names, only once every stack is gone. Each line printed says what was
@@ -2137,7 +2158,8 @@ A group Lambda made itself (`/aws/lambda/…`) has no such tag. If this deployme
 in an upgrade and you kept the old ones, they are on the list you made then, not in this one.
 
 **A copy in this account** is part of the stacks above, in the copy's region: before step 2, also
-run `record "$P-evidence-copy" COPY-REGION`. Step 3 then covers it; `delete_bucket` works in any
+run `record "$P-evidence-copy" COPY-REGION`, and go on only if it reports no error. Step 3 then
+covers it; `delete_bucket` works in any
 region.
 
 **A copy in another account** is removed from that account, with that account's credentials, in a
@@ -2145,9 +2167,9 @@ shell of its own. Under `retain` its stack leaves the copy bucket and its access
 the same variables, with `RECORD` and `STACKS` naming new files, and define the functions above.
 Then:
 
-1. `record "$P-evidence-copy" COPY-REGION`;
+1. `record "$P-evidence-copy" COPY-REGION`, going on only if it reports no error;
 2. `scripts/deploy.sh --copy infrastructure/config/prod.json destroy`;
-3. `all_gone`, and only if it reports nothing, delete the two recorded buckets with
+3. `all_gone`, now and again before any later attempt, and only if it reports nothing, delete the two recorded buckets with
    `delete_bucket BUCKET "$(jq -er .evidenceCopy.account infrastructure/config/prod.json)"`, which
    names the copy's account as their owner.
 

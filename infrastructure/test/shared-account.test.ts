@@ -34,7 +34,7 @@ const base = {
 
 type Resource = { Type: string; Properties?: Record<string, unknown> };
 interface Installation {
-  resources: { stack: string; id: string; resource: Resource }[];
+  resources: { region: string; resource: Resource }[];
   exports: string[];
 }
 
@@ -48,8 +48,8 @@ function build(namePrefix: string, extra: Record<string, unknown> = {}): Install
       Resources: Record<string, Resource>;
       Outputs?: Record<string, { Export?: { Name: unknown } }>;
     };
-    for (const [id, resource] of Object.entries(t.Resources))
-      out.resources.push({ stack: stack.stackName, id, resource });
+    for (const resource of Object.values(t.Resources))
+      out.resources.push({ region: stack.region, resource });
     for (const o of Object.values(t.Outputs ?? {}))
       if (o.Export) out.exports.push(JSON.stringify(o.Export.Name));
   }
@@ -69,16 +69,16 @@ const LOCAL = new Set([
   'AWS::CloudWatch::Alarm MetricName',
 ]);
 
-/** A name as CloudFormation would build it in the one account and region both installations use. */
-const PSEUDO: Record<string, string> = {
-  'AWS::AccountId': base.account,
-  'AWS::Region': base.region,
-  'AWS::Partition': 'aws',
-};
-function resolved(v: unknown): unknown {
-  if (Array.isArray(v)) return v.map(resolved);
+/** A name as CloudFormation would build it in the account both installations use, in `region`. */
+function resolved(v: unknown, region: string): unknown {
+  const PSEUDO: Record<string, string> = {
+    'AWS::AccountId': base.account,
+    'AWS::Region': region,
+    'AWS::Partition': 'aws',
+  };
+  if (Array.isArray(v)) return v.map((x) => resolved(x, region));
   if (v === null || typeof v !== 'object') return v;
-  const o = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolved(x)]));
+  const o = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolved(x, region)]));
   if (typeof o.Ref === 'string' && o.Ref in PSEUDO) return PSEUDO[o.Ref];
   const join = o['Fn::Join'] as [string, unknown[]] | undefined;
   if (join?.[1].every((x) => typeof x === 'string')) return join[1].join(join[0]);
@@ -93,14 +93,14 @@ function resolved(v: unknown): unknown {
  * account or region is fixed too: both installations share those.
  */
 const names = (i: Pick<Installation, 'resources'>) =>
-  i.resources.flatMap(({ resource: { Type, Properties = {} } }) =>
+  i.resources.flatMap(({ region, resource: { Type, Properties = {} } }) =>
     Object.entries({
       ...Properties,
       // The one name CloudFormation nests.
       ...(Properties.ResponseHeadersPolicyConfig as object | undefined),
     })
       .filter(([key, v]) => /(^Name|Name|^Domain)$/.test(key) && !LOCAL.has(`${Type} ${key}`) && v)
-      .map(([key, v]) => `${Type} ${key} ${JSON.stringify(resolved(v))}`)
+      .map(([key, v]) => `${Type} ${key} ${JSON.stringify(resolved(v, region))}`)
       // A reference to another resource of the same stack is not a fixed name.
       .filter((n) => !/"Ref":"(?!AWS::)|"Fn::GetAtt"/.test(n)),
   );
@@ -148,13 +148,17 @@ describe('two installations sharing an account, region and environment name', ()
   }, 240_000);
 
   it('would see a shared name, one built from the account or nested included', () => {
-    const seen = (Type: string, Properties: Record<string, unknown>) =>
-      names({ resources: [{ stack: 's', id: 'r', resource: { Type, Properties } }] });
+    const seen = (Type: string, Properties: Record<string, unknown>, region = base.region) =>
+      names({ resources: [{ region, resource: { Type, Properties } }] });
     const written = [
       'logs-123456789012',
       { 'Fn::Sub': 'logs-${AWS::AccountId}' },
       { 'Fn::Join': ['-', ['logs', { Ref: 'AWS::AccountId' }]] },
     ].map((BucketName) => seen('AWS::S3::Bucket', { BucketName }));
+    // A stack in the copy's region builds its names from that region.
+    expect(
+      seen('AWS::S3::Bucket', { BucketName: { 'Fn::Sub': 'c-${AWS::Region}' } }, 'us-west-2'),
+    ).toEqual(['AWS::S3::Bucket BucketName "c-us-west-2"']);
     // One bucket, however its name is written.
     for (const w of written) expect(w).toEqual(['AWS::S3::Bucket BucketName "logs-123456789012"']);
     expect(
@@ -256,7 +260,7 @@ describe('the shared rules', () => {
     const scripts = new URL('../../scripts/', import.meta.url);
     const named = readdirSync(scripts)
       .filter((f) => f.endsWith('.sh') && !f.startsWith('test-') && f !== 'log-names.sh')
-      .filter((f) => /["' ]\/muster\//.test(readFileSync(new URL(f, scripts), 'utf8')));
+      .filter((f) => /(^|[^\w<>.{}-])\/muster\//m.test(readFileSync(new URL(f, scripts), 'utf8')));
     expect(named).toEqual([]);
   });
 
