@@ -31,6 +31,7 @@ done
 fresh_state; STUB_UNTAGGED=storage run "$TMPD/cfg.json" --run-id s8 --yes
 refuses "a stack without tags is refused, saying how it gets them" "gets them from its next deploy"
 fresh_state; STUB_UNREADABLE=storage run "$TMPD/cfg.json" --run-id s9 --yes; refuses "a storage stack that cannot be read is refused" "cannot read stack muster-dev-storage"
+[[ "$out" == *"cannot restore: every stack must be readable"* ]] || bad "an unreadable stack is not named as the reason: $out"
 fresh_state; STUB_ABSENT="storage web" run "$TMPD/cfg.json" --run-id s10 --yes; refuses "a deployment without a storage stack is refused" "stack muster-dev-storage does not exist"
 fresh_state; STUB_STACK_STATUS=archive=UPDATE_IN_PROGRESS run "$TMPD/cfg.json" --run-id s11 --yes; refuses "a deploy under way is refused" "muster-dev-archive is UPDATE_IN_PROGRESS"
 fresh_state; STUB_STACK_STATUS=storage=UPDATE_ROLLBACK_FAILED run "$TMPD/cfg.json" --run-id s12 --yes; refuses "a deploy that failed half-way is refused" "muster-dev-storage is UPDATE_ROLLBACK_FAILED"
@@ -170,9 +171,15 @@ fresh_state; cfg '.rebuild.shards = 32'
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id i12 --yes --confirm --until inventory --prewarm
 rewind i12 warmed observations; deployed_at i12 inventory; run "$TMPD/cfg.json" --run-id i12 --yes --confirm
 [[ $rc -eq 2 && "$out" == *"not where run i12 left it"* ]] && unchanged && ok "nothing is pre-warmed over another stage" || bad "pre-warm stage ($rc): $out"
+deployed_at i12 observations; cp "$(state i12)/inventory.json" "$TMPD/other-inventory.json"
+STUB_WHEN='dynamodb describe-continuous-backups *' STUB_DO='cp "$OTHER" "$DEPLOYED/storage.json"' OTHER="$TMPD/other-inventory.json" run "$TMPD/cfg.json" --run-id i12 --yes --confirm
+[[ $rc -eq 2 && "$out" == *"not where run i12 left it"* ]] && unchanged && ok "nor over one that came in just before it" || bad "pre-warm, late deploy ($rc): $out"
 cfg; fresh_state; run "$TMPD/cfg.json" --run-id i13 --yes --until inventory
 rewind i13 inventory-stage inventory; deployed_at i13 switch; run "$TMPD/cfg.json" --run-id i13 --yes
 [[ $rc -eq 2 && "$out" == *"not where run i13 left it"* ]] && unchanged && ok "the inventory stage does not run over another stage" || bad "inventory stage ($rc): $out"
+# A runner that does not answer is not taken for one that a switch begun before has removed.
+fresh_state; run "$TMPD/cfg.json" --run-id i17 --yes --until inventory; STUB_STATUS=error run "$TMPD/cfg.json" --run-id i17 --yes
+[[ $rc -eq 1 && "$out" == *"cannot read run i17's status"* ]] && unchanged && ok "nor is the switch deployed while the runner cannot be asked whether it is done" || bad "unread status ($rc): $out"
 fresh_state; STUB_FAIL=freeze run "$TMPD/cfg.json" --run-id i5 --yes
 [[ $rc -eq 1 && "$(cat "$(state i5)/deployed")" == "base freeze" ]] && ok "a failed first deploy counts as begun" || bad "deployed record ($rc)"
 run "$TMPD/cfg.json" --run-id i5 --yes --until inventory; [[ $rc -eq 0 ]] && ok "and its run resumes" || bad "resume after a failed freeze ($rc): $out"
@@ -222,10 +229,12 @@ done
 fresh_state; run "$TMPD/cfg.json" --run-id j8 --yes; run "$TMPD/cfg.json" --run-id j8 --yes
 [[ $rc -eq 0 && "$out" == *"switched"* ]] && unchanged && ok "a finished run can be run again, and changes nothing" || bad "finished again ($rc): $out"
 now_at {storage,ingestion,archive,processing}='j8/switch:.inventory={tableGeneration:3,retainedGenerations:[1,2]}'; run "$TMPD/cfg.json" --run-id j8 --yes
-[[ "$out" != *"restore: switched"* ]] && stopped_at "a finished run does not hand back its switch.json after a later switch" "switch.json is out of date"
+if [[ "$out" != *"restore: switched"* ]]; then stopped_at "a finished run does not hand back its switch.json after a later switch" "switch.json is out of date"
+else bad "run again ($rc): $out"; fi
 # The switch must be there whole, whatever the run's record says of the last deploy.
 fresh_state; run "$TMPD/cfg.json" --run-id j11 --yes; echo "inventory switch" > "$(state j11)/deployed"; deployed_at j11 inventory; run "$TMPD/cfg.json" --run-id j11 --yes
-[[ "$out" != *"restore: switched"* ]] && stopped_at "nor one of a switch that is not, or only partly, deployed" "switch.json is out of date"
+if [[ "$out" != *"restore: switched"* ]]; then stopped_at "nor one of a switch that is not, or only partly, deployed" "switch.json is out of date"
+else bad "run again ($rc): $out"; fi
 # With the switched file in place, the run is still the same run.
 fresh_state; run "$TMPD/cfg.json" --run-id j9 --yes; cp "$(state j9)/switch.json" "$TMPD/cfg2.json"; run "$TMPD/cfg2.json" --run-id j9 --yes
 [[ $rc -eq 0 && "$out" == *"$TMPD/cfg2.json is that configuration already"* ]] && unchanged && ok "a run that wrote your file is recognized by it" || bad "switched file ($rc): $out"
@@ -252,15 +261,14 @@ cmp -s "$TMPD/was" "$D/run.json" && ok "and its other record stays as it was" ||
 # A run an older version of this script started has no run.json: it is not taken for a new one.
 fresh_state; mkdir -p "$(state old)"; cp "$TMPD/cfg.json" "$(state old)/base.json"; cp "$TMPD/cfg.json" "$(state old)/freeze.json"; echo muster-dev-control-pitr-old > "$(state old)/scratch-created"
 before=$(cd "$(state old)" && cksum *); run "$TMPD/cfg.json" --run-id old --yes
-[[ "$out" == *"scratch table muster-dev-control-pitr-old "*"nothing proves"* && "$(cd "$(state old)" && cksum *)" == "$before" ]] && stopped_at "an older version's run is refused, and its folder left as it is" "an older version of this script started it"
-# A disk that is full stops the run at the step it could not record. /dev/full refuses every write.
-if [[ -e /dev/full ]]; then
-  fresh_state; STUB_WHEN='PNPM freeze.json *cdk deploy*' STUB_DO='ln -s /dev/full "$(dirname "$MUSTER_CONFIG")/steps"' run "$TMPD/cfg.json" --run-id k2 --yes
-  [[ $rc -eq 1 && "$out" == *"freeze is done, but cannot be recorded"* && "$(deploys)" == "freeze.json " ]] && ok "a step that cannot be recorded stops the run" || bad "full disk, steps ($rc): $out"
-  fresh_state; STUB_WHEN='PNPM freeze.json *cdk deploy*' STUB_DO='ln -s /dev/full "$(dirname "$MUSTER_CONFIG")/frozen-at.new"' run "$TMPD/cfg.json" --run-id k3 --yes
-  [[ $rc -eq 1 && "$out" == *"cannot record when the freeze ended"* && ! -e "$(state k3)/frozen-at" ]] && ok "nor does it go on without the time of the freeze" || bad "full disk, frozen-at ($rc): $out"
-  fresh_state; STUB_WHEN='PNPM freeze.json *cdk diff*' STUB_DO='ln -s /dev/full "$(dirname "$MUSTER_CONFIG")/deployed.new"' run "$TMPD/cfg.json" --run-id k4 --yes
-  [[ $rc -eq 2 && "$out" == *"nothing was changed by this step"* ]] && unchanged && ok "nor does it deploy what it cannot record" || bad "full disk, deployed ($rc): $out"
-fi
+if [[ "$out" == *"scratch table muster-dev-control-pitr-old "*"nothing proves"* && "$(cd "$(state old)" && cksum *)" == "$before" ]]; then stopped_at "an older version's run is refused, and its folder left as it is" "an older version of this script started it"
+else bad "run again ($rc): $out"; fi
+# A record that cannot be written (a full disk; here, a folder in its place) stops the run at that step.
+fresh_state; STUB_WHEN='PNPM freeze.json *cdk deploy*' STUB_DO='mkdir "$(dirname "$MUSTER_CONFIG")/steps"' run "$TMPD/cfg.json" --run-id k2 --yes
+[[ $rc -eq 1 && "$out" == *"freeze is done, but cannot be recorded"* && "$(deploys)" == "freeze.json " ]] && ok "a step that cannot be recorded stops the run" || bad "unwritable steps ($rc): $out"
+fresh_state; STUB_WHEN='PNPM freeze.json *cdk deploy*' STUB_DO='mkdir "$(dirname "$MUSTER_CONFIG")/frozen-at.new"' run "$TMPD/cfg.json" --run-id k3 --yes
+[[ $rc -eq 1 && "$out" == *"cannot record when the freeze ended"* && ! -e "$(state k3)/frozen-at" ]] && ok "nor does it go on without the time of the freeze" || bad "unwritable frozen-at ($rc): $out"
+fresh_state; STUB_WHEN='PNPM freeze.json *cdk diff*' STUB_DO='mkdir "$(dirname "$MUSTER_CONFIG")/deployed.new"' run "$TMPD/cfg.json" --run-id k4 --yes
+[[ $rc -eq 2 && "$out" == *"nothing was changed by this step"* ]] && unchanged && ok "nor does it deploy what it cannot record" || bad "unwritable deployed ($rc): $out"
 
 finish "restore state"

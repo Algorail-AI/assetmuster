@@ -142,7 +142,9 @@ case "$*" in
       done) s='{"phase":"done","done":true}' ;;
       stopped) s='{"phase":"evidence","done":false,"stopped":{"phase":"evidence","reason":"an archive does not match its digest"}}' ;;
     esac
+    [[ "${STUB_STATUS:-normal}" != error ]] || s='{"errorMessage":"Task timed out"}'
     for a in "$@"; do [[ "$a" == *status.json ]] && echo "$s" > "$a"; done
+    [[ "${STUB_STATUS:-normal}" != error ]] || { echo '{"StatusCode":200,"FunctionError":"Unhandled"}'; exit 0; }
     echo '{"StatusCode":200}' ;;
   *) echo "UNKNOWN $*" >> "$UNKNOWN"; echo "stub aws: unknown call: $*" >&2; exit 99 ;;
 esac

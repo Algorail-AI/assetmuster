@@ -167,7 +167,7 @@ for damage in 'rm $S/run.json' 'echo "{}" > $S/run.json' 'echo switch > $S/deplo
   [[ $rc -eq 1 && "$out" == *"nothing was cleaned up"* && -z "$(deploys)" ]] && ok "--clean-up refuses a damaged record: ${damage/\$S/STATE}" || bad "clean-up record $damage ($rc): $out"
 done
 mkdir -p "$TMPD/not-kept"; echo keep > "$TMPD/not-kept/original.out"
-srun --clean-up "$TMPD/not-kept"; [[ $rc -eq 2 && "$out" == *"is not a folder this drill kept"* && -e "$TMPD/not-kept/original.out" ]] && no_aws || [[ $rc -eq 2 && -e "$TMPD/not-kept/original.out" ]] && ok "--clean-up refuses a folder no drill kept, and touches nothing in it" || bad "clean-up folder ($rc): $out"
+srun --clean-up "$TMPD/not-kept"; [[ $rc -eq 2 && "$out" == *"is not a folder this drill kept"* && "$(ls "$TMPD/not-kept")" == original.out ]] && ! grep -qE 'cdk |cloudformation|dynamodb' "$AWS_LOG" && ok "--clean-up refuses a folder no drill kept, and touches nothing in it" || bad "clean-up folder ($rc): $out"
 sdep; STUB_FAIL=config srun; F=$(folder); scfg dev '.retention.auditHotDays = 5'; srun --clean-up "$F"
 [[ $rc -eq 2 && "$out" == *"ran on another configuration"* && -z "$(deploys)" ]] && ok "--clean-up refuses another configuration than the drill's" || bad "clean-up config ($rc): $out"
 srun --clean-up; [[ $rc -eq 2 && "$out" == *"needs the folder"* ]] && ok "--clean-up needs a folder" || bad "clean-up without a folder ($rc)"
