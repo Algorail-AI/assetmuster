@@ -161,7 +161,7 @@ for s in restore.sh smoke-rebuild.sh smoke-restore.sh; do
   printf '#!/usr/bin/env bash\necho "RAN %s root=$(cd "$(dirname "$0")/.." && pwd -P) deployroot=${MUSTER_DEPLOY_ROOT:-} repo=${MUSTER_DEPLOY_REPOSITORY:-} config=${MUSTER_CONFIG:-} own=${MUSTER_CONFIG_ORIGINAL:-} same=$(cmp -s "${MUSTER_CONFIG:-/dev/null}" "${MUSTER_CONFIG_ORIGINAL:-/}" && echo yes || echo no) state=${MUSTER_RESTORE_STATE:-} smoke=${SMOKE_CONFIRM:-} node=${NODE_OPTIONS:-} args=$*" >> %q\n' "$s" "$LOG" > "scripts/$s"
 done
 cp "$HERE/recovery-checksum.sh" scripts/
-for s in rebuild.sh installation.sh scratch-table.sh; do echo "echo $s one" > "scripts/$s"; done
+for s in rebuild.sh installation.sh scratch-table.sh log-names.sh verify-archiver-iam.sh; do echo "echo $s one" > "scripts/$s"; done
 bash scripts/recovery-checksum.sh > scripts/recovery-accepted.txt || bad "the fixture's recovery scripts have no checksum"
 echo one > frontend/src/app.txt
 git add -A && git commit -qm one && echo two > frontend/src/app.txt

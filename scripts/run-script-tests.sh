@@ -4,7 +4,8 @@
 #   scripts/run-script-tests.sh FILE...       `make test-hooks` names every scripts/test-*.sh
 #
 # Each test is a program of its own with its own temporary directory, so they do not depend on one
-# another. A test's output is printed in one piece when it ends. NETWORK: no.
+# another. A line says when each one ends; their output follows once all have, one after the other.
+# NETWORK: no.
 #
 # Exit codes: 0 every test passed, 1 one failed or did not run, 2 usage or setup.
 set -uo pipefail
@@ -24,15 +25,10 @@ export DIR
 
 # shellcheck disable=SC2317 # called through xargs
 one() {
-  local start=$SECONDS rc log
-  log=$(mktemp "$DIR/log.XXXXXX") || exit 1
-  bash "$1" > "$log" 2>&1 < /dev/null; rc=$?
-  # One at a time, so that two tests' output is not mixed. One killed while it printed never makes
-  # way, so nobody waits longer than printing can take.
-  for _ in {1..50}; do mkdir "$DIR/printing" 2>/dev/null && break; sleep 0.1; done
-  echo "--- $1 (exit $rc, $((SECONDS - start))s)"; cat "$log"
+  local start=$SECONDS rc
+  bash "$1" > "$DIR/${1//\//_}.log" 2>&1 < /dev/null; rc=$?
   echo "$rc $1" >> "$DIR/results"
-  rmdir "$DIR/printing" 2>/dev/null
+  echo "ended: $1 (exit $rc, $((SECONDS - start))s)"
 }
 export -f one
 # The largest files first: they tend to take longest, and a long one started last is waited for alone.
@@ -41,6 +37,10 @@ export -f one
 # shellcheck disable=SC2012,SC2016 # the names are this repository's own; "$1" is for the inner shells
 ls -S -- "$@" | tr '\n' '\0' | xargs -0 -n 1 -P "$jobs" bash -c 'bash -c "one \"\$1\"" one "$1" || exit 1' one
 
+for file in "$@"; do
+  echo "--- $file"
+  cat "$DIR/${file//\//_}.log" 2>/dev/null || echo "(it did not start)"
+done
 passed=$(grep -c '^0 ' "$DIR/results" 2>/dev/null) || passed=0
 if [[ "$passed" -ne $# ]]; then
   echo "test-hooks: $passed of $# test scripts passed. Failed, or did not finish:" >&2

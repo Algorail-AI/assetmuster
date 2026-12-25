@@ -117,13 +117,20 @@ for damage in 'echo "{" > $D/scratch.json' ': > $D/scratch.json' 'echo "[]" > $D
 done
 fresh_state; run "$TMPD/cfg.json" --run-id c15 --yes --until inventory; echo '{' > "$(state c15)/scratch.json"; STUB_STATUS=done run "$TMPD/cfg.json" --run-id c15 --yes
 [[ $rc -eq 1 && "$out" == *"THE SWITCH IS DONE, but not everything after it"*"the only record of the scratch table"* && "$out" != *"restore: done"* ]] && ok "nor is the run called done with one" || bad "damaged record at the end ($rc): $out"
-# Only DescribeTable's own answer says that a table does not exist.
-fresh_state; STUB_NOT_FOUND='An error occurred (ResourceNotFoundException) when calling the GetSecretValue operation: no such secret' run "$TMPD/cfg.json" --run-id c16 --yes
-[[ $rc -eq 2 && "$out" == *"cannot choose fresh table generations"* ]] && unchanged && ok "another service's not-found error says nothing of a table" || bad "other not found ($rc): $out"
+# Only DescribeTable's own answer says that a table does not exist: not another call's, even in the
+# same words.
+for said in 'GetSecretValue operation: no such secret' 'UpdateTable operation: Requested resource not found'; do
+  fresh_state; STUB_NOT_FOUND="An error occurred (ResourceNotFoundException) when calling the $said" run "$TMPD/cfg.json" --run-id c16 --yes
+  [[ $rc -eq 2 && "$out" == *"cannot choose fresh table generations"* ]] && unchanged && ok "another call's not-found error says nothing of a table: $said" || bad "other not found, $said ($rc): $out"
+done
+# Nor does what a credential program printed, when the CLI got no credentials, whatever it is (this is
+# how the CLI prints it, seen 2026-12-25).
+fresh_state; STUB_NOT_FOUND=$'Error when retrieving credentials from custom-process: cannot refresh:\nAn error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found' run "$TMPD/cfg.json" --run-id c20 --yes
+[[ $rc -eq 2 && "$out" == *"cannot choose fresh table generations"* ]] && unchanged && ok "nor does one that a credential program printed" || bad "credential program ($rc): $out"
 # Nor does the same answer about another table, one whose name only begins or ends the same included.
-for name in muster-dev-other muster-dev-observations-g21 my-muster-dev-observations-g2; do
+for name in muster-dev-other %1 %-old my-% %+old old+% '% not found, nor x'; do
   fresh_state; STUB_NOT_FOUND_NAME=$name run "$TMPD/cfg.json" --run-id c19 --yes
-  [[ $rc -eq 2 && "$out" == *"cannot choose fresh table generations"* ]] && unchanged && ok "that $name does not exist says nothing of muster-dev-observations-g2" || bad "not found $name ($rc): $out"
+  [[ $rc -eq 2 && "$out" == *"cannot choose fresh table generations"* ]] && unchanged && ok "that $name does not exist says nothing of the table asked about (%)" || bad "not found $name ($rc): $out"
 done
 # The operator's own recovered table is never deleted.
 fresh_state; STUB_OTHER_TABLES=muster-dev-control-recovered run "$TMPD/cfg.json" --run-id c6 --yes --control-source muster-dev-control-recovered

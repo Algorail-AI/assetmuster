@@ -16,6 +16,7 @@ make_test d.sh 'kill -KILL $$'
 run a.sh b.sh
 [[ $rc -eq 0 && "$out" == *"2 test script(s) passed"* && "$out" == *$'a one\na two'* && "$out" == *$'b one\nb two'* ]] &&
   ok "every test runs, and each one's output is in one piece" || bad "two tests ($rc): $out"
+[[ "$out" == *"ended: a.sh (exit 0, "*"--- a.sh"$'\n'"a one"* ]] && ok "it says when each one ends, before their output" || bad "progress: $out"
 run a.sh c.sh b.sh
 [[ $rc -eq 1 && "$out" == *"2 of 3 test scripts passed. Failed, or did not finish:"$'\n'"  c.sh" && "$out" == *"c broke"* && "$out" == *"b two"* ]] &&
   ok "one that fails fails the whole, and is named; the others still run" || bad "a failure ($rc): $out"
@@ -23,9 +24,12 @@ run a.sh d.sh; [[ $rc -eq 1 && "$out" == *"  d.sh"* ]] && ok "so does one that i
 JOBS=1 run c.sh a.sh; [[ $rc -eq 1 && "$out" == *"a two"* ]] && ok "one at a time, a failure does not stop the rest" || bad "one job ($rc): $out"
 run; [[ $rc -eq 2 ]] && ok "no tests at all is not a pass" || bad "no tests ($rc): $out"
 run 'test-*.sh'; [[ $rc -eq 2 && "$out" == *"no test script"* ]] && ok "nor is a name that matches none" || bad "no match ($rc): $out"
-# One killed while it printed never makes way for the others: they stop waiting for it.
-make_test e.sh 'mkdir "$DIR/printing"; kill -KILL $PPID'
-JOBS=2 run a.sh e.sh; [[ $rc -eq 1 && "$out" == *"a two"* && "$out" == *"  e.sh"* && "$out" != *"  a.sh"* ]] && ok "one killed while it printed does not hold up the rest" || bad "killed while printing ($rc): $out"
+# One whose own shell is killed never says how it ended; what it printed is there all the same.
+make_test e.sh 'echo "e began"; kill -KILL $PPID'
+JOBS=2 run a.sh e.sh; [[ $rc -eq 1 && "$out" == *"a two"* && "$out" == *"e began"* && "$out" == *"  e.sh"* && "$out" != *"  a.sh"* ]] && ok "one that never says how it ended fails, and does not hold up the rest" || bad "killed from inside ($rc): $out"
+# Two in folders of their own can have the same name.
+mkdir "$TMPD/sub"; make_test sub/a.sh 'echo "another a"'
+run a.sh sub/a.sh; [[ $rc -eq 0 && "$out" == *"a two"* && "$out" == *"another a"* ]] && ok "two of the same name are kept apart" || bad "same name ($rc): $out"
 # However many processors the computer has, or when it does not say, four at a time at most.
 mkdir "$TMPD/bin"
 for n in 128 1 none; do

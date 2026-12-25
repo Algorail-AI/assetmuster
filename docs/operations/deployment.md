@@ -1947,11 +1947,12 @@ configuration, where `bash scripts/restore.sh <config> --run-id …` also works.
 configuration with the deployed stacks, and refuses unless every stack carries this installation's
 tags and has no deploy under way, no stack the file needs is missing, the storage stack holds
 exactly the table generations the file names with the same ones live, the functions of every other
-stack use those live tables, ingestion, administration and processing are running, and no rebuild
-runner is deployed. A file from before an earlier restore's switch would otherwise put the old
-tables back in service and drop the live ones. If it refuses, nothing was changed: bring the file up
-to date (after a restore, that is its `switch.json`), or finish the work under way. A stack deployed before Muster
-tagged its stacks gets the tags from its next ordinary deploy.
+stack use those live tables, the evidence is copied where the file says (or nowhere), ingestion,
+administration and processing are running, and no rebuild runner is deployed. A file from before an
+earlier restore's switch would otherwise put the old tables back in service and drop the live ones,
+and one that lost its `evidenceCopy` would stop the copying. If it refuses, nothing was changed:
+bring the file up to date (after a restore, that is its `switch.json`), or finish the work under
+way. A stack deployed before Muster tagged its stacks gets the tags from its next ordinary deploy.
 
 **Use an up-to-date `deploy.sh`.** With `--commit`, it runs an older commit's recovery scripts only
 if `main`'s latest commit lists those very scripts (`scripts/recovery-accepted.txt`). A checkout
@@ -2119,14 +2120,15 @@ folder. That makes every check again. Do not deploy your configuration by hand i
 deploy makes none of them.
 
 From its inventory stage on, the drill's fresh tables are the ones ingestion and administration
-use, and only the two pauses keep anything out of them. So before the clean-up deletes them it looks
-inside: for reports received since the freeze, and for a source, collector or schema changed since
-then. If it finds any (`FAIL nothing came into the fresh tables since the freeze`), someone reopened
-one of the two during the drill, and no other table has what came in. It then deploys and deletes
-nothing, however often you run it again. Look at what came in. If you can do without it, put your
-configuration back with `scripts/deploy.sh <config> deploy --all`: the
-[deployed-state check](#the-deployed-state-check) refuses it first, and names each table it would
-delete. If you cannot, leave everything as it is: there is no supported way to keep it from here yet.
+use, and only the two pauses keep anything out of them. So before the clean-up deletes them,
+whatever stage is deployed by then, it looks inside: for reports received since the freeze, and for
+a source, collector or schema changed since then. If it finds any (`FAIL nothing came into the fresh
+tables since the freeze`), someone reopened one of the two during the drill, and no other table has
+what came in. It then deploys and deletes nothing, however often you run it again. Leave the
+deployment and the drill's folder as they are: there is no supported way back from here yet, whether
+or not you can do without what came in. `scripts/deploy.sh <config> deploy` refuses to put your
+configuration back, and no `--allow` changes that, because the live observations and control tables
+would change. Until there is a way, ingestion and processing may stay paused.
 
 The drill takes one to two hours and pauses dev's ingestion for that long, so it is separate from
 `make smoke`. It goes through `scripts/deploy.sh`, like the rebuild cycle, so elsewhere set

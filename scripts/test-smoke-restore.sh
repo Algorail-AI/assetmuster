@@ -96,11 +96,15 @@ meddled "nor goes over a stack at an earlier stage than its own" "the configurat
 meddled "nor over an installation that was made again" "the storage stack is not the one this began with" 'echo storage > "$DEPLOYED/again"'
 # Reopened and paused again before anyone looked, nothing deployed shows it: the fresh tables do.
 folder() { sed -n 's/.*--clean-up \([^ ]*\)$/\1/p' <<<"$out"; }
-from_inventory() { # from_inventory SETTING: a drill that fails in its inventory stage, that setting made then
-  sdep; STUB_INV_RC=1 STUB_WHEN='REBUILD inventory *' STUB_DO="echo 'export $1' > \"\$DEPLOYED/env\"" srun; F=$(folder)
+failing() { # failing STAGE SETTING: a drill that fails in that stage's work, that setting made then
+  sdep; STUB_OBS_RC=1 STUB_INV_RC=1
+  [[ $1 == observations ]] || STUB_OBS_RC=3
+  export STUB_OBS_RC STUB_INV_RC
+  STUB_WHEN="REBUILD $1 *" STUB_DO="echo 'export $2' > \"\$DEPLOYED/env\"" srun; F=$(folder); unset STUB_OBS_RC STUB_INV_RC
 }
-came() { # came NAME TEXT SETTING
-  from_inventory "$3"
+from_inventory() { failing inventory "$1"; }
+came() { # came NAME TEXT SETTING [STAGE]
+  failing "${4:-inventory}" "$3"
   [[ $rc -eq 1 && "$out" == *"FAIL nothing came into the fresh tables since the freeze"*"$2"*"NOTHING WAS CLEANED UP"* ]] && kept && ! grep -q 'config.json -s cdk deploy\|delete-table' "$AWS_LOG" &&
     ok "$1" || bad "$1 ($rc): $(grep -v '^ok' <<<"$out" | tail -8)"
   srun --clean-up "$F"
@@ -109,6 +113,22 @@ came() { # came NAME TEXT SETTING
 came "a clean-up never deletes fresh tables that a report came into" "muster-dev-observations-g2 holds 4 item(s) of reports received since the freeze" 'STUB_CAME_IN="0 3 1"'
 came "nor ones that a source or collector was changed in" "muster-dev-control-g2 holds an administrative change made since the freeze" STUB_ADMIN=SOURCEREGISTRY
 came "nor ones that a schema was activated in" "muster-dev-control-g2 holds an administrative change made since the freeze" STUB_ADMIN=SCHEMA
+# The same when the deployment is at an earlier stage now: someone can have deployed the inventory
+# stage, let a report in, and gone back, all before the clean-up looked.
+came "whatever the stage deployed now, a report counts" "muster-dev-observations-g2 holds 1 item(s) of reports received since the freeze" 'STUB_CAME_IN=1' observations
+came "and so does an administrative change" "muster-dev-control-g2 holds an administrative change made since the freeze" STUB_ADMIN=SCHEMA observations
+# Even when the original configuration is back already (a clean-up that was cut off right after its
+# deploy): what follows deletes the scratch table.
+sdep; STUB_TAG_DENIED=1 srun; F=$(folder); echo "inventory base" > "$(echo "$F"/state/*)/deployed"; STUB_OTHER_TABLES=muster-dev-observations-g2 STUB_CAME_IN=2 srun --clean-up "$F"
+[[ $rc -eq 1 && "$out" == *"muster-dev-observations-g2 holds 2 item(s)"*"NOTHING WAS CLEANED UP"* && -n "$(scratch)" ]] && original storage && ! grep -q 'delete-table' "$AWS_LOG" && ok "nor is the scratch table deleted while a fresh table is there with a report" || bad "back already, with a report ($rc): $out"
+STUB_OTHER_TABLES=muster-dev-observations-g2 STUB_CAME_IN=denied srun --clean-up "$F"
+[[ $rc -eq 1 && "$out" == *"FAIL whether anything came into the fresh tables can be read"* && -n "$(scratch)" ]] && ! grep -q 'delete-table' "$AWS_LOG" && ok "or with what cannot be read" || bad "back already, unread ($rc): $out"
+# The tables looked into are the ones the stages made, whatever run.json says.
+failing inventory 'STUB_CAME_IN=1'; S=$(echo "$F"/state/*); cp "$S/run.json" "$TMPD/run.json"
+for damage in '.observations = 3' '.control = 3' '.inventory = 3' 'del(.observations)'; do
+  jq "$damage" "$TMPD/run.json" > "$S/run.json"; srun --clean-up "$F"
+  [[ $rc -eq 1 && "$out" == *"run.json names other fresh tables than the stages made"*"FAIL whether anything came into the fresh tables can be read"* ]] && ! grep -q 'cdk deploy\|delete-table' "$AWS_LOG" && ok "a record that names other tables than the stages made is not followed: $damage" || bad "other tables $damage ($rc): $out"
+done
 # What cannot be read is not "nothing".
 for unread in STUB_CAME_IN=denied STUB_CAME_IN= STUB_CAME_IN=None STUB_ADMIN=denied STUB_TABLE_DENIED=muster-dev-observations-g2 STUB_TABLE_DENIED=muster-dev-control-g2; do
   from_inventory "$unread"
@@ -118,8 +138,9 @@ for unread in STUB_CAME_IN=denied STUB_CAME_IN= STUB_CAME_IN=None STUB_ADMIN=den
 done
 sdep; STUB_INV_RC=1 STUB_WHEN='REBUILD inventory *' STUB_DO='echo soon > "$(echo "$MUSTER_RESTORE_STATE"/*/frozen-at)"' srun
 [[ $rc -eq 1 && "$out" == *"cannot read when the freeze ended"* ]] && kept && ! grep -q 'config.json -s cdk deploy' "$AWS_LOG" && ok "nor without the time of the freeze" || bad "no freeze time ($rc): $out"
-# Before the inventory stage nothing uses the fresh tables: there is nothing to look for.
-sdep; STUB_COPY_RC=1 STUB_CAME_IN=denied STUB_ADMIN=denied srun; [[ $rc -eq 1 && -z "$(scratch)" ]] && original storage && ! kept && ok "a drill that stopped before the inventory stage does not look" || bad "before the inventory stage ($rc): $out"
+# Before the control copy the fresh table has none of its records; and a freeze makes no table.
+sdep; STUB_COPY_RC=1 STUB_ADMIN=uncopied srun; [[ $rc -eq 1 && -z "$(scratch)" ]] && original storage && ! kept && ok "a control table not copied into yet holds no change" || bad "before the control copy ($rc): $out"
+sdep; STUB_PART_LATER=freeze STUB_CAME_IN=denied STUB_ADMIN=denied srun; [[ $rc -eq 1 && "$out" == *"ok   the original configuration is deployed again"* ]] && original ingestion && ! kept && ok "a drill that only froze has no fresh table to look into" || bad "only frozen ($rc): $out"
 # A failed first deploy says nothing of the later stages.
 sdep; STUB_FAIL=freeze STUB_WHEN='PNPM freeze.json *cdk deploy*' STUB_DO='jq ".processing.paused = true | .maintenance = {ingestion: true, configuration: true} | .rebuild = {enabled: true, shards: 4, targetGeneration: 2, mode: \"restore\", restore: {stage: \"observations\", observationsGeneration: 2, controlGeneration: 2}}" "$DEPLOYED/storage.json" > "$DEPLOYED/t"; for s in storage ingestion archive processing; do cp "$DEPLOYED/t" "$DEPLOYED/$s.json"; done' srun
 [[ $rc -eq 1 && "$out" == *"NOTHING WAS CLEANED UP"* ]] && ! grep -q 'config.json -s cdk deploy' "$AWS_LOG" && ok "a drill that only tried to freeze does not clean up a later stage" || bad "smoke freeze only ($rc): $out"

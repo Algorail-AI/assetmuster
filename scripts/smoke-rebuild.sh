@@ -152,7 +152,7 @@ if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" 
   else
     LEFTOVERS+=("table $TARGET exists, and its tags cannot be read; $NOT_OURS")
   fi
-elif ! aws_missing DescribeTable ResourceNotFoundException "$TARGET" "$left"; then
+elif ! aws_missing DescribeTable "$TARGET" "$left"; then
   die "cannot tell whether $TARGET exists: ${left:0:160}"
 fi
 RUNNER_LOGS="$(log_group rebuild)"
@@ -208,14 +208,14 @@ deploy() { # deploy NAME: that result, storage and processing only; the other st
     --app "$TMP/$1.out" --require-approval never --progress events) > "$TMP/deploy.log" 2>&1
 }
 
-# gone CHECK OPERATION ERROR NAME COMMAND...: pass when the read fails with that operation's own answer
+# gone CHECK OPERATION NAME COMMAND...: pass when the read fails with that operation's own answer
 # that NAME does not exist; any other failure (denied, throttled, another call's) proves nothing.
 gone() {
-  local name=$1 operation=$2 error=$3 of=$4 out
-  shift 4
+  local name=$1 operation=$2 of=$3 out
+  shift 3
   if out=$("$@" 2>&1); then
     check "$name" failed "it still exists"
-  elif aws_missing "$operation" "$error" "$of" "$out"; then
+  elif aws_missing "$operation" "$of" "$out"; then
     check "$name" ok
   else
     check "$name" failed "could not tell: ${out:0:160}"
@@ -256,16 +256,16 @@ restore() {
   installation_wait storage processing || echo "smoke-rebuild: the stacks are still busy after 30 minutes" >&2
   installation_at "$TMP" config && check "what is deployed is the original configuration" ok ||
     check "what is deployed is the original configuration" failed "${INSTALLATION_WHY//$'\n'/; }"
-  gone "the rebuild function is gone" GetFunction ResourceNotFoundException "$PREFIX-$ENVIRONMENT-rebuild" \
+  gone "the rebuild function is gone" GetFunction "$PREFIX-$ENVIRONMENT-rebuild" \
     aws lambda get-function --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-rebuild"
-  [[ -n "$REBUILD_ROLE" ]] && gone "the rebuild role is gone" GetRole NoSuchEntity "$REBUILD_ROLE" aws iam get-role --role-name "$REBUILD_ROLE"
+  [[ -n "$REBUILD_ROLE" ]] && gone "the rebuild role is gone" GetRole "$REBUILD_ROLE" aws iam get-role --role-name "$REBUILD_ROLE"
   if [[ $(jq -r .removalPolicy "$CONFIG") == destroy ]]; then
     if table_status=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" \
       --query Table.TableStatus --output text 2>&1); then
       [[ "$table_status" == DELETING ]] && check "the target table $TARGET is deleted, or on its way" ok ||
         check "the target table $TARGET is deleted" failed "it is $table_status"
     else
-      aws_missing DescribeTable ResourceNotFoundException "$TARGET" "$table_status" && check "the target table $TARGET is deleted" ok ||
+      aws_missing DescribeTable "$TARGET" "$table_status" && check "the target table $TARGET is deleted" ok ||
         check "the target table $TARGET is deleted" failed "could not tell: ${table_status:0:160}"
     fi
   else

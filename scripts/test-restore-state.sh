@@ -61,6 +61,15 @@ cfg '.evidenceCopy = {enabled: true, region: "example-region-2"}'; fresh_state; 
 refuses "a deployment without its evidence-copy stack is refused" "the evidence-copy stack does not exist, and the configuration has one"
 fresh_state; run "$TMPD/cfg.json" --run-id s31 --yes --until inventory
 [[ $rc -eq 0 ]] && ok "with it, the restore runs" || bad "with an evidence copy ($rc): $out"
+# Where the storage stack copies the evidence to must be what the file says: with another file, the
+# freeze would stop the copying, or send it elsewhere.
+copied='.evidenceCopy = {enabled: true, region: "example-region-2"}'
+for change in 'del(.evidenceCopy)' '.evidenceCopy.enabled = false' '.evidenceCopy.region = "example-region-3"' '.evidenceCopy.bucketName = "other"' '.evidenceCopy.account = "210987654321"'; do
+  cfg "$copied"; fresh_state; deployed; cfg "$copied | $change"; run "$TMPD/cfg.json" --run-id s33 --yes
+  refuses "a file that names another evidence copy than the deployed one is refused: $change" "the storage stack makes one in bucket muster-dev-evidence-copy-123456789012-example-region-2, region example-region-2"
+done
+cfg; fresh_state; deployed; cfg '.evidenceCopy = {enabled: true, region: "example-region-2", account: "210987654321"}'; run "$TMPD/cfg.json" --run-id s34 --yes
+refuses "nor is one that names a copy where none is made" "the storage stack makes no copy"
 # A web stack left from before hosting was switched off is no reason to refuse: no deploy touches it.
 cfg; fresh_state; STUB_ABSENT=evidence-copy run "$TMPD/cfg.json" --run-id s32 --yes --until inventory
 [[ $rc -eq 0 ]] && ok "a web stack that the configuration no longer has is left alone" || bad "a left-over web stack ($rc): $out"
@@ -84,7 +93,9 @@ fresh_state; STUB_UNTEMPLATED=processing run "$TMPD/cfg.json" --run-id s24 --yes
 refuses "a template that cannot be read is refused" "cannot read which tables stack muster-dev-processing uses"
 # A partial list of tables is not a shorter one, and g1 is a bare name.
 for change in 'del(.StackResourceSummaries[0].ResourceType)' '.StackResourceSummaries[0].ResourceType = ""' \
-  '.StackResourceSummaries += [{ResourceType: "", PhysicalResourceId: "muster-dev-observations-g5", ResourceStatus: "UPDATE_COMPLETE"}]' '.StackResourceSummaries[0].ResourceStatus = ""' 'del(.StackResourceSummaries[0].ResourceStatus)' 'del(.StackResourceSummaries[0].PhysicalResourceId)' '.StackResourceSummaries = []' 'null'; do
+  '.StackResourceSummaries += [{ResourceType: "", PhysicalResourceId: "muster-dev-observations-g5", ResourceStatus: "UPDATE_COMPLETE"}]' \
+  '.StackResourceSummaries += [{ResourceType: "AWS::DynamoDB::", PhysicalResourceId: "muster-dev-observations-g5", ResourceStatus: "UPDATE_COMPLETE"}]' \
+  '.StackResourceSummaries += [{ResourceType: "AWS::DynamoDB", PhysicalResourceId: "muster-dev-observations-g5", ResourceStatus: "UPDATE_COMPLETE"}]' '.StackResourceSummaries[0].ResourceStatus = ""' 'del(.StackResourceSummaries[0].ResourceStatus)' 'del(.StackResourceSummaries[0].PhysicalResourceId)' '.StackResourceSummaries = []' 'null'; do
   fresh_state; STUB_RESOURCES=$change run "$TMPD/cfg.json" --run-id s25 --yes
   refuses "a partial list of the stack's tables is no list: $change" "cannot read what stack muster-dev-storage holds"
 done

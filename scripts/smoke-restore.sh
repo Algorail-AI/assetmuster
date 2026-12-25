@@ -169,7 +169,7 @@ gone() {
   shift 3
   if out=$("$@" 2>&1); then
     [[ "$out" == DELETING ]] && check "$name" ok || check "$name" failed "it still exists"
-  elif aws_missing "$operation" ResourceNotFoundException "$of" "$out"; then
+  elif aws_missing "$operation" "$of" "$out"; then
     check "$name" ok
   else
     check "$name" failed "could not tell: ${out:0:160}"
@@ -179,16 +179,23 @@ table() { aws dynamodb describe-table --region "$REGION" --table-name "$1" --que
 
 # came_in STAGE...: what has come into the fresh tables since the freeze, in CAME_IN; nothing when they
 # hold only what the drill put there. From the inventory stage on, ingestion and administration use
-# them, and only the pauses keep anything out. That both are paused now does not say they always
-# were, so this looks at the tables themselves: at when each report was received, and at the two
-# records of which every administrative change rewrites one (backend/src/store/dynamo.ts), against
-# those of the original table, frozen all the while. A table already deleted holds nothing. Fails
-# when it cannot tell.
+# them, and only the pauses keep anything out. Neither the pauses nor the stage deployed now say how
+# it was in the meantime, so this looks at the tables themselves: at when each report was received,
+# and at the two records of which every administrative change rewrites one
+# (backend/src/store/dynamo.ts), against those of the original table, frozen all the while. A table
+# already deleted holds nothing, and a record not there yet is one the control copy has still to
+# bring. The tables are the ones that going back from these stages deletes; run.json, which the
+# checks afterwards take their names from, must name the same. Fails when it cannot tell.
 CAME_IN=''
 came_in() {
-  local since table n rc key fresh live none='{}'
+  local since table n rc key fresh live none='{}' stage goes
   CAME_IN=''
-  [[ " $* " == *" inventory "* ]] || return 0
+  goes=$(for stage in base "$@"; do installation_wanted "$STATE/$stage.json" || exit 1; done | jq -ces '
+      [.[].storage.tables | to_entries[] | {f: .key, g: .value[]}] - [.[0].storage.tables | to_entries[] | {f: .key, g: .value[]}] | unique') ||
+    { echo "smoke-restore: cannot read which tables the stages in $STATE made" >&2; return 1; }
+  [[ "$goes" != '[]' ]] || return 0
+  jq -e --argjson goes "$goes" '. as $run | $goes | all(.[]; $run[.f] == .g)' "$STATE/run.json" >/dev/null 2>&1 ||
+    { echo "smoke-restore: $STATE/run.json names other fresh tables than the stages made" >&2; return 1; }
   since=$(cat "$STATE/frozen-at" 2>/dev/null) && scratch_epoch "$since" >/dev/null && [[ "$since" == *Z ]] ||
     { echo "smoke-restore: cannot read when the freeze ended ($STATE/frozen-at)" >&2; return 1; }
   table=$(fresh_table observations) || return 1
@@ -212,7 +219,7 @@ came_in() {
       live=$(aws dynamodb get-item --region "$REGION" --table-name "$LIVE_CTL" --consistent-read --key "$key" --output json) &&
       fresh=$(jq -cS '.Item // {}' <<<"${fresh:-$none}") && live=$(jq -cS '.Item // {}' <<<"${live:-$none}") ||
       { echo "smoke-restore: cannot compare $table with $LIVE_CTL" >&2; return 1; }
-    [[ "$fresh" == "$live" ]] || CAME_IN+="${CAME_IN:+; }$table holds an administrative change made since the freeze"
+    [[ "$fresh" == "$live" || "$fresh" == "$none" ]] || CAME_IN+="${CAME_IN:+; }$table holds an administrative change made since the freeze"
   done
 }
 # present TABLE: 0 it is there, 1 it is not, or is being deleted, 2 cannot tell (said on stderr).
@@ -226,7 +233,7 @@ present() {
 
 # The original configuration goes back only over what this run's own last deploy left, whole or part
 # way (restore.sh's record of it, $STATE/deployed), and then over what these attempts left; and never
-# over fresh tables that something came into.
+# over fresh tables that something came into, at whatever stage.
 cleanup() {
   local attempt at state reserved worker name left rc t made=0 line told
   local -a stages
@@ -251,10 +258,7 @@ cleanup() {
       echo "smoke-restore: INGESTION AND PROCESSING MAY STILL BE PAUSED. Find out what changed it first." >&2
       return 1
     fi
-    if [[ $at -eq 0 ]] && installation_is "$STATE" base; then
-      check "the original configuration is deployed" ok
-      break
-    fi
+    # Before anything is taken for done: what follows deletes the scratch table too.
     if [[ -n "$CAME_IN" ]]; then
       check "nothing came into the fresh tables since the freeze" failed "$CAME_IN"
       echo "smoke-restore: no other table has that, so NOTHING WAS CLEANED UP: ingestion or administration was reopened during the drill." >&2
@@ -262,6 +266,10 @@ cleanup() {
       return 1
     fi
     [[ $at -ne 0 || $told -eq 1 ]] || at=3
+    if [[ $at -eq 0 ]] && installation_is "$STATE" base; then
+      check "the original configuration is deployed" ok
+      break
+    fi
     if [[ $at -eq 0 && $made -eq 1 ]]; then
       # Recorded first: from here on the stacks may be part way back.
       [[ "${stages[-1]}" == base ]] || stages+=(base)

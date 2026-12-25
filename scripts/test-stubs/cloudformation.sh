@@ -112,7 +112,8 @@ stub_cfn() {
     stub_tables | jq -Rn --arg dropped "${STUB_DROPPED_TABLES:-}" '[inputs] | {StackResourceSummaries: (
       map({ResourceType: "AWS::DynamoDB::Table", PhysicalResourceId: ., ResourceStatus: "UPDATE_COMPLETE"})
       + ($dropped | split(" ") | map(select(. != "") | {ResourceType: "AWS::DynamoDB::Table", PhysicalResourceId: ., ResourceStatus: "DELETE_SKIPPED"}))
-      + [{ResourceType: "AWS::S3::Bucket", PhysicalResourceId: "muster-dev-evidence", ResourceStatus: "CREATE_COMPLETE"}])}
+      + [{ResourceType: "AWS::S3::Bucket", PhysicalResourceId: "muster-dev-evidence", ResourceStatus: "CREATE_COMPLETE"},
+         {ResourceType: "Custom::S3AutoDeleteObjects", PhysicalResourceId: "x", ResourceStatus: "CREATE_COMPLETE"}])}
       | '"${STUB_RESOURCES:-.}"
     return 0
   fi
@@ -132,6 +133,8 @@ stub_cfn() {
     storage)
       outputs=$(jq -c 'def name($f): (.[$f].tableGeneration // 1) as $g | "muster-dev-" + $f + if $g == 1 and $f != "inventory" then "" else "-g\($g)" end;
         {EvidenceBucketName: "muster-dev-evidence", ObservationsTableName: name("observations"), ControlTableName: name("control"), InventoryTableName: name("inventory")}
+        + (if .evidenceCopy.enabled != true then {} else (.evidenceCopy.region // .region) as $r
+            | {EvidenceCopyRegion: $r, EvidenceCopyBucketName: (.evidenceCopy.bucketName // "muster-dev-evidence-copy-\(.evidenceCopy.account // .account)-\($r)")} end)
         | to_entries | map({OutputKey: .key, OutputValue: .value})' "$DEPLOYED/storage.json") ;;
     processing)
       outputs=$(jq -c --arg remerge "${STUB_REMERGE:-None}" --arg todo "${STUB_TODOSWEEP:-None}" --arg proj "${STUB_PROJSWEEP:-None}" \

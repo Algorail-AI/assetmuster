@@ -42,7 +42,8 @@ stub_when "$*"
 count() { local n; n=$(($(cat "$STUBS/$1" 2>/dev/null || echo 0) + 1)); echo "$n" > "$STUBS/$1"; echo "$n"; }
 opt() { local a prev=''; for a in "${args[@]}"; do [[ $prev == "$1" ]] && { echo "$a"; return; }; prev=$a; done; }
 # The whole answer, as AWS gives it (seen on 2026-12-24). STUB_NOT_FOUND: another text, before the name.
-no_table() { printf '\naws: [ERROR]: %s: Table: %s not found\n' "${STUB_NOT_FOUND:-An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found}" "${STUB_NOT_FOUND_NAME:-$(opt --table-name)}" >&2; exit 254; }
+# STUB_NOT_FOUND_NAME: another name, % standing for the one asked about.
+no_table() { printf '\naws: [ERROR]: %s: Table: %s not found\n' "${STUB_NOT_FOUND:-An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found}" "$(name=${STUB_NOT_FOUND_NAME:-%}; echo "${name/"%"/"$(opt --table-name)"}")" >&2; exit 254; }
 denied() { echo "An error occurred (AccessDeniedException) when calling the $1 operation" >&2; exit 254; }
 args=("$@")
 restoring() { jq -e '.rebuild.enabled == true and .rebuild.mode == "restore"' "$DEPLOYED/processing.json" >/dev/null; }
@@ -100,13 +101,15 @@ case "$*" in
   *describe-continuous-backups*) date -u -d "@$(($(date +%s) + ${STUB_LATEST:-600}))" +%Y-%m-%dT%H:%M:%S.789000+00:00 ;;
   "dynamodb update-table "*) echo '{}' ;;
   # What the drill's clean-up looks for in the fresh tables: STUB_CAME_IN=COUNTS, one for each page
-  # of reports received since the freeze; STUB_ADMIN=1, an administrative change since then.
+  # of reports received since the freeze; STUB_ADMIN=RECORD, an administrative change since then, or
+  # uncopied: the control copy has not brought the fresh table its records yet.
   *"scan"*"receivedAt > :t"*)
     [[ "$*" == *--consistent-read* && "$(opt --table-name)" == muster-dev-observations-g* && "$(opt --expression-attribute-values)" =~ ^\{\":t\":\{\"S\":\"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\"\}\}$ ]] || { echo "UNKNOWN $*" >> "$UNKNOWN"; exit 99; }
     [[ "${STUB_CAME_IN:-}" != denied ]] || denied Scan
     tr ' ' '\n' <<<"${STUB_CAME_IN-0}" ;;
   "dynamodb get-item "*SOURCEREGISTRY*|"dynamodb get-item "*SCHEMA*)
     [[ "${STUB_ADMIN:-}" != denied ]] || denied GetItem
+    [[ "${STUB_ADMIN:-}" != uncopied || "$(opt --table-name)" != muster-dev-control-g* ]] || exit 0
     [[ -z "${STUB_ADMIN:-}" || "$(opt --table-name)" != muster-dev-control-g* || "$*" != *"$STUB_ADMIN"* ]] || { echo '{"Item":{"version":{"S":"changed"}}}'; exit 0; }
     # No schema was ever activated: the CLI then prints nothing at all.
     [[ "$*" == *SCHEMA* ]] || echo '{"Item":{"version":{"S":"1"}}}' ;;

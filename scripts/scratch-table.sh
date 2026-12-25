@@ -106,7 +106,7 @@ scratch_describe() {
     SCRATCH_WHY="cannot read $1's description"
     return 2
   fi
-  aws_missing DescribeTable ResourceNotFoundException "$1" "$SCRATCH_SAID" && { SCRATCH_WHY="$1 does not exist"; return 1; }
+  aws_missing DescribeTable "$1" "$SCRATCH_SAID" && { SCRATCH_WHY="$1 does not exist"; return 1; }
   SCRATCH_WHY="cannot read $1: ${SCRATCH_SAID:0:300}"
   return 2
 }

@@ -27,8 +27,13 @@ fi
 for t in "$HERE"/test-*.sh "$HERE"/claude-hooks/test-*.sh; do
   [[ "$t" == "$HERE/test-hermetic.sh" ]] && continue
   # Its own, or the one that the stand-ins it reads make for it.
-  mapfile -t reads < <(sed -n 's,^source "$HERE/\(test-stubs/[a-z-]*\.sh\)".*,'"$HERE"'/\1,p' "$t")
-  grep -q 'mktemp -d' "$t" ${reads[@]+"${reads[@]}"} || continue
+  names=$(sed -n 's,^source "$HERE/\(test-stubs/[a-z-]*\.sh\)".*,\1,p' "$t") || { bad "cannot read $t"; continue; }
+  reads=()
+  for name in $names; do reads+=("$HERE/$name"); done
+  ! grep -q '^source .*test-stubs/' "$t" || [[ ${#reads[@]} -gt 0 ]] || bad "cannot tell which stand-ins $(basename "$t") reads"
+  grep -q 'mktemp -d' "$t" ${reads[@]+"${reads[@]}"}; rc=$?
+  [[ $rc -ne 1 ]] || continue
+  [[ $rc -eq 0 ]] || { bad "cannot read $(basename "$t") or its stand-ins"; continue; }
   out=$(TMPDIR=/nonexistent/muster-hermetic timeout 60 bash "$t" 2>&1); rc=$?
   [[ $rc -ne 0 && ( "$out" == *"cannot create a temporary directory"* || "$out" == *"mktemp: failed to create"* ) &&
      $(grep -c '^ok' <<<"$(sed -n '/mktemp/,$p' <<<"$out")") -eq 0 ]] &&

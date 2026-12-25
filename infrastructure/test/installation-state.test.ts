@@ -66,6 +66,14 @@ const configurations: Record<string, object> = {
     ...base,
     evidenceCopy: { enabled: true, region: 'us-west-2', account: '210987654321' },
   },
+  'one with a copy in a bucket it names, in its own region': {
+    ...base,
+    evidenceCopy: { enabled: true, bucketName: 'a-bucket-of-ours' },
+  },
+  'one whose copy is switched off': {
+    ...base,
+    evidenceCopy: { enabled: false, region: 'us-west-2' },
+  },
   'one with a web interface': { ...base, web: { hosting: true } },
   'a freeze': paused,
   'a repair rebuild': { ...paused, rebuild: { enabled: true, targetGeneration: 2 } },
@@ -94,9 +102,13 @@ const configurations: Record<string, object> = {
   },
 };
 
-/** The app without the functions' code, which this does not look at: building it takes seconds. */
+/**
+ * The app without the functions' code, which this does not look at (building it takes seconds), and
+ * with a page of the tests' own: the built interface may not be there.
+ */
+const webAssetsPath = fileURLToPath(new URL('./fixtures/web', import.meta.url));
 const buildApp = (config: ReturnType<typeof parseConfig>) =>
-  buildWith(config, new App({ context: { 'aws:cdk:bundling-stacks': [] } }));
+  buildWith(config, new App({ context: { 'aws:cdk:bundling-stacks': [] } }), { webAssetsPath });
 
 type Outputs = Record<string, string>;
 /** A stack's outputs, with a reference to one of its own tables resolved to the table's name. */
@@ -158,6 +170,10 @@ function made(config: object) {
         control: live.ControlTableName,
         inventory: live.InventoryTableName,
       },
+      copy:
+        'EvidenceCopyRegion' in live
+          ? { bucket: live.EvidenceCopyBucketName, region: live.EvidenceCopyRegion }
+          : null,
       tables: {
         observations: counted[0],
         control: counted[1],

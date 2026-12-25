@@ -23,16 +23,27 @@ installation_own_file() {
   fi
 }
 
-# aws_missing OPERATION ERROR NAME TEXT: whether TEXT, what the AWS CLI said when a call failed, holds
-# that operation's own answer that NAME does not exist. An error of another call (a credential
-# helper's, say) can stand in the same text, and says nothing of NAME. AWS CLI 2.38 and later put
-# "aws: [ERROR]: " before the line, earlier versions print it bare.
+# aws_missing OPERATION NAME TEXT: whether TEXT, what the AWS CLI said when a call failed, holds that
+# operation's own answer that NAME does not exist: the whole line, as AWS words it, so neither
+# another call's error nor one about a longer name counts. AWS CLI 2.38 and later put
+# "aws: [ERROR]: " before the line, earlier versions print it bare. When the CLI got no credentials,
+# the text holds whatever the program that should have given them printed: no answer of AWS's.
 aws_missing() {
-  local line begins="An error occurred ($2) when calling the $1 operation"
+  local line error said
+  case "$1" in
+    DescribeStacks) error=ValidationError said="Stack with id $2 does not exist" ;;
+    DescribeTable) error=ResourceNotFoundException said="Requested resource not found: Table: $2 not found" ;;
+    GetFunction) error=ResourceNotFoundException said="Function not found: arn:PARTITION:lambda:$REGION:$ACCOUNT:function:$2" ;;
+    GetRole) error=NoSuchEntity said="The role with name $2 cannot be found." ;;
+    *) return 1 ;;
+  esac
+  [[ "$3" != *"Error when retrieving credentials"* ]] || return 1
   while IFS= read -r line; do
     line=${line#"aws: [ERROR]: "}
-    [[ "$line" == "$begins"* && "${line#"$begins"}" =~ [^A-Za-z0-9_.-]"$3"([^A-Za-z0-9_.-]|$) ]] && return 0
-  done <<<"$4"
+    # The partition is the one part not known here.
+    [[ "$line" =~ \ arn:([a-z-]+):lambda: ]] && line=${line/":${BASH_REMATCH[1]}:"/:PARTITION:}
+    [[ "$line" == "An error occurred ($error) when calling the $1 operation: $said" ]] && return 0
+  done <<<"$3"
   return 1
 }
 
@@ -50,8 +61,7 @@ installation_table() {
 #   1  it does not exist (CloudFormation said exactly that; nothing is printed)
 #   2  it could not be read, or it is not this installation's (said on stderr)
 installation_stack() {
-  local name="$PREFIX-$ENVIRONMENT-$1" region=${2:-$REGION} answer err said missing rc
-  missing="An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id $name does not exist"
+  local name="$PREFIX-$ENVIRONMENT-$1" region=${2:-$REGION} answer err said rc
   # Kept apart, so a warning the CLI prints beside a good answer does not spoil it.
   err=$(mktemp) || { installation_say "cannot create a temporary file"; return 2; }
   answer=$(aws cloudformation describe-stacks --region "$region" --stack-name "$name" --output json 2>"$err") && rc=0 || rc=$?
@@ -73,9 +83,7 @@ installation_stack() {
     printf '%s\n' "$answer"
     return 0
   fi
-  # Its own answer that the stack does not exist, the whole line: AWS CLI 2.38 and later put
-  # "aws: [ERROR]: " before it (after a blank line), earlier versions print it bare.
-  grep -qxF -e "$missing" -e "aws: [ERROR]: $missing" <<<"$said" && return 1
+  aws_missing DescribeStacks "$name" "$said" && return 1
   said=$(grep -m1 -v '^[[:space:]]*$' <<<"$said")
   installation_say "cannot read stack $name: ${said:0:300}"
   return 2
@@ -173,11 +181,12 @@ installation_bound() {
 }
 
 # installation_state CONFIG: what is deployed, as JSON: each stack's id; the storage stack's live
-# tables and every table it holds, by family and generation; which tables the other stacks use;
-# whether ingestion and administration are paused; and the processing stack's pause and rebuild
-# runner. A stack that does not exist is null. Every stack `cdk deploy --all` of that configuration
-# touches must, where it exists, be this installation's and settled, by the same answers the state
-# is read from. 0 printed, 2 not, or one is not (said on stderr).
+# tables, every table it holds, by family and generation, and where it copies the evidence to; which
+# tables the other stacks use; whether ingestion and administration are paused; and the processing
+# stack's pause and rebuild runner. A stack that does not exist is null. Every stack
+# `cdk deploy --all` of that configuration touches must, where it exists, be this installation's and
+# settled, by the same answers the state is read from. 0 printed, 2 not, or one is not (said on
+# stderr).
 installation_state() {
   local suffix region stack rc copy paused=null tables
   local -A stacks uses=([ingestion]=null [archive]=null [processing]=null)
@@ -224,14 +233,17 @@ installation_state() {
         | ($n[($b + $f + "-g" | length):]) | select(test("^[1-9][0-9]*$")) | tonumber | select(. > 1 or $f == "inventory") | {f: $f, g: .}),
       {f: "unknown", g: $n});
     ($r.StackResourceSummaries | if type == "array" and length > 0 then . else error("no resources") end) as $all
-    # A row must say what it is of: one that does not could be a table.
-    | if all($all[]; (.ResourceType | type) == "string" and (.ResourceType | test("^[A-Za-z0-9]+::[A-Za-z0-9]"))
+    # A row must say what it is of, in full (AWS::DynamoDB::Table, Custom::Name): one that does not
+    # could be a table.
+    | if all($all[]; (.ResourceType | type) == "string"
+          and (.ResourceType | test("^([A-Za-z0-9]+::[A-Za-z0-9]+::[A-Za-z0-9]+(::MODULE)?|Custom::[A-Za-z0-9_@-]+)$"))
           and (.ResourceStatus | type) == "string" and (.ResourceStatus | test("^[A-Z_]+$"))) then . else error("a partial answer") end
     | [$all[] | select(.ResourceType == "AWS::DynamoDB::Table" and (.ResourceStatus | IN("DELETE_COMPLETE", "DELETE_SKIPPED") | not))
         | .PhysicalResourceId | if type == "string" then generation else error("a table without a name") end] as $t
     | {ids: {storage: $s.StackId, ingestion: $i.StackId, archive: $a.StackId, processing: $p.StackId},
        storage: {
         live: {observations: out($s; "ObservationsTableName"), control: out($s; "ControlTableName"), inventory: out($s; "InventoryTableName")},
+        copy: ({bucket: out($s; "EvidenceCopyBucketName"), region: out($s; "EvidenceCopyRegion")} | if all(.[]; . == null) then null else . end),
         tables: (reduce ("observations", "control", "inventory", "unknown") as $f ({}; .[$f] = ([$t[] | select(.f == $f) | .g] | sort)))},
        ingestion: (if $i == null then null else {uses: $iu, maintenance: $paused} end),
        archive: (if $a == null then null else {uses: $au} end),
@@ -257,8 +269,11 @@ installation_wanted() {
     (.rebuild.enabled == true) as $runner
     | (if $runner and .rebuild.mode == "restore" then .rebuild.restore else null end) as $restore
     | {observations: [name("observations"; live("observations"))], control: [name("control"; live("control"))], inventory: [name("inventory"; live("inventory"))]} as $uses
+    | (.evidenceCopy.account // .account | tostring) as $copyAccount | (.evidenceCopy.region // .region) as $copyRegion
     | {storage: {
         live: ($uses | map_values(.[0])),
+        copy: (if .evidenceCopy.enabled == true
+          then {bucket: (.evidenceCopy.bucketName // ($b + "evidence-copy-\($copyAccount)-\($copyRegion)")), region: $copyRegion} else null end),
         tables: {
           observations: (held("observations") + (if $restore.stage == "observations" then [$restore.observationsGeneration] else [] end) | unique),
           control: (held("control") + (if $restore.stage == "observations" then [$restore.controlGeneration] else [] end) | unique),
@@ -267,7 +282,7 @@ installation_wanted() {
        ingestion: {uses: $uses, maintenance: {ingestion: (.maintenance.ingestion == true), configuration: (.maintenance.configuration == true)}},
        archive: {uses: ($uses | .inventory = [])},
        web: (if .web.hosting == true then {} else null end),
-       "evidence-copy": (if .evidenceCopy.enabled == true and (.evidenceCopy.account // .account | tostring) == .account then {} else null end),
+       "evidence-copy": (if .evidenceCopy.enabled == true and $copyAccount == .account then {} else null end),
        processing: (if .processing.enabled != true then null else {uses: $uses,
          paused: (if .processing.paused == true then "true" else "false" end),
          runner: (if $runner | not then null else {function: ($b + "rebuild"),
@@ -286,11 +301,11 @@ installation_wanted() {
 # deployment deleted and made again has the same names and tags. 0 yes; 1 no (INSTALLATION_WHY: one
 # line for each difference from the first stage named); 2 cannot tell (said on stderr).
 #
-# Compared: the tables by family and generation, which are live, which each stack uses, the
-# ingestion, administration and processing pauses, the rebuild runner, and that every stack the
-# configuration asks for exists. Nothing else: an alarm or a retention period changed by another
-# deploy is not noticed. Nor is a web stack that the configuration no longer asks for, which no
-# deploy of it touches.
+# Compared: the tables by family and generation, which are live, which each stack uses, where the
+# storage stack copies the evidence to, the ingestion, administration and processing pauses, the
+# rebuild runner, and that every stack the configuration asks for exists. Nothing else: an alarm or
+# a retention period changed by another deploy is not noticed. Nor is a web or an evidence-copy
+# stack that the configuration no longer asks for, which no deploy of it touches.
 INSTALLATION_IDS=''
 INSTALLATION_NOW=''
 INSTALLATION_WHY=''
@@ -306,6 +321,7 @@ installation_is() {
   done
   if ! INSTALLATION_WHY=$(jq -rn --argjson d "$INSTALLATION_NOW" --argjson stages "$stages" --argjson ids "${INSTALLATION_IDS:-null}" '
     def list: "[" + (map(tostring) | join(" ")) + "]";
+    def copy: if . == null then "no copy" else "one in bucket \(.bucket // "?"), region \(.region // "?")" end;
     def runner: if . == null then "no rebuild runner" else "a \(.mode // "?") runner" + (if .stage then " in its \(.stage) stage" else "" end)
       + " (\(.function // "?"), \(.shards // "?") shards) filling \(.target // "?")"
       + (if .observations then " from \(.observations)" else "" end) + (if .control then ", its run recorded in \(.control)" else "" end) end;
@@ -318,6 +334,8 @@ installation_is() {
           (("observations", "control", "inventory") as $f
             | select($has.live[$f] != $gets.live[$f])
             | "live \($f) table: the configuration says \($gets.live[$f]), the deployed one is \($has.live[$f] // "unreadable")"),
+          (select($has.copy != $gets.copy)
+            | "evidence copy: the configuration gives \($gets.copy | copy), the storage stack makes \($has.copy | copy)"),
           (select($has.tables.unknown != []) | "the storage stack has tables this version does not know: \($has.tables.unknown | list)")
         elif $gets == null and ($has == null or $stack == "web") then empty
         elif $has == null then "the \($stack) stack does not exist, and the configuration has one"

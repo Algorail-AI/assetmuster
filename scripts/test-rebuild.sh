@@ -349,6 +349,9 @@ rm -rf "$TMPD/tmp"; mkdir -p "$TMPD/tmp"
 scfg dev; TMPDIR="$TMPD/tmp" STUB_GONE_FUNCTION=muster-dev-rebuild2 STUB_GONE_ROLE=other STUB_GONE_TABLE=muster-dev-inventory-g21 srun
 [[ $rc -eq 1 && "$out" == *"FAIL the rebuild function is gone"*"could not tell"*"FAIL the rebuild role is gone"*"could not tell"*"FAIL the target table muster-dev-inventory-g2 is deleted"*"could not tell"* ]] &&
   ok "smoke-rebuild takes only an answer about its own runner and table for their being gone" || bad "smoke gone ($rc): $out"
+# A role's name can hold characters that a table's cannot.
+scfg dev; TMPDIR="$TMPD/tmp" STUB_GONE_ROLE=muster-dev-rebuild-role+old srun
+[[ $rc -eq 1 && "$out" == *"ok   the rebuild function is gone"* && "$out" == *"FAIL the rebuild role is gone"*"could not tell"* ]] && ok "nor is a role gone because a longer-named one is" || bad "smoke longer role ($rc): $out"
 scfg dev; STUB_GONE_TARGET=muster-dev-inventory-g21 srun
 [[ $rc -eq 2 && "$out" == *"cannot tell whether muster-dev-inventory-g2 exists"* ]] && ok "also before it starts" || bad "smoke gone before ($rc): $out"
 rm -rf "$TMPD/tmp"; mkdir -p "$TMPD/tmp"
