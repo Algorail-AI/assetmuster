@@ -1160,8 +1160,10 @@ describe('evidence restore: stages and binding', () => {
     await rebuildStep(d('observations'), { action: 'start', runId: 'r-1' });
     const go = () => rebuildStep(d('inventory'), { action: 'continue', runId: 'r-1' });
     const claimRun = rs.claimRun.bind(rs);
-    rs.claimRun = async () => 'contended';
+    let tries = 0;
+    rs.claimRun = async () => (tries++, 'contended');
     await expect(go()).rejects.toThrow(/kept meeting other claims/);
+    expect(tries).toBe(6);
     rs.claimRun = async () => Promise.reject(new Error('denied'));
     await expect(go()).rejects.toThrow('denied');
     rs.claimRun = claimRun;

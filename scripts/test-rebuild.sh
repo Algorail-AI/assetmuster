@@ -344,6 +344,7 @@ unproven "a table that is not what the run should have left ends with exit 1" "a
 [[ "$out" == *"differs: Y"* && -s "$folder/compare.json" ]] && ok "and names what is wrong" || bad "proof detail: $out"
 STUB_COMPARE_ERR='no such module' run "$TMPD/cfg.json" --run-id r1; unproven "a comparison that breaks is no proof" "did not finish: no such module"
 STUB_COMPARE='{}' run "$TMPD/cfg.json" --run-id r1; unproven "nor is one that says nothing" "did not finish"
+for code in 1 2; do STUB_COMPARE_RC=$code run "$TMPD/cfg.json" --run-id r1; unproven "nor one that says equal but exits $code" "did not finish"; done
 STUB_NO_STOP=1 run "$TMPD/cfg.json" --run-id r1; unproven "a runner that does not stop is no proof" "cannot stop the runner"
 ! grep -q compare-cli "$AWS_LOG" && ok "and is not asked for one" || bad "compared anyway"
 # While it waits: someone sets the runner going again, the stack is another's, or another target.

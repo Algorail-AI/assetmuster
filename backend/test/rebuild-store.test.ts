@@ -1121,6 +1121,18 @@ describe('compare-cli and the proof of a rebuilt table', () => {
     }
     const lost = await only(rebuilt(), { ...RUN.counts, alreadyPublished: 0 });
     expect(lost.json.problems).toEqual(['the table has 2 assets; the run made 2 and published 1']);
+    const more = await only(rebuilt(), { ...RUN.counts, assets: 3 });
+    expect(more.json.problems).toEqual(['the table has 2 assets; the run made 3 and published 2']);
+  });
+
+  it('fails on a difference from the original, however sound the rebuilt table is by itself', async () => {
+    const claim = (i: Item) => i.sk === 'CLAIM' && i.assetId === A;
+    const r = await run(
+      {},
+      rebuilt().filter((i) => !claim(i)),
+    );
+    expect(r.json).toMatchObject({ equal: false, problemCount: 0, differenceCount: 1 });
+    expect(r.code).toBe(1);
   });
 
   it('never prints an inventory value: items are named by reference', async () => {
@@ -1244,6 +1256,10 @@ describe('rebuild handler', () => {
       await expect(h({ action: 'continue', runId: 'r', claim }, ctx)).rejects.toThrow(/expected/);
     }
     await expect(h({ action: 'status', runId: 'r', claim: {} }, ctx)).rejects.toThrow(/expected/);
+    for (const bad of [{ token: 'a'.repeat(31) }, { token: 'A'.repeat(64) }, { targetTableId: '' }])
+      await expect(
+        h({ action: 'start', runId: 'r', claim: { ...CLAIM, ...bad } }, ctx),
+      ).rejects.toThrow(/expected/);
     await expect(h({ action: 'status', runId: 'r' }, ctx)).rejects.toThrow(/does not exist/);
     const s = await h({ action: 'start', runId: 'r', claim: CLAIM }, ctx);
     // An empty deployment has no schema pointer: the run stops at once and says why.
