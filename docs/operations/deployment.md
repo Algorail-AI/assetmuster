@@ -1947,8 +1947,9 @@ configuration, where `bash scripts/restore.sh <config> --run-id …` also works.
 configuration with the deployed stacks, and refuses unless every stack carries this installation's
 tags and has no deploy under way, no stack the file needs is missing, the storage stack holds
 exactly the table generations the file names with the same ones live, the functions of every other
-stack use those live tables, the evidence is copied where the file says (or nowhere), ingestion,
-administration and processing are running, and no rebuild runner is deployed. A file from before an
+stack use those live tables, the evidence is copied to the bucket, region and account the file says
+(or nowhere), ingestion, administration and processing are running, and no rebuild runner is
+deployed. A file from before an
 earlier restore's switch would otherwise put the old tables back in service and drop the live ones,
 and one that lost its `evidenceCopy` would stop the copying. If it refuses, nothing was changed:
 bring the file up to date (after a restore, that is its `switch.json`), or finish the work under

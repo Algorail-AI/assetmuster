@@ -67,6 +67,9 @@ stub_template() {
         elif $s == "processing" then {Worker: fn("processworker"; $all), Sweep: fn("decisionarchive"; $two)}
           + (if .rebuild.enabled == true then {Runner: fn("rebuild"; {MUSTER_OBSERVATIONS_TABLE: name("observations"; .rebuild.restore.observationsGeneration // 1),
               MUSTER_CONTROL_TABLE: name("control"; .rebuild.restore.controlGeneration // 1), MUSTER_REBUILD_LIVE_TABLE: live("inventory")})} else {} end)
+        elif $s == "storage" and .evidenceCopy.enabled == true then {CopyPolicy: {Type: "AWS::IAM::Policy", Properties: {PolicyDocument: {Statement: [
+            {Sid: "CopyToDestination", Action: ["s3:ReplicateObject", "s3:ReplicateTags"], Condition: {StringEquals: {"aws:ResourceAccount": (.evidenceCopy.account // .account | tostring)}}},
+            {Sid: "ReadForReplication", Action: "s3:GetReplicationConfiguration"}]}}}}
         else {} end)} | '"${2:-.}" "$DEPLOYED/$1.json"
 }
 stub_cfn() {

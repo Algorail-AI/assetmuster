@@ -70,6 +70,10 @@ const configurations: Record<string, object> = {
     ...base,
     evidenceCopy: { enabled: true, bucketName: 'a-bucket-of-ours' },
   },
+  'one with a copy in a bucket it names, in another account': {
+    ...base,
+    evidenceCopy: { enabled: true, bucketName: 'a-bucket-of-ours', account: '210987654321' },
+  },
   'one whose copy is switched off': {
     ...base,
     evidenceCopy: { enabled: false, region: 'us-west-2' },
@@ -172,7 +176,14 @@ function made(config: object) {
       },
       copy:
         'EvidenceCopyRegion' in live
-          ? { bucket: live.EvidenceCopyBucketName, region: live.EvidenceCopyRegion }
+          ? {
+              bucket: live.EvidenceCopyBucketName,
+              region: live.EvidenceCopyRegion,
+              // Read from the copying role's permission, by the script itself.
+              account: JSON.parse(
+                run('installation_copied', [], JSON.stringify(storage.toJSON())),
+              ) as string,
+            }
           : null,
       tables: {
         observations: counted[0],

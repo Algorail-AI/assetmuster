@@ -66,8 +66,24 @@ fresh_state; run "$TMPD/cfg.json" --run-id s31 --yes --until inventory
 copied='.evidenceCopy = {enabled: true, region: "example-region-2"}'
 for change in 'del(.evidenceCopy)' '.evidenceCopy.enabled = false' '.evidenceCopy.region = "example-region-3"' '.evidenceCopy.bucketName = "other"' '.evidenceCopy.account = "210987654321"'; do
   cfg "$copied"; fresh_state; deployed; cfg "$copied | $change"; run "$TMPD/cfg.json" --run-id s33 --yes
-  refuses "a file that names another evidence copy than the deployed one is refused: $change" "the storage stack makes one in bucket muster-dev-evidence-copy-123456789012-example-region-2, region example-region-2"
+  refuses "a file that names another evidence copy than the deployed one is refused: $change" "the storage stack makes one in bucket muster-dev-evidence-copy-123456789012-example-region-2, region example-region-2, account 123456789012"
 done
+# With a bucket the file names, another account changes nothing else: the freeze would take the
+# copying role's permission to write there.
+named='.evidenceCopy = {enabled: true, region: "example-region-2", bucketName: "ours"}'
+for accounts in '123456789012 210987654321' '210987654321 123456789012' '210987654321 345678901234'; do
+  cfg "$named | .evidenceCopy.account = \"${accounts% *}\""; fresh_state; deployed; cfg "$named | .evidenceCopy.account = \"${accounts#* }\""; run "$TMPD/cfg.json" --run-id s35 --yes
+  refuses "nor may it name another account for the same bucket: $accounts" "one in bucket ours, region example-region-2, account ${accounts#* }, the storage stack makes one in bucket ours, region example-region-2, account ${accounts% *}"
+done
+cfg "$named"; condition='.Resources.CopyPolicy.Properties.PolicyDocument.Statement[0]'
+fresh_state; STUB_BOUND="storage=del($condition.Condition)" run "$TMPD/cfg.json" --run-id s36 --yes
+refuses "a copying role that may write to any account is refused" "the storage stack makes one in bucket ours, region example-region-2, account any"
+for change in "del($condition)" "$condition.Condition.StringEquals[\"aws:ResourceAccount\"] = [\"123456789012\", \"210987654321\"]" "$condition.Condition.StringEquals[\"aws:ResourceAccount\"] = {Ref: \"X\"}" 'null'; do
+  fresh_state; STUB_BOUND="storage=$change" run "$TMPD/cfg.json" --run-id s37 --yes
+  refuses "a copying permission that cannot be judged is refused: $change" "cannot read which account stack muster-dev-storage copies the evidence to"
+done
+fresh_state; STUB_UNTEMPLATED=storage run "$TMPD/cfg.json" --run-id s38 --yes
+refuses "so is one that cannot be read" "cannot read which account stack muster-dev-storage copies the evidence to"
 cfg; fresh_state; deployed; cfg '.evidenceCopy = {enabled: true, region: "example-region-2", account: "210987654321"}'; run "$TMPD/cfg.json" --run-id s34 --yes
 refuses "nor is one that names a copy where none is made" "the storage stack makes no copy"
 # A web stack left from before hosting was switched off is no reason to refuse: no deploy touches it.
@@ -95,7 +111,9 @@ refuses "a template that cannot be read is refused" "cannot read which tables st
 for change in 'del(.StackResourceSummaries[0].ResourceType)' '.StackResourceSummaries[0].ResourceType = ""' \
   '.StackResourceSummaries += [{ResourceType: "", PhysicalResourceId: "muster-dev-observations-g5", ResourceStatus: "UPDATE_COMPLETE"}]' \
   '.StackResourceSummaries += [{ResourceType: "AWS::DynamoDB::", PhysicalResourceId: "muster-dev-observations-g5", ResourceStatus: "UPDATE_COMPLETE"}]' \
-  '.StackResourceSummaries += [{ResourceType: "AWS::DynamoDB", PhysicalResourceId: "muster-dev-observations-g5", ResourceStatus: "UPDATE_COMPLETE"}]' '.StackResourceSummaries[0].ResourceStatus = ""' 'del(.StackResourceSummaries[0].ResourceStatus)' 'del(.StackResourceSummaries[0].PhysicalResourceId)' '.StackResourceSummaries = []' 'null'; do
+  '.StackResourceSummaries += [{ResourceType: "AWS::DynamoDB", PhysicalResourceId: "muster-dev-observations-g5", ResourceStatus: "UPDATE_COMPLETE"}]' \
+  '.StackResourceSummaries += [{ResourceType: "AWS::DynamoDB::Table\n", PhysicalResourceId: "muster-dev-observations-g5", ResourceStatus: "UPDATE_COMPLETE"}]' \
+  '.StackResourceSummaries += [{ResourceType: "AWS::DynamoDB::Table", PhysicalResourceId: "muster-dev-observations-g5", ResourceStatus: "DELETE_COMPLETE\n"}]' '.StackResourceSummaries[0].ResourceStatus = ""' 'del(.StackResourceSummaries[0].ResourceStatus)' 'del(.StackResourceSummaries[0].PhysicalResourceId)' '.StackResourceSummaries = []' 'null'; do
   fresh_state; STUB_RESOURCES=$change run "$TMPD/cfg.json" --run-id s25 --yes
   refuses "a partial list of the stack's tables is no list: $change" "cannot read what stack muster-dev-storage holds"
 done

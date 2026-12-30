@@ -24,27 +24,37 @@ trap 'rm -rf "$DIR"' EXIT
 export DIR
 
 # shellcheck disable=SC2317 # called through xargs
-one() {
+one() { # one NUMBER FILE: by its number, as a file can be named twice
   local start=$SECONDS rc
-  bash "$1" > "$DIR/${1//\//_}.log" 2>&1 < /dev/null; rc=$?
+  bash "$2" > "$DIR/$1.log" 2>&1 < /dev/null; rc=$?
   echo "$rc $1" >> "$DIR/results"
-  echo "ended: $1 (exit $rc, $((SECONDS - start))s)"
+  echo "ended: $2 (exit $rc, $((SECONDS - start))s)"
 }
 export -f one
 # The largest files first: they tend to take longest, and a long one started last is waited for alone.
 # (Each in a shell of its own under the one xargs starts: xargs gives up at once, leaving the others
 # running, when a program it started is killed.)
-# shellcheck disable=SC2012,SC2016 # the names are this repository's own; "$1" is for the inner shells
-ls -S -- "$@" | tr '\n' '\0' | xargs -0 -n 1 -P "$jobs" bash -c 'bash -c "one \"\$1\"" one "$1" || exit 1' one
-
+number=0
+# shellcheck disable=SC2016 # "$1" and "$2" are for the inner shells
 for file in "$@"; do
+  number=$((number + 1))
+  printf '%s\t%s\t%s\n' "$(wc -c < "$file")" "$number" "$file"
+done | sort -rn | cut -f2- | tr '\t\n' '\0\0' | xargs -0 -n 2 -P "$jobs" bash -c 'bash -c "one \"\$1\" \"\$2\"" one "$1" "$2" || exit 1' one
+
+number=0
+for file in "$@"; do
+  number=$((number + 1))
   echo "--- $file"
-  cat "$DIR/${file//\//_}.log" 2>/dev/null || echo "(it did not start)"
+  cat "$DIR/$number.log" 2>/dev/null || echo "(it did not start)"
 done
 passed=$(grep -c '^0 ' "$DIR/results" 2>/dev/null) || passed=0
 if [[ "$passed" -ne $# ]]; then
   echo "test-hooks: $passed of $# test scripts passed. Failed, or did not finish:" >&2
-  for file in "$@"; do grep -qxF "0 $file" "$DIR/results" 2>/dev/null || echo "  $file" >&2; done
+  number=0
+  for file in "$@"; do
+    number=$((number + 1))
+    grep -qxF "0 $number" "$DIR/results" 2>/dev/null || echo "  $file" >&2
+  done
   exit 1
 fi
 echo "test-hooks: $# test script(s) passed"

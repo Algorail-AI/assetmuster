@@ -180,6 +180,29 @@ installation_bound() {
     | select(.observations != [])' 2>/dev/null
 }
 
+# installation_copier STACK-JSON: the account whose bucket the storage stack may copy the evidence
+# into, as JSON. Its outputs name the bucket and the region only; the account is a condition on the
+# copying role's permission, so that is what is read. 0 printed, 2 not (said on stderr).
+installation_copier() {
+  local template
+  template=$(aws cloudformation get-template --region "$REGION" --stack-name "$(stack_id "$1")" --template-stage Original \
+    --query TemplateBody --output json) &&
+    installation_copied <<<"$template" || {
+    installation_say "cannot read which account stack $(jq -r .StackName <<<"$1") copies the evidence to"
+    return 2
+  }
+}
+# installation_copied: the same, from a template on standard input. A permission without the
+# condition reaches a bucket in any account; two that differ cannot be judged.
+installation_copied() {
+  jq -ce '
+    (if type == "string" then fromjson else . end).Resources
+    | [.[] | select(.Type | IN("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy", "AWS::IAM::Role")) | .Properties
+        | (.PolicyDocument, (.Policies // [] | .[].PolicyDocument)) | objects | [.Statement] | flatten | .[]
+        | select([.Action] | flatten | any(.[]; . == "s3:ReplicateObject")) | .Condition.StringEquals["aws:ResourceAccount"] // "any"]
+    | flatten | unique | select(length == 1) | .[0] | strings' 2>/dev/null
+}
+
 # installation_state CONFIG: what is deployed, as JSON: each stack's id; the storage stack's live
 # tables, every table it holds, by family and generation, and where it copies the evidence to; which
 # tables the other stacks use; whether ingestion and administration are paused; and the processing
@@ -188,7 +211,7 @@ installation_bound() {
 # settled, by the same answers the state is read from. 0 printed, 2 not, or one is not (said on
 # stderr).
 installation_state() {
-  local suffix region stack rc copy paused=null tables
+  local suffix region stack rc copy copier=null paused=null tables
   local -A stacks uses=([ingestion]=null [archive]=null [processing]=null)
   # The copy's account is text in the file; the deployment's may be written as a number.
   copy=$(jq -r 'if .evidenceCopy.enabled == true and (.evidenceCopy.account // .account | tostring) == (.account | tostring)
@@ -217,6 +240,7 @@ installation_state() {
   for suffix in ingestion archive processing; do
     [[ ${stacks[$suffix]} == null ]] || uses[$suffix]=$(installation_uses "${stacks[$suffix]}") || return 2
   done
+  [[ -z $(stack_output "${stacks[storage]}" EvidenceCopyBucketName) ]] || copier=$(installation_copier "${stacks[storage]}") || return 2
   [[ ${stacks[ingestion]} == null ]] || paused=$(installation_pause) || return 2
   if ! tables=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$(stack_id "${stacks[storage]}")" --output json); then
     installation_say "cannot list the tables of stack $PREFIX-$ENVIRONMENT-storage"
@@ -224,26 +248,26 @@ installation_state() {
   fi
   jq -ce -n --arg b "$PREFIX-$ENVIRONMENT-" --argjson s "${stacks[storage]}" --argjson i "${stacks[ingestion]}" --argjson a "${stacks[archive]}" \
     --argjson p "${stacks[processing]}" --argjson iu "${uses[ingestion]}" --argjson au "${uses[archive]}" --argjson pu "${uses[processing]}" \
-    --argjson paused "$paused" --argjson w "${stacks[web]}" --argjson c "${stacks[evidence-copy]}" --argjson r "$tables" '
+    --argjson paused "$paused" --argjson copier "$copier" --argjson w "${stacks[web]}" --argjson c "${stacks[evidence-copy]}" --argjson r "$tables" '
     def out($st; $k): [$st.Outputs[]? | select(.OutputKey == $k) | .OutputValue][0] // null;
     # Generation 1 of observations and control keeps the bare name; every other table ends in -gN.
     def generation: . as $n | first(
       (("observations", "control") as $f | select($n == $b + $f) | {f: $f, g: 1}),
       (("observations", "control", "inventory") as $f | select($n | startswith($b + $f + "-g"))
-        | ($n[($b + $f + "-g" | length):]) | select(test("^[1-9][0-9]*$")) | tonumber | select(. > 1 or $f == "inventory") | {f: $f, g: .}),
+        | ($n[($b + $f + "-g" | length):]) | select(test("^[1-9][0-9]*\\z")) | tonumber | select(. > 1 or $f == "inventory") | {f: $f, g: .}),
       {f: "unknown", g: $n});
     ($r.StackResourceSummaries | if type == "array" and length > 0 then . else error("no resources") end) as $all
     # A row must say what it is of, in full (AWS::DynamoDB::Table, Custom::Name): one that does not
-    # could be a table.
+    # could be a table. (\z is the very end; $ would let a line break follow.)
     | if all($all[]; (.ResourceType | type) == "string"
-          and (.ResourceType | test("^([A-Za-z0-9]+::[A-Za-z0-9]+::[A-Za-z0-9]+(::MODULE)?|Custom::[A-Za-z0-9_@-]+)$"))
-          and (.ResourceStatus | type) == "string" and (.ResourceStatus | test("^[A-Z_]+$"))) then . else error("a partial answer") end
+          and (.ResourceType | test("^([A-Za-z0-9]+::[A-Za-z0-9]+::[A-Za-z0-9]+(::MODULE)?|Custom::[A-Za-z0-9_@-]+)\\z"))
+          and (.ResourceStatus | type) == "string" and (.ResourceStatus | test("^[A-Z_]+\\z"))) then . else error("a partial answer") end
     | [$all[] | select(.ResourceType == "AWS::DynamoDB::Table" and (.ResourceStatus | IN("DELETE_COMPLETE", "DELETE_SKIPPED") | not))
         | .PhysicalResourceId | if type == "string" then generation else error("a table without a name") end] as $t
     | {ids: {storage: $s.StackId, ingestion: $i.StackId, archive: $a.StackId, processing: $p.StackId},
        storage: {
         live: {observations: out($s; "ObservationsTableName"), control: out($s; "ControlTableName"), inventory: out($s; "InventoryTableName")},
-        copy: ({bucket: out($s; "EvidenceCopyBucketName"), region: out($s; "EvidenceCopyRegion")} | if all(.[]; . == null) then null else . end),
+        copy: ({bucket: out($s; "EvidenceCopyBucketName"), region: out($s; "EvidenceCopyRegion"), account: $copier} | if all(.[]; . == null) then null else . end),
         tables: (reduce ("observations", "control", "inventory", "unknown") as $f ({}; .[$f] = ([$t[] | select(.f == $f) | .g] | sort)))},
        ingestion: (if $i == null then null else {uses: $iu, maintenance: $paused} end),
        archive: (if $a == null then null else {uses: $au} end),
@@ -273,7 +297,7 @@ installation_wanted() {
     | {storage: {
         live: ($uses | map_values(.[0])),
         copy: (if .evidenceCopy.enabled == true
-          then {bucket: (.evidenceCopy.bucketName // ($b + "evidence-copy-\($copyAccount)-\($copyRegion)")), region: $copyRegion} else null end),
+          then {bucket: (.evidenceCopy.bucketName // ($b + "evidence-copy-\($copyAccount)-\($copyRegion)")), region: $copyRegion, account: $copyAccount} else null end),
         tables: {
           observations: (held("observations") + (if $restore.stage == "observations" then [$restore.observationsGeneration] else [] end) | unique),
           control: (held("control") + (if $restore.stage == "observations" then [$restore.controlGeneration] else [] end) | unique),
@@ -321,7 +345,7 @@ installation_is() {
   done
   if ! INSTALLATION_WHY=$(jq -rn --argjson d "$INSTALLATION_NOW" --argjson stages "$stages" --argjson ids "${INSTALLATION_IDS:-null}" '
     def list: "[" + (map(tostring) | join(" ")) + "]";
-    def copy: if . == null then "no copy" else "one in bucket \(.bucket // "?"), region \(.region // "?")" end;
+    def copy: if . == null then "no copy" else "one in bucket \(.bucket // "?"), region \(.region // "?"), account \(.account // "?")" end;
     def runner: if . == null then "no rebuild runner" else "a \(.mode // "?") runner" + (if .stage then " in its \(.stage) stage" else "" end)
       + " (\(.function // "?"), \(.shards // "?") shards) filling \(.target // "?")"
       + (if .observations then " from \(.observations)" else "" end) + (if .control then ", its run recorded in \(.control)" else "" end) end;

@@ -30,6 +30,10 @@ JOBS=2 run a.sh e.sh; [[ $rc -eq 1 && "$out" == *"a two"* && "$out" == *"e began
 # Two in folders of their own can have the same name.
 mkdir "$TMPD/sub"; make_test sub/a.sh 'echo "another a"'
 run a.sh sub/a.sh; [[ $rc -eq 0 && "$out" == *"a two"* && "$out" == *"another a"* ]] && ok "two of the same name are kept apart" || bad "same name ($rc): $out"
+# One named twice, as two patterns can, runs twice, and neither loses what the other printed.
+make_test f.sh 'mkdir first 2>/dev/null && { echo "f broke"; exit 4; }; sleep 0.2; echo "f passed"'
+JOBS=2 run f.sh f.sh; [[ $rc -eq 1 && "$out" == *"f broke"* && "$out" == *"f passed"* && "$out" == *"1 of 2 test scripts passed"* && $(grep -cx '  f.sh' <<<"$out") -eq 1 ]] &&
+  ok "one named twice keeps both outputs" || bad "named twice ($rc): $out"
 # However many processors the computer has, or when it does not say, four at a time at most.
 mkdir "$TMPD/bin"
 for n in 128 1 none; do
