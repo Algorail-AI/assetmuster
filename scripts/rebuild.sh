@@ -59,6 +59,8 @@
 # safety refusal (nothing was changed), 3 a restore finished this stage's phases and waits for
 # the other stage's deploy.
 set -uo pipefail
+# Everything written here is this user's alone: the receipt, and what the proof found.
+umask 077
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 2
 # shellcheck source=scripts/log-names.sh
 source "$(dirname "${BASH_SOURCE[0]}")/log-names.sh" || exit 2
@@ -97,9 +99,12 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$CONFIG" ]] || die "name the deployment configuration (see --help)"
 [[ "$RUN_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "--run-id must be 1-64 letters, digits, . _ or -"
-for tool in aws jq; do command -v "$tool" >/dev/null || die "$tool is required"; done
+for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
 PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
+# The proof needs this at the end, hours from now: its packages must be here before anything starts.
+compare_cli() { (cd "$ROOT" && pnpm -s --filter @muster/backend exec tsx src/rebuild/compare-cli.ts "$@"); }
+[[ $(compare_cli 2>/dev/null) == "usage: compare-cli.ts"* ]] || die "cannot run the comparison that proves a rebuild; install the packages first (make setup)"
 ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
 REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
 ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
@@ -307,6 +312,22 @@ elif [[ "$MODE" == restore ]]; then
   [[ "$count" == 0 ]] || die "$TARGET is not empty; a new restore needs a fresh inventory generation"
 else
   ACTION=start
+  # An invocation of the runner as it was before its last deploy does not look for an owner, if it
+  # was of an earlier version, and could still write here. It ends within 15 minutes of the deploy.
+  runner_changed() {
+    aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$(stack_id "$PROCESSING")" \
+      --query "StackResources[?PhysicalResourceId=='$FUNCTION' && ResourceType=='AWS::Lambda::Function'].[ResourceStatus, Timestamp]" \
+      --output text
+  }
+  changed=$(runner_changed) && read -r status since <<<"$changed" && [[ "$status" == *_COMPLETE ]] ||
+    die "cannot read when the rebuild runner last changed, or a deploy is under way"
+  since=$(epoch "$since" "the rebuild runner last changed") || exit 2
+  wait_for=$((since + LONG_RUN_SECONDS - $(date -u +%s)))
+  if [[ $wait_for -gt 0 ]]; then
+    echo "rebuild: waiting $(((wait_for + 59) / 60)) minutes, until 16 minutes after the runner was deployed, for anything an earlier one still ran to end"
+    sleep "$wait_for"
+    [[ $(runner_changed) == "$changed" ]] || die "the rebuild runner changed during the wait (another deploy?); run this again"
+  fi
   count=$(aws dynamodb scan --region "$REGION" --table-name "$TARGET" --select COUNT --limit 1 \
     --query Count --output text) || die "cannot read $TARGET"
   [[ "$count" == 0 ]] ||
@@ -343,15 +364,17 @@ fi
 # ---- 4. The receipt, whole and on disk before the run exists: whatever then becomes of the first
 # answer, this caller can prove the run is its own. An earlier attempt's is used again.
 if [[ "$ACTION" == start ]]; then
-  (umask 077 && mkdir -p "$STATE") || die "cannot make $STATE"
+  mkdir -p "$STATE" || die "cannot make $STATE"
 fi
 STATE=$(cd "$STATE" 2>/dev/null && pwd -P) || die "cannot use the folder $STATE"
+[[ -O "$STATE" && -z $(find "$STATE" -maxdepth 0 -perm /022) ]] ||
+  die "$STATE must be yours, and writable by no one else"
 RECEIPT="$STATE/claim.json"
 if [[ "$ACTION" == start ]]; then
   if [[ ! -e "$RECEIPT" ]]; then
     token=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
     [[ "$token" =~ ^[a-f0-9]{64}$ ]] || die "cannot make a token"
-    (umask 077 && jq -c --arg t "$token" '{token: $t} + .' <<<"$BOUND" > "$STATE/claim.$$.json") &&
+    jq -c --arg t "$token" '{token: $t} + .' <<<"$BOUND" > "$STATE/claim.$$.json" &&
       sync "$STATE/claim.$$.json" || die "cannot write in $STATE"
     # A link never replaces a receipt that another start of this run saved meanwhile.
     ln "$STATE/claim.$$.json" "$RECEIPT" 2>/dev/null
@@ -418,8 +441,7 @@ prove() {
   same_runner && [[ $(runner_reserved) == 0 ]] || cannot_prove "the rebuild runner changed during the wait"
   if [[ "$MODE" == restore ]]; then tables=(--rebuilt-only "$TARGET" --restore); else tables=("$LIVE" "$TARGET"); fi
   rm -f "$STATE/compare.json"
-  (cd "$ROOT" && pnpm -s --filter @muster/backend exec tsx src/rebuild/compare-cli.ts "$REGION" "${tables[@]}" \
-    --control "$CONTROL" --run-id "$RUN_ID" --claim "$RECEIPT") > "$STATE/compare.json" 2> "$TMP/compare.err" && rc=0 || rc=$?
+  compare_cli "$REGION" "${tables[@]}" --control "$CONTROL" --run-id "$RUN_ID" --claim "$RECEIPT" > "$STATE/compare.json" 2> "$TMP/compare.err" && rc=0 || rc=$?
   if [[ $rc -eq 1 ]] && jq -e '.equal == false' "$STATE/compare.json" >/dev/null 2>&1; then
     jq -r '((.problems // []) + (.differences // []))[:10][] | "rebuild:   \(.)"' "$STATE/compare.json" >&2
     cannot_prove "$TARGET is not what this run should have left (all of it: $STATE/compare.json)"
@@ -427,9 +449,9 @@ prove() {
   [[ $rc -eq 0 ]] && jq -e '.equal == true' "$STATE/compare.json" >/dev/null 2>&1 ||
     cannot_prove "the comparison did not finish: $(cat "$STATE/compare.json" "$TMP/compare.err" 2>/dev/null | head -c 300)"
   if [[ "$MODE" == restore ]]; then
-    echo "rebuild: proven: $TARGET is run $RUN_ID's own, whole, with every search entry its records give"
+    echo "rebuild: proven: $TARGET is run $RUN_ID's own, with every asset it made and every search entry their records give"
   else
-    echo "rebuild: proven: $TARGET is run $RUN_ID's own, whole, with every search entry its records give, and equals $LIVE"
+    echo "rebuild: proven: $TARGET is run $RUN_ID's own, with every asset it made and every search entry their records give, and equals $LIVE"
   fi
   exit 0
 }

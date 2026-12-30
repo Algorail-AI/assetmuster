@@ -36,8 +36,6 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# shellcheck source=scripts/log-names.sh
-source "$ROOT/scripts/log-names.sh" || exit 2
 # shellcheck source=scripts/installation.sh
 source "$ROOT/scripts/installation.sh" || exit 2
 PASS=0

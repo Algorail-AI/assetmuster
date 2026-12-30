@@ -46,6 +46,8 @@ case "$*" in
     changed=${STUB_TODOSWEEP_CHANGED:-2020-01-01T00:00:00.000+00:00}
     [[ $n -gt 1 && -n "${STUB_TODOSWEEP_CHANGED_AFTER:-}" ]] && changed=$STUB_TODOSWEEP_CHANGED_AFTER
     printf '%s\t%s\n' "${STUB_TODOSWEEP_STATUS:-UPDATE_COMPLETE}" "$changed" ;;
+  *describe-stack-resources*"muster-dev-rebuild'"*)
+    printf '%s\t%s\n' "${STUB_RUNNER_STATUS:-UPDATE_COMPLETE}" "$(cat "$TMPD_STUB/runner-changed" 2>/dev/null || echo "${STUB_RUNNER_CHANGED:-2020-01-01T00:00:00.000+00:00}")" ;;
   *describe-stack-resources*) printf 'UPDATE_COMPLETE\t2020-01-01T00:00:00.000+00:00\n' ;;
   *get-function-concurrency*"muster-dev-rebuild "*) cat "$TMPD_STUB/runner" 2>/dev/null || echo "${STUB_RUNNER_RESERVED:-1}" ;;
   *put-function-concurrency*"muster-dev-rebuild "*)
@@ -115,6 +117,11 @@ source "$TEST_STUBS/cloudformation.sh"
 # Reading a configuration's rules changes nothing and is not what the tests count: CHECK, not PNPM.
 if [[ "$*" == *check-config.ts* ]]; then
   echo "CHECK $*" >> "$AWS_LOG"; [[ "${STUB_CHECK_RC:-0}" == 0 ]] || echo "${*: -1}: namePrefix is not valid"; exit "${STUB_CHECK_RC:-0}"
+fi
+# Asked for nothing, the comparison only says how it is used: rebuild.sh checks that it can run.
+if [[ "$*" == *compare-cli.ts ]]; then
+  [[ -z "${STUB_NO_COMPARE:-}" ]] || exit 1
+  echo "usage: compare-cli.ts <region>"; exit 2
 fi
 call="PNPM ${MUSTER_CONFIG:+$(basename "$MUSTER_CONFIG") }$*"
 echo "$call" >> "$AWS_LOG"; stub_when "$call"
@@ -311,6 +318,18 @@ KEEP='' STUB_RUN_EXISTS=1 run "$TMPD/cfg.json" --run-id r1; refused "a run whose
 run "$TMPD/cfg.json" --run-id r1 --state "$TMPD/elsewhere"
 [[ $rc -eq 0 && -f "$TMPD/elsewhere/claim.json" && -f "$TMPD/elsewhere/compare.json" && ! -e "$folder/compare.json" ]] && ok "--state keeps the run's files in that folder" || bad "--state ($rc): $out"
 
+mkdir -p "$TMPD/open" && chmod 777 "$TMPD/open"
+KEEP='' run "$TMPD/cfg.json" --run-id r1 --state "$TMPD/open"; refused "a folder that others can write in is refused" "writable by no one else"
+chmod 755 "$TMPD/open"; run "$TMPD/cfg.json" --run-id r1 --state "$TMPD/open"
+[[ $rc -eq 0 && $(stat -c %a "$TMPD/open"/{claim,compare}.json "$TMPD/open/stopped-at" | sort -u) == 600 ]] && ok "in a folder that others can read, no file of the run is readable" || bad "file modes ($rc): $(ls -la "$TMPD/open")"
+STUB_NO_COMPARE=1 run "$TMPD/cfg.json" --run-id r1; refused "a comparison that cannot run is found before anything starts" "install the packages first"
+# A runner deployed just now may still have an earlier one's invocation at work.
+STUB_RUNNER_CHANGED=$(date -u -d '-1 minute' +%Y-%m-%dT%H:%M:%SZ) KEEP='' run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 0 && "$out" == *"until 16 minutes after the runner was deployed"* && $(grep -n "SLEEP [89]" "$AWS_LOG" | head -1 | cut -d: -f1) -lt $(grep -n "lambda invoke" "$AWS_LOG" | head -1 | cut -d: -f1) ]] &&
+  ok "a new run waits for what an earlier runner still ran" || bad "runner wait ($rc): $out"
+STUB_RUNNER_STATUS=UPDATE_IN_PROGRESS KEEP='' run "$TMPD/cfg.json" --run-id r1; refused "a runner being deployed is refused" "a deploy is under way"
+STUB_RUNNER_CHANGED=None KEEP='' run "$TMPD/cfg.json" --run-id r1; refused "a runner whose last change cannot be read is refused" "cannot read when the rebuild runner last changed"
+
 # ---- The proof: the runner is stopped, what it had running has ended, and only then is it asked.
 export KEEP=''
 before() { awk -v a="$1" -v b="$2" 'index($0, a) && !x { x = NR } index($0, b) { y = NR } END { exit !(x && y && x < y) }' "$AWS_LOG"; }
@@ -338,6 +357,8 @@ EOS
   unproven "a change during the wait ($what) is no proof" "changed during the wait"
   ! grep -q compare-cli "$AWS_LOG" || bad "compared anyway after $what"
 done
+STUB_RUNNER_CHANGED=$(date -u -d '-10 seconds' +%Y-%m-%dT%H:%M:%SZ) STUB_ASLEEP='date -u +%Y-%m-%dT%H:%M:%SZ > "$TMPD_STUB/runner-changed"' run "$TMPD/cfg.json" --run-id r1
+refused "a runner deployed again during that wait is refused" "changed during the wait"; rm -f "$TMPD_STUB/runner-changed"
 # Asked again once the run is done: from its record, since its runner cannot answer.
 export KEEP=1
 again() { STUB_RUN_EXISTS=1 STUB_RUN_PHASE=done run "$TMPD/cfg.json" --run-id r1; }

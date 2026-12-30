@@ -1333,8 +1333,10 @@ run unclaimed, and the first invocation of the inventory stage claims it (ADR-00
 6. **Prove** (added 2026-12-30). Set the runner's reserved concurrency to zero, wait 16 minutes for
    an invocation that had started to end, check that the runner is still the same and still stopped,
    and only then compare. The proof does not rest on the original: the run's record, the owner item
-   and every head must name this run, and the field-index entries must equal those derived from
-   every rebuilt record under the run's own frozen rules. Only then is it compared with the original.
+   and every head must name this run; assets and ledger entries must be as many as the run counted;
+   every asset must be listed under its type, and no item may belong to an asset that is not there;
+   and the field-index entries must equal those derived from every rebuilt record under the run's own
+   frozen rules. Only then is it compared with the original. Neither prints a key: keys hold values.
 7. **Switch.** Deploy with the new inventory generation and `processing.enabled` true.
 
 **Phases.** Each phase is checkpointed in `REBUILD#<runId>` and finishes completely before the

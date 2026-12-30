@@ -7,9 +7,16 @@
  * - the run is finished, and the table and its owner item are the run's own (claim.ts);
  * - every head was published by this run, under the rules the run froze when it began, with the
  *   run's own whole history entry at the head's generation;
+ * - there are as many assets and ledger entries as the run counted while it made them, every asset
+ *   is listed once under its type, and no item belongs to an asset that is not there, or is of a
+ *   kind the rebuild does not make;
  * - the field-index entries are exactly those the production builder (field-index.ts) derives from
  *   every rebuilt record under those rules: none missing, none extra, none left without a record.
  *
+ * What it cannot see without the original or the evidence: a source view or an identifier claim
+ * that is missing or holds the wrong content. A repair is compared with the original for those.
+ *
+ * Problems name items by reference (itemName), never by a key, which holds inventory values.
  * It describes the table as it was read. Only a runner that can no longer write makes that last:
  * scripts/rebuild.sh stops the runner and waits before it asks.
  */
@@ -17,7 +24,8 @@ import type { CompiledSchema } from '@muster/shared';
 import { indexItems } from '../field-index.js';
 import { targetKeyOf } from '../processing/merge.js';
 import { OWNER_KEY, parseClaim, RUN_VERSION, sameClaim, type Claim, type Owner } from './claim.js';
-import { wholeEntry, type Item } from './compare.js';
+import { processingKeys } from '../processing/keys.js';
+import { assetName, itemName, wholeEntry, type Item } from './compare.js';
 import type { RunState } from './run.js';
 
 export interface ExpectedRun {
@@ -70,12 +78,19 @@ export function runProblems(raw: unknown, want: ExpectedRun): string[] {
 
 const MAX_PROBLEMS = 50;
 
+/** The items checked by themselves; every other kind a rebuild makes belongs to an asset. */
+const KNOWN = (i: Item) =>
+  (i.pk.startsWith('ASSET#') && (i.sk === 'HEAD' || i.sk === 'CURRENT')) ||
+  i.pk.startsWith('TYPE#') ||
+  i.pk.startsWith('IDX#') ||
+  (i.pk === OWNER_KEY.pk && i.sk === OWNER_KEY.sk);
+
 /** What is wrong with the rebuilt table's items, given the finished run's record and its schema. */
 export function tableProblems(
   items: Item[],
   run: Pick<
     RunState,
-    'runId' | 'token' | 'targetTableId' | 'schemaRevision' | 'registryVersion' | 'mode'
+    'runId' | 'token' | 'targetTableId' | 'schemaRevision' | 'registryVersion' | 'mode' | 'counts'
   >,
   schema: CompiledSchema,
 ): { problems: string[]; count: number; indexEntries: number } {
@@ -90,6 +105,7 @@ export function tableProblems(
   if (!owned || !sameClaim(owned, run) || (owner as Partial<Owner>).runId !== run.runId)
     note(`the table does not name run ${run.runId} as its owner`);
 
+  const of = (pk: string) => assetName(pk.slice('ASSET#'.length));
   const targetKey = targetKeyOf(run.schemaRevision!, run.registryVersion!);
   const kind = run.mode === 'restore' ? 'restore' : 'rebuild';
   const history = new Map<string, Item[]>();
@@ -105,20 +121,49 @@ export function tableProblems(
     if (i.sk === 'CURRENT') records.set(i.pk, i);
     if (i.sk !== 'HEAD') continue;
     heads.add(i.pk);
-    if (i.rebuiltBy !== run.runId) note(`${i.pk} was not published by run ${run.runId}`);
+    if (i.rebuiltBy !== run.runId) note(`${of(i.pk)} was not published by run ${run.runId}`);
     if ((i.mergedState as { targetKey?: unknown } | undefined)?.targetKey !== targetKey)
-      note(`${i.pk} was not merged under the run's rules (${targetKey})`);
+      note(`${of(i.pk)} was not merged under the run's rules (${targetKey})`);
     const entry = history.get(`CHANGE#${i.pk.slice('ASSET#'.length)}@${String(i.mergeGen)}`) ?? [];
     if (!wholeEntry(entry) || entry.some((p) => p.kind !== kind || p.runId !== run.runId))
-      note(`${i.pk} has no whole history entry of run ${run.runId} at its own generation`);
+      note(`${of(i.pk)} has no whole history entry of run ${run.runId} at its own generation`);
   }
-  for (const pk of heads) if (!records.has(pk)) note(`${pk} has no current record`);
+  for (const pk of heads) if (!records.has(pk)) note(`${of(pk)} has no current record`);
+
+  // Nothing lost since the run counted it. Each asset is counted once when its head is made, and
+  // once more when it is published.
+  const counted = (name: string) => run.counts?.[name] ?? 0;
+  const published = counted('published') + counted('blocked') + counted('alreadyPublished');
+  if (heads.size !== counted('assets') || heads.size !== published)
+    note(
+      `the table has ${heads.size} assets; the run made ${counted('assets')} and published ${published}`,
+    );
+  const ledger = items.filter((i) => i.pk.startsWith('ASSET#') && i.sk.startsWith('LEDGER#'));
+  if (ledger.length !== counted('ledgerEntries'))
+    note(`the table has ${ledger.length} ledger entries; the run made ${counted('ledgerEntries')}`);
+  const listed = new Set(items.filter((i) => i.pk.startsWith('TYPE#')).map((i) => i.pk + i.sk));
+  for (const i of items) {
+    if (i.pk.startsWith('ASSET#') && i.sk === 'HEAD') {
+      const key = processingKeys.typeListing(String(i.assetType), i.pk.slice('ASSET#'.length));
+      if (!listed.delete(key.pk + key.sk)) note(`${of(i.pk)} is not listed under its type`);
+    }
+  }
+  if (listed.size > 0) note(`${listed.size} type listing entries name no asset of that type`);
+  for (const i of items) {
+    let asset: string | undefined;
+    if (i.pk.startsWith('ASSET#') && /^(LEDGER#|SRC#)/.test(i.sk)) asset = i.pk;
+    else if (i.pk.startsWith('CHANGE#')) asset = `ASSET#${i.pk.slice('CHANGE#'.length)}`;
+    else if (i.pk.startsWith('ID#') && i.sk === 'CLAIM') asset = `ASSET#${String(i.assetId)}`;
+    else if (i.pk.startsWith('ID#') && i.sk.startsWith('ASSET#')) asset = i.sk;
+    else if (!KNOWN(i)) note(`a rebuild makes no such item: ${itemName(i)}`);
+    if (asset !== undefined && !heads.has(asset)) note(`its asset is not there: ${itemName(i)}`);
+  }
 
   // Every entry the records should have, by its whole key, with the asset it names.
   const expected = new Map<string, string>();
   for (const [pk, record] of records) {
-    if (!heads.has(pk)) note(`${pk} has a current record but no head`);
-    if (`ASSET#${String(record.assetId)}` !== pk) note(`${pk}'s record names another asset`);
+    if (!heads.has(pk)) note(`${of(pk)} has a current record but no head`);
+    if (`ASSET#${String(record.assetId)}` !== pk) note(`${of(pk)}: its record names another asset`);
     for (const e of indexItems(record, schema))
       expected.set(JSON.stringify([e.pk, e.sk]), e.assetId);
   }
@@ -127,13 +172,13 @@ export function tableProblems(
     if (!i.pk.startsWith('IDX#')) continue;
     const key = JSON.stringify([i.pk, i.sk]);
     const assetId = expected.get(key);
-    if (assetId === undefined) note(`a search entry no record gives: ${i.pk} / ${i.sk}`);
-    else if (i.assetId !== assetId) note(`a search entry names another asset: ${i.pk} / ${i.sk}`);
+    if (assetId === undefined) note(`no record gives this: ${itemName(i)}`);
+    else if (i.assetId !== assetId) note(`names another asset: ${itemName(i)}`);
     expected.delete(key);
   }
   for (const key of expected.keys()) {
     const [pk, sk] = JSON.parse(key) as [string, string];
-    note(`a search entry is missing: ${pk} / ${sk}`);
+    note(`is missing: ${itemName({ pk, sk })}`);
   }
   return { problems, count, indexEntries };
 }

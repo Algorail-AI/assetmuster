@@ -24,6 +24,7 @@ import { processTodo, type DecideDeps } from '../src/processing/decide.js';
 import { decisionObjectKey, reviewKey, type OccurrenceId } from '../src/processing/keys.js';
 import type { Decision } from '../src/processing/model.js';
 import { compareInventories, type Item } from '../src/rebuild/compare.js';
+import { tableProblems } from '../src/rebuild/proof.js';
 import { copyControl, type AttrMap, type ControlCopyReport } from '../src/rebuild/control-copy.js';
 import type { CallTimes } from '../src/rebuild/timing.js';
 import {
@@ -478,6 +479,11 @@ describe('evidence restore: acceptance', () => {
     const cmp = compareInventories(original.inventory, rs.targetItems(), { restore: true });
     expect(cmp.differences).toEqual([]);
     expect(cmp.equal).toBe(true);
+    expect(
+      tableProblems(rs.targetItems(), [...rs.runs.values()][0] as never, compiled),
+    ).toMatchObject({
+      problems: [],
+    });
     // History is not evidence: none is carried over, and each asset's history starts at the
     // restore, with what it holds now.
     expect(cmp.history.notCarried).toBeGreaterThan(0);

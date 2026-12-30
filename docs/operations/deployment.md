@@ -1554,15 +1554,17 @@ deployed runner's (and, when resuming, the run's).
    runner's reserved concurrency to zero, so that nothing can start, and waits 16 minutes for
    anything still running to end. Then it checks two things, and exits with 0 only if both hold:
    - *The table is what this run should have left.* The run's record says it finished; the table
-     and its owner are the run's own; the run published every asset, under the rules it froze at its
-     start; and the search entries are exactly the ones those records give, none missing, extra or
-     left over. This holds whatever the live table looks like.
+     and its owner are the run's own; it holds as many assets and ledger entries as the run made,
+     each published by the run under the rules it froze at its start and listed under its type;
+     nothing in it belongs to an asset that is not there; and the search entries are exactly the
+     ones the records give, none missing, extra or left over. This holds whatever the live table
+     looks like.
    - *It equals the live table,* apart from housekeeping counters. An asset last merged under older
      rules (an earlier schema revision or registry version) is compared without those version
      stamps, and counted. Every change-history entry must be copied unchanged (`history.copied`),
      and each asset must have exactly one new rebuild entry (`history.runItems`).
 
-   The full answer is in `compare.json`, beside the receipt. If the script says `NOT PROVEN`, do not
+   The full answer is in `compare.json`, beside the receipt. It names items by reference, as above. If the script says `NOT PROVEN`, do not
    switch. Run it again with the same `--run-id` if the check itself could not finish: it does not
    repeat the rebuild, nor a wait that is already over. If it found differences, look at them, and
    discard the table. The runner stays stopped afterwards: the switch removes it, and a new run
@@ -1938,10 +1940,9 @@ lost; open reviews come from a point-in-time recovery of the control table.
 starts again at the restore, with one line saying earlier history was not carried over. Copying it
 from a point-in-time recovery of the inventory table is planned (#102). If the old inventory table
 still exists, keep it retained until you have what you need from it. The restore proves
-its new inventory table on its own, since the original may be lost: the table is the run's, whole,
-with exactly the search entries its records give (as in
-[Rebuilding the inventory](#rebuilding-the-inventory), step 3). It does not compare it with the
-original.
+its new inventory table on its own, since the original may be lost: the first of the two checks in
+[Rebuilding the inventory](#rebuilding-the-inventory), step 3. Without the original it cannot tell
+whether a source's view of an asset, or an identifier's claim, went missing after the run wrote it.
 
 **Not for an installation whose data matters yet.** Batch 4a of #138 is still being built: it adds a
 supported way forward for a restore that stops after ingestion has reopened (see

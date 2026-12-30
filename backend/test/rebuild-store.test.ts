@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { emptyView } from '../src/processing/views.js';
 import { compareInventories, type Item } from '../src/rebuild/compare.js';
 import { main, type ComparePorts } from '../src/rebuild/compare-cli.js';
+import { keyRef } from '../src/keys.js';
 import { tableProblems } from '../src/rebuild/proof.js';
 import { indexItems } from '../src/field-index.js';
 import { targetKeyOf } from '../src/processing/merge.js';
@@ -56,6 +57,8 @@ const body = (s: string | Uint8Array) => ({
     transformToByteArray: async () => (typeof s === 'string' ? new TextEncoder().encode(s) : s),
   },
 });
+
+const ref = (pk: string, sk: string) => `(${keyRef({ pk, sk })})`;
 
 describe('DynamoRebuildStore', () => {
   it('scans the observations table strongly, projected to exactly the granted attributes', async () => {
@@ -704,9 +707,9 @@ describe('compareInventories', () => {
     const r = compareInventories(a, b);
     expect(r.equal).toBe(false);
     expect(r.differences).toEqual([
-      'only in the original: TYPE#vs / ASSET#A',
-      'differs: ID#x / ASSET#A',
-      'only in the rebuild: TYPE#vs / ASSET#B',
+      `only in the original: type listing ${ref('TYPE#vs', 'ASSET#A')}`,
+      `differs: identifier ${ref('ID#x', 'ASSET#A')}`,
+      `only in the rebuild: type listing ${ref('TYPE#vs', 'ASSET#B')}`,
     ]);
     const many = Array.from({ length: 60 }, (_, i) => ({ pk: `TYPE#vs`, sk: `ASSET#${i}` }));
     const r2 = compareInventories(many, []);
@@ -724,7 +727,7 @@ describe('compareInventories', () => {
       [head('1|old|m'), current('old', 'x')],
       [head('1|new|m'), current('new', 'y'), run],
     );
-    expect(value.differences).toEqual(['differs: ASSET#A / CURRENT']);
+    expect(value.differences).toEqual([`differs: current record ${ref('ASSET#A', 'CURRENT')}`]);
     // Under the same rules, a stamp difference is a real difference.
     expect(
       compareInventories([head('t'), current('old')], [head('t'), current('new'), run]).equal,
@@ -762,38 +765,42 @@ describe('compareInventories', () => {
     expect(compareInventories(original, [at(4), ...copied, ...two]).equal).toBe(true);
     const r = (items: Item[]) => compareInventories(original, items).differences;
     expect(r([at(4), entry(1), copied[2]!, rebuilt(4)])).toEqual([
-      'only in the original: CHANGE#A / 000000000002#0',
+      `only in the original: history entry ${ref('CHANGE#A', '000000000002#0')}`,
     ]);
     expect(r([at(4), entry(1), entry(2, { fields: [] }), copied[2]!, rebuilt(4)])).toEqual([
-      'differs: CHANGE#A / 000000000002#0',
+      `differs: history entry ${ref('CHANGE#A', '000000000002#0')}`,
     ]);
-    expect(r([at(4), ...copied])).toEqual(['asset A has 0 rebuild entries in its history, not 1']);
+    expect(r([at(4), ...copied])).toEqual([
+      `an asset with a malformed id (${keyRef('A')}) has 0 rebuild entries in its history, not 1`,
+    ]);
     expect(r([at(5), ...copied, rebuilt(4), rebuilt(5)])).toEqual([
-      'asset A has 2 rebuild entries in its history, not 1',
+      `an asset with a malformed id (${keyRef('A')}) has 2 rebuild entries in its history, not 1`,
     ]);
     // Only the run's own kind may be added: never a merge entry the original lacks.
     expect(r([at(4), ...copied, rebuilt(4), entry(5)])).toEqual([
-      'only in the rebuild: CHANGE#A / 000000000005#0',
+      `only in the rebuild: history entry ${ref('CHANGE#A', '000000000005#0')}`,
     ]);
     expect(r([at(4), ...copied, rebuilt(4), { ...rebuilt(1), pk: 'CHANGE#B' }])).toEqual([
-      'a rebuild entry for B, which has no head',
+      `a rebuild entry for an asset with a malformed id (${keyRef('B')}), which has no head`,
     ]);
     // A run entry missing a part, or of two runs, does not pass.
     expect(r([at(4), ...copied, two[0]!])).toEqual([
-      "asset A's rebuild entry is missing a part or mixes runs",
+      `an asset with a malformed id (${keyRef('A')}): its rebuild entry is missing a part or mixes runs`,
     ]);
     expect(r([at(4), ...copied, two[0]!, { ...two[1]!, runId: 'other' }])).toEqual([
-      "asset A's rebuild entry is missing a part or mixes runs",
+      `an asset with a malformed id (${keyRef('A')}): its rebuild entry is missing a part or mixes runs`,
     ]);
     // A head left behind its run entry would make the next merge collide with it.
     expect(r([at(0), ...copied, rebuilt(4)])).toEqual([
-      "asset A's head is at generation 0, not its rebuild entry's 4",
+      `an asset with a malformed id (${keyRef('A')}): its head is at generation 0, not its rebuild entry's 4`,
     ]);
     // A run entry below the copied history is not after it.
     expect(
       compareInventories([head('t'), entry(1), entry(5)], [at(3), entry(1), entry(5), rebuilt(3)])
         .differences,
-    ).toEqual(["asset A's rebuild entry is not above its copied history"]);
+    ).toEqual([
+      `an asset with a malformed id (${keyRef('A')}): its rebuild entry is not above its copied history`,
+    ]);
   });
 
   it("after a restore, counts the original's history instead of comparing it", () => {
@@ -851,8 +858,8 @@ describe('compareInventories and the field index', () => {
       [head('1|r|merge-2'), entry('=web-02#ASSET#A'), run],
     );
     expect(exact.differences).toEqual([
-      'only in the original: IDX#vs#deviceName / =web-01#ASSET#A',
-      'only in the rebuild: IDX#vs#deviceName / =web-02#ASSET#A',
+      `only in the original: search entry ${ref('IDX#vs#deviceName', '=web-01#ASSET#A')}`,
+      `only in the rebuild: search entry ${ref('IDX#vs#deviceName', '=web-02#ASSET#A')}`,
     ]);
     // A merge-1 original has no entries; the rebuild's are not held against it, and the
     // record's mergeEngineVersion stamp is compared away like the other rule stamps.
@@ -879,6 +886,12 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       { name: 'deviceName', label: 'Name', type: 'string', searchable: true, sortable: true },
     ],
   });
+  const [A, B, GONE, OTHER] = ['1', '2', '3', '4'].map((n) => n.padStart(26, '0')) as [
+    string,
+    string,
+    string,
+    string,
+  ];
   const RUN = {
     runId: 'r',
     version: 2,
@@ -888,6 +901,10 @@ describe('compare-cli and the proof of a rebuilt table', () => {
     phase: 'done',
     schemaRevision: '3',
     registryVersion: '7',
+    counts: { assets: 2, published: 1, alreadyPublished: 1, ledgerEntries: 2 } as Record<
+      string,
+      number
+    >,
   };
   const rules = targetKeyOf('3', '7');
   const record = (id: string, name?: string): Item => ({
@@ -900,11 +917,12 @@ describe('compare-cli and the proof of a rebuilt table', () => {
   /** A small rebuilt table: two assets, one of them without the indexed value. */
   const rebuilt = (): Item[] => [
     { pk: 'REBUILD#OWNER', sk: 'RUN', runId: 'r', ...CLAIM },
-    ...[record('A', 'web-01'), record('B')].flatMap((c): Item[] => [
+    ...[record(A, 'web-01'), record(B)].flatMap((c): Item[] => [
       {
         pk: c.pk,
         sk: 'HEAD',
         assetId: c.assetId,
+        assetType: 'vs',
         mergeGen: 1,
         rebuiltBy: 'r',
         mergedState: { targetKey: rules },
@@ -920,6 +938,11 @@ describe('compare-cli and the proof of a rebuilt table', () => {
         runId: 'r',
       },
       ...indexItems(c, schema).map((e) => ({ ...e })),
+      { pk: c.pk, sk: `LEDGER#${String(c.assetId)}`, occurrence: {} },
+      { pk: c.pk, sk: 'SRC#cmdb#VALUES', values: {} },
+      { pk: 'TYPE#vs', sk: c.pk, assetId: c.assetId },
+      { pk: `ID#k#${String(c.assetId)}`, sk: 'CLAIM', assetId: c.assetId },
+      { pk: 'ID#host#web-01', sk: c.pk, assetId: c.assetId },
     ]),
   ];
   /** The original: merged under older rules, so its search entries say nothing about the rebuild's. */
@@ -961,17 +984,17 @@ describe('compare-cli and the proof of a rebuilt table', () => {
   it('fails on a search entry that is missing, extra, orphaned or names another asset, whatever the original holds', async () => {
     const isEntry = (i: Item) => i.pk.startsWith('IDX#');
     const cases: [string, Item[]][] = [
-      ['is missing', rebuilt().filter((i) => !(isEntry(i) && i.assetId === 'A'))],
+      ['is missing', rebuilt().filter((i) => !(isEntry(i) && i.assetId === A))],
       ['is missing', rebuilt().filter((i) => !(isEntry(i) && i.sk.startsWith('~')))],
       [
         'no record gives',
-        [...rebuilt(), { pk: 'IDX#vs#deviceName', sk: '=old#ASSET#A', assetId: 'A' }],
+        [...rebuilt(), { pk: 'IDX#vs#deviceName', sk: `=old#ASSET#${A}`, assetId: A }],
       ],
       [
         'no record gives',
-        [...rebuilt(), { pk: 'IDX#vs#deviceName', sk: '=x#ASSET#gone', assetId: 'gone' }],
+        [...rebuilt(), { pk: 'IDX#vs#deviceName', sk: `=x#ASSET#${GONE}`, assetId: GONE }],
       ],
-      ['another asset', rebuilt().map((i) => (isEntry(i) ? { ...i, assetId: 'Z' } : i))],
+      ['another asset', rebuilt().map((i) => (isEntry(i) ? { ...i, assetId: OTHER } : i))],
     ];
     for (const [why, items] of cases) {
       const r = await run({}, items);
@@ -979,21 +1002,22 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       expect(r.json.equal).toBe(false);
       expect(r.json.problems.join('\n')).toContain(why);
       // The comparison with the original alone passes every entry that names an asset it knows.
-      if (items.every((i) => i.assetId !== 'gone' && i.assetId !== 'Z'))
+      if (items.every((i) => i.assetId !== GONE && i.assetId !== OTHER))
         expect(r.json.differences).toEqual([]);
     }
   });
 
   it('fails on an asset this run did not publish, under its rules, whole', async () => {
     const change = (sk: string, over: Record<string, unknown>) =>
-      rebuilt().map((i) => (i.pk === 'ASSET#A' && i.sk === sk ? { ...i, ...over } : i));
-    const without = (sk: string) => rebuilt().filter((i) => !(i.pk === 'ASSET#A' && i.sk === sk));
+      rebuilt().map((i) => (i.pk === `ASSET#${A}` && i.sk === sk ? { ...i, ...over } : i));
+    const without = (sk: string) =>
+      rebuilt().filter((i) => !(i.pk === `ASSET#${A}` && i.sk === sk));
     for (const [why, items] of [
       ['was not published by run r', change('HEAD', { rebuiltBy: 'other' })],
       ['not merged under the run', change('HEAD', { mergedState: { targetKey: 'old' } })],
       ['has no current record', without('CURRENT')],
       ['no head', without('HEAD')],
-      ['names another asset', change('CURRENT', { assetId: 'Z' })],
+      ['names another asset', change('CURRENT', { assetId: OTHER })],
       ['as its owner', rebuilt().filter((i) => i.sk !== 'RUN')],
       ['as its owner', rebuilt().map((i) => (i.sk === 'RUN' ? { ...i, runId: 'x' } : i))],
       [
@@ -1006,11 +1030,11 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       expect(r.json.problems.join('\n')).toContain(why);
     }
     for (const over of [{ runId: 'other' }, { kind: 'merge' }, { mergeGen: 2 }, { parts: 2 }]) {
-      const history = rebuilt().map((i) => (i.pk === 'CHANGE#A' ? { ...i, ...over } : i));
+      const history = rebuilt().map((i) => (i.pk === `CHANGE#${A}` ? { ...i, ...over } : i));
       const r = await run({}, history);
       expect(r.code).toBe(1);
       expect(r.json.problems).toEqual([
-        'ASSET#A has no whole history entry of run r at its own generation',
+        `asset ${A} has no whole history entry of run r at its own generation`,
       ]);
     }
     const many = tableProblems(
@@ -1018,7 +1042,7 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       RUN,
       schema,
     );
-    expect(many).toMatchObject({ count: 61 });
+    expect(many).toMatchObject({ count: 63 });
     expect(many.problems).toHaveLength(50);
   });
 
@@ -1053,6 +1077,71 @@ describe('compare-cli and the proof of a rebuilt table', () => {
     const noSchema = await run({ scan, schema: async () => undefined });
     expect(noSchema.json.problems).toEqual(["the run's schema revision 3 is missing"]);
     expect(scans).toBe(0);
+  });
+
+  it('fails on anything lost or left over, also without an original to compare with', async () => {
+    const alone = ['us-east-1', '--rebuilt-only', 'inv-g2', '--control', 'ctl', '--run-id', 'r'];
+    const only = async (items: Item[], counts = RUN.counts) =>
+      run({ run: async () => ({ ...RUN, counts }) }, items, [...alone, '--claim', 'f']);
+    expect((await only(rebuilt())).json).toMatchObject({ equal: true, problemCount: 0 });
+    const without = (gone: (i: Item) => boolean) => rebuilt().filter((i) => !gone(i));
+    const ofB = (i: Item) => [i.pk, i.sk, String(i.assetId)].some((v) => v.includes(B));
+    const cases: [string, Item[]][] = [
+      ['has 0 assets; the run made 2 and published 2', rebuilt().slice(0, 1)],
+      ['has 1 assets; the run made 2 and published 2', without(ofB)],
+      ['has 1 ledger entries; the run made 2', without((i) => i.sk === `LEDGER#${B}`)],
+      [`asset ${B} is not listed under its type`, without((i) => i.pk === 'TYPE#vs' && ofB(i))],
+      ...(
+        [
+          { pk: 'TYPE#vs', sk: `ASSET#${GONE}`, assetId: GONE },
+          { pk: 'TYPE#other', sk: `ASSET#${A}`, assetId: A },
+        ] as Item[]
+      ).map((i): [string, Item[]] => ['1 type listing entries name no asset', [...rebuilt(), i]]),
+      ...(
+        [
+          { pk: `ASSET#${GONE}`, sk: 'SRC#cmdb#VALUES' },
+          { pk: 'ID#k#stray', sk: 'CLAIM', assetId: GONE },
+          { pk: 'ID#host#stray', sk: `ASSET#${GONE}` },
+          { pk: `CHANGE#${GONE}`, sk: '000000000001#0', kind: 'rebuild', mergeGen: 1 },
+        ] as Item[]
+      ).map((i): [string, Item[]] => ['its asset is not there', [...rebuilt(), i]]),
+      ...(
+        [
+          { pk: 'PENDING#1', sk: 'x' },
+          { pk: 'ID#k#1', sk: 'GUARD' },
+          { pk: `ASSET#${A}`, sk: 'NOTE' },
+          { pk: 'REBUILD#OWNER', sk: 'OTHER' },
+        ] as Item[]
+      ).map((i): [string, Item[]] => ['makes no such item', [...rebuilt(), i]]),
+    ];
+    for (const [why, items] of cases) {
+      const r = await only(items);
+      expect(r.code, why).toBe(1);
+      expect(r.json.problems.join('\n')).toContain(why);
+    }
+    const lost = await only(rebuilt(), { ...RUN.counts, alreadyPublished: 0 });
+    expect(lost.json.problems).toEqual(['the table has 2 assets; the run made 2 and published 1']);
+  });
+
+  it('never prints an inventory value: items are named by reference', async () => {
+    const secret = 'db-7.example.com\u009b31m';
+    const stray: Item[] = [
+      { pk: 'IDX#vs#deviceName', sk: `=${secret}#ASSET#${A}`, assetId: A },
+      { pk: `ID#k#${secret}`, sk: 'CLAIM', assetId: secret },
+      { pk: `TYPE#${secret}`, sk: `ASSET#${secret}` },
+      { pk: `ASSET#${secret}`, sk: 'HEAD', mergeGen: secret },
+      { pk: `ASSET#${secret}`, sk: `SRC#${secret}` },
+      { pk: `CHANGE#${secret}`, sk: secret, kind: 'rebuild' },
+      { pk: secret, sk: secret },
+    ];
+    const r = await run({}, [...rebuilt(), ...stray]);
+    expect(r.code).toBe(1);
+    expect(r.json.problemCount).toBeGreaterThan(6);
+    expect(r.json.differenceCount).toBeGreaterThan(6);
+    expect(r.text).not.toContain('example.com');
+    expect(r.text).toContain(
+      `no record gives this: search entry of asset ${A} (${keyRef({ pk: stray[0]!.pk, sk: stray[0]!.sk })})`,
+    );
   });
 
   it('fails when the table is made again while it is read', async () => {

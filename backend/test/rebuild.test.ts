@@ -21,6 +21,7 @@ import { decisionObjectKey, processingKeys, reviewKey } from '../src/processing/
 import type { Decision } from '../src/processing/model.js';
 import { ValidationFailure } from '../src/processing/validate.js';
 import { targetKeyOf } from '../src/processing/merge.js';
+import { tableProblems } from '../src/rebuild/proof.js';
 import { compareInventories } from '../src/rebuild/compare.js';
 import {
   decisionKeyOfOccurrenceObject,
@@ -296,6 +297,9 @@ describe('repair rebuild: acceptance', () => {
     expect(cmp.differences).toEqual([]);
     expect(cmp).toMatchObject({ equal: true, olderRules: 0 });
     expect(cmp.items.new).toBeGreaterThan(40);
+    expect(tableProblems(rb.targetItems(), rb.runs.get('run-1') as never, compiled)).toMatchObject({
+      problems: [],
+    });
 
     // The worker would treat every rebuilt asset as current for the active rules.
     const head = rb.target.get(`ASSET#${asset}\u0000HEAD`)!;
