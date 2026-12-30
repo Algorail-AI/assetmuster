@@ -807,7 +807,8 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
     const withRunner = groups(template);
     expect(withRunner).toHaveLength(1);
     expect(withRunner[0]![1].Properties.LogGroupName).toBe('/muster/dev/rebuildruns');
-    const { rebuild: _, ...without } = config;
+    const without: Partial<typeof config> = { ...config };
+    delete without.rebuild;
     const plain = Template.fromStack(buildApp(parseConfig(without)).processing!);
     expect(Object.keys(plain.findResources('AWS::Lambda::Function')).join()).not.toMatch(/Rebuild/);
     // The very same resource, so a deploy that adds or removes the runner never touches it.

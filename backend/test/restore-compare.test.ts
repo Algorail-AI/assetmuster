@@ -155,8 +155,10 @@ describe('the compare commands, run as commands', () => {
   ])('%s prints its own usage and exits 2', (cli, usage) => {
     const r = run(cli);
     expect(r.status).toBe(2);
-    expect(r.stdout.trim()).toBe(r.stdout.trim().split('\n')[0]);
-    expect(r.stdout).toContain(usage);
+    // Its own usage and no other command's, each way to call it on a line.
+    expect(r.stdout.match(/usage: \S+/g)).toEqual([usage]);
+    const name = usage.slice('usage: '.length);
+    for (const line of r.stdout.trim().split('\n')) expect(line).toContain(` ${name} <`);
   });
 });
 
