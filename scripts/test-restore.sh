@@ -1,117 +1,13 @@
 #!/usr/bin/env bash
-# Tests for scripts/restore.sh and scripts/smoke-restore.sh. Offline: aws, pnpm, sleep and
-# rebuild.sh are stubs; restore.sh runs from a copy beside the stub rebuild.sh.
+# Tests for scripts/restore.sh: the whole run, resuming, the estimate, the waits and the ending.
+# Offline: scripts/test-stubs/restore.sh holds the stand-ins.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TMPD="$(mktemp -d)" || { echo "test-restore: cannot create a temporary directory" >&2; exit 1; }; trap 'rm -rf "$TMPD"' EXIT
-[[ -n "$TMPD" && -d "$TMPD" && "$TMPD" != / ]] || exit 1 # never carry on with an empty or root path
-# Real AWS settings never reach the stubs or their logs: every AWS_ variable is dropped here.
-for v in $(compgen -e); do [[ $v == AWS_* ]] && unset "$v"; done
-# Nor do the AWS config and credentials files or the instance role: a call a stub misses fails.
-export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
-fails=0
-ok()  { echo "ok: $1"; }
-bad() { echo "FAIL: $1"; fails=$((fails+1)); }
-
-mkdir -p "$TMPD/bin" "$TMPD/tree/scripts" "$TMPD/tree/infrastructure"
-cp "$HERE/restore.sh" "$TMPD/tree/scripts/restore.sh"
-SCRIPT="$TMPD/tree/scripts/restore.sh"
-SMOKE="$HERE/smoke-restore.sh"
-# The stub runner: the observations stage ends waiting for the inventory stage (exit 3).
-cat > "$TMPD/tree/scripts/rebuild.sh" <<'EOF'
-#!/usr/bin/env bash
-echo "REBUILD $(jq -r .rebuild.restore.stage "$1") $*" >> "$AWS_LOG"
-echo "rebuild: 4 shard(s)"
-if [[ $(jq -r .rebuild.restore.stage "$1") == observations ]]; then echo "rebuild: this stage is finished"; exit "${STUB_OBS_RC:-3}"; fi
-echo "rebuild: done."; exit "${STUB_INV_RC:-0}"
-EOF
-cat > "$TMPD/bin/aws" <<'EOF'
-#!/usr/bin/env bash
-echo "$*" >> "$AWS_LOG"
-count() { local n; n=$(($(cat "$STUBS/$1" 2>/dev/null || echo 0) + 1)); echo "$n" > "$STUBS/$1"; echo "$n"; }
-case "$*" in
-  *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
-  *EvidenceBucketName*) echo "muster-dev-evidence" ;;
-  *RebuildFunctionName*) [[ -n "${STUB_RUNNER_GONE:-}" ]] && echo None || echo "muster-dev-rebuild" ;;
-  *RestoreStage*) echo "${STUB_DEPLOYED_STAGE:-None}" ;;
-  *InventoryTableName*) echo "${STUB_LIVE_INVENTORY:-muster-dev-inventory-g1}" ;;
-  *RemergeFunctionName*) echo "${STUB_REMERGE:-None}" ;;
-  *TodoSweepFunctionName*)
-    case "${STUB_TODOSWEEP:-None}" in
-      FAIL) echo "An error occurred (Throttling) when calling the DescribeStacks operation: Rate exceeded" >&2; exit 254 ;;
-      GONE) echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id muster-dev-processing does not exist" >&2; exit 254 ;;
-      *) echo "${STUB_TODOSWEEP:-None}" ;;
-    esac ;;
-  *ProjectionSweepFunctionName*) echo "${STUB_PROJSWEEP:-None}" ;;
-  *DecisionArchiveFunctionName*) echo "${STUB_ARCHIVE:-None}" ;;
-  *get-metric-statistics*decisionarchive*) [[ $(count archivebusy) -le ${STUB_ARCHIVE_BUSY_ROUNDS:-0} ]] && echo 1.0 || echo 0.0 ;;
-  *get-function-concurrency*decisionarchive*) echo "${STUB_ARCHIVE_RESERVED:-0}" ;;
-  *describe-stack-resources*decisionarchive*) printf 'UPDATE_COMPLETE\t%s\n' "${STUB_ARCHIVE_CHANGED:-2020-01-01T00:00:00.000Z}" ;;
-  *get-metric-statistics*projectionsweep*) echo 0.0 ;;
-  *get-function-concurrency*projectionsweep*) echo "${STUB_PROJSWEEP_RESERVED:-0}" ;;
-  *describe-stack-resources*projectionsweep*) printf 'UPDATE_COMPLETE\t%s\n' "${STUB_PROJSWEEP_CHANGED:-2020-01-01T00:00:00.000Z}" ;;
-  *get-metric-statistics*remerge*) [[ $(count remerge) -le ${STUB_REMERGE_BUSY_ROUNDS:-0} ]] && echo 1.0 || echo 0.0 ;;
-  *get-metric-statistics*todosweep*) [[ $(count todosweep) -le ${STUB_TODOSWEEP_BUSY_ROUNDS:-0} ]] && echo 1.0 || echo 0.0 ;;
-  *get-function-concurrency*todosweep*)
-    [[ $(count conc) -gt 1 && -n "${STUB_TODOSWEEP_RESERVED_AFTER:-}" ]] && echo "$STUB_TODOSWEEP_RESERVED_AFTER" || echo "${STUB_TODOSWEEP_RESERVED:-0}" ;;
-  *get-function-concurrency*) echo 0 ;;
-  *describe-stack-resources*todosweep*) printf '%s\t%s\n' "${STUB_TODOSWEEP_STATUS:-UPDATE_COMPLETE}" "${STUB_TODOSWEEP_CHANGED:-2020-01-01T00:00:00.000Z}" ;;
-  *describe-stack-resources*) printf 'UPDATE_COMPLETE\t2020-01-01T00:00:00.000Z\n' ;;
-  *"describe-table"*"control-pitr"*)
-    if [[ $(count scratch) -le 1 ]]; then echo "An error occurred (ResourceNotFoundException)" >&2; exit 254; fi
-    echo ACTIVE ;;
-  *"describe-table"*"--query Table.TableStatus"*)
-    [[ -n "${STUB_OBS_GONE:-}" ]] && { echo "An error occurred (ResourceNotFoundException)" >&2; exit 254; }
-    echo ACTIVE ;;
-  *"describe-table"*KMSMasterKeyArn*) echo None ;;
-  *"describe-table"*WarmThroughput*) echo ACTIVE ;;
-  *"scan"*byArchivePending*'"S":"D"'*) [[ $(count copying) -le ${STUB_COPYING_ROUNDS:-0} ]] && echo 4 || echo "${STUB_UNCOPIED:-0}" ;;
-  *"scan"*byArchivePending*) [[ $(count drain) -le ${STUB_PENDING_ROUNDS:-0} ]] && echo 5 || echo 0 ;;
-  *describe-continuous-backups*PointInTimeRecoveryStatus*) echo "${STUB_PITR:-ENABLED}" ;;
-  *"s3api list-objects-v2"*) [[ "$*" == *"--expected-bucket-owner 123456789012"* ]] || { echo "AccessDenied: no expected bucket owner" >&2; exit 254; }; echo "${STUB_OCCURRENCES:-1000}" ;;
-  *describe-continuous-backups*) echo "$(( $(date +%s) + 600 ))" ;;
-  *restore-table-to-point-in-time*) echo "arn:example:dynamodb:example-region-1::table/muster-dev-control-pitr" ;;
-  *"lambda invoke"*)
-    for a in "$@"; do out=$a; done; out=${out%--output json}
-    n=$(count status)
-    case "${STUB_STATUS:-normal}" in
-      normal) [[ $n -le 1 ]] && s='{"phase":"identity","awaiting":"inventory","done":false}' || s='{"phase":"done","done":true}' ;;
-      evidence) s='{"phase":"evidence","done":false}' ;;
-    esac
-    for a in "$@"; do [[ "$a" == *status.json ]] && echo "$s" > "$a"; done
-    echo '{"StatusCode":200}' ;;
-  *) exit 0 ;;
-esac
-EOF
-cat > "$TMPD/bin/pnpm" <<'EOF'
-#!/usr/bin/env bash
-echo "PNPM ${MUSTER_CONFIG:+$(basename "$MUSTER_CONFIG") }$*" >> "$AWS_LOG"
-[[ "$*" == *control-copy-cli.ts* ]] && { echo '{"copied":3}'; exit "${STUB_COPY_RC:-0}"; }
-[[ "$*" == *check-config.ts* ]] && { echo "x.json: retainedGenerations must be a list of at most 5 generations"; exit "${STUB_CHECK_RC:-0}"; }
-[[ "$*" == *"cdk deploy"* && "${MUSTER_CONFIG:-}" == */observations.json ]] && exit "${STUB_OBS_DEPLOY_RC:-0}"
-# STUB_EDIT=FILE: someone edits the operator's configuration file while the switch deploys.
-# STUB_EDIT_LAYOUT=1: the edit changes the file's layout only.
-if [[ "$*" == *"cdk deploy"* && "${MUSTER_CONFIG:-}" == */switch.json && -n ${STUB_EDIT:-} ]]; then
-  if [[ ${STUB_EDIT_LAYOUT:-} == 1 ]]; then jq -c . "$STUB_EDIT"; else jq '.edited = true' "$STUB_EDIT"; fi > "$STUB_EDIT.new" &&
-    mv "$STUB_EDIT.new" "$STUB_EDIT"
-fi
-exit 0
-EOF
-printf '#!/usr/bin/env bash\necho "SLEEP $*" >> "$AWS_LOG"\nexit 0\n' > "$TMPD/bin/sleep"
-chmod +x "$TMPD/bin/"* "$TMPD/tree/scripts/rebuild.sh"
-REAL_AWS=$(command -v aws || true)
-export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" STUBS="$TMPD/stubs" MUSTER_RESTORE_STATE="$TMPD/state"
-cfg() { # cfg [jq-edit]
-  jq -n '{namePrefix: "muster", environment: "dev", region: "example-region-1", account: "123456789012",
-    removalPolicy: "destroy", processing: {enabled: true}, rebuild: {enabled: false, shards: 4}}' | jq "${1:-.}" > "$TMPD/cfg.json"
-}
-run() { rm -rf "$STUBS"; mkdir -p "$STUBS"; : > "$AWS_LOG"; out=$(bash "$SCRIPT" "$@" < /dev/null 2>&1); rc=$?; }
-fresh_state() { rm -rf "$MUSTER_RESTORE_STATE" "$STUBS"; mkdir -p "$STUBS"; }
-state() { echo "$MUSTER_RESTORE_STATE/muster-dev-$1"; }
-deploys() { grep -oE 'PNPM [a-z]+\.json -s cdk deploy' "$AWS_LOG" | awk '{ print $2 }' | tr '\n' ' '; }
+source "$HERE/test-stubs/restore.sh" || exit 1
 
 bash -n "$SCRIPT" && ok "restore.sh parses" || bad "restore.sh syntax error"
 bash -n "$SMOKE" && ok "smoke-restore.sh parses" || bad "smoke-restore.sh syntax error"
+bash -n "$HERE/scratch-table.sh" && ok "scratch-table.sh parses" || bad "scratch-table.sh syntax error"
 out=$(bash "$SCRIPT" --help); [[ $? -eq 0 && "$out" == *"evidence restore"* ]] && ok "--help prints usage" || bad "--help"
 
 cfg
@@ -120,9 +16,9 @@ run "$TMPD/cfg.json" --run-id '../x'; [[ $rc -eq 2 && "$out" == *"--run-id"* ]] 
 run "$TMPD/cfg.json" --until switch; [[ $rc -eq 2 ]] && ok "--until takes only inventory" || bad "--until ($rc)"
 run "$TMPD/cfg.json" --control-source 'a b'; [[ $rc -eq 2 ]] && ok "a bad --control-source exits 2" || bad "control source ($rc)"
 cfg '.rebuild.enabled = true'
-run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"enables a rebuild"* && ! -s "$AWS_LOG" ]] && ok "a configuration with a rebuild is refused" || bad "rebuild on ($rc)"
+run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"enables a rebuild"* ]] && no_aws && ok "a configuration with a rebuild is refused" || bad "rebuild on ($rc)"
 cfg '.maintenance = {configuration: true}'
-run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"maintenance pause on"* && ! -s "$AWS_LOG" ]] && ok "a deliberate maintenance pause is refused, not silently lifted" || bad "maintenance ($rc)"
+run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"maintenance pause on"* ]] && no_aws && ok "a deliberate maintenance pause is refused, not silently lifted" || bad "maintenance ($rc)"
 cfg '.processing.paused = true'
 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"pauses processing"* ]] && ok "a paused configuration is refused" || bad "paused ($rc)"
 cfg
@@ -132,7 +28,11 @@ run "$TMPD/cfg.json" --run-id r0; [[ $rc -eq 2 && "$out" == *"pass --yes"* && "$
 
 fresh_state
 STUB_CHECK_RC=1 run "$TMPD/cfg.json" --run-id rc --yes
-[[ $rc -eq 2 && "$out" == *"not valid"* && "$out" == *"at most 5"* && "$(deploys)" == "" ]] && ok "an invalid stage configuration is refused before anything is frozen" || bad "check config ($rc)"
+[[ $rc -eq 2 && "$out" == *"$TMPD/cfg.json is not valid: retainedGenerations must be a list of at most 5"* && ! -e "$MUSTER_RESTORE_STATE" ]] && no_aws &&
+  ok "a configuration that is not valid is refused before anything is read from it" || bad "check config ($rc): $out"
+fresh_state
+STUB_CHECK_RC=1 STUB_CHECK_BAD='*/freeze.json *' run "$TMPD/cfg.json" --run-id rc --yes
+[[ $rc -eq 2 && "$out" == *"a stage's configuration is not valid"* && "$out" == *"at most 5"* ]] && unchanged && ok "an invalid stage configuration is refused before anything is frozen" || bad "check stages ($rc): $out"
 fresh_state
 STUB_PITR=DISABLED run "$TMPD/cfg.json" --run-id rp --yes
 [[ $rc -eq 2 && "$out" == *"no point-in-time recovery"* && "$(deploys)" == "" ]] && ok "no point-in-time recovery is refused before anything is frozen" || bad "pitr ($rc)"
@@ -163,18 +63,22 @@ jq -e '.observations == {tableGeneration: 2, retainedGenerations: [1]} and .cont
 jq -e '.inventory == {tableGeneration: 2, retainedGenerations: [1]} and .observations.tableGeneration == 2 and (has("maintenance") | not)
   and .processing.paused == false and .rebuild == {enabled: false, shards: 4}' "$S/switch.json" >/dev/null &&
   ok "switch: everything fresh live, originals retained, nothing paused" || bad "switch config: $(jq -c . "$S/switch.json")"
-grep -q 'restore-table-to-point-in-time --region example-region-1 --source-table-name muster-dev-control --target-table-name muster-dev-control-pitr-r1' "$AWS_LOG" &&
-  ok "recovers the control table into a scratch table" || bad "point-in-time recovery"
-grep -q 'tag-resource .*--resource-arn arn:example:dynamodb:example-region-1::table/muster-dev-control-pitr .*Key=muster:restore-run,Value=r1' "$AWS_LOG" &&
+T=$(grep -oE 'muster-dev-control-pitr-[0-9a-f]{32}' "$AWS_LOG" | sort -u)
+[[ $(wc -l <<<"$T") == 1 && -n "$T" ]] &&
+  grep -qE "restore-table-to-point-in-time --region example-region-1 --source-table-name muster-dev-control --target-table-name $T --restore-date-time [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z " "$AWS_LOG" &&
+  ok "recovers the control table to an exact second, into a scratch table with a random name" || bad "point-in-time recovery: $T"
+grep -q "tag-resource .*--resource-arn arn:aws:dynamodb:example-region-1:123456789012:table/$T .*Key=muster:restore-run,Value=r1" "$AWS_LOG" &&
   ok "tags the scratch table with its run, once it exists" || bad "scratch tags"
+awk '/tag-resource/ { t = NR } /control-copy-cli/ && t { c = NR } /delete-table/ && c { d = NR } END { exit !(t && c && d) }' "$AWS_LOG" &&
+  [[ -z "$(scratch)" && "$out" == *"$T deleted"* ]] && ok "deletes its own scratch table at the end" || bad "scratch deletion: $(scratch)"
 awk '/cdk deploy/ && /freeze.json/ { d = NR } /^SLEEP 150$/ && d { print "ok"; exit }' "$AWS_LOG" | grep -q ok && [[ -f "$S/frozen-at" ]] &&
   ok "waits out the functions' timeouts after the freeze" || bad "quiet wait"
-grep -q "control-copy-cli.ts example-region-1 $S/observations.json muster-dev-control-pitr-r1 muster-dev-evidence 123456789012 r1" "$AWS_LOG" &&
+grep -q "control-copy-cli.ts example-region-1 $S/observations.json $T muster-dev-evidence 123456789012 r1" "$AWS_LOG" &&
   ok "copies from the scratch table with the observations-stage configuration, the bucket owned by the deployment's account" || bad "control copy: $(grep control-copy "$AWS_LOG")"
 [[ $(grep -c '^REBUILD' "$AWS_LOG") == 2 ]] && grep -q '^REBUILD observations .*--run-id r1 --confirm' "$AWS_LOG" && grep -q '^REBUILD inventory ' "$AWS_LOG" &&
   ok "runs both stages with the same run id" || bad "stages"
 ! grep -q 'update-table' "$AWS_LOG" && [[ "$out" == *"no pre-warming"* ]] && ok "a small restore is not pre-warmed" || bad "warm small"
-cmp -s <(jq -S . "$TMPD/cfg.json") <(jq -S . "$S/base.json") && [[ "$out" == *"copy $S/switch.json over"* ]] &&
+cmp -s "$TMPD/cfg.json" "$S/original.json" && cmp -s <(jq -S . "$TMPD/cfg.json") <(jq -S . "$S/base.json") && [[ "$out" == *"copy $S/switch.json over"* ]] &&
   ok "--yes never overwrites the configuration file, and says what to copy" || bad "config file"
 [[ "$out" == *"keep it with your private configuration, never in a public repository"* ]] &&
   ! grep -q "commit it" "$HERE/restore.sh" &&
@@ -183,7 +87,7 @@ cmp -s <(jq -S . "$TMPD/cfg.json") <(jq -S . "$S/base.json") && [[ "$out" == *"c
 cfg '.rebuild.shards = 8'
 run "$TMPD/cfg.json" --run-id r1 --yes
 [[ $rc -eq 2 && "$out" == *"changed since run r1 started"* ]] && ok "a changed configuration cannot resume a run" || bad "changed config ($rc)"
-[[ $(jq -r '.rebuild.shards // "none"' "$S/base.json") != 8 && -z $(compgen -G "$S/base.*.json") ]] &&
+[[ $(jq -r '.rebuild.shards // "none"' "$S/original.json") != 8 && -z $(compgen -G "$S/original.*.json") ]] &&
   ok "the refused run leaves the run's saved copy as it was, and no stray copy" || bad "saved copy after a refusal"
 
 # ---- Resume, --until, the stage guard, the estimate, pre-warming, the drain.
@@ -233,13 +137,13 @@ STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes --confirm --until inventory --prewarm
 [[ $rc -eq 0 && "$out" == *"pre-warming the fresh observations table"* ]] && [[ $(grep -c 'update-table.*muster-dev-observations-g2' "$AWS_LOG") == 4 ]] &&
   ok "a large restore pre-warms the table and its 3 indexes, one at a time" || bad "warm ($rc): $(grep -c update-table "$AWS_LOG")"
-sed -i '/^warmed$/,$d' "$(state r4)/steps"
+rewind r4 warmed observations; deployed_at r4 observations
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes --confirm --until inventory
 [[ $rc -eq 0 && $(grep -c 'update-table.*muster-dev-observations-g2' "$AWS_LOG") == 4 ]] &&
   ok "a resumed run finishes the pre-warming step 2 chose, without --prewarm again" || bad "warm resume ($rc): $out"
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes --confirm --until inventory
 [[ $rc -eq 0 ]] && ! grep -q 'update-table' "$AWS_LOG" && ok "a resumed run does not pre-warm twice" || bad "warm twice ($rc)"
-sed -i '/^warmed$/,$d' "$(state r4)/steps"
+rewind r4 warmed observations; deployed_at r4 observations
 echo '40000,ReadUnitsPerSecond=40000' > "$(state r4)/warm"
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4 --yes --confirm --until inventory
 [[ $rc -eq 2 && "$out" == *"not a write-unit count"* ]] && ! grep -q 'update-table' "$AWS_LOG" &&
@@ -249,20 +153,20 @@ STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4c --yes --confirm --un
 [[ $rc -eq 0 && "$out" == *"not pre-warming; with --prewarm"* ]] && ! grep -q 'update-table' "$AWS_LOG" &&
   ok "--confirm alone does not pre-warm" || bad "confirm without prewarm ($rc): $out"
 fresh_state
-STUB_OBS_DEPLOY_RC=1 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4d --yes --confirm --prewarm
+STUB_FAIL=observations STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4d --yes --confirm --prewarm
 [[ $rc -eq 1 && "$out" == *"observations deploy failed"* && ! -e "$(state r4d)/warm" ]] &&
   ok "a failed fresh-tables deploy leaves no pre-warming choice behind" || bad "deploy failure ($rc): $out"
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4d --yes --confirm --until inventory
 [[ $rc -eq 0 ]] && ! grep -q 'update-table' "$AWS_LOG" && ok "re-running it without --prewarm does not pre-warm" || bad "retry after deploy failure ($rc): $out"
 fresh_state
-STUB_OBS_DEPLOY_RC=1 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4e --yes --confirm
+STUB_FAIL=observations STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4e --yes --confirm
 [[ $rc -eq 1 && "$out" == *"observations deploy failed"* ]] && ! grep -q 'update-table' "$AWS_LOG" || bad "deploy failure without prewarm ($rc): $out"
 STUB_OCCURRENCES=50000000 run "$TMPD/cfg.json" --run-id r4e --yes --confirm --until inventory --prewarm
 [[ $rc -eq 0 && $(grep -c 'update-table.*muster-dev-observations-g2' "$AWS_LOG") == 4 ]] &&
   ok "after a failed deploy, re-running with --prewarm pre-warms" || bad "retry with prewarm ($rc): $out"
 cfg; fresh_state
 STUB_PENDING_ROUNDS=2 run "$TMPD/cfg.json" --run-id r5 --yes --until inventory
-[[ $rc -eq 0 && $(grep -c 'waiting for the archiver' <<<"$out") == 2 && "$out" == *"scratch table muster-dev-control-pitr-r5 still exists"* ]] &&
+[[ $rc -eq 0 && $(grep -c 'waiting for the archiver' <<<"$out") == 2 && "$out" == *"scratch table $(scratch) still exists"* && -n "$(scratch)" ]] &&
   ok "waits for the archiver, and --until says the scratch table is still there" || bad "drain ($rc)"
 fresh_state
 MUSTER_RESTORE_DRAIN_SECONDS=0 STUB_PENDING_ROUNDS=99 STUB_UNCOPIED=7 run "$TMPD/cfg.json" --run-id r5b --yes --until inventory
@@ -276,6 +180,13 @@ STUB_OBS_GONE=1 run "$TMPD/cfg.json" --run-id r6 --yes --until inventory --contr
 fresh_state
 run "$TMPD/cfg.json" --run-id r7 --yes --hold-ingestion --until inventory
 jq -e '.maintenance.ingestion == true' "$(state r7)/inventory.json" >/dev/null && ok "--hold-ingestion keeps ingestion paused in the inventory stage" || bad "hold"
+run "$TMPD/cfg.json" --run-id r7 --yes --until inventory
+[[ $rc -eq 0 && "$out" == *"started with --hold-ingestion, and keeps it"* ]] && jq -e '.maintenance.ingestion == true' "$(state r7)/inventory.json" >/dev/null &&
+  ok "a resumed run keeps --hold-ingestion" || bad "hold resumed ($rc)"
+fresh_state
+STUB_OBS_RC=1 run "$TMPD/cfg.json" --run-id r7b --yes
+run "$TMPD/cfg.json" --run-id r7b --yes --hold-ingestion
+[[ $rc -eq 2 && "$out" == *"started without --hold-ingestion"* && -z "$(deploys)" ]] && ok "a resumed run cannot take --hold-ingestion up" || bad "hold added ($rc)"
 fresh_state
 STUB_COPY_RC=1 run "$TMPD/cfg.json" --run-id r8 --yes
 [[ $rc -eq 1 && "$out" == *"control copy failed or was refused"* && "$(deploys)" == "freeze.json observations.json " ]] &&
@@ -284,92 +195,103 @@ STUB_COPY_RC=1 run "$TMPD/cfg.json" --run-id r8 --yes
 # Resume after a deploy went through but its step was not recorded.
 fresh_state
 run "$TMPD/cfg.json" --run-id r9 --yes --until inventory
-sed -i '/^inventory-deployed$/,$d' "$(state r9)/steps"
-STUB_STATUS=evidence STUB_DEPLOYED_STAGE=inventory run "$TMPD/cfg.json" --run-id r9 --yes --until inventory
+rewind r9 inventory-deployed "observations inventory"
+STUB_STATUS=evidence run "$TMPD/cfg.json" --run-id r9 --yes --until inventory
 [[ $rc -eq 0 && "$(deploys)" == "inventory.json " ]] && ok "an inventory stage already deployed is finished on resume, not refused" || bad "inventory resume ($rc): $out"
-STUB_RUNNER_GONE=1 STUB_LIVE_INVENTORY=muster-dev-inventory-g2 run "$TMPD/cfg.json" --run-id r9 --yes
-[[ $rc -eq 0 && "$out" == *"deploying it again to finish"* && "$(deploys)" == "switch.json " ]] && ok "a switch already deployed is finished on resume" || bad "switch resume ($rc): $out"
+STUB_STATUS=done run "$TMPD/cfg.json" --run-id r9 --yes
+[[ $rc -eq 0 && "$(deploys)" == "switch.json " ]] || bad "switch before its resume ($rc): $out"
+rewind r9 switched "inventory switch"
+run "$TMPD/cfg.json" --run-id r9 --yes
+[[ $rc -eq 0 && "$out" == *"done"* && "$(deploys)" == "switch.json " ]] && ok "a switch already deployed is finished on resume" || bad "switch resume ($rc): $out"
+# One that was confirmed, and only its step not recorded, is not deployed again.
+rewind r9 switched switch
+run "$TMPD/cfg.json" --run-id r9 --yes
+[[ $rc -eq 0 && "$out" == *"the switch configuration is deployed already"* && -z "$(deploys)" ]] && ok "a confirmed deploy is not made twice" || bad "confirmed switch ($rc): $out"
 fresh_state
 run "$TMPD/cfg.json" --run-id r10 --yes --until inventory
-STUB_RUNNER_GONE=1 run "$TMPD/cfg.json" --run-id r10 --yes
-[[ $rc -eq 1 && "$(deploys)" == "" ]] && ok "without the runner and without the switch, nothing is deployed" || bad "switch guard ($rc)"
+jq '.rebuild.enabled = false' "$DEPLOYED/processing.json" > "$TMPD/p" && cp "$TMPD/p" "$DEPLOYED/processing.json"
+run "$TMPD/cfg.json" --run-id r10 --yes
+[[ $rc -eq 2 && "$out" == *"not where run r10 left it"*"but deployed is no rebuild runner"* ]] && unchanged && ok "without the runner and without the switch, nothing is deployed" || bad "switch guard ($rc): $out"
 
-# The stubs accept any option, so check the real AWS CLI knows every one used with these commands.
-check_options() { # check_options SCRIPT: prints each option the real CLI does not know
-  local SOURCE=$1 cmd help opt bad_opts=""
-  for cmd in restore-table-to-point-in-time tag-resource update-table describe-continuous-backups; do
-    help=$("$REAL_AWS" dynamodb "$cmd" help 2>/dev/null | col -b 2>/dev/null)
-    [[ -n "$help" ]] || continue
-    for opt in $(awk -v c="dynamodb $cmd " 'index($0, c) { on = 1 } on { print; if ($0 !~ /\\$/) on = 0 }' "$SOURCE" |
-      grep -oE -- '--[a-z][a-z-]+' | sort -u); do
-      case "$opt" in --region|--query|--output|--arg|--argjson|--args) continue ;; esac  # jq inside $(...)
-      grep -q -- "$opt" <<<"$help" || bad_opts+=" $cmd $opt"
-    done
-  done
-  echo "$bad_opts"
-}
-if [[ -x "${REAL_AWS:-}" ]]; then
-  bad_opts=$(check_options "$HERE/restore.sh")
-  [[ -z "$bad_opts" ]] && ok "the AWS CLI accepts every option restore.sh passes" || bad "unknown AWS CLI options:$bad_opts"
-  printf 'aws dynamodb restore-table-to-point-in-time --target-table-name x \\\n  --tags "Key=a,Value=b"\n' > "$TMPD/bad.sh"
-  [[ "$(check_options "$TMPD/bad.sh")" == *"--tags"* ]] && ok "the option check catches an option on a continuation line" || bad "option check is blind"
-fi
+# ---- A stop is final; an interruption is not.
+fresh_state; STUB_OBS_RC=1 STUB_STATUS=stopped run "$TMPD/cfg.json" --run-id st1 --yes
+[[ $rc -eq 1 && "$out" == *"STOPPED in its observations stage (phase evidence): an archive does not match its digest"* && "$out" == *"a stopped run stays stopped"* && "$out" != *"to resume"* && "$out" == *"still exists"* ]] &&
+  ok "a stopped run is not told to resume" || bad "stopped ($rc): $out"
+fresh_state; run "$TMPD/cfg.json" --run-id st3 --yes --until inventory; sed -i '/^inventory-stage$/,$d' "$(state st3)/steps"
+STUB_INV_RC=1 STUB_STATUS=stopped run "$TMPD/cfg.json" --run-id st3 --yes
+[[ $rc -eq 1 && "$out" == *"STOPPED in its inventory stage"*"safe to do next in the inventory stage"* ]] && ok "a stop says which stage it was in" || bad "stopped later ($rc): $out"
+fresh_state; STUB_OBS_RC=1 STUB_STATUS=evidence run "$TMPD/cfg.json" --run-id st2 --yes
+[[ $rc -eq 1 && "$out" == *"--run-id st2 to resume"* && "$out" != *STOPPED* ]] && ok "an interrupted run is told to resume" || bad "interrupted ($rc): $out"
 
 # A re-merge run that started before the freeze is waited for, by its concurrency metric, before
 # the recovery boundary is set; one that never stops is a refusal, not a boundary.
 fresh_state
-STUB_REMERGE=muster-dev-remerge STUB_REMERGE_BUSY_ROUNDS=2 run "$TMPD/cfg.json" --run-id rq --yes
+STUB_REMERGE_BUSY_ROUNDS=2 run "$TMPD/cfg.json" --run-id rq --yes
 [[ $rc -eq 0 && $(grep -c 'get-metric-statistics .*Value=muster-dev-remerge' "$AWS_LOG") -eq 3 ]] &&
   awk '/Value=muster-dev-remerge/ { m = NR } /^SLEEP 60$/ && m { s = NR } END { exit !(m && s) }' "$AWS_LOG" &&
   [[ -f "$(state rq)/frozen-at" ]] && ok "waits for a re-merge run started before the freeze" ||
   bad "re-merge wait ($rc): $(grep -c 'Value=muster-dev-remerge' "$AWS_LOG") checks"
 fresh_state
-STUB_REMERGE=muster-dev-remerge STUB_REMERGE_BUSY_ROUNDS=99 run "$TMPD/cfg.json" --run-id rr --yes
+STUB_REMERGE_BUSY_ROUNDS=99 run "$TMPD/cfg.json" --run-id rr --yes
 [[ $rc -eq 2 && "$out" == *"re-merge pass is still running 20 minutes after the freeze"* && ! -f "$(state rr)/frozen-at" ]] &&
   ok "a re-merge pass that never goes quiet stops the restore before the boundary" || bad "re-merge never quiet ($rc)"
 
 # The to-do sweep is waited for the same way, and first for 16 minutes after the freeze changed
 # its resource: the metric alone arrives late, and a missing datapoint reads as zero.
 fresh_state
-STUB_TODOSWEEP=muster-dev-todosweep STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_BUSY_ROUNDS=1 run "$TMPD/cfg.json" --run-id rt --yes
+STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_BUSY_ROUNDS=1 run "$TMPD/cfg.json" --run-id rt --yes
 [[ $rc -eq 0 && "$out" == *"until 16 minutes after the freeze paused the to-do sweep"* && -f "$(state rt)/frozen-at" ]] &&
   grep -Eq '^SLEEP (9[0-9][0-9])$' "$AWS_LOG" && [[ $(grep -c 'get-metric-statistics .*Value=muster-dev-todosweep' "$AWS_LOG") -eq 2 ]] &&
   awk '/^SLEEP 9[0-9][0-9]$/ { s = NR } /^SLEEP 60$/ && s { w = NR } END { exit !(s && w) }' "$AWS_LOG" &&
   ok "waits 16 minutes after the freeze changed the to-do sweep, then for its metric" || bad "to-do sweep wait ($rc): $out"
 fresh_state
-STUB_TODOSWEEP=muster-dev-todosweep STUB_TODOSWEEP_RESERVED=1 run "$TMPD/cfg.json" --run-id ru --yes
+STUB_TODOSWEEP_RESERVED=1 run "$TMPD/cfg.json" --run-id ru --yes
 [[ $rc -eq 2 && "$out" == *"to-do sweep's reserved concurrency is 1 after the freeze"* && ! -f "$(state ru)/frozen-at" ]] &&
   ok "a to-do sweep the freeze did not pause stops the restore before the boundary" || bad "to-do sweep reserved ($rc)"
 fresh_state
-STUB_TODOSWEEP=muster-dev-todosweep STUB_TODOSWEEP_STATUS=UPDATE_IN_PROGRESS run "$TMPD/cfg.json" --run-id rv --yes
+STUB_TODOSWEEP_STATUS=UPDATE_IN_PROGRESS run "$TMPD/cfg.json" --run-id rv --yes
 [[ $rc -eq 2 && "$out" == *"UPDATE_IN_PROGRESS, not complete"* && ! -f "$(state rv)/frozen-at" ]] &&
   ok "a to-do sweep still being changed by a deploy stops the restore before the boundary" || bad "to-do sweep in progress ($rc)"
 fresh_state
-STUB_TODOSWEEP=muster-dev-todosweep STUB_TODOSWEEP_BUSY_ROUNDS=99 run "$TMPD/cfg.json" --run-id rw --yes
+STUB_TODOSWEEP_BUSY_ROUNDS=99 run "$TMPD/cfg.json" --run-id rw --yes
 [[ $rc -eq 2 && "$out" == *"to-do sweep is still running 20 minutes after the freeze"* && ! -f "$(state rw)/frozen-at" ]] &&
   ok "a to-do sweep that never goes quiet stops the restore before the boundary" || bad "to-do sweep never quiet ($rc)"
 
 fresh_state
-STUB_TODOSWEEP=FAIL run "$TMPD/cfg.json" --run-id rx --yes
-[[ $rc -eq 2 && "$out" == *"cannot read the processing stack's outputs"* && ! -f "$(state rx)/frozen-at" ]] &&
-  ! grep -q 'PNPM [a-z]*\.json -s cdk deploy' "$AWS_LOG" &&
+STUB_UNREADABLE=processing run "$TMPD/cfg.json" --run-id rx --yes
+[[ $rc -eq 2 && "$out" == *"cannot read stack muster-dev-processing"* && ! -f "$(state rx)/frozen-at" ]] && unchanged &&
   ok "a failed read of the to-do sweep's name stops the restore before anything changes" || bad "sweep read failure ($rc): $out"
+# Each function that may still be writing is looked up in the stack the deploy just left, which
+# always has it: one that cannot be found stops the run, rather than skip its wait.
+while read -r stub label steps; do
+  fresh_state; declare -x "$stub=None"; run "$TMPD/cfg.json" --run-id ry --yes
+  [[ $rc -eq 1 && "$out" == *"cannot read the ${label//_/ }'s name from the processing stack"* && "$(deploys)" == "${steps//,/ } " ]] && ! grep -q 'restore-table' "$AWS_LOG" &&
+    ok "without the ${label//_/ }'s name, its wait is not skipped" || bad "$stub missing ($rc): $out"
+  export STUB_REMERGE=muster-dev-remerge STUB_TODOSWEEP=muster-dev-todosweep STUB_PROJSWEEP=muster-dev-projectionsweep STUB_ARCHIVE=muster-dev-decisionarchive
+done <<'NAMES'
+STUB_REMERGE re-merge_pass freeze.json
+STUB_TODOSWEEP to-do_sweep freeze.json
+STUB_PROJSWEEP projection_sweep freeze.json
+STUB_ARCHIVE decision-archive_sweep freeze.json,observations.json
+NAMES
+# The name is read after the deploy, so a function that only this version of the stack has is waited
+# for: before the freeze there was none.
+fresh_state; export STUB_ARCHIVE=None
+STUB_WHEN='PNPM observations.json *cdk deploy*' STUB_DO='echo "export STUB_ARCHIVE=muster-dev-decisionarchive" > "$DEPLOYED/env"' STUB_ARCHIVE_BUSY_ROUNDS=1 run "$TMPD/cfg.json" --run-id ry2 --yes --until inventory
+[[ $rc -eq 0 && "$out" == *"waiting for a decision-archive sweep run"* ]] && ok "a function the restore's own deploy added is waited for" || bad "added function ($rc): $out"
+export STUB_ARCHIVE=muster-dev-decisionarchive
 fresh_state
-STUB_TODOSWEEP=GONE run "$TMPD/cfg.json" --run-id ry --yes
-[[ $rc -eq 0 && -f "$(state ry)/frozen-at" ]] && ! grep -q 'todosweep' "$AWS_LOG" &&
-  ok "a processing stack that does not exist has no to-do sweep to wait for" || bad "sweep stack gone ($rc): $out"
-fresh_state
-STUB_TODOSWEEP=muster-dev-todosweep STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_RESERVED_AFTER=1 run "$TMPD/cfg.json" --run-id rz --yes
+STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_RESERVED_AFTER=1 run "$TMPD/cfg.json" --run-id rz --yes
 [[ $rc -eq 2 && "$out" == *"to-do sweep's reserved concurrency is 1 after the freeze"* && ! -f "$(state rz)/frozen-at" ]] &&
   ok "a to-do sweep unpaused during the wait stops the restore before the boundary" || bad "sweep unpaused during wait ($rc)"
 
 # The projection sweep (#75) is waited for at the freeze like the to-do sweep.
 fresh_state
-STUB_PROJSWEEP=muster-dev-projectionsweep STUB_PROJSWEEP_CHANGED=$(date -u +%s) run "$TMPD/cfg.json" --run-id pa --yes
+STUB_PROJSWEEP_CHANGED=$(date -u +%s) run "$TMPD/cfg.json" --run-id pa --yes
 [[ $rc -eq 0 && "$out" == *"until 16 minutes after the freeze paused the projection sweep"* && -f "$(state pa)/frozen-at" ]] &&
   ok "waits 16 minutes after the freeze changed the projection sweep" || bad "projection sweep wait ($rc): $out"
 fresh_state
-STUB_PROJSWEEP=muster-dev-projectionsweep STUB_PROJSWEEP_RESERVED=1 run "$TMPD/cfg.json" --run-id pb --yes
+STUB_PROJSWEEP_RESERVED=1 run "$TMPD/cfg.json" --run-id pb --yes
 [[ $rc -eq 2 && "$out" == *"projection sweep's reserved concurrency is 1 after the freeze"* && ! -f "$(state pb)/frozen-at" ]] &&
   ok "a projection sweep the freeze did not pause stops the restore before the boundary" || bad "projection sweep reserved ($rc)"
 
@@ -382,44 +304,40 @@ STUB_COPYING_ROUNDS=2 run "$TMPD/cfg.json" --run-id pc --yes --until inventory
 # The observations-stage deploy stops the decision-archive sweep: the restore waits out a run it
 # started before, after that deploy and before the control copy and the runner.
 fresh_state
-STUB_ARCHIVE=muster-dev-decisionarchive STUB_ARCHIVE_CHANGED=$(date -u +%s) STUB_ARCHIVE_BUSY_ROUNDS=1 run "$TMPD/cfg.json" --run-id pd --yes --until inventory
+STUB_ARCHIVE_CHANGED=$(date -u +%s) STUB_ARCHIVE_BUSY_ROUNDS=1 run "$TMPD/cfg.json" --run-id pd --yes --until inventory
 [[ $rc -eq 0 && "$out" == *"until 6 minutes after the observations-stage deploy stopped the decision-archive sweep"* ]] &&
   grep -Eq '^SLEEP (3[0-9][0-9])$' "$AWS_LOG" &&
   awk '/observations\.json -s cdk deploy/ { d = NR } /^SLEEP 3[0-9][0-9]$/ && d { w = NR } /Value=muster-dev-decisionarchive/ && w { m = NR }
        /restore-table-to-point-in-time/ && m { c = NR } /^REBUILD observations/ && c { r = NR } END { exit !(d && w && m && c && r) }' "$AWS_LOG" &&
   ok "after the observations-stage deploy, waits for the decision-archive sweep before the control copy and the runner" || bad "archive stop wait ($rc): $out"
 fresh_state
-STUB_ARCHIVE=muster-dev-decisionarchive STUB_ARCHIVE_RESERVED=1 run "$TMPD/cfg.json" --run-id pe --yes --until inventory
+STUB_ARCHIVE_RESERVED=1 run "$TMPD/cfg.json" --run-id pe --yes --until inventory
 [[ $rc -eq 2 && "$out" == *"decision-archive sweep's reserved concurrency is 1 after the observations-stage deploy"* ]] &&
   ! grep -q restore-table-to-point-in-time "$AWS_LOG" && ! grep -q '^REBUILD' "$AWS_LOG" &&
   ok "a decision-archive sweep still running after the observations-stage deploy stops the restore before the copy" || bad "archive not stopped ($rc): $out"
 fresh_state
-STUB_ARCHIVE=muster-dev-decisionarchive STUB_ARCHIVE_BUSY_ROUNDS=99 run "$TMPD/cfg.json" --run-id pf --yes --until inventory
+STUB_ARCHIVE_BUSY_ROUNDS=99 run "$TMPD/cfg.json" --run-id pf --yes --until inventory
 [[ $rc -eq 2 && "$out" == *"decision-archive sweep is still running 20 minutes after the observations-stage deploy"* ]] &&
   ! grep -q restore-table-to-point-in-time "$AWS_LOG" &&
   ok "a decision-archive sweep that never goes quiet stops the restore before the copy" || bad "archive never quiet ($rc)"
-STUB_ARCHIVE=muster-dev-decisionarchive run "$TMPD/cfg.json" --run-id pf --yes --until inventory
+run "$TMPD/cfg.json" --run-id pf --yes --until inventory
 [[ $rc -eq 0 ]] && grep -q 'Value=muster-dev-decisionarchive' "$AWS_LOG" && grep -q restore-table-to-point-in-time "$AWS_LOG" &&
   ok "re-running waits for it again, then goes on" || bad "archive wait resumed ($rc): $out"
-fresh_state
-run "$TMPD/cfg.json" --run-id pg --yes --until inventory
-[[ $rc -eq 0 ]] && ! grep -q decisionarchive "$AWS_LOG" && ok "a deployment without the decision-archive sweep skips its wait" || bad "no archive sweep ($rc)"
-
-# ---- smoke-restore.sh: refusals happen before any deploy.
-srun() { : > "$AWS_LOG"; out=$(bash "$SMOKE" "$TMPD/s.json" 2>&1); rc=$?; }
-scfg() { jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012", removalPolicy: "destroy", processing: {enabled: true}}' | jq "${2:-.}" > "$TMPD/s.json"; }
-out=$(bash "$SMOKE" --help); [[ $? -eq 0 && "$out" == *"whole cycle"* ]] && ok "smoke-restore --help prints usage" || bad "smoke-restore --help"
-scfg prod; srun; [[ $rc -eq 2 && "$out" == *"SMOKE_CONFIRM=prod"* && "$(deploys)" == "" ]] && ok "smoke-restore refuses prod" || bad "smoke prod ($rc)"
-scfg dev '.removalPolicy = "retain"'; srun; [[ $rc -eq 2 && "$out" == *"removalPolicy retain"* ]] && ok "smoke-restore refuses retained tables" || bad "smoke retain ($rc)"
-scfg dev '.processing.enabled = false'; srun; [[ $rc -eq 2 && "$out" == *"nothing to restore"* ]] && ok "smoke-restore refuses without processing" || bad "smoke processing ($rc)"
-scfg dev '.processing.paused = true'; srun; [[ $rc -eq 2 && "$out" == *"already pauses"* ]] && ok "smoke-restore refuses a paused config" || bad "smoke paused ($rc)"
-scfg dev '.rebuild = {enabled: true}'; srun; [[ $rc -eq 2 && "$out" == *"already enables a rebuild"* ]] && ok "smoke-restore refuses a config with a rebuild" || bad "smoke rebuild ($rc)"
-scfg dev; STUB_ACCOUNT=999999999999 srun; [[ $rc -eq 2 && "$out" == *"999999999999"* ]] && ok "smoke-restore refuses another account" || bad "smoke account ($rc)"
+# A count that is not one is not zero.
+while IFS='~' read -r setting why; do
+  fresh_state; declare -x "$setting"; run "$TMPD/cfg.json" --run-id pg --yes --until inventory; unset "${setting%%=*}"
+  [[ $rc -eq 1 && "$out" == *"$why"* ]] && ! grep -q 'observations.json -s cdk deploy' "$AWS_LOG" && ok "an unreadable count (${setting#*=}) stops the run: $why" || bad "count $setting ($rc): $out"
+done <<'COUNTS'
+STUB_PENDING=None~cannot count the observations pending archival
+STUB_PENDING=~cannot count the observations pending archival
+STUB_UNCOPIED=None~cannot count the decisions pending archival
+STUB_OCCURRENCES=None~cannot count the occurrence archives
+COUNTS
 
 # ---- The interactive ending, through a terminal, with its own state and configuration file:
 # answering yes overwrites the file, with the same advice as the --yes ending.
 if script --version 2>/dev/null | grep -q util-linux; then
-  cfg; cp "$TMPD/cfg.json" "$TMPD/tty.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"
+  cfg; cp "$TMPD/cfg.json" "$TMPD/tty.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"; deployed
   # Forty answers, every one yes: more than the run asks, and finite, so the terminal closes.
   out=$(printf 'y\n%.0s' {1..40} | MUSTER_RESTORE_STATE="$TMPD/state-tty" script -qec \
     "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/tty.json") --run-id r9" /dev/null 2>&1); rc=$?
@@ -428,7 +346,7 @@ if script --version 2>/dev/null | grep -q util-linux; then
     ok "answering yes overwrites the configuration file, with the same advice (INV-S2)" ||
     bad "interactive ending ($rc): $(tail -3 <<<"$out")"
   # The file is edited during the run: the edit stays, and the advice says what to do.
-  cfg; cp "$TMPD/cfg.json" "$TMPD/tty2.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"
+  cfg; cp "$TMPD/cfg.json" "$TMPD/tty2.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"; deployed
   out=$(printf 'y\n%.0s' {1..40} | STUB_EDIT="$TMPD/tty2.json" MUSTER_RESTORE_STATE="$TMPD/state-tty2" script -qec \
     "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/tty2.json") --run-id r8" /dev/null 2>&1); rc=$?
   [[ $rc -eq 0 && "$out" == *"$TMPD/tty2.json changed since this run started, so it is left as it is"* &&
@@ -436,14 +354,39 @@ if script --version 2>/dev/null | grep -q util-linux; then
     ok "a configuration file edited during the run is never overwritten" ||
     bad "edited during the run ($rc): $(tail -3 <<<"$out")"
   # Its layout alone is changed: that edit stays too.
-  cfg; cp "$TMPD/cfg.json" "$TMPD/tty3.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"
+  cfg; cp "$TMPD/cfg.json" "$TMPD/tty3.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"; deployed
   out=$(printf 'y\n%.0s' {1..40} | STUB_EDIT="$TMPD/tty3.json" STUB_EDIT_LAYOUT=1 MUSTER_RESTORE_STATE="$TMPD/state-tty3" \
     script -qec "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/tty3.json") --run-id r7" /dev/null 2>&1); rc=$?
   [[ $rc -eq 0 && "$out" == *"$TMPD/tty3.json changed since this run started, so it is left as it is"* &&
     $(<"$TMPD/tty3.json") == "$(jq -c . "$TMPD/cfg.json")" ]] &&
     ok "a change of layout alone is not overwritten either" || bad "layout edit ($rc): $(tail -3 <<<"$out")"
+  # Run by deploy.sh: the checked copy is read, and the operator's own file is the one updated.
+  cfg; cp "$TMPD/cfg.json" "$TMPD/own.json"; cp "$TMPD/cfg.json" "$TMPD/checked.json"; rm -rf "$STUBS"; mkdir -p "$STUBS"; deployed
+  out=$(printf 'y\n%.0s' {1..40} | MUSTER_CONFIG="$TMPD/checked.json" MUSTER_CONFIG_ORIGINAL="$TMPD/own.json" MUSTER_RESTORE_STATE="$TMPD/state-tty4" script -qec \
+    "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/checked.json") --run-id r6" /dev/null 2>&1); rc=$?
+  [[ $rc -eq 0 && "$out" == *"$TMPD/own.json updated"* ]] && cmp -s "$TMPD/state-tty4/muster-dev-r6/switch.json" "$TMPD/own.json" &&
+    cmp -s "$TMPD/checked.json" "$TMPD/cfg.json" && ok "given a checked copy, it updates your own file" || bad "own file ($rc): $(tail -3 <<<"$out")"
+  # What happens while that question waits. A finished run, run again, asks only this.
+  waited() { # waited RUN COMMANDS ANSWER
+    cfg; cp "$TMPD/cfg.json" "$TMPD/tty5.json"; fresh_state; run "$TMPD/tty5.json" --run-id "$1" --yes
+    [[ $rc -eq 0 ]] || bad "a run to ask about ($rc): $out"
+    rm -f "$TMPD/typed"
+    { for _ in {1..300}; do grep -q 'write it over' "$TMPD/typed" 2>/dev/null && break; command -p sleep 0.1; done; eval "$2"; printf '%s\n' "$3" "$3"; } |
+      script -qec "bash $(printf %q "$SCRIPT") $(printf %q "$TMPD/tty5.json") --run-id $1" /dev/null > "$TMPD/typed" 2>&1; rc=$?
+    out=$(<"$TMPD/typed")
+  }
+  later='jq ".inventory = {tableGeneration: 3, retainedGenerations: [1, 2]}" "$(state "$1")/switch.json" | tee "$DEPLOYED"/{storage,ingestion,archive,processing}.json > /dev/null'
+  waited w1 "$later" y
+  [[ $rc -eq 2 && "$out" == *"switch.json is out of date"* && "$out" != *"tty5.json updated"* ]] && cmp -s "$TMPD/tty5.json" "$TMPD/cfg.json" &&
+    ok "another switch while the question waits: the file is not overwritten" || bad "a later switch, yes ($rc): $(tail -4 <<<"$out")"
+  waited w2 "$later" n
+  [[ $rc -eq 2 && "$out" == *"switch.json is out of date"* && "$out" != *"restore: copy "* ]] &&
+    ok "nor is the operator told to copy it" || bad "a later switch, no ($rc): $(tail -4 <<<"$out")"
+  waited w3 'rm "$TMPD/tty5.json"' y
+  [[ $rc -eq 1 && "$out" == *"THE SWITCH IS DONE, but not everything after it"*"tty5.json could not be updated"* && "$out" != *"changed since this run started"* ]] &&
+    ok "a file that is gone when the answer comes is not called updated, or edited" || bad "file gone ($rc): $(tail -4 <<<"$out")"
 else
   echo "skip: no util-linux script(1) to give the restore a terminal; its interactive ending is untested here"
 fi
 
-if [[ $fails -eq 0 ]]; then echo "PASS restore scripts"; else echo "FAIL restore scripts ($fails)"; exit 1; fi
+finish "restore scripts"

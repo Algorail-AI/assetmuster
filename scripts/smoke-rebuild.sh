@@ -12,18 +12,22 @@
 # the AWS credentials in your environment (the same ones `cdk deploy` uses). Takes about 25 to 35
 # minutes, mostly the quiesce wait and two deploys.
 #
-#   make smoke                                     # quick smoke, then this
-#   scripts/smoke-rebuild.sh path/to/config.json   # another deployment configuration
-#   scripts/smoke-rebuild.sh --preflight [config]  # only the read-only checks; changes nothing
+#   make smoke                                                  # quick smoke, then this
+#   scripts/deploy.sh path/to/config.json run smoke-rebuild.sh  # another deployment configuration
+#   scripts/deploy.sh path/to/config.json run smoke-rebuild.sh --preflight
+#                                                # only the read-only checks; changes nothing
 #
 # Safety:
 #   - dev or test only, unless SMOKE_CONFIRM names the environment.
-#   - Refuses unless the configuration has processing.enabled, is not already paused, and has no
-#     rebuild enabled. It never edits your configuration file: the paused deployment uses a
-#     temporary copy.
+#   - Refuses unless the configuration has processing.enabled, is not already paused, has no
+#     rebuild enabled, and is what is deployed: this installation's stacks, by their tags, with the
+#     same table generations, running and without a runner. It never edits your configuration
+#     file: the paused deployment uses a temporary copy.
 #   - The original configuration is deployed again on success, failure and Ctrl-C, so the
 #     pipeline is never left paused. It first waits for any interrupted deploy to finish, ignores
 #     further Ctrl-C while restoring, and retries; if it still fails, it says how to finish by hand.
+#     It goes back only over this cycle's own work: if another deploy changed the stacks meanwhile,
+#     it stops and says so.
 #   - The live inventory table is never written. The rebuild fills a fresh table, which the final
 #     deploy deletes (removalPolicy destroy) or leaves for you to delete (retain).
 #
@@ -34,6 +38,8 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/log-names.sh
 source "$ROOT/scripts/log-names.sh" || exit 2
+# shellcheck source=scripts/installation.sh
+source "$ROOT/scripts/installation.sh" || exit 2
 PASS=0
 FAIL=0
 PAUSED=0 # 1 once the paused deployment may have started
@@ -64,11 +70,16 @@ PREFLIGHT=0
 CONFIG=$(realpath "${1:-${MUSTER_CONFIG:-$ROOT/infrastructure/config/dev.json}}" 2>/dev/null) || die "no deployment configuration"
 for tool in aws jq pnpm; do command -v "$tool" >/dev/null || die "$tool is required"; done
 [[ -f "$CONFIG" ]] || die "no deployment configuration at $CONFIG"
-CONFIG_SUM=$(cksum < "$CONFIG")
-PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG has no namePrefix"
-ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG has no environment"
-REGION=$(jq -er .region "$CONFIG") || die "$CONFIG has no region"
-ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG has no account"
+# The file to name in messages: deploy.sh passes a checked copy, and your own file's name.
+CONFIG_FILE=$(installation_own_file "$CONFIG")
+# One private copy, checked first and then used for the rest of the run: editing the file meanwhile
+# changes nothing here, the final deploy of it included.
+TMP=$(mktemp -d) && [[ -n $TMP && -d $TMP && $TMP != / ]] || { echo "smoke-rebuild: cannot create a temporary directory" >&2; exit 1; }
+trap 'rm -rf "$TMP"' EXIT
+cp "$CONFIG" "$TMP/original.json" || die "cannot read $CONFIG_FILE"
+CONFIG="$TMP/original.json"
+# Both of these come before this checkout's code runs, the configuration's own reader included.
+ENVIRONMENT=$(jq -er .environment "$CONFIG" 2>/dev/null) || die "$CONFIG_FILE is not valid: it has no environment"
 case "$ENVIRONMENT" in
   dev | test) ;;
   *) [[ "${SMOKE_CONFIRM:-}" == "$ENVIRONMENT" ]] ||
@@ -84,50 +95,41 @@ esac
 if ! jq -e '(.environment == "dev" or .environment == "test") and .removalPolicy == "destroy"' "$CONFIG" >/dev/null &&
   [[ "${MUSTER_DEPLOY_ROOT:-}" != "$(cd "$ROOT" && pwd -P)" || -z "${MUSTER_DEPLOY_REPOSITORY:-}" ||
     "$(jq -r 'if (.deployRepository | type) == "string" then .deployRepository else "" end' "$CONFIG")" != "$MUSTER_DEPLOY_REPOSITORY" ]]; then
-  die "$CONFIG is a checked configuration (INV-DEP1): run this as scripts/deploy.sh $CONFIG run $(basename "${BASH_SOURCE[0]}") ..."
+  die "$CONFIG_FILE is a checked configuration (INV-DEP1): run this as scripts/deploy.sh $CONFIG_FILE run $(basename "${BASH_SOURCE[0]}") ..."
 fi
-[[ $(jq -r '.processing.enabled // false' "$CONFIG") == true ]] || die "$CONFIG does not have processing.enabled; there is nothing to rebuild"
-[[ $(jq -r '.processing.paused // false' "$CONFIG") != true ]] || die "$CONFIG already pauses processing; deploy it unpaused first"
-[[ $(jq -r '.rebuild.enabled // false' "$CONFIG") != true ]] || die "$CONFIG already enables a rebuild; finish or remove it first"
+installation_config "$CONFIG" "$TMP/config.json" || die "$CONFIG_FILE is not valid: $INSTALLATION_WHY"
+CONFIG="$TMP/config.json"
+PREFIX=$(jq -er .namePrefix "$CONFIG") || die "$CONFIG_FILE has no namePrefix"
+ENVIRONMENT=$(jq -er .environment "$CONFIG") || die "$CONFIG_FILE has no environment"
+REGION=$(jq -er .region "$CONFIG") || die "$CONFIG_FILE has no region"
+ACCOUNT=$(jq -er .account "$CONFIG") || die "$CONFIG_FILE has no account"
+[[ $(jq -r '.processing.enabled // false' "$CONFIG") == true ]] || die "$CONFIG_FILE does not have processing.enabled; there is nothing to rebuild"
+[[ $(jq -r '.processing.paused // false' "$CONFIG") != true ]] || die "$CONFIG_FILE already pauses processing; deploy it unpaused first"
+[[ $(jq -r '.rebuild.enabled // false' "$CONFIG") != true ]] || die "$CONFIG_FILE already enables a rebuild; finish or remove it first"
+# Every AWS call here follows the deployment's endpoint policy.
+[[ $(jq -r '.fipsEndpoints // false' "$CONFIG") == true ]] && export AWS_USE_FIPS_ENDPOINT=true
 CALLER=$(aws sts get-caller-identity --region "$REGION" --query Account --output text) || die "no AWS credentials"
-[[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG is for $ACCOUNT"
+[[ "$CALLER" == "$ACCOUNT" ]] || die "your credentials are for account $CALLER, but $CONFIG_FILE is for $ACCOUNT"
 LIVE_GEN=$(jq -r '.inventory.tableGeneration // 1' "$CONFIG")
 TARGET_GEN=$(jq -r '[.inventory.tableGeneration // 1, (.inventory.retainedGenerations // [])[]] | max + 1' "$CONFIG")
-LIVE="$PREFIX-$ENVIRONMENT-inventory-g$LIVE_GEN"
-TARGET="$PREFIX-$ENVIRONMENT-inventory-g$TARGET_GEN"
-# The configuration's generations must be the deployed ones, for all three table families, because
-# the paused deploy below redeploys the whole storage stack from this file. A stale file (one from
-# before a switch to a new generation, say) would otherwise drop a live table under removalPolicy
-# destroy, or choose the live inventory table as "the next one" and call it a leftover.
+LIVE=$(installation_table inventory "$LIVE_GEN")
+TARGET=$(installation_table inventory "$TARGET_GEN")
+# The stacks must be this installation's, and the configuration what is deployed, for all three
+# table families, because the paused deploy below redeploys the whole storage stack from this file.
+# A stale file (one from before a switch to a new generation, say) would otherwise drop a live table
+# under removalPolicy destroy, or choose the live inventory table as "the next one" and call it a
+# leftover.
 STORAGE="$PREFIX-$ENVIRONMENT-storage"
-STACK_TABLES=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$STORAGE" \
-  --query "StackResourceSummaries[?ResourceType=='AWS::DynamoDB::Table'].PhysicalResourceId" --output text) ||
-  die "cannot list the tables of stack $STORAGE"
-STORAGE_OUTPUTS=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STORAGE" \
-  --query "Stacks[0].[StackId, Outputs[?OutputKey=='ObservationsTableName'].OutputValue | [0], Outputs[?OutputKey=='ControlTableName'].OutputValue | [0], Outputs[?OutputKey=='InventoryTableName'].OutputValue | [0]]" \
-  --output text) || die "cannot read stack $STORAGE"
-read -r STORAGE_ID LIVE_OBSERVATIONS LIVE_CONTROL LIVE_INVENTORY <<<"$STORAGE_OUTPUTS"
-[[ "$STORAGE_ID" == arn:* ]] || die "cannot read the id of stack $STORAGE"
-# gens FAMILY: the generations of FAMILY's tables in the stack. Generation 1 of observations and
-# control keeps the bare name; every inventory table, and later generations, end in -gN.
-gens() {
-  tr '\t' '\n' <<<"$STACK_TABLES" | awk -v b="$PREFIX-$ENVIRONMENT-$1" -v family="$1" '
-    $0 == b && family != "inventory" { print 1; next }
-    index($0, b "-g") == 1 { s = substr($0, length(b) + 3); if (s ~ /^[0-9]+$/) print s }' | sort -n | paste -sd' '
-}
-# name FAMILY GENERATION: that table's name, as infrastructure/lib/config.ts makes it.
-name() { [[ "$1" != inventory && "$2" == 1 ]] && echo "$PREFIX-$ENVIRONMENT-$1" || echo "$PREFIX-$ENVIRONMENT-$1-g$2"; }
-for family in observations control inventory; do
-  deployed=$(gens "$family")
-  configured=$(jq -r --arg f "$family" '[.[$f].tableGeneration // 1, (.[$f].retainedGenerations // [])[]] | sort | map(tostring) | join(" ")' "$CONFIG")
-  [[ "$deployed" == "$configured" ]] ||
-    die "$CONFIG names $family generations [$configured], but stack $STORAGE has [$deployed]; bring the configuration up to date before a rebuild"
-  live=$(name "$family" "$(jq -r --arg f "$family" '.[$f].tableGeneration // 1' "$CONFIG")")
-  case "$family" in observations) actual=$LIVE_OBSERVATIONS ;; control) actual=$LIVE_CONTROL ;; *) actual=$LIVE_INVENTORY ;; esac
-  [[ "$actual" == "$live" ]] ||
-    die "$CONFIG says the live $family table is $live, but the deployed one is $actual; bring the configuration up to date before a rebuild"
-done
-DEPLOYED_GENS=$(gens inventory)
+installation_at "$TMP" config && at=0 || at=$?
+[[ $at -ne 2 ]] || die "every stack must be readable and this installation's, with no deploy under way (above); nothing was changed"
+if [[ $at -ne 0 ]]; then
+  echo "smoke-rebuild: $CONFIG_FILE is not what is deployed:" >&2
+  sed 's/^/smoke-rebuild:   /' <<<"$INSTALLATION_WHY" >&2
+  die "bring the configuration up to date (or finish the rebuild or restore under way) before a rebuild; nothing was changed"
+fi
+# From here on, only these very stacks.
+INSTALLATION_IDS=$(jq -c .ids <<<"$INSTALLATION_NOW")
+STORAGE_ID=$(jq -r .ids.storage <<<"$INSTALLATION_NOW")
 # Under removalPolicy retain, an earlier cycle leaves its target table and the runner's log group
 # behind, and this cycle would collide with both. Refuse before pausing anything. Something is
 # called a leftover only on positive proof that an earlier rebuild of this deployment made it:
@@ -150,7 +152,7 @@ if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" 
   else
     LEFTOVERS+=("table $TARGET exists, and its tags cannot be read; $NOT_OURS")
   fi
-elif ! grep -q ResourceNotFoundException <<<"$left"; then
+elif ! aws_missing DescribeTable "$TARGET" "$left"; then
   die "cannot tell whether $TARGET exists: ${left:0:160}"
 fi
 RUNNER_LOGS="$(log_group rebuild)"
@@ -159,14 +161,13 @@ RUNNER_LOGS="$(log_group rebuild)"
 left=$(aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$RUNNER_LOGS" \
   --query "length(logGroups[?logGroupName=='$RUNNER_LOGS'])" --output json) || die "cannot list the log groups"
 if [[ "$left" != 0 ]]; then
-  if PROCESSING_ID=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
-      --query 'Stacks[0].StackId' --output text) &&
+  if PROCESSING=$(installation_stack processing) && PROCESSING_ID=$(stack_id "$PROCESSING") &&
     tags=$(aws logs list-tags-log-group --region "$REGION" --log-group-name "$RUNNER_LOGS" \
       --query "[tags.\"aws:cloudformation:stack-id\", tags.\"aws:cloudformation:logical-id\"]" --output text); then
     read -r tag_stack tag_logical <<<"$tags"
     # Made by this stack's runner, and no longer in the stack: a half-finished deploy can leave the
     # runner deployed, and then its log group is not a leftover at all.
-    if ! in_stack=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
+    if ! in_stack=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$PROCESSING_ID" \
       --query "length(StackResourceSummaries[?ResourceType=='AWS::Logs::LogGroup' && PhysicalResourceId=='$RUNNER_LOGS'])" \
       --output json); then
       LEFTOVERS+=("log group $RUNNER_LOGS exists, and stack $PREFIX-$ENVIRONMENT-processing cannot be listed; $NOT_OURS")
@@ -191,48 +192,30 @@ if [[ $PREFLIGHT -eq 1 ]]; then
 fi
 STACKS=("$PREFIX-$ENVIRONMENT-storage" "$PREFIX-$ENVIRONMENT-processing")
 RUN_ID="smoke-$(date -u +%Y%m%d%H%M%S)"
-TMP=$(mktemp -d) || { echo "smoke-rebuild: cannot create a temporary directory" >&2; exit 1; }
-# The configuration as checked above, kept for the rest of the run: editing the file meanwhile
-# changes nothing here, the final deploy of it included.
-CONFIG_FILE=$CONFIG
-if ! cp "$CONFIG" "$TMP/config.json" || [[ $(cksum < "$TMP/config.json") != "$CONFIG_SUM" ]]; then
-  rm -rf "$TMP"; die "$CONFIG_FILE changed while it was being checked; run again"
-fi
-CONFIG="$TMP/config.json"
 # Four shards: enough to prove the parallel runner, light on a small deployment.
 jq --argjson g "$TARGET_GEN" '.processing.paused = true | .rebuild = ((.rebuild // {}) + {enabled: true, targetGeneration: $g, shards: (.rebuild.shards // 4)})' \
   "$CONFIG" > "$TMP/paused.json" || die "cannot write the paused configuration"
 
-deploy() { # deploy CONFIG: storage and processing only; the other stacks do not change
-  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$1" pnpm -s cdk deploy "${STACKS[@]}" --exclusively \
-    --require-approval never --progress events) > "$TMP/deploy.log" 2>&1
+# made NAME: synthesize $TMP/NAME.json, once, into $TMP/NAME.out. Before the last check of what is
+# deployed, so that nothing slow comes between that check and the deploy.
+made() {
+  [[ ! -e "$TMP/$1.made" ]] || return 0
+  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$TMP/$1.json" pnpm -s cdk synth --quiet --output "$TMP/$1.out") > "$TMP/deploy.log" 2>&1 &&
+    : > "$TMP/$1.made"
+}
+deploy() { # deploy NAME: that result, storage and processing only; the other stacks do not change
+  (cd "$ROOT/infrastructure" && MUSTER_CONFIG="$TMP/$1.json" pnpm -s cdk deploy "${STACKS[@]}" --exclusively \
+    --app "$TMP/$1.out" --require-approval never --progress events) > "$TMP/deploy.log" 2>&1
 }
 
-# settle: wait until neither stack has an operation in progress (an interrupted `cdk deploy`
-# leaves CloudFormation finishing its update on its own). Up to 30 minutes.
-settle() {
-  local stack st
-  for _ in $(seq 1 180); do
-    local busy=0
-    for stack in "${STACKS[@]}"; do
-      st=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$stack" \
-        --query 'Stacks[0].StackStatus' --output text 2>/dev/null) || st=UNKNOWN
-      [[ "$st" == *_IN_PROGRESS ]] && busy=1
-    done
-    [[ $busy -eq 0 ]] && return 0
-    sleep 10
-  done
-  return 1
-}
-
-# gone NAME COMMAND...: pass when the read fails with the service's own not-found error only;
-# any other failure (denied, throttled) proves nothing.
+# gone CHECK OPERATION NAME COMMAND...: pass when the read fails with that operation's own answer
+# that NAME does not exist; any other failure (denied, throttled, another call's) proves nothing.
 gone() {
-  local name=$1 out
-  shift
+  local name=$1 operation=$2 of=$3 out
+  shift 3
   if out=$("$@" 2>&1); then
     check "$name" failed "it still exists"
-  elif grep -qE 'ResourceNotFoundException|NoSuchEntity' <<<"$out"; then
+  elif aws_missing "$operation" "$of" "$out"; then
     check "$name" ok
   else
     check "$name" failed "could not tell: ${out:0:160}"
@@ -240,33 +223,49 @@ gone() {
 }
 
 restore() {
-  local attempt table_status state reserved worker
+  local attempt at table_status state reserved worker
+  local -a stages=(config paused) # what this cycle's own deploys may have left, in order
   echo "--- restore: deploy $CONFIG_FILE again"
   for attempt in 1 2 3; do
-    settle || echo "smoke-rebuild: the stacks are still busy after 30 minutes" >&2
-    if deploy "$CONFIG"; then
-      check "the original configuration is deployed again" ok
-      break
+    installation_wait storage processing || echo "smoke-rebuild: the stacks are still busy after 30 minutes" >&2
+    # Only over this cycle's own work: deploying the original over anything else could drop it.
+    made config || echo "smoke-rebuild: the original configuration could not be synthesized" >&2
+    installation_at "$TMP" "${stages[@]}" && at=0 || at=$?
+    if [[ $at -eq 1 ]]; then
+      check "the deployment is still where this cycle left it" failed "${INSTALLATION_WHY//$'\n'/; }"
+      echo "smoke-rebuild: another deploy, or another run, changed the deployment, so NOTHING WAS PUT BACK." >&2
+      echo "smoke-rebuild: PROCESSING MAY STILL BE PAUSED. Find out what changed it first." >&2
+      return 1
+    fi
+    if [[ $at -eq 0 && -e "$TMP/config.made" ]]; then
+      stages=(config paused config) # from here on the stacks may be part way back
+      if deploy config; then
+        check "the original configuration is deployed again" ok
+        break
+      fi
     fi
     if [[ $attempt -eq 3 ]]; then
-      check "the original configuration is deployed again" failed "see the cdk output below"
+      check "the original configuration is deployed again" failed "see the messages above and the cdk output below"
       tail -40 "$TMP/deploy.log"
-      echo "smoke-rebuild: PROCESSING MAY STILL BE PAUSED. Finish by hand:" >&2
+      echo "smoke-rebuild: PROCESSING MAY STILL BE PAUSED. Finish by hand (it is refused first, with the --allow for $TARGET to add):" >&2
       echo "  scripts/deploy.sh $CONFIG_FILE deploy ${STACKS[*]} --exclusively" >&2
       return 1
     fi
     echo "smoke-rebuild: the restore deploy failed (attempt $attempt); retrying once the stacks settle" >&2
   done
-  gone "the rebuild function is gone" \
+  installation_wait storage processing || echo "smoke-rebuild: the stacks are still busy after 30 minutes" >&2
+  installation_at "$TMP" config && check "what is deployed is the original configuration" ok ||
+    check "what is deployed is the original configuration" failed "${INSTALLATION_WHY//$'\n'/; }"
+  gone "the rebuild function is gone" GetFunction "$PREFIX-$ENVIRONMENT-rebuild" \
     aws lambda get-function --region "$REGION" --function-name "$PREFIX-$ENVIRONMENT-rebuild"
-  [[ -n "$REBUILD_ROLE" ]] && gone "the rebuild role is gone" aws iam get-role --role-name "$REBUILD_ROLE"
+  [[ -n "$REBUILD_ROLE" ]] && gone "the rebuild role is gone" GetRole "$REBUILD_ROLE" aws iam get-role --role-name "$REBUILD_ROLE"
   if [[ $(jq -r .removalPolicy "$CONFIG") == destroy ]]; then
     if table_status=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" \
       --query Table.TableStatus --output text 2>&1); then
-      [[ "$table_status" == DELETING ]] && check "the target table $TARGET is deleted" ok ||
+      [[ "$table_status" == DELETING ]] && check "the target table $TARGET is deleted, or on its way" ok ||
         check "the target table $TARGET is deleted" failed "it is $table_status"
     else
-      grep -q ResourceNotFoundException <<<"$table_status" && check "the target table $TARGET is deleted" ok ||
+      aws_missing DescribeTable "$TARGET" "$table_status" && check "the target table $TARGET is deleted" ok ||
         check "the target table $TARGET is deleted" failed "could not tell: ${table_status:0:160}"
     fi
   else
@@ -304,11 +303,17 @@ on_exit() {
   # The restore must finish: further interrupts are ignored, by this shell and by cdk.
   trap '' INT TERM
   trap - EXIT
+  local before=$FAIL
   if [[ $PAUSED -eq 1 ]]; then restore || status=1; fi
   echo
   echo "smoke-rebuild: $PASS passed, $FAIL failed"
-  [[ $FAIL -eq 0 && $status -eq 0 ]] || status=1
-  rm -rf "$TMP"
+  # A refusal before anything was paused stays a refusal.
+  [[ $FAIL -eq 0 && $status -eq 0 ]] || [[ $FAIL -eq 0 && $status -eq 2 && $PAUSED -eq 0 ]] || status=1
+  if [[ $FAIL -eq $before ]]; then
+    rm -rf "$TMP"
+  else
+    echo "smoke-rebuild: putting the original back is not complete. This cycle's configurations and logs are kept in $TMP; delete that folder once it is." >&2
+  fi
   exit "$status"
 }
 trap on_exit EXIT
@@ -321,15 +326,18 @@ if [[ $(jq -r '.web.hosting // false' "$CONFIG") == true && ! -f "$ROOT/frontend
 fi
 
 echo "--- pause processing and enable the rebuild runner"
+made paused || { tail -40 "$TMP/deploy.log"; die "the paused configuration could not be synthesized; nothing was changed"; }
+# Read again: the checks, the web build and the synthesis above take minutes, and a switch that came
+# in meanwhile would be undone by this deploy, its live tables with it.
+installation_at "$TMP" config ||
+  die "what is deployed changed since the first check, or cannot be read again: ${INSTALLATION_WHY:-(above)}; nothing was changed"
 PAUSED=1
-if deploy "$TMP/paused.json"; then
+if deploy paused; then
   check "deployed paused, with the runner and $TARGET" ok
   # Paused, the decision-archive sweep keeps running: the rebuild waits for it to drain the
   # decision shards (ADR-0017 section 13, step 3).
   sweep_runs "decisionarchive" "decision-archive" "the decision-archive sweep keeps running while paused"
-  REBUILD_ROLE=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$PREFIX-$ENVIRONMENT-processing" \
-    --query "Stacks[0].Outputs[?OutputKey=='RebuildRoleName'].OutputValue" --output text 2>/dev/null)
-  [[ "$REBUILD_ROLE" == None ]] && REBUILD_ROLE=""
+  PROCESSING=$(installation_stack processing) && REBUILD_ROLE=$(stack_output "$PROCESSING" RebuildRoleName)
 else
   check "deployed paused, with the runner and $TARGET" failed "see the cdk output below"
   tail -40 "$TMP/deploy.log"

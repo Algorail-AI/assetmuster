@@ -1,0 +1,5 @@
+# The recovery scripts that may run, by the checksum scripts/recovery-checksum.sh gives them. With
+# --commit, scripts/deploy.sh starts an older commit's only if main's latest commit lists them here.
+# First the scripts as they are. An older line may stay below it only if those scripts are as safe
+# to run as today's, with the reason after the checksum.
+7eb60350752aad0bcf5ab81fd0b818be1558780a3011b72484d571102d861d6e

@@ -437,6 +437,19 @@ both storage '.Resources.InventoryG2 = (.Resources.InventoryG1 | .Properties.Tab
 dep processing --argjson r "$(runner muster-qa-inventory-g2)" '.Resources.Runner = $r'
 new storage 'del(.Resources.InventoryG2)'; new processing '.Outputs.Paused.Value = "false"'
 check deploy --all --allow storage/InventoryG2:remove; passes "discarding a rebuild and unpausing in the same deploy"
+# Going back from a restore's observations stage ("If a restore does not finish" in the guide) takes
+# two deploys: its freeze configuration, which drops the fresh tables with everything still paused,
+# then the original one. In a single deploy, processing would resume beside a runner still on them.
+fixture muster qa; both processing '.Outputs.Paused.Value = "true"'
+dep storage '.Resources |= (. + {ObservationsG2: (.Observations | .Properties.TableName = "muster-qa-observations-g2"),
+  ControlG2: (.Control | .Properties.TableName = "muster-qa-control-g2"), InventoryG2: (.InventoryG1 | .Properties.TableName = "muster-qa-inventory-g2")})'
+dep processing --argjson r "$(runner muster-qa-inventory-g2)" '.Resources.Runner = ($r | .Properties.Environment.Variables +=
+  {MUSTER_OBSERVATIONS_TABLE: "muster-qa-observations-g2", MUSTER_CONTROL_TABLE: "muster-qa-control-g2"})'
+fresh=(--allow storage/ObservationsG2:remove --allow storage/ControlG2:remove --allow storage/InventoryG2:remove)
+check deploy --all; refuses "dropping a restore's fresh tables unnamed" "--allow storage/ObservationsG2:remove" "--allow storage/ControlG2:remove" "--allow storage/InventoryG2:remove"
+check deploy --all "${fresh[@]}"; passes "a restore's freeze configuration, from its observations stage, with the fresh tables named"
+new processing '.Outputs.Paused.Value = "false"'
+check deploy --all "${fresh[@]}"; refuses "the original configuration straight from the observations stage" "processing would resume while muster-qa-processing still uses"
 
 # ---- Rules 2 and 3: removals, renames and deletability, each by name.
 fixture muster qa; new storage 'del(.Resources.AccessLogs)'

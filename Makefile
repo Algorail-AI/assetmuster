@@ -29,15 +29,7 @@ synth:
 
 # Self-contained shell tests for the guard hooks and helper scripts. No node deps.
 test-hooks:
-	@set -e; found=0; \
-	for t in scripts/test-*.sh scripts/claude-hooks/test-*.sh; do \
-		[ -f "$$t" ] || continue; \
-		found=$$((found+1)); \
-		echo "--- $$t"; \
-		bash "$$t"; \
-	done; \
-	[ "$$found" -gt 0 ] || { echo "test-hooks: no test scripts found" >&2; exit 1; }; \
-	echo "test-hooks: $$found test script(s) passed"
+	bash scripts/run-script-tests.sh scripts/test-*.sh scripts/claude-hooks/test-*.sh
 
 # INV-P1: no partition/region/account literals in infrastructure or backend code.
 portability:
