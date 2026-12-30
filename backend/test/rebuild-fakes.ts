@@ -8,6 +8,7 @@
 import { encodeKeyComponent } from '@muster/shared';
 import { observationKeys } from '../src/keys.js';
 import { processingKeys, VIEW_PARTS, type OccurrenceId } from '../src/processing/keys.js';
+import { OWNER_KEY, type Owner } from '../src/rebuild/claim.js';
 import type { HolderRecord, SourceView } from '../src/processing/model.js';
 import { byteCompare } from '../src/processing/resolve.js';
 import { viewItem } from '../src/processing/store.js';
@@ -23,8 +24,22 @@ import type {
   RestoreStore,
   ScannedItem,
 } from '../src/rebuild/ports.js';
-import { ownerOf } from '../src/rebuild/run.js';
+import {
+  ownerOf,
+  rebuildStep as step,
+  type RebuildDeps,
+  type RebuildRequest,
+} from '../src/rebuild/run.js';
 import type { FakeProcessingStore } from './processing-fakes.js';
+
+/** The claim the tests' one caller holds (rebuild/claim.ts). */
+export const CLAIM = {
+  token: 'a1'.repeat(16),
+  targetTableId: '11111111-2222-3333-4444-555555555555',
+};
+/** One invocation by that caller, unless the request carries another claim. */
+export const rebuildStep = (d: RebuildDeps, req: RebuildRequest) =>
+  step(d, { claim: CLAIM, ...req });
 
 const k = (key: { pk: string; sk: string }) => `${key.pk}\u0000${key.sk}`;
 const byKey = (a: { pk: string; sk: string }, b: { pk: string; sk: string }) =>
@@ -170,9 +185,52 @@ export class FakeRebuildStore implements RebuildStore {
     const r = this.runs.get(runId);
     return r ? structuredClone(r) : undefined;
   }
-  async putRun(runId: string, run: Record<string, unknown>, expectedPhase?: string) {
-    if (expectedPhase !== undefined && this.runs.get(runId)?.phase !== expectedPhase)
+  /** When set, the next claim or creation of a run applies and then throws, like a lost response. */
+  loseNextClaim = false;
+  /** Runs before a claim or creation is checked; a competing caller can act here. */
+  beforeClaim?: () => void;
+  private claimed() {
+    if (!this.loseNextClaim) return 'ok' as const;
+    this.loseNextClaim = false;
+    throw new Error('simulated lost response');
+  }
+  private putOwner(owner: Owner) {
+    this.putItem({ ...OWNER_KEY, kind: 'rebuild-owner', ...owner });
+  }
+  async createRun(runId: string, run: Record<string, unknown>, owner?: Owner) {
+    this.beforeClaim?.();
+    if (this.runs.has(runId) || (owner && this.getItem(OWNER_KEY))) return 'conflict' as const;
+    this.runs.set(runId, JSON.parse(JSON.stringify(run)) as Record<string, unknown>);
+    if (owner) this.putOwner(owner);
+    return this.claimed();
+  }
+  async claimRun(
+    runId: string,
+    run: Record<string, unknown>,
+    owner: Owner,
+    read: { phase: string; updatedAt: string },
+  ): Promise<'ok' | 'conflict' | 'contended'> {
+    this.beforeClaim?.();
+    const r = this.runs.get(runId);
+    if (
+      r?.claimed !== false ||
+      r.token !== owner.token ||
+      r.targetTableId !== owner.targetTableId ||
+      r.phase !== read.phase ||
+      r.updatedAt !== read.updatedAt ||
+      r.stopped !== undefined ||
+      this.getItem(OWNER_KEY)
+    )
       return 'conflict' as const;
+    this.runs.set(runId, JSON.parse(JSON.stringify(run)) as Record<string, unknown>);
+    this.putOwner(owner);
+    return this.claimed();
+  }
+  async getOwner() {
+    return structuredClone(this.getItem(OWNER_KEY));
+  }
+  async putRun(runId: string, run: Record<string, unknown>, expectedPhase: string) {
+    if (this.runs.get(runId)?.phase !== expectedPhase) return 'conflict' as const;
     // Through JSON, as DynamoDB would store it: nothing that cannot be stored survives.
     this.runs.set(runId, JSON.parse(JSON.stringify(run)) as Record<string, unknown>);
     return 'ok' as const;

@@ -479,6 +479,13 @@ check deploy --all; passes "making a resource retained needs no override"
 fixture muster qa; new web '.Resources.Site.Properties.BucketName = "muster-qa-site"'
 check deploy --all; refuses "renaming a bucket" "would rename its bucket Site, which replaces it; if that is intended, name it with --allow web/Site:rename"
 check deploy --all --allow web/Site:rename; passes "the same, named"
+# An earlier version's rebuild runner had a log group of its own, which a deploy now removes.
+old_logs='.Resources.RebuildLogs1A2B3C4D = {Type: "AWS::Logs::LogGroup", Properties: {LogGroupName: "/muster/qa/rebuild"}, DeletionPolicy: "Delete", UpdateReplacePolicy: "Delete"}'
+fixture muster qa; dep processing "$old_logs"
+check deploy --all; refuses "deleting an earlier runner's log group" "would delete an earlier rebuild runner's log group RebuildLogs1A2B3C4D (/muster/qa/rebuild) and every line in it" "--allow processing/RebuildLogs1A2B3C4D:remove"
+check deploy --all --allow processing/RebuildLogs1A2B3C4D:remove; passes "the same, named"
+fixture muster qa; dep processing "$old_logs"' | .Resources.RebuildLogs1A2B3C4D.DeletionPolicy = "Retain"'
+check deploy --all; passes "an earlier runner's log group that is retained stays behind, so nothing is asked"
 renamed='.Resources.WorkerLogs.Properties.LogGroupName = "/muster/other/qa/worker"'
 fixture muster qa; new processing "$renamed"
 check deploy --all; passes "renaming a log group retained on both sides keeps the old one"

@@ -8,7 +8,8 @@
  * record was merged under older rules (an earlier schema revision, registry version or merge
  * engine than the rebuild's) is compared without those version stamps, and without its
  * field-index entries, which follow the rules they were merged under (a `merge-1` record has
- * none). Its values and provenance must still match. The re-merge pass (section 7) is what will
+ * none). Its values and provenance must still match. The rebuilt table's own entries are proven
+ * against its records whatever the original holds (proof.ts). The re-merge pass (section 7) is what will
  * keep originals current; it is not built yet.
  *
  * **Belief history** (the change log, section 8) is carried, not rebuilt. After a repair rebuild,
@@ -18,6 +19,7 @@
  * exactly one `restore` entry.
  */
 import { canonicalJson } from '@muster/shared';
+import { OWNER_KEY } from './claim.js';
 
 export type Item = Record<string, unknown> & { pk: string; sk: string };
 
@@ -83,6 +85,9 @@ function withoutRuleStamps(current: Record<string, unknown>) {
 /** The logical form of an item, or undefined for housekeeping-only items. */
 function logical(item: Item): Record<string, unknown> | undefined {
   if (item.pk.startsWith('PENDING#') || item.sk === 'GUARD') return undefined;
+  // Which run made the table (claim.ts): the rebuilt one's is checked by proof.ts, and the
+  // original has one of its own when a rebuild made it too. Exactly this key, no other.
+  if (item.pk === OWNER_KEY.pk && item.sk === OWNER_KEY.sk) return undefined;
   if (item.pk.startsWith('ASSET#')) {
     if (item.sk === 'HEAD') return omit(item, HEAD_HOUSEKEEPING);
     if (item.sk.startsWith('LEDGER#')) return omit(item, ['gen']);
@@ -103,7 +108,7 @@ function targetKeys(items: Item[]) {
 }
 
 /** Every part of one entry, each once: parts 0 to `parts - 1`. */
-function wholeEntry(parts: Item[]): boolean {
+export function wholeEntry(parts: Item[]): boolean {
   const sorted = [...parts].sort((x, y) => Number(x.part) - Number(y.part));
   const n = Number(sorted[0]?.parts);
   return (

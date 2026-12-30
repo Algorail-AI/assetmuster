@@ -797,13 +797,33 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
     });
     expect(tagsOf('muster-dev-inventory-g1')).not.toHaveProperty('muster:rebuild-target');
     expect(tagsOf('muster-dev-inventory-g1')).not.toHaveProperty('muster:stack-id');
-    // scripts/smoke-rebuild.sh knows the runner's log group by this logical id (its CloudFormation
-    // tag) when it decides whether a retained log group is an earlier rebuild's.
-    const runnerLogs = Object.entries(template.findResources('AWS::Logs::LogGroup')).filter(
-      ([, r]) => r.Properties.LogGroupName === '/muster/dev/rebuild',
-    );
-    expect(runnerLogs).toHaveLength(1);
-    expect(runnerLogs[0]![0]).toMatch(/^RebuildLogs/);
+  });
+
+  it('keeps one log group for every rebuild, whether or not the runner is deployed', () => {
+    const groups = (t: Template) =>
+      Object.entries(t.findResources('AWS::Logs::LogGroup')).filter(([, r]) =>
+        String(r.Properties.LogGroupName).includes('rebuild'),
+      );
+    const withRunner = groups(template);
+    expect(withRunner).toHaveLength(1);
+    expect(withRunner[0]![1].Properties.LogGroupName).toBe('/muster/dev/rebuildruns');
+    const { rebuild: _, ...without } = config;
+    const plain = Template.fromStack(buildApp(parseConfig(without)).processing!);
+    expect(Object.keys(plain.findResources('AWS::Lambda::Function')).join()).not.toMatch(/Rebuild/);
+    // The very same resource, so a deploy that adds or removes the runner never touches it.
+    expect(groups(plain)).toEqual(withRunner);
+    // The runner writes there, and may write to no other group.
+    const [id] = withRunner[0]!;
+    const fn = Object.values(template.findResources('AWS::Lambda::Function')).find(
+      (f) => f.Properties.FunctionName === 'muster-dev-rebuild',
+    )!;
+    expect(fn.Properties.LoggingConfig.LogGroup).toEqual({ Ref: id });
+    const role = Object.values(template.findResources('AWS::IAM::Role')).find((r) =>
+      String(r.Properties.Description).includes('Rebuild'),
+    )!;
+    expect(role.Properties.Policies[0].PolicyDocument.Statement[0].Resource).toEqual({
+      'Fn::GetAtt': [id, 'Arn'],
+    });
   });
 
   it('its role trusts only the Lambda service acting for this one function', () => {
@@ -829,6 +849,16 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
       TargetReads: [
         ['dynamodb:GetItem', 'dynamodb:Query'],
         keys(['ASSET#*', 'ID#*', 'TYPE#*', 'CHANGE#*']),
+      ],
+      // Whose table it is: that one key, read, and put only in the claim's transaction.
+      TargetOwnerRead: [['dynamodb:GetItem'], keys(['REBUILD#OWNER'])],
+      TargetOwnerPut: [
+        ['dynamodb:PutItem'],
+        {
+          ...keys(['REBUILD#OWNER']),
+          StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
+          ...noReturn,
+        },
       ],
       TargetWrites: [
         ['dynamodb:PutItem', 'dynamodb:UpdateItem'],

@@ -476,12 +476,14 @@ wait_until() { # wait_until WHAT SECONDS COMMAND...: poll every 30 seconds until
     sleep 30
   done
 }
-run_status() { # the run's summary from the deployed runner, as JSON
-  local fn
-  fn=$(output processing RebuildFunctionName) && [[ -n "$fn" ]] || return 1
-  aws lambda invoke --region "$REGION" --function-name "$fn" --cli-binary-format raw-in-base64-out \
-    --payload "$(jq -cn --arg r "$RUN_ID" '{action: "status", runId: $r}')" "$STATE/status.json" --output json \
-    | jq -e '.FunctionError | not' >/dev/null && cat "$STATE/status.json"
+# run_status: the run as its record in the fresh control table has it, as JSON. The runner itself
+# cannot always answer: it is stopped once its work is done, and the switch removes it.
+run_status() {
+  aws dynamodb get-item --region "$REGION" --table-name "$NEW_CTL_TABLE" --consistent-read \
+    --key "$(jq -cn --arg p "REBUILD#$RUN_ID" '{pk: {S: $p}, sk: {S: "RUN"}}')" --output json |
+    jq -ce '.Item | objects | (.phase.S | strings) as $phase | {phase: $phase, done: ($phase == "done"),
+      stopped: (if .stopped then {phase: .stopped.M.phase.S, reason: .stopped.M.reason.S} else null end),
+      awaiting: (if $phase == "config" or $phase == "evidence" then "observations" elif $phase == "done" then null else "inventory" end)}'
 }
 
 echo "restore: $PREFIX-$ENVIRONMENT, run $RUN_ID"
@@ -708,7 +710,7 @@ fi
 # ---- 4. The observations stage.
 if ! done_step observations-stage; then
   expect_stage observations
-  bash "$ROOT/scripts/rebuild.sh" "$STATE/observations.json" --run-id "$RUN_ID" --confirm
+  bash "$ROOT/scripts/rebuild.sh" "$STATE/observations.json" --run-id "$RUN_ID" --confirm --state "$STATE"
   rc=$?
   [[ $rc -eq 3 ]] || stop_or_fail "the observations stage did not finish (rebuild.sh exit $rc)"
   mark observations-stage
@@ -728,7 +730,7 @@ fi
 # ---- 6. The inventory phases and the verification.
 if ! done_step inventory-stage; then
   expect_stage inventory
-  bash "$ROOT/scripts/rebuild.sh" "$STATE/inventory.json" --run-id "$RUN_ID" --confirm ||
+  bash "$ROOT/scripts/rebuild.sh" "$STATE/inventory.json" --run-id "$RUN_ID" --confirm --state "$STATE" ||
     stop_or_fail "the inventory stage did not finish"
   mark inventory-stage
 fi
@@ -739,14 +741,8 @@ fi
 
 # ---- 7. The switch.
 if ! done_step switched; then
-  if summary=$(run_status); then
-    jq -e '.done == true' <<<"$summary" >/dev/null || stop_or_fail "run $RUN_ID is not done: $(jq -c '{phase, stopped}' <<<"$summary")"
-  else
-    # The runner goes with the switch deploy, which this run begins only once the runner is done. So
-    # if it has begun, the switch went through, or part of the way, and only needs finishing.
-    [[ "${STAGES[*]}" != inventory ]] || fail "cannot read run $RUN_ID's status"
-    echo "restore: the switch was begun before; finishing it"
-  fi
+  summary=$(run_status) || fail "cannot read run $RUN_ID's status"
+  jq -e '.done == true' <<<"$summary" >/dev/null || stop_or_fail "run $RUN_ID is not done: $(jq -c '{phase, stopped}' <<<"$summary")"
   deploy switch inventory
   mark switched
 fi

@@ -408,6 +408,15 @@ the runner holding no grant on a live table in the observations stage:
   before the run starts, and the runner's configuration phase refuses to start without the
   copy's marker (`REBUILD#<runId>` / `CONTROLCOPY`). The run's checkpoints live in the fresh
   control generation throughout, which becomes live in the inventory stage.
+- **The run claims its target in the inventory stage (added 2026-12-30).** As in a repair
+  (ADR-0017 section 13), one run owns the inventory generation it fills. The observations stage has
+  no grant on that table, so it creates the run's record unclaimed; the first invocation of the
+  inventory stage turns exactly that record into a claimed one and creates the owner item, in one
+  transaction. The receipt is `claim.json` in the restore's state folder. At the end the runner is
+  stopped, and the rebuilt table is proven on its own, without the original.
+- **An earlier restore's copy markers are not copied (added 2026-12-30).** `CONTROLCOPY` and
+  `CONTROLCOPY-STARTED` say that a copy was made into the table they are in. Carried into another
+  table, they would vouch for a copy that was never made there. The runs' records are kept.
 - **Which reviews are set aside.** The copy cannot wait for the evidence pass, so it sets aside
   every open review whose occurrence has no decision archive at its deterministic key, which is
   the evidence pass's own test for "undecided", plus any open review that names no occurrence.

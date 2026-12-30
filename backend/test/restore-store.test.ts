@@ -10,7 +10,7 @@ import { DynamoRebuildStore } from '../src/rebuild/store.js';
 import { evidenceBucket } from '../src/store/evidence-bucket.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
-import { FakeRestoreStore } from './rebuild-fakes.js';
+import { CLAIM, FakeRestoreStore } from './rebuild-fakes.js';
 
 interface Sent {
   constructor: { name: string };
@@ -161,7 +161,7 @@ describe('restoreStage', () => {
       restore: { stage: 'inventory', observationsTable: 'o', controlTable: 'c', store: rs },
     });
     await expect(
-      h({ action: 'start', runId: 'r' }, { getRemainingTimeInMillis: () => 0 }),
+      h({ action: 'start', runId: 'r', claim: CLAIM }, { getRemainingTimeInMillis: () => 0 }),
     ).rejects.toThrow(/observations stage/);
   });
 });

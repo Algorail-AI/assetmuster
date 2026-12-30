@@ -2,7 +2,8 @@
  * The control copy of an evidence restore (ADR-0018 section 3): every item of the source control
  * table (a point-in-time recovery of it, or the live table when it survived and its writes are
  * frozen) into the fresh control generation, unchanged, except the open reviews whose decision
- * the evidence does not hold. Those are set aside and listed: the worker treats "a review exists,
+ * the evidence does not hold, and earlier restores' own copy markers, which speak only of the table
+ * they are in. Those reviews are set aside and listed: the worker treats "a review exists,
  * the decision does not" as corruption, and the occurrence is decided again after the restore.
  *
  * Items are copied as DynamoDB stores them (attribute values, not converted), each only where its
@@ -161,6 +162,10 @@ export async function copyControl(
       // This run's own items cannot be in the source; nothing of a run is ever copied into itself.
       if (key.pk === markerKey.pk)
         throw new CopyRefused(`the source already holds items of run ${runId}`);
+      // An earlier restore's markers say that a copy was made into the table they are in. This one
+      // is not that table, so they would vouch for a copy that never happened.
+      if (key.pk.startsWith('REBUILD#') && (key.sk === MARKER_SK || key.sk === STARTED_SK))
+        continue;
       const reason = await setAsideReason(ports, key, item);
       if (reason) {
         setAsideCount++;

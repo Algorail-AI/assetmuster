@@ -3,14 +3,14 @@
 #
 #   1. deploy with the pipeline paused and the rebuild runner enabled, into a fresh generation;
 #   2. prove the rebuild role's permissions live (scripts/verify-archiver-iam.sh);
-#   3. run the rebuild (scripts/rebuild.sh), which waits out the 15-minute quiesce;
-#   4. compare the rebuilt table with the live one;
-#   5. deploy the original configuration again, and check the runner, its role and the target
+#   3. run the rebuild (scripts/rebuild.sh), which waits out the 15-minute quiesce, and at the end
+#      stops the runner, waits 16 minutes more, and proves the rebuilt table against the live one;
+#   4. deploy the original configuration again, and check the runner, its role and the target
 #      table are gone and the pipeline is running.
 #
 # NETWORK: yes, and it DEPLOYS: CloudFormation, Lambda, IAM, DynamoDB, S3, CloudWatch, STS, with
-# the AWS credentials in your environment (the same ones `cdk deploy` uses). Takes about 25 to 35
-# minutes, mostly the quiesce wait and two deploys.
+# the AWS credentials in your environment (the same ones `cdk deploy` uses). Takes about 40 to 50
+# minutes, mostly the two waits and two deploys.
 #
 #   make smoke                                                  # quick smoke, then this
 #   scripts/deploy.sh path/to/config.json run smoke-rebuild.sh  # another deployment configuration
@@ -130,15 +130,12 @@ fi
 # From here on, only these very stacks.
 INSTALLATION_IDS=$(jq -c .ids <<<"$INSTALLATION_NOW")
 STORAGE_ID=$(jq -r .ids.storage <<<"$INSTALLATION_NOW")
-# Under removalPolicy retain, an earlier cycle leaves its target table and the runner's log group
-# behind, and this cycle would collide with both. Refuse before pausing anything. Something is
-# called a leftover only on positive proof that an earlier rebuild of this deployment made it:
-# the table's muster:rebuild-target and muster:stack-id tags (lib/storage-stack.ts), the log
-# group's CloudFormation tags. Anything else with the same name is not ours to delete.
+# Under removalPolicy retain, an earlier cycle leaves its target table behind, and this cycle would
+# collide with it. Refuse before pausing anything. It is called a leftover only on positive proof
+# that an earlier rebuild of this deployment made it: its muster:rebuild-target and muster:stack-id
+# tags (lib/storage-stack.ts). Anything else with the same name is not ours to delete.
 LEFT_BEHIND="docs/operations/deployment.md, \"Rebuilding the inventory\", says how to confirm and delete it"
 NOT_OURS="find out what it is: this script will not call it a leftover"
-# Each resource is judged on its own proof, and both are reported before the run stops, so a
-# proven table never stands in for an unproven log group, or the other way round.
 LEFTOVERS=()
 if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableArn --output text 2>&1); then
   if tags=$(aws dynamodb list-tags-of-resource --region "$REGION" --resource-arn "$left" \
@@ -154,33 +151,6 @@ if left=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" 
   fi
 elif ! aws_missing DescribeTable "$TARGET" "$left"; then
   die "cannot tell whether $TARGET exists: ${left:0:160}"
-fi
-RUNNER_LOGS="$(log_group rebuild)"
-# Counts use JSON output: with text output the CLI applies the query to each page, so a count
-# would print once per page.
-left=$(aws logs describe-log-groups --region "$REGION" --log-group-name-prefix "$RUNNER_LOGS" \
-  --query "length(logGroups[?logGroupName=='$RUNNER_LOGS'])" --output json) || die "cannot list the log groups"
-if [[ "$left" != 0 ]]; then
-  if PROCESSING=$(installation_stack processing) && PROCESSING_ID=$(stack_id "$PROCESSING") &&
-    tags=$(aws logs list-tags-log-group --region "$REGION" --log-group-name "$RUNNER_LOGS" \
-      --query "[tags.\"aws:cloudformation:stack-id\", tags.\"aws:cloudformation:logical-id\"]" --output text); then
-    read -r tag_stack tag_logical <<<"$tags"
-    # Made by this stack's runner, and no longer in the stack: a half-finished deploy can leave the
-    # runner deployed, and then its log group is not a leftover at all.
-    if ! in_stack=$(aws cloudformation list-stack-resources --region "$REGION" --stack-name "$PROCESSING_ID" \
-      --query "length(StackResourceSummaries[?ResourceType=='AWS::Logs::LogGroup' && PhysicalResourceId=='$RUNNER_LOGS'])" \
-      --output json); then
-      LEFTOVERS+=("log group $RUNNER_LOGS exists, and stack $PREFIX-$ENVIRONMENT-processing cannot be listed; $NOT_OURS")
-    elif [[ "$in_stack" != 0 ]]; then
-      LEFTOVERS+=("log group $RUNNER_LOGS still belongs to stack $PREFIX-$ENVIRONMENT-processing (a rebuild runner is deployed); finish or roll back that deploy first")
-    elif [[ "$tag_stack" == "$PROCESSING_ID" && "$tag_logical" == RebuildLogs* ]]; then
-      LEFTOVERS+=("log group $RUNNER_LOGS: its tags show an earlier rebuild of this deployment left it; delete it ($LEFT_BEHIND)")
-    else
-      LEFTOVERS+=("log group $RUNNER_LOGS exists without the tags an earlier rebuild of this deployment leaves; $NOT_OURS")
-    fi
-  else
-    LEFTOVERS+=("log group $RUNNER_LOGS exists, and its owner cannot be read; $NOT_OURS")
-  fi
 fi
 if [[ ${#LEFTOVERS[@]} -gt 0 ]]; then
   printf 'smoke-rebuild: %s\n' "${LEFTOVERS[@]}" >&2
@@ -353,19 +323,14 @@ fi
 grep -qE '^(ok|FAIL) +rebuild: its role trusts only Lambda' "$TMP/iam.log" && check "the rebuild probes ran" ok ||
   check "the rebuild probes ran" failed "the verifier did not see the runner"
 
-echo "--- rebuild into $TARGET (waits out the 15-minute quiesce)"
-if bash "$ROOT/scripts/rebuild.sh" "$TMP/paused.json" --run-id "$RUN_ID" 2>&1 | tee "$TMP/rebuild.log"; then
+echo "--- rebuild into $TARGET, then prove it against $LIVE (waits 15 minutes before, and 16 after)"
+if bash "$ROOT/scripts/rebuild.sh" "$TMP/paused.json" --run-id "$RUN_ID" --state "$TMP/run" 2>&1 | tee "$TMP/rebuild.log"; then
   check "the rebuild ran to the end" ok
+  proof="$TMP/run/compare.json"
+  jq -e '.equal == true and .problemCount == 0' "$proof" >/dev/null 2>&1 &&
+    check "the rebuilt inventory is proven, and equals the live one ($(jq -r '.items.new' "$proof") items, $(jq -r .indexEntries "$proof") search entries, $(jq -r '.olderRules' "$proof") merged under older rules, $(jq -r '.history.copied' "$proof") history items copied)" ok ||
+    check "the rebuilt inventory is proven, and equals the live one" failed "$(head -c 300 "$proof" 2>/dev/null)"
 else
-  check "the rebuild ran to the end" failed "$(grep -E 'STOPPED|failed|rebuild:' "$TMP/rebuild.log" | tail -2 | tr '\n' ' ')"
-fi
-
-echo "--- compare $LIVE with $TARGET"
-pnpm --dir "$ROOT" --filter @muster/backend -s exec tsx src/rebuild/compare-cli.ts "$REGION" "$LIVE" "$TARGET" > "$TMP/compare.json" 2>&1
-rc=$?
-if [[ $rc -eq 0 ]]; then
-  check "the rebuilt inventory equals the live one ($(jq -r '.items.new' "$TMP/compare.json") items, $(jq -r '.olderRules' "$TMP/compare.json") merged under older rules, $(jq -r '.history.copied' "$TMP/compare.json") history items copied)" ok
-else
-  check "the rebuilt inventory equals the live one" failed "$(jq -c '{differenceCount, differences: .differences[:5]}' "$TMP/compare.json" 2>/dev/null || head -c 300 "$TMP/compare.json")"
+  check "the rebuild ran to the end" failed "$(grep -E 'STOPPED|failed|rebuild:' "$TMP/rebuild.log" | tail -4 | tr '\n' ' ')"
 fi
 # The trap deploys the original configuration again and checks it.

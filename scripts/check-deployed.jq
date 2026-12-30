@@ -280,7 +280,10 @@ def resources($s; $sel):
   | (.proposed.Resources // {}) as $new
   | .deployed | entries[] | . as $r | ($new[$r.key] // null) as $n
   | if $n == null then
-      if ($r.value.Type | stateful | not) then empty
+      # Before the rebuilds' log group was the stack's own, each runner had one, removed with it.
+      if ($r.value | .Type == "AWS::Logs::LogGroup" and (deletion | retaining | not)) and ($r.key | startswith("RebuildLogs")) then
+        {need: "\($st.short)/\($r.key):remove", text: "\($st.name) would delete an earlier rebuild runner's log group \($r.key)\($r.value | physical) and every line in it: export what you want to keep first"}
+      elif ($r.value.Type | stateful | not) then empty
       elif $r.value.Type == "AWS::KMS::Key" then
         {never: true, text: "\($st.name) would lose its KMS key \($r.key): older evidence, the tables and their backups depend on it, so it is never removed"}
       else {need: "\($st.short)/\($r.key):remove", text: "\($st.name) would remove its \($r.value.Type) \($r.key)\($r.value | physical)"} end

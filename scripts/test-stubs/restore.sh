@@ -113,7 +113,17 @@ case "$*" in
     [[ -z "${STUB_ADMIN:-}" || "$(opt --table-name)" != muster-dev-control-g* || "$*" != *"$STUB_ADMIN"* ]] || { echo '{"Item":{"version":{"S":"changed"}}}'; exit 0; }
     # No schema was ever activated: the CLI then prints nothing at all.
     [[ "$*" == *SCHEMA* ]] || echo '{"Item":{"version":{"S":"1"}}}' ;;
-  "dynamodb get-item "*) echo '{"Item":{"cutoff":{"S":"2026-01-01T00:00:00.000Z"},"counts":{"M":{"occurrences":{"N":"50"}}}}}' ;;
+  "dynamodb get-item "*'"REBUILD#'*'"RUN"'*) # the run's record, only ever in the fresh control table
+    [[ "$(opt --table-name)" == muster-dev-control-g* && "$*" == *--consistent-read* ]] || { echo "UNKNOWN $*" >> "$UNKNOWN"; exit 99; }
+    n=$(count status) phase=done stopped=null
+    case "${STUB_STATUS:-normal}" in
+      normal) [[ $n -gt 1 ]] || phase=identity ;;
+      evidence) phase=evidence ;;
+      stopped) phase=evidence stopped='{"M":{"phase":{"S":"evidence"},"reason":{"S":"an archive does not match its digest"}}}' ;;
+      error) denied GetItem ;;
+    esac
+    jq -cn --arg p "$phase" --argjson s "$stopped" '{Item: ({phase: {S: $p}, cutoff: {S: "2026-01-01T00:00:00.000Z"}, counts: {M: {occurrences: {N: "50"}}}}
+      + (if $s then {stopped: $s} else {} end))}' ;;
   *"s3api list-objects-v2"*) [[ "$*" == *"--expected-bucket-owner 123456789012"* ]] || { echo "AccessDenied: no expected bucket owner" >&2; exit 254; }; echo "${STUB_OCCURRENCES:-1000}" ;;
   "dynamodb restore-table-to-point-in-time "*)
     [[ "${STUB_RECOVERY:-}" != refused ]] || denied RestoreTableToPointInTime
@@ -137,18 +147,6 @@ case "$*" in
     f="$DEPLOYED/tables/$(opt --table-name).json"
     [[ -f "$f" ]] || no_table
     jq -c --arg id "${STUB_DELETED_ID:-}" '{TableDescription: (del(.tags) | if $id != "" then .TableId = $id else . end)}' "$f" && rm -f "$f" ;;
-  *"lambda invoke"*)
-    n=$(count status)
-    case "${STUB_STATUS:-normal}" in
-      normal) [[ $n -le 1 ]] && s='{"phase":"identity","awaiting":"inventory","done":false}' || s='{"phase":"done","done":true}' ;;
-      evidence) s='{"phase":"evidence","done":false}' ;;
-      done) s='{"phase":"done","done":true}' ;;
-      stopped) s='{"phase":"evidence","done":false,"stopped":{"phase":"evidence","reason":"an archive does not match its digest"}}' ;;
-    esac
-    [[ "${STUB_STATUS:-normal}" != error ]] || s='{"errorMessage":"Task timed out"}'
-    for a in "$@"; do [[ "$a" == *status.json ]] && echo "$s" > "$a"; done
-    [[ "${STUB_STATUS:-normal}" != error ]] || { echo '{"StatusCode":200,"FunctionError":"Unhandled"}'; exit 0; }
-    echo '{"StatusCode":200}' ;;
   *) echo "UNKNOWN $*" >> "$UNKNOWN"; echo "stub aws: unknown call: $*" >&2; exit 99 ;;
 esac
 EOF

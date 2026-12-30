@@ -1,7 +1,8 @@
 /**
  * The rebuild runner (ADR-0017 section 13). Invoked only by scripts/rebuild.sh, with the
  * operator's deployment credentials: `{"action": "start" | "continue" | "status", "runId": "…",
- * "shard": n}`. Each invocation works as one shard until about three minutes are left,
+ * "shard": n, "claim": {"token": "…", "targetTableId": "…"}}` (the claim: claim.ts; `status`, which
+ * changes nothing, needs none). Each invocation works as one shard until about three minutes are left,
  * checkpoints, and returns where the run stands.
  *
  * In restore mode (ADR-0018) the deployment names its stage, and the observations and control
@@ -12,6 +13,7 @@ import { S3Client } from '@aws-sdk/client-s3';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import type { Context } from 'aws-lambda';
 import { loadConfig } from '../config.js';
+import { parseClaim } from './claim.js';
 import { createLogger, type Logger } from '../logging.js';
 import { documentClient } from '../store/dynamo.js';
 import type { RebuildStore, RestoreStore } from './ports.js';
@@ -30,20 +32,23 @@ export interface RebuildHandlerDeps {
 
 function parseRequest(event: unknown): RebuildRequest {
   const e = event as Partial<RebuildRequest> | null;
+  const claim = parseClaim(e?.claim);
   if (
     !e ||
     typeof e !== 'object' ||
     !['start', 'continue', 'status'].includes(String(e.action)) ||
     typeof e.runId !== 'string' ||
-    (e.shard !== undefined && !Number.isInteger(e.shard))
+    (e.shard !== undefined && !Number.isInteger(e.shard)) ||
+    (claim === undefined && (e.action !== 'status' || e.claim !== undefined))
   )
     throw new Error(
-      'expected {"action": "start" | "continue" | "status", "runId": "<id>", "shard": <n>}',
+      'expected {"action": "start" | "continue" | "status", "runId": "<id>", "shard": <n>, "claim": {"token": "<hex>", "targetTableId": "<id>"}}',
     );
   return {
     action: e.action!,
     runId: e.runId,
     ...(e.shard !== undefined ? { shard: e.shard } : {}),
+    ...(claim ? { claim } : {}),
   };
 }
 

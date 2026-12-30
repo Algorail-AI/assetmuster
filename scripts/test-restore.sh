@@ -201,11 +201,11 @@ STUB_STATUS=evidence run "$TMPD/cfg.json" --run-id r9 --yes --until inventory
 STUB_STATUS=done run "$TMPD/cfg.json" --run-id r9 --yes
 [[ $rc -eq 0 && "$(deploys)" == "switch.json " ]] || bad "switch before its resume ($rc): $out"
 rewind r9 switched "inventory switch"
-run "$TMPD/cfg.json" --run-id r9 --yes
+STUB_STATUS=done run "$TMPD/cfg.json" --run-id r9 --yes
 [[ $rc -eq 0 && "$out" == *"done"* && "$(deploys)" == "switch.json " ]] && ok "a switch already deployed is finished on resume" || bad "switch resume ($rc): $out"
 # One that was confirmed, and only its step not recorded, is not deployed again.
 rewind r9 switched switch
-run "$TMPD/cfg.json" --run-id r9 --yes
+STUB_STATUS=done run "$TMPD/cfg.json" --run-id r9 --yes
 [[ $rc -eq 0 && "$out" == *"the switch configuration is deployed already"* && -z "$(deploys)" ]] && ok "a confirmed deploy is not made twice" || bad "confirmed switch ($rc): $out"
 fresh_state
 run "$TMPD/cfg.json" --run-id r10 --yes --until inventory

@@ -6,7 +6,7 @@
 # in your environment. Only these credentials can run a rebuild: nothing in Muster may invoke the
 # rebuild function.
 #
-#   bash scripts/rebuild.sh path/to/config.json [--run-id ID] [--confirm]
+#   bash scripts/rebuild.sh path/to/config.json [--run-id ID] [--confirm] [--state FOLDER]
 #
 # Before you run it, deploy with the pipeline quiesced and the runner enabled:
 #   "processing": { "enabled": true, "paused": true },
@@ -28,16 +28,24 @@
 #   3. Estimates the cost (about $3.50 per million decisions, section 14), from an upper bound on
 #      the archived decisions (the evidence bucket's object count). Above
 #      rebuild.confirmAboveUsd (default $100) it stops unless you pass --confirm.
-#   4. Starts the run, then invokes every shard (rebuild.shards, default 32) at once, round after
+#   4. Saves the run's receipt: a random token and the target table's own id, in a private folder
+#      ($HOME/.muster-rebuild, or --state), before the run exists. The runner writes both into the
+#      run's record and into the target table in one transaction, so one run owns the table, and
+#      works only for a caller that holds the receipt. Resume a run from the same machine.
+#   5. Starts the run, then invokes every shard (rebuild.shards, default 32) at once, round after
 #      round, until the run is done or stopped (ADR-0018 section 8). Each invocation works for
 #      about 12 minutes and checkpoints; the last shard to finish a phase moves the run to the
 #      next. A failed invocation is retried in the next round, and the run resumes.
 #
-# Afterwards, compare the rebuilt table with the live one:
-#   pnpm --filter @muster/backend exec tsx src/rebuild/compare-cli.ts <region> <live> <target>
-# and switch by deploying with inventory.tableGeneration set to the target generation, the old
+#   6. Once the run is done, sets the runner's reserved concurrency to zero, so nothing can start,
+#      and waits 16 minutes for anything already running to end. Then it proves the rebuilt table
+#      against the run's own record, and compares it with the live table (compare-cli.ts); the
+#      answer is kept in compare.json beside the receipt. Only then does it exit with 0. A restore's
+#      table is proven alone: its original may be lost.
+#
+# Afterwards, switch by deploying with inventory.tableGeneration set to the target generation, the old
 # one in inventory.retainedGenerations, rebuild.enabled false and processing.paused false.
-# Re-running with the same --run-id resumes a run; a stopped run stays stopped (start a new one
+# Re-running with the same --run-id resumes a run, or proves a finished one again; a stopped run stays stopped (start a new one
 # into a fresh table after fixing the cause).
 #
 # Both stacks must carry this installation's tags (scripts/installation.sh): two installations can
@@ -47,10 +55,11 @@
 # calls this script once per stage. In restore mode the run's checkpoint is in the fresh control
 # copy, restore.sh makes the estimate, and a stage whose phases are finished exits with 3.
 #
-# Exit codes: 0 the run is done, 1 it stopped for an operator or failed, 2 usage, setup, or a
+# Exit codes: 0 the run is done and its table proven, 1 it stopped for an operator or failed, 2 usage, setup, or a
 # safety refusal (nothing was changed), 3 a restore finished this stage's phases and waits for
 # the other stage's deploy.
 set -uo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 2
 # shellcheck source=scripts/log-names.sh
 source "$(dirname "${BASH_SOURCE[0]}")/log-names.sh" || exit 2
 # shellcheck source=scripts/installation.sh
@@ -75,11 +84,13 @@ usage() { sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,
 CONFIG=""
 RUN_ID="rebuild-$(date -u +%Y%m%d%H%M%S)"
 CONFIRM=0
+STATE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h | --help) usage; exit 0 ;;
     --run-id) [[ $# -ge 2 ]] || die "--run-id needs a value"; RUN_ID=$2; shift 2 ;;
     --confirm) CONFIRM=1; shift ;;
+    --state) [[ -n "${2:-}" ]] || die "--state needs a folder"; STATE=$2; shift 2 ;;
     -*) die "unknown option $1 (see --help)" ;;
     *) [[ -z "$CONFIG" ]] || die "one configuration file only"; CONFIG=$1; shift ;;
   esac
@@ -119,16 +130,17 @@ output() { # output processing|storage KEY: the value; fails when that stack has
 FUNCTION=$(output processing RebuildFunctionName) ||
   die "the rebuild runner is not deployed; deploy $CONFIG (rebuild.enabled) first"
 WORKER=$(output processing WorkerFunctionName) || die "cannot read WorkerFunctionName"
-# Not every version of the stack has these: without one there is nothing to wait for.
-REMERGE=$(output processing RemergeFunctionName) || REMERGE=""
-TODOSWEEP=$(output processing TodoSweepFunctionName) || TODOSWEEP=""
-PROJECTIONSWEEP=$(output processing ProjectionSweepFunctionName) || PROJECTIONSWEEP=""
+# Every stack with this version's runner names these. A name that is missing never means that there
+# is nothing to wait for: the function may be there, and writing.
+REMERGE=$(output processing RemergeFunctionName) || die "the processing stack does not name its re-merge pass; deploy $CONFIG first"
+TODOSWEEP=$(output processing TodoSweepFunctionName) || die "the processing stack does not name its to-do sweep; deploy $CONFIG first"
+PROJECTIONSWEEP=$(output processing ProjectionSweepFunctionName) || die "the processing stack does not name its projection sweep; deploy $CONFIG first"
 TARGET=$(output processing RebuildTargetTable) || die "cannot read RebuildTargetTable"
 # The runner checks every invocation against its deployed shard count; invoking another number
 # would leave shards waiting for ever, so the two must agree before anything starts.
-DEPLOYED=$(output processing RebuildShards) || die "cannot read RebuildShards"
-[[ "$DEPLOYED" == "$SHARDS" ]] ||
-  die "the deployed runner has $DEPLOYED shards but $CONFIG says $SHARDS; deploy $CONFIG first"
+RUNNER_SHARDS=$(output processing RebuildShards) || die "cannot read RebuildShards"
+[[ "$RUNNER_SHARDS" == "$SHARDS" ]] ||
+  die "the deployed runner has $RUNNER_SHARDS shards but $CONFIG says $SHARDS; deploy $CONFIG first"
 OBS_TABLE=$(output storage ObservationsTableName) || die "cannot read ObservationsTableName"
 BUCKET=$(output storage EvidenceBucketName) || die "cannot read EvidenceBucketName"
 MODE=$(output processing RebuildMode) || MODE=repair
@@ -142,12 +154,22 @@ if [[ "$MODE" == restore ]]; then
     die "the deployed runner is in the $STAGE stage but $CONFIG names another; deploy $CONFIG first"
 else
   CONTROL=$(output storage ControlTableName) || die "cannot read ControlTableName"
+  LIVE=$(output storage InventoryTableName) || die "cannot read InventoryTableName"
 fi
 [[ $(output processing Paused) == true ]] || die "the deployed pipeline is not paused (processing.paused)"
 TMP=$(mktemp -d) || { echo "rebuild: cannot create a temporary directory" >&2; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
 
 echo "rebuild: $PREFIX-$ENVIRONMENT, $MODE run $RUN_ID, into $TARGET"
+
+# epoch TIME LABEL: a time AWS gave, as seconds: ISO 8601, or epoch seconds with
+# cli_timestamp_format=none. An empty one is refused: `date` reads it as last midnight.
+epoch() {
+  local t=$1
+  [[ "$t" =~ ^[0-9]+(\.[0-9]+)?$ ]] && t="@${t%%.*}"
+  [[ "$t" =~ ^(@[0-9]+|[0-9]{4}-[0-9]{2}-[0-9]{2}T.+)$ ]] && date -u -d "$t" +%s 2>/dev/null ||
+    die "cannot read when $2 ($1)"
+}
 
 # ---- 1. Quiesced: no worker can start, and none started before the pause is still running.
 mapping=$(aws lambda list-event-source-mappings --region "$REGION" --function-name "$WORKER" \
@@ -157,9 +179,7 @@ read -r state modified <<<"$mapping"
 reserved=$(aws lambda get-function-concurrency --region "$REGION" --function-name "$WORKER" \
   --query ReservedConcurrentExecutions --output text) || die "cannot read the worker's concurrency"
 [[ "$reserved" == 0 ]] || die "the worker's reserved concurrency is $reserved, not 0; deploy with processing.paused"
-# The CLI prints the time as ISO 8601, or as epoch seconds with cli_timestamp_format=none.
-[[ "$modified" =~ ^[0-9.]+$ ]] && modified="@${modified%%.*}"
-since=$(date -u -d "$modified" +%s 2>/dev/null) || die "cannot read when the mapping was disabled ($modified)"
+since=$(epoch "$modified" "the mapping was disabled") || exit 2
 wait_for=$((since + QUIESCE_SECONDS - $(date -u +%s)))
 if [[ $wait_for -gt 0 ]]; then
   echo "rebuild: waiting $(((wait_for + 59) / 60)) minutes, until 15 minutes after the pause, for running workers to finish"
@@ -195,8 +215,7 @@ long_runner_quiet() { # long_runner_quiet FUNCTION LABEL
   long_runner_state "$fn" "$label"
   first=$LONG_RUN_STATE
   read -r _ since <<<"$first"
-  [[ "$since" =~ ^[0-9.]+$ ]] && since="@${since%%.*}"
-  since=$(date -u -d "$since" +%s 2>/dev/null) || die "cannot read when the $label last changed ($first)"
+  since=$(epoch "$since" "the $label last changed") || exit 2
   wait_for=$((since + LONG_RUN_SECONDS - $(date -u +%s)))
   if [[ $wait_for -gt 0 ]]; then
     echo "rebuild: waiting $(((wait_for + 59) / 60)) minutes, until 16 minutes after the $label was paused, for a run that started before to end"
@@ -213,9 +232,9 @@ long_runner_quiet() { # long_runner_quiet FUNCTION LABEL
     die "cannot read the $label's concurrency metric"
   [[ "${busy%.*}" == 0 ]] || die "the $label ran in the last $((IDLE_SECONDS / 60)) minutes; the pipeline is not quiet"
 }
-if [[ -n "$REMERGE" ]]; then long_runner_quiet "$REMERGE" "re-merge pass"; fi
-if [[ -n "$TODOSWEEP" ]]; then long_runner_quiet "$TODOSWEEP" "to-do sweep"; fi
-if [[ -n "$PROJECTIONSWEEP" ]]; then long_runner_quiet "$PROJECTIONSWEEP" "projection sweep"; fi
+long_runner_quiet "$REMERGE" "re-merge pass"
+long_runner_quiet "$TODOSWEEP" "to-do sweep"
+long_runner_quiet "$PROJECTIONSWEEP" "projection sweep"
 echo "rebuild: the pipeline is quiesced"
 
 # ---- 1b. Drained (ADR-0017 section 13, step 3), in a repair rebuild. No decision commits while
@@ -243,11 +262,39 @@ if [[ "$MODE" == repair ]]; then
 fi
 
 # ---- 2. A fresh target, unless this run is being resumed.
+STATE=${STATE:-${MUSTER_REBUILD_STATE:-$HOME/.muster-rebuild}/$PREFIX-$ENVIRONMENT-$RUN_ID}
+RECEIPT="$STATE/claim.json"
+TARGET_ID=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableId --output text) &&
+  [[ "$TARGET_ID" =~ ^[A-Za-z0-9-]{8,64}$ ]] || die "cannot read $TARGET's table id"
+# What the receipt is for. It never fits another run, installation or table, nor a table made again
+# under the same name, which has another id.
+BOUND=$(jq -cn --arg account "$ACCOUNT" --arg region "$REGION" --arg storage "$(stack_id "$STORAGE")" \
+  --arg processing "$(stack_id "$PROCESSING")" --arg mode "$MODE" --arg runId "$RUN_ID" --arg control "$CONTROL" \
+  --arg target "$TARGET" --arg targetTableId "$TARGET_ID" '$ARGS.named') || die "cannot describe this run"
+# receipt: read it into CLAIM, the part the runner is sent; refuse one that is not this run's.
+CLAIM=""
+receipt() {
+  local held
+  held=$(jq -ce 'select((.token | type) == "string" and (.token | test("\\A[a-f0-9]{64}\\z")))' "$RECEIPT" 2>/dev/null) ||
+    die "cannot read run $RUN_ID's receipt in $RECEIPT"
+  [[ $(jq -r .targetTableId <<<"$held") == "$TARGET_ID" ]] ||
+    die "$TARGET is not the table run $RUN_ID claimed: it was deleted and made again since. Start a new run, with another --run-id"
+  jq -e --argjson want "$BOUND" 'del(.token) == $want' <<<"$held" >/dev/null ||
+    die "$RECEIPT is not for this run: it names another account, region, stack, mode or table"
+  CLAIM=$(jq -c '{token, targetTableId}' <<<"$held")
+}
 run_key=$(jq -cn --arg p "REBUILD#$RUN_ID" '{pk: {S: $p}, sk: {S: "RUN"}}')
 existing=$(aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --consistent-read \
   --key "$run_key" --output json) || die "cannot read the run checkpoint"
 if jq -e .Item <<<"$existing" >/dev/null 2>&1; then
   ACTION=continue
+  [[ $(jq -r '.Item.version.N // empty' <<<"$existing") == 2 ]] ||
+    die "run $RUN_ID was started by another version of Muster, which this one cannot go on with. Finish it, or give it up, from the checkout that started it (docs/operations/deployment.md, \"Rebuilding the inventory\")"
+  [[ -f "$RECEIPT" ]] ||
+    die "run $RUN_ID exists, but its receipt is not in $STATE. Only the caller that started a run can go on with it: use the same machine and user (or --state), or start a new run into a fresh table"
+  receipt
+  [[ $(jq -r '.Item.token.S // empty' <<<"$existing") == "$(jq -r .token <<<"$CLAIM")" ]] ||
+    die "run $RUN_ID was started by another caller; use another --run-id"
   started=$(jq -r '.Item.shards.N // empty' <<<"$existing")
   [[ "$started" == "$SHARDS" ]] ||
     die "run $RUN_ID was started with ${started:-an unknown number of} shards, not $SHARDS; deploy with rebuild.shards $started to resume it"
@@ -293,16 +340,99 @@ else
   fi
 fi
 
-# ---- 4. Start the run, then invoke every shard, round after round, until it is done or stopped.
+# ---- 4. The receipt, whole and on disk before the run exists: whatever then becomes of the first
+# answer, this caller can prove the run is its own. An earlier attempt's is used again.
+if [[ "$ACTION" == start ]]; then
+  (umask 077 && mkdir -p "$STATE") || die "cannot make $STATE"
+fi
+STATE=$(cd "$STATE" 2>/dev/null && pwd -P) || die "cannot use the folder $STATE"
+RECEIPT="$STATE/claim.json"
+if [[ "$ACTION" == start ]]; then
+  if [[ ! -e "$RECEIPT" ]]; then
+    token=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+    [[ "$token" =~ ^[a-f0-9]{64}$ ]] || die "cannot make a token"
+    (umask 077 && jq -c --arg t "$token" '{token: $t} + .' <<<"$BOUND" > "$STATE/claim.$$.json") &&
+      sync "$STATE/claim.$$.json" || die "cannot write in $STATE"
+    # A link never replaces a receipt that another start of this run saved meanwhile.
+    ln "$STATE/claim.$$.json" "$RECEIPT" 2>/dev/null
+    rm -f "$STATE/claim.$$.json"
+    sync "$STATE" || die "cannot write in $STATE"
+  fi
+  receipt
+fi
+
+# ---- 5. Start the run, then invoke every shard, round after round, until it is done or stopped.
+# runner_reserved: the runner's reserved concurrency, as AWS has it now.
+runner_reserved() {
+  aws lambda get-function-concurrency --region "$REGION" --function-name "$FUNCTION" \
+    --query ReservedConcurrentExecutions --output text
+}
+set_runner() { # set_runner NUMBER: set it, and read it back
+  aws lambda put-function-concurrency --region "$REGION" --function-name "$FUNCTION" \
+    --reserved-concurrent-executions "$1" >/dev/null && [[ $(runner_reserved) == "$1" ]]
+}
 # invoke SHARD ACTION: one synchronous invocation; its answer lands in $TMP/out.SHARD.json.
 invoke() {
   local payload meta
-  payload=$(jq -cn --arg a "$2" --arg r "$RUN_ID" --argjson s "$1" '{action: $a, runId: $r, shard: $s}')
+  payload=$(jq -cn --arg a "$2" --arg r "$RUN_ID" --argjson s "$1" --argjson c "$CLAIM" \
+    '{action: $a, runId: $r, shard: $s, claim: $c}')
   meta=$(aws lambda invoke --region "$REGION" --function-name "$FUNCTION" --cli-read-timeout 960 \
     --cli-binary-format raw-in-base64-out --payload "$payload" "$TMP/out.$1.json" --output json 2>"$TMP/err.$1") || return 1
   ! jq -e '.FunctionError' <<<"$meta" >/dev/null 2>&1
 }
 failure() { (jq -r '.errorMessage // empty' "$TMP/out.$1.json" 2>/dev/null; head -c 300 "$TMP/err.$1" 2>/dev/null) | head -3; }
+# ---- 6. The proof. Anything the runner still did after it was asked would make it worthless, so the
+# runner is stopped first: at reserved concurrency zero no invocation starts, and one that started
+# before ends within its 15 minutes. It stays stopped; the switch's deploy removes it, and a new
+# run's start sets it going again.
+same_runner() { # the stack and runner are still the ones this script read at the start
+  local now
+  now=$(installation_stack processing) && [[ $(stack_id "$now") == "$(stack_id "$PROCESSING")" &&
+    $(stack_output "$now" RebuildFunctionName) == "$FUNCTION" && $(stack_output "$now" RebuildTargetTable) == "$TARGET" ]]
+}
+cannot_prove() {
+  echo "rebuild: $*" >&2
+  echo "rebuild: the run is done, but its table is NOT PROVEN: do not switch to it. Re-run with --run-id $RUN_ID to try the proof again" >&2
+  exit 1
+}
+prove() {
+  local now since="" left tables=() rc
+  same_runner || cannot_prove "the rebuild runner changed, or cannot be read"
+  now=$(runner_reserved) || cannot_prove "cannot read the runner's concurrency"
+  # Stopped by an earlier attempt: the wait counts from then.
+  if [[ "$now" == 0 ]]; then
+    since=$(cat "$STATE/stopped-at" 2>/dev/null)
+    [[ "$since" =~ ^[1-9][0-9]{0,11}$ ]] && ((since <= $(date -u +%s))) || since=""
+  fi
+  if [[ -z "$since" ]]; then
+    rm -f "$STATE/stopped-at"
+    set_runner 0 || cannot_prove "cannot stop the runner (its reserved concurrency must be 0)"
+    since=$(date -u +%s)
+    echo "$since" > "$STATE/stopped-at" || cannot_prove "cannot write in $STATE"
+  fi
+  left=$((since + LONG_RUN_SECONDS - $(date -u +%s)))
+  if ((left > 0)); then
+    echo "rebuild: the runner is stopped; waiting $(((left + 59) / 60)) minutes for anything still running to end, before the proof"
+    sleep "$left"
+  fi
+  same_runner && [[ $(runner_reserved) == 0 ]] || cannot_prove "the rebuild runner changed during the wait"
+  if [[ "$MODE" == restore ]]; then tables=(--rebuilt-only "$TARGET" --restore); else tables=("$LIVE" "$TARGET"); fi
+  rm -f "$STATE/compare.json"
+  (cd "$ROOT" && pnpm -s --filter @muster/backend exec tsx src/rebuild/compare-cli.ts "$REGION" "${tables[@]}" \
+    --control "$CONTROL" --run-id "$RUN_ID" --claim "$RECEIPT") > "$STATE/compare.json" 2> "$TMP/compare.err" && rc=0 || rc=$?
+  if [[ $rc -eq 1 ]] && jq -e '.equal == false' "$STATE/compare.json" >/dev/null 2>&1; then
+    jq -r '((.problems // []) + (.differences // []))[:10][] | "rebuild:   \(.)"' "$STATE/compare.json" >&2
+    cannot_prove "$TARGET is not what this run should have left (all of it: $STATE/compare.json)"
+  fi
+  [[ $rc -eq 0 ]] && jq -e '.equal == true' "$STATE/compare.json" >/dev/null 2>&1 ||
+    cannot_prove "the comparison did not finish: $(cat "$STATE/compare.json" "$TMP/compare.err" 2>/dev/null | head -c 300)"
+  if [[ "$MODE" == restore ]]; then
+    echo "rebuild: proven: $TARGET is run $RUN_ID's own, whole, with every search entry its records give"
+  else
+    echo "rebuild: proven: $TARGET is run $RUN_ID's own, whole, with every search entry its records give, and equals $LIVE"
+  fi
+  exit 0
+}
 # finish FILE: report a stopped or finished run and exit; return if it goes on.
 finish() {
   if jq -e '.stopped' "$1" >/dev/null; then
@@ -319,10 +449,26 @@ finish() {
     jq -r '.reports[] | "rebuild: report \(.kind): \(.detail)"' "$1"
     n=$(jq -r .reportCount "$1")
     [[ "$n" -gt 0 ]] && echo "rebuild: $n report(s) need a look; they did not stop the run"
-    echo "rebuild: done. $TARGET holds the rebuilt inventory; compare it with the live table before switching."
-    exit 0
+    echo "rebuild: done. $TARGET holds the rebuilt inventory, not proven yet."
+    prove
   fi
 }
+
+# A finished run is proven from its record: its runner may be stopped already, and cannot answer.
+if [[ "$ACTION" == continue ]] && jq -e '.Item | .phase.S == "done" and (has("stopped") | not)' <<<"$existing" >/dev/null; then
+  jq -r '.Item.reports.L // [] | .[].M | "rebuild: report \(.kind.S): \(.detail.S)"' <<<"$existing"
+  echo "rebuild: done before. $TARGET holds the rebuilt inventory."
+  prove
+fi
+reserved=$(runner_reserved) || die "cannot read the runner's concurrency"
+if [[ "$reserved" == 0 ]]; then
+  # An earlier run's proof leaves the runner stopped, and a deploy of a new target does not change
+  # its concurrency back. A run under way was stopped by a person, for a reason of theirs.
+  [[ "$ACTION" == start ]] ||
+    die "the runner is stopped (reserved concurrency 0) with run $RUN_ID under way; find out who stopped it, and set it to $SHARDS to go on"
+  echo "rebuild: the runner was stopped after an earlier run; setting its reserved concurrency to $SHARDS"
+  set_runner "$SHARDS" || die "cannot set the runner's reserved concurrency to $SHARDS"
+fi
 
 failures=0
 while [[ "$ACTION" == start ]]; do
@@ -335,9 +481,13 @@ while [[ "$ACTION" == start ]]; do
   echo "rebuild: starting failed ($failures in a row): $(failure 0)" >&2
   [[ $failures -lt $MAX_FAILURES ]] || { echo "rebuild: giving up; re-run with --run-id $RUN_ID to resume" >&2; exit 1; }
   sleep $((failures * 15))
-  # A failed start may still have written the checkpoint; resuming is always safe.
-  aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --consistent-read --key "$run_key" \
-    --output json 2>/dev/null | jq -e .Item >/dev/null 2>&1 && ACTION=continue
+  # A failed start may still have written the checkpoint. It is this run's only with its token.
+  holder=$(aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --consistent-read --key "$run_key" \
+    --output json 2>/dev/null | jq -r '.Item | objects | .token.S // "none"' 2>/dev/null)
+  [[ -z "$holder" ]] && continue
+  [[ "$holder" == "$(jq -r .token <<<"$CLAIM")" ]] ||
+    { echo "rebuild: another caller started run $RUN_ID; use another --run-id" >&2; exit 1; }
+  ACTION=continue
 done
 
 declare -a fails

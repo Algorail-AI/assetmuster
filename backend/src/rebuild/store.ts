@@ -29,6 +29,7 @@ import { CURRENT_ATTRIBUTES } from '../read/handler.js';
 import { readBoundedObject } from '../store/bounded-object.js';
 import { at, type EvidenceBucket } from '../store/evidence-bucket.js';
 import type { SourceRecord } from '../store/types.js';
+import { OWNER_KEY, type Owner } from './claim.js';
 import { LEDGER_PAGE } from './ports.js';
 import type {
   Cursor,
@@ -63,6 +64,19 @@ const isCancel = (err: unknown) =>
   (err as { name?: string }).name === 'TransactionCanceledException';
 const isConditionFailure = (err: unknown) =>
   (err as { name?: string }).name === 'ConditionalCheckFailedException';
+
+/**
+ * How a transaction ended: 'conflict' when a condition of its own failed, 'contended' when only
+ * another request on the same items cancelled it. Any other error is thrown.
+ */
+function cancelled(err: unknown): 'conflict' | 'contended' {
+  if (!isCancel(err)) throw err;
+  const reasons = (err as { CancellationReasons?: { Code?: string }[] }).CancellationReasons ?? [];
+  const codes = reasons.map((r) => r.Code ?? 'None').filter((c) => c !== 'None');
+  if (codes.includes('ConditionalCheckFailed')) return 'conflict';
+  if (codes.length > 0 && codes.every((c) => c === 'TransactionConflict')) return 'contended';
+  throw err;
+}
 
 const runKey = (runId: string) => ({ pk: `REBUILD#${runId}`, sk: 'RUN' });
 const shardKey = (runId: string, shard: number) => ({
@@ -268,19 +282,92 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
     return Object.fromEntries(Object.entries(item).filter(([k]) => k !== 'pk' && k !== 'sk'));
   }
 
-  async putRun(runId: string, run: Record<string, unknown>, expectedPhase?: string) {
+  private runItem(runId: string, run: Record<string, unknown>) {
+    // The key last, so nothing in the checkpoint can move it.
+    return measured({ kind: 'rebuild-run', ...run, ...runKey(runId) });
+  }
+
+  private ownerPut(owner: Owner) {
+    return {
+      Put: {
+        TableName: this.t.target,
+        Item: { ...OWNER_KEY, kind: 'rebuild-owner', ...owner },
+        ConditionExpression: 'attribute_not_exists(pk)',
+      },
+    };
+  }
+
+  async createRun(runId: string, run: Record<string, unknown>, owner?: Owner) {
+    try {
+      await this.doc.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Put: {
+                TableName: this.t.control,
+                Item: this.runItem(runId, run),
+                ConditionExpression: 'attribute_not_exists(pk)',
+              },
+            },
+            ...(owner ? [this.ownerPut(owner)] : []),
+          ],
+        }),
+      );
+      return 'ok' as const;
+    } catch (err) {
+      return cancelled(err);
+    }
+  }
+
+  async claimRun(
+    runId: string,
+    run: Record<string, unknown>,
+    owner: Owner,
+    read: { phase: string; updatedAt: string },
+  ) {
+    try {
+      await this.doc.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Put: {
+                TableName: this.t.control,
+                Item: this.runItem(runId, run),
+                ConditionExpression:
+                  'claimed = :no AND #token = :t AND targetTableId = :id AND phase = :p AND updatedAt = :u AND attribute_not_exists(stopped)',
+                // TOKEN is one of DynamoDB's reserved words.
+                ExpressionAttributeNames: { '#token': 'token' },
+                ExpressionAttributeValues: {
+                  ':no': false,
+                  ':t': owner.token,
+                  ':id': owner.targetTableId,
+                  ':p': read.phase,
+                  ':u': read.updatedAt,
+                },
+              },
+            },
+            this.ownerPut(owner),
+          ],
+        }),
+      );
+      return 'ok' as const;
+    } catch (err) {
+      return cancelled(err);
+    }
+  }
+
+  async getOwner() {
+    return this.get(this.t.target, OWNER_KEY);
+  }
+
+  async putRun(runId: string, run: Record<string, unknown>, expectedPhase: string) {
     try {
       await this.doc.send(
         new PutCommand({
           TableName: this.t.control,
-          // The key last, so nothing in the checkpoint can move it.
-          Item: measured({ kind: 'rebuild-run', ...run, ...runKey(runId) }),
-          ...(expectedPhase !== undefined
-            ? {
-                ConditionExpression: 'phase = :p',
-                ExpressionAttributeValues: { ':p': expectedPhase },
-              }
-            : {}),
+          Item: this.runItem(runId, run),
+          ConditionExpression: 'phase = :p',
+          ExpressionAttributeValues: { ':p': expectedPhase },
           ReturnValues: 'NONE',
         }),
       );

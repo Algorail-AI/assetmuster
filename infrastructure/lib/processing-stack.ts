@@ -14,6 +14,7 @@ import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import type { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
+import type * as logs from 'aws-cdk-lib/aws-logs';
 import type { Construct } from 'constructs';
 import {
   controlTableName,
@@ -24,7 +25,7 @@ import {
   observationsTableName,
   type DeploymentConfig,
 } from './config.js';
-import { musterFunction } from './function.js';
+import { functionLogs, musterFunction } from './function.js';
 import { evidenceGrant, evidenceSettings } from './evidence-access.js';
 import { CURRENT_RECORD_ATTRIBUTES } from './ingestion-stack.js';
 import type { StorageStack } from './storage-stack.js';
@@ -201,6 +202,9 @@ export class ProcessingStack extends Stack {
     this.decisionArchiveFunction = this.decisionArchive(props, tables, evidenceArn);
     this.projectionSweepFunction = this.projectionSweep(props, tables, evidenceArn);
 
+    // The rebuild runner comes and goes with each rebuild; what its runs logged stays. So the group
+    // belongs to the stack, runner or not, and a second rebuild finds it there.
+    const rebuildLogs = functionLogs(this, 'RebuildRunLogs', 'rebuildruns', config);
     if (config.rebuild.enabled && config.rebuild.targetGeneration !== undefined)
       this.rebuildFunction = this.rebuildRunner(
         props,
@@ -208,6 +212,7 @@ export class ProcessingStack extends Stack {
         tableArn,
         liveInventory,
         evidenceArn,
+        rebuildLogs,
       );
   }
 
@@ -989,6 +994,7 @@ export class ProcessingStack extends Stack {
     tableArn: (name: string) => string,
     liveInventory: string,
     evidenceArn: string,
+    logGroup: logs.LogGroup,
   ): NodejsFunction {
     const { config, storage } = props;
     const functionName = `${config.namePrefix}-${config.environment}-rebuild`;
@@ -1053,6 +1059,7 @@ export class ProcessingStack extends Stack {
         reservedConcurrentExecutions: config.rebuild.shards,
       },
       trust,
+      { logGroup },
     );
     const keys = (prefixes: string[]) => ({
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': prefixes },
@@ -1103,6 +1110,15 @@ export class ProcessingStack extends Stack {
         targetArn,
         keys(['ASSET#*', 'ID#*', 'TYPE#*', 'CHANGE#*']),
       );
+      // Whose table it is: one item, created with the run's claim and never written again.
+      // The key must match OWNER_KEY in backend/src/rebuild/claim.ts.
+      const ownerKey = ['REBUILD#OWNER'];
+      grant('TargetOwnerRead', ['dynamodb:GetItem'], targetArn, keys(ownerKey));
+      grant('TargetOwnerPut', ['dynamodb:PutItem'], targetArn, {
+        ...keys(ownerKey),
+        StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
+        ...noReturn,
+      });
       grant('TargetWrites', ['dynamodb:PutItem', 'dynamodb:UpdateItem'], targetArn, {
         ...keys(['ASSET#*', 'ID#*', 'TYPE#*']),
         ...noReturn,

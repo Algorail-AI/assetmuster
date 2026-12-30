@@ -203,6 +203,24 @@ out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations S
 [[ $rc -eq 2 && "$out" == *"fresh tables are the live ones"* ]] && ok "fresh tables equal to live ones are refused" ||
   bad "fresh = live (rc=$rc)"
 
+# A run's claim of its target (rebuild/claim.ts) is proven under conditions that never hold, so no
+# probe can make a table look owned; and it is refused where a run must not claim.
+: > "$AWS_LOG"
+out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_INVENTORY=muster-dev-inventory bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+claims=$(grep "REBUILD#OWNER" "$AWS_LOG" | grep -v "get-item")
+[[ -n "$claims" ]] && ! grep -v 'iamProbeNever' <<<"$claims" >/dev/null && ! grep "delete-item" "$AWS_LOG" | grep "REBUILD#OWNER" >/dev/null &&
+  ok "every write a probe makes to an owner item has a condition that never holds, and none is deleted" || bad "owner probes: $(head -3 <<<"$claims" | cut -c1-200)"
+grep -q "^ok   rebuild: the claim of the target, with the run's record" <<<"$out" && grep -q "rebuild: read of the target's owner" <<<"$out" &&
+  grep -q "rebuild: a claim of the live inventory table" <<<"$out" && grep -q "rebuild: a claim under any other key" <<<"$out" &&
+  grep -q 'transact-write-items.*"TableName":"muster-dev-control".*"TableName":"muster-dev-inventory-g2".*REBUILD#OWNER' "$AWS_LOG" &&
+  ok "the rebuild's claim is probed on its target, and on the live table" || bad "claim probes: $(grep -i "claim\|owner" <<<"$out" | head -5)"
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_DENY="REBUILD#OWNER" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL rebuild: the claim of the target, with the run's record" <<<"$out" &&
+  ok "a claim the role may not make fails the check" || bad "denied claim: $(grep "claim of the target" <<<"$out")"
+out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^ok   restore: a new run's record, created in a transaction" <<<"$out" && grep -q "restore: a claim of the target in this stage" <<<"$out" &&
+  ok "a restore's observations stage may create its run, and is asked for no claim" || bad "restore claim probes: $(grep -i "claim\|record" <<<"$out" | head -5)"
+
 # A role whose copied policies never take effect within the wait is one timeout failure, with the
 # error. Its allowed probes are skipped, an action allowed where it should be denied still fails,
 # and the roles after it (here the rebuild runner, and its trust check) are probed as usual.

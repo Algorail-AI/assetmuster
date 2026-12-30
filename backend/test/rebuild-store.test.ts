@@ -1,17 +1,21 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- these tests assert on SDK command and response shapes */
 import type { S3Client } from '@aws-sdk/client-s3';
+import { compileSchema } from '@muster/shared';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { describe, expect, it } from 'vitest';
 import { emptyView } from '../src/processing/views.js';
 import { compareInventories, type Item } from '../src/rebuild/compare.js';
-import { main } from '../src/rebuild/compare-cli.js';
+import { main, type ComparePorts } from '../src/rebuild/compare-cli.js';
+import { tableProblems } from '../src/rebuild/proof.js';
+import { indexItems } from '../src/field-index.js';
+import { targetKeyOf } from '../src/processing/merge.js';
 import { CURRENT_ATTRIBUTES } from '../src/read/handler.js';
 import { createRebuildHandler } from '../src/rebuild/handler.js';
 import { DynamoRebuildStore, SCAN_ATTRIBUTES } from '../src/rebuild/store.js';
 import { evidenceBucket } from '../src/store/evidence-bucket.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
-import { FakeRebuildStore } from './rebuild-fakes.js';
+import { CLAIM, FakeRebuildStore } from './rebuild-fakes.js';
 
 interface Sent {
   constructor: { name: string };
@@ -247,7 +251,7 @@ describe('DynamoRebuildStore', () => {
     expect(await store.getRun('none')).toBeUndefined();
     expect(await store.reviewExists({ pk: 'REVIEW#x', sk: 'y' })).toBe(false);
     expect(await store.decisionItemExists({ pk: 'DECAUTO#x', sk: 'y' })).toBe(false);
-    await store.putRun('r', { runId: 'r', phase: 'config', pk: 'EVIL', sk: 'X' });
+    await store.putRun('r', { runId: 'r', phase: 'config', pk: 'EVIL', sk: 'X' }, 'config');
     const put = sent.at(-1)!.input;
     expect(put).toMatchObject({
       TableName: 'ctl',
@@ -283,6 +287,68 @@ describe('DynamoRebuildStore', () => {
       'V#000005',
       'V#000005',
     ]);
+  });
+
+  it('creates a run, and claims a table, only where nothing is there yet', async () => {
+    const owner = { runId: 'r', ...CLAIM, claimedAt: 'NOW' };
+    const ownerPut = {
+      Put: {
+        TableName: 'inv-g2',
+        Item: { pk: 'REBUILD#OWNER', sk: 'RUN', kind: 'rebuild-owner', ...owner },
+        ConditionExpression: 'attribute_not_exists(pk)',
+      },
+    };
+    const { store, sent } = stub();
+    expect(await store.createRun('r', { phase: 'config' }, owner)).toBe('ok');
+    const both = sent[0]!.input.TransactItems as { Put: Record<string, any> }[];
+    expect(both).toHaveLength(2);
+    expect(both[0]!.Put).toMatchObject({
+      TableName: 'ctl',
+      Item: { pk: 'REBUILD#r', sk: 'RUN', phase: 'config' },
+      ConditionExpression: 'attribute_not_exists(pk)',
+    });
+    expect(both[1]).toEqual(ownerPut);
+    expect(await store.createRun('r', { phase: 'config' })).toBe('ok');
+    expect(sent[1]!.input.TransactItems).toHaveLength(1);
+
+    const read = { phase: 'identity', updatedAt: 'THEN' };
+    expect(await store.claimRun('r', { claimed: true }, owner, read)).toBe('ok');
+    const claim = sent[2]!.input.TransactItems as { Put: Record<string, any> }[];
+    expect(claim[1]).toEqual(ownerPut);
+    expect(claim[0]!.Put.ConditionExpression).toBe(
+      'claimed = :no AND #token = :t AND targetTableId = :id AND phase = :p AND updatedAt = :u AND attribute_not_exists(stopped)',
+    );
+    expect(claim[0]!.Put.ExpressionAttributeNames).toEqual({ '#token': 'token' });
+    expect(claim[0]!.Put.ExpressionAttributeValues).toEqual({
+      ':no': false,
+      ':t': CLAIM.token,
+      ':id': CLAIM.targetTableId,
+      ':p': 'identity',
+      ':u': 'THEN',
+    });
+    await store.getOwner();
+    expect(sent[3]!.input).toMatchObject({
+      TableName: 'inv-g2',
+      Key: { pk: 'REBUILD#OWNER', sk: 'RUN' },
+      ConsistentRead: true,
+    });
+
+    const cancelledBy = (...codes: string[]) =>
+      stub(() =>
+        Object.assign(err('TransactionCanceledException'), {
+          CancellationReasons: codes.map((Code) => ({ Code })),
+        }),
+      ).store;
+    const claimWith = (s: DynamoRebuildStore) => s.claimRun('r', {}, owner, read);
+    expect(await claimWith(cancelledBy('None', 'ConditionalCheckFailed'))).toBe('conflict');
+    expect(await cancelledBy('ConditionalCheckFailed', 'None').createRun('r', {}, owner)).toBe(
+      'conflict',
+    );
+    expect(await claimWith(cancelledBy('TransactionConflict', 'None'))).toBe('contended');
+    // Any other reason, or none given, is a failure, never an answer about the claim.
+    await expect(claimWith(cancelledBy('ThrottlingError', 'None'))).rejects.toThrow();
+    await expect(claimWith(cancelledBy())).rejects.toThrow();
+    await expect(claimWith(stub(() => err('AccessDeniedException')).store)).rejects.toThrow();
   });
 
   it('reads a ledger at most 32 entries at a time, and saves a view whole when asked to', async () => {
@@ -379,8 +445,7 @@ describe('DynamoRebuildStore', () => {
     expect(await lost.store.putRun('r', { phase: 'views' }, 'identity')).toBe('conflict');
     expect(lost.sent[1]!.input.ConditionExpression).toBe('phase = :p');
     const ok = stub(() => ({}));
-    expect(await ok.store.putRun('r', { phase: 'config' })).toBe('ok');
-    expect(ok.sent[0]!.input.ConditionExpression).toBeUndefined();
+    expect(await ok.store.putRun('r', { phase: 'config' }, 'config')).toBe('ok');
     expect(await ok.store.putShard('r', 7, { shard: 7 }, { token: 'T', now: 'N' })).toBe('ok');
     expect(ok.sent[1]!.input.Item).toMatchObject({ pk: 'REBUILD#r', sk: 'SHARD#007', shard: 7 });
     // Saving: only while this invocation holds the lease.
@@ -804,37 +869,264 @@ describe('compareInventories and the field index', () => {
   });
 });
 
-describe('compare-cli', () => {
-  it('prints the comparison and exits 0 when equal, 1 when not, 2 on bad usage or reads', async () => {
+describe('compare-cli and the proof of a rebuilt table', () => {
+  const schema = compileSchema({
+    schemaVersion: '1.0',
+    name: 'compare',
+    assetTypes: [{ name: 'vs', label: 'VS' }],
+    identifierTypes: [{ name: 'k', label: 'k', strength: 'strong', namespace: { kind: 'global' } }],
+    fields: [
+      { name: 'deviceName', label: 'Name', type: 'string', searchable: true, sortable: true },
+    ],
+  });
+  const RUN = {
+    runId: 'r',
+    version: 2,
+    ...CLAIM,
+    claimed: true,
+    targetTable: 'inv-g2',
+    phase: 'done',
+    schemaRevision: '3',
+    registryVersion: '7',
+  };
+  const rules = targetKeyOf('3', '7');
+  const record = (id: string, name?: string): Item => ({
+    pk: `ASSET#${id}`,
+    sk: 'CURRENT',
+    assetId: id,
+    assetType: 'vs',
+    attributes: name ? { deviceName: { value: name } } : {},
+  });
+  /** A small rebuilt table: two assets, one of them without the indexed value. */
+  const rebuilt = (): Item[] => [
+    { pk: 'REBUILD#OWNER', sk: 'RUN', runId: 'r', ...CLAIM },
+    ...[record('A', 'web-01'), record('B')].flatMap((c): Item[] => [
+      {
+        pk: c.pk,
+        sk: 'HEAD',
+        assetId: c.assetId,
+        mergeGen: 1,
+        rebuiltBy: 'r',
+        mergedState: { targetKey: rules },
+      },
+      c,
+      {
+        pk: `CHANGE#${String(c.assetId)}`,
+        sk: '000000000001#0',
+        kind: 'rebuild',
+        mergeGen: 1,
+        part: 0,
+        parts: 1,
+        runId: 'r',
+      },
+      ...indexItems(c, schema).map((e) => ({ ...e })),
+    ]),
+  ];
+  /** The original: merged under older rules, so its search entries say nothing about the rebuild's. */
+  const original = (): Item[] =>
+    rebuilt()
+      .filter((i) => !i.pk.startsWith('IDX#') && !i.pk.startsWith('CHANGE#'))
+      .map((i) =>
+        i.sk === 'HEAD' ? { ...i, rebuiltBy: 'before', mergedState: { targetKey: 'old' } } : i,
+      )
+      .map((i) => (i.sk === 'RUN' ? { ...i, runId: 'before', token: 'e'.repeat(32) } : i));
+  const run = async (
+    over: Partial<ComparePorts> = {},
+    items: Item[] = rebuilt(),
+    args = ['us-east-1', 'inv', 'inv-g2', '--control', 'ctl', '--run-id', 'r', '--claim', 'f'],
+  ) => {
     const lines: string[] = [];
-    const tables: Record<string, Item[]> = {
-      a: [{ pk: 'TYPE#x', sk: 'ASSET#A' }],
-      b: [{ pk: 'TYPE#x', sk: 'ASSET#A' }],
-      c: [],
+    const code = await main(
+      args,
+      {
+        scan: async (t) => (t === 'inv' ? original() : items),
+        tableId: async () => CLAIM.targetTableId,
+        run: async () => RUN,
+        schema: async () => schema,
+        readFile: async () => JSON.stringify({ ...CLAIM, more: 1 }),
+        ...over,
+      },
+      (l) => lines.push(l),
+    );
+    const text = lines.join('\n');
+    return { code, text, json: text.startsWith('{') ? JSON.parse(text) : undefined };
+  };
+
+  it('passes a rebuilt table whose content, run and search entries all agree', async () => {
+    const r = await run();
+    expect(r.json).toMatchObject({ equal: true, problemCount: 0, olderRules: 2, indexEntries: 2 });
+    expect(r.code).toBe(0);
+  });
+
+  it('fails on a search entry that is missing, extra, orphaned or names another asset, whatever the original holds', async () => {
+    const isEntry = (i: Item) => i.pk.startsWith('IDX#');
+    const cases: [string, Item[]][] = [
+      ['is missing', rebuilt().filter((i) => !(isEntry(i) && i.assetId === 'A'))],
+      ['is missing', rebuilt().filter((i) => !(isEntry(i) && i.sk.startsWith('~')))],
+      [
+        'no record gives',
+        [...rebuilt(), { pk: 'IDX#vs#deviceName', sk: '=old#ASSET#A', assetId: 'A' }],
+      ],
+      [
+        'no record gives',
+        [...rebuilt(), { pk: 'IDX#vs#deviceName', sk: '=x#ASSET#gone', assetId: 'gone' }],
+      ],
+      ['another asset', rebuilt().map((i) => (isEntry(i) ? { ...i, assetId: 'Z' } : i))],
+    ];
+    for (const [why, items] of cases) {
+      const r = await run({}, items);
+      expect(r.code, why).toBe(1);
+      expect(r.json.equal).toBe(false);
+      expect(r.json.problems.join('\n')).toContain(why);
+      // The comparison with the original alone passes every entry that names an asset it knows.
+      if (items.every((i) => i.assetId !== 'gone' && i.assetId !== 'Z'))
+        expect(r.json.differences).toEqual([]);
+    }
+  });
+
+  it('fails on an asset this run did not publish, under its rules, whole', async () => {
+    const change = (sk: string, over: Record<string, unknown>) =>
+      rebuilt().map((i) => (i.pk === 'ASSET#A' && i.sk === sk ? { ...i, ...over } : i));
+    const without = (sk: string) => rebuilt().filter((i) => !(i.pk === 'ASSET#A' && i.sk === sk));
+    for (const [why, items] of [
+      ['was not published by run r', change('HEAD', { rebuiltBy: 'other' })],
+      ['not merged under the run', change('HEAD', { mergedState: { targetKey: 'old' } })],
+      ['has no current record', without('CURRENT')],
+      ['no head', without('HEAD')],
+      ['names another asset', change('CURRENT', { assetId: 'Z' })],
+      ['as its owner', rebuilt().filter((i) => i.sk !== 'RUN')],
+      ['as its owner', rebuilt().map((i) => (i.sk === 'RUN' ? { ...i, runId: 'x' } : i))],
+      [
+        'as its owner',
+        rebuilt().map((i) => (i.sk === 'RUN' ? { ...i, token: 'f'.repeat(32) } : i)),
+      ],
+    ] as [string, Item[]][]) {
+      const r = await run({}, items);
+      expect(r.code, why).toBe(1);
+      expect(r.json.problems.join('\n')).toContain(why);
+    }
+    for (const over of [{ runId: 'other' }, { kind: 'merge' }, { mergeGen: 2 }, { parts: 2 }]) {
+      const history = rebuilt().map((i) => (i.pk === 'CHANGE#A' ? { ...i, ...over } : i));
+      const r = await run({}, history);
+      expect(r.code).toBe(1);
+      expect(r.json.problems).toEqual([
+        'ASSET#A has no whole history entry of run r at its own generation',
+      ]);
+    }
+    const many = tableProblems(
+      Array.from({ length: 60 }, (_, n) => ({ pk: 'IDX#vs#x', sk: `=${n}#ASSET#A` })),
+      RUN,
+      schema,
+    );
+    expect(many).toMatchObject({ count: 61 });
+    expect(many.problems).toHaveLength(50);
+  });
+
+  it("fails before it scans anything when the record is not the finished run's", async () => {
+    let scans = 0;
+    const scan = async () => {
+      scans++;
+      return [];
     };
+    const bad: [string, unknown][] = [
+      ['is not in the control table', undefined],
+      ['another version', { ...RUN, version: undefined }],
+      ['names another run', { ...RUN, runId: 'x' }],
+      ['another caller', { ...RUN, token: 'f'.repeat(32) }],
+      ['another table', { ...RUN, targetTableId: 'another-table' }],
+      ['never claimed', { ...RUN, claimed: false }],
+      ['stopped', { ...RUN, stopped: { phase: 'views', reason: 'x' } }],
+      ['not finished (phase views)', { ...RUN, phase: 'views' }],
+      ['not a repair', { ...RUN, mode: 'restore' }],
+      ['fills inv-g3', { ...RUN, targetTable: 'inv-g3' }],
+      ['names no schema', { ...RUN, registryVersion: undefined }],
+    ];
+    for (const [why, record] of bad) {
+      const r = await run({ scan, run: async () => record });
+      expect(r.code, why).toBe(1);
+      expect(r.json.problems.join('\n')).toContain(why);
+    }
+    const again = await run({ scan, tableId: async () => 'another-table' });
+    expect(again.json.problems).toEqual(['run r: inv-g2 was deleted and made again since']);
+    const gone = await run({ scan, tableId: async () => undefined });
+    expect(gone.code).toBe(1);
+    const noSchema = await run({ scan, schema: async () => undefined });
+    expect(noSchema.json.problems).toEqual(["the run's schema revision 3 is missing"]);
+    expect(scans).toBe(0);
+  });
+
+  it('fails when the table is made again while it is read', async () => {
+    let n = 0;
+    const r = await run({ tableId: async () => (n++ === 0 ? CLAIM.targetTableId : 'new') });
+    expect(r.code).toBe(1);
+    expect(r.json.problems[0]).toContain('during the comparison');
+  });
+
+  it("checks a restore against its own control table, and leaves the original's history out", async () => {
+    const args = [
+      ...['us-east-1', 'inv', 'inv-g2', '--control', 'ctl', '--run-id', 'r', '--claim', 'f'],
+      '--restore',
+    ];
+    const restored = { ...RUN, mode: 'restore', controlTable: 'ctl' };
+    const items = rebuilt().map((i) => (i.kind === 'rebuild' ? { ...i, kind: 'restore' } : i));
+    expect((await run({ run: async () => restored }, items, args)).code).toBe(0);
+    const other = await run({ run: async () => ({ ...restored, controlTable: 'x' }) }, items, args);
+    expect(other.json.problems).toEqual(['run r: its control table is x']);
+    expect((await run({}, items, args)).json.problems).toEqual([
+      'run r: it is not a restore',
+      'run r: its control table is undefined',
+    ]);
+  });
+
+  it('proves a rebuilt table alone when there is no original to compare it with', async () => {
+    const args = [
+      ...['us-east-1', '--rebuilt-only', 'inv-g2'],
+      ...['--control', 'ctl', '--run-id', 'r', '--claim', 'f'],
+    ];
     const scan = async (t: string) => {
-      if (!(t in tables)) throw new Error('no such table');
-      return tables[t]!;
+      if (t !== 'inv-g2') throw new Error('gone');
+      return rebuilt();
     };
-    expect(
-      await main(
-        ['us-east-1', 'aaa', 'bbb'],
-        async (t) => tables[t[0]!]!,
-        (l) => lines.push(l),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(lines[0]!).equal).toBe(true);
-    expect(
-      await main(
-        ['us-east-1', 'aaa', 'ccc'],
-        async (t) => tables[t[0]!]!,
-        (l) => lines.push(l),
-      ),
-    ).toBe(1);
-    expect(await main(['us-east-1', 'a b', 'ccc'], scan, (l) => lines.push(l))).toBe(2);
-    expect(await main(['us-east-1'], scan, (l) => lines.push(l))).toBe(2);
-    expect(await main(['us-east-1', 'zzz', 'yyy'], scan, (l) => lines.push(l))).toBe(2);
-    expect(lines.at(-1)).toMatch(/cannot read the tables: no such table/);
+    const good = await run({ scan }, [], args);
+    expect(good.json).toMatchObject({ equal: true, problemCount: 0, indexEntries: 2 });
+    expect(good.code).toBe(0);
+    const less = async () => rebuilt().filter((i) => !i.pk.startsWith('IDX#'));
+    expect((await run({ scan: less }, [], args)).code).toBe(1);
+    // With an original named as well, or without the option, it is a mistake.
+    expect((await run({}, [], ['us-east-1', 'inv', ...args.slice(1)])).code).toBe(2);
+  });
+
+  it('exits 2 on bad usage, an unusable receipt, or a failed read', async () => {
+    const good = [
+      'us-east-1',
+      'inv',
+      'inv-g2',
+      '--control',
+      'ctl',
+      '--run-id',
+      'r',
+      '--claim',
+      'f',
+    ];
+    for (const args of [
+      [],
+      good.slice(0, 3),
+      good.slice(0, 7),
+      [...good, 'more'],
+      [...good, '--unknown'],
+      good.map((a) => (a === 'inv' ? 'a b' : a)),
+      good.map((a) => (a === 'inv' ? 'inv-g2' : a)),
+      good.map((a) => (a === 'r' ? '../r' : a)),
+    ]) {
+      const r = await run({}, [], args);
+      expect(r.code, args.join(' ')).toBe(2);
+      expect(r.text).toMatch(/^usage/);
+    }
+    for (const text of ['', '{}', 'null', JSON.stringify({ token: CLAIM.token })])
+      expect((await run({ readFile: async () => text })).code).toBe(2);
+    const denied = await run({ scan: () => Promise.reject(new Error('no such table')) });
+    expect(denied.code).toBe(2);
+    expect(denied.text).toMatch(/cannot read the tables: no such table/);
   });
 });
 
@@ -851,13 +1143,20 @@ describe('rebuild handler', () => {
     const ctx = { getRemainingTimeInMillis: () => 10 * 60_000 };
     await expect(h({ action: 'drop', runId: 'r' }, ctx)).rejects.toThrow(/expected/);
     await expect(h(null, ctx)).rejects.toThrow(/expected/);
-    await expect(h({ action: 'continue', runId: 'r', shard: 0.5 }, ctx)).rejects.toThrow(
-      /expected/,
-    );
-    await expect(h({ action: 'continue', runId: 'r', shard: 2 }, ctx)).rejects.toThrow(
-      /shard must be an integer from 0 to 1/,
-    );
-    const s = await h({ action: 'start', runId: 'r' }, ctx);
+    await expect(
+      h({ action: 'continue', runId: 'r', shard: 0.5, claim: CLAIM }, ctx),
+    ).rejects.toThrow(/expected/);
+    await expect(
+      h({ action: 'continue', runId: 'r', shard: 2, claim: CLAIM }, ctx),
+    ).rejects.toThrow(/shard must be an integer from 0 to 1/);
+    // No start or continue without a whole claim; a malformed one is refused for a status too.
+    for (const claim of [undefined, {}, { ...CLAIM, token: 'short' }, { token: CLAIM.token }]) {
+      await expect(h({ action: 'start', runId: 'r', claim }, ctx)).rejects.toThrow(/expected/);
+      await expect(h({ action: 'continue', runId: 'r', claim }, ctx)).rejects.toThrow(/expected/);
+    }
+    await expect(h({ action: 'status', runId: 'r', claim: {} }, ctx)).rejects.toThrow(/expected/);
+    await expect(h({ action: 'status', runId: 'r' }, ctx)).rejects.toThrow(/does not exist/);
+    const s = await h({ action: 'start', runId: 'r', claim: CLAIM }, ctx);
     // An empty deployment has no schema pointer: the run stops at once and says why.
     expect(s.stopped).toMatchObject({
       phase: 'config',

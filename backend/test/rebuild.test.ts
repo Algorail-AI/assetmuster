@@ -26,7 +26,6 @@ import {
   decisionKeyOfOccurrenceObject,
   ownerOf,
   RESERVE_MS,
-  rebuildStep,
   type RebuildDeps,
   type RunSummary,
 } from '../src/rebuild/run.js';
@@ -35,7 +34,7 @@ import type { SourceRecord } from '../src/store/types.js';
 import { createLogger, type Logger } from '../src/logging.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
-import { FakeRebuildStore, inventoryItems } from './rebuild-fakes.js';
+import { rebuildStep, CLAIM, FakeRebuildStore, inventoryItems } from './rebuild-fakes.js';
 
 // A small record budget, so one deliberately large asset is published as a blocked envelope.
 vi.mock('../src/processing/model.js', async (original) => ({
@@ -162,6 +161,8 @@ async function rebuild(
         shards,
       };
       const action = rb.runs.has(runId) ? 'continue' : 'start';
+      // Many tests run several rebuilds into one table; each stands for a table of its own.
+      if (action === 'start') rb.target.delete('REBUILD#OWNER\u0000RUN');
       let s: RunSummary;
       try {
         s = await rebuildStep(d, { action, runId, shard });
@@ -339,7 +340,8 @@ describe('repair rebuild: acceptance', () => {
         detail: expect.stringContaining('names no occurrence'),
       }),
     ]);
-    expect(rb.target.size).toBe(0);
+    // Only the item that says whose table it is.
+    expect(rb.targetItems().map((i) => i.pk)).toEqual(['REBUILD#OWNER']);
   });
 
   it('names an orphaned review by its id only when its whole key is the one its occurrence gives it', async () => {
@@ -695,7 +697,8 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
       );
       expect(again.stopped?.phase).toBe('archive-decisions');
     }
-    expect(rb.target.size).toBe(0);
+    // Only the item that says whose table it is.
+    expect(rb.targetItems().map((i) => i.pk)).toEqual(['REBUILD#OWNER']);
   });
 
   it('runs one invocation per shard at a time: an overlapping one does nothing', async () => {
@@ -1024,22 +1027,22 @@ describe('repair rebuild: conditions that stop the run', () => {
       phase: 'table-decisions',
       reason: expect.stringContaining('differs from its archive copy'),
     });
-    expect(rb.target.size).toBe(0);
-    // A stopped run stays stopped, and cannot be started again.
+    // Only the item that says whose table it is.
+    expect(rb.targetItems().map((i) => i.pk)).toEqual(['REBUILD#OWNER']);
+    // A stopped run stays stopped, continued or started again.
     expect((await rebuild(1_000_000, 'run-1')).stopped?.phase).toBe('table-decisions');
-    await expect(
-      rebuildStep(
-        {
-          store: rb,
-          log: silentLog,
-          now: () => new Date(),
-          remainingMs: () => RESERVE_MS + 1,
-          targetTable: 'muster-dev-inventory-g2',
-          shards: 1,
-        },
-        { action: 'start', runId: 'run-1' },
-      ),
-    ).rejects.toThrow(/already exists/);
+    const again = await rebuildStep(
+      {
+        store: rb,
+        log: silentLog,
+        now: () => new Date(),
+        remainingMs: () => RESERVE_MS + 1,
+        targetTable: 'muster-dev-inventory-g2',
+        shards: 1,
+      },
+      { action: 'start', runId: 'run-1' },
+    );
+    expect(again.stopped?.phase).toBe('table-decisions');
   });
 
   it('a table decision with no archive copy', async () => {
@@ -1541,9 +1544,15 @@ describe('repair rebuild: requests and checkpoints', () => {
       /does not exist/,
     );
     await rebuildStep(d(), { action: 'start', runId: 'r' });
-    await expect(rebuildStep(d(), { action: 'start', runId: 'r' })).rejects.toThrow(
-      /already exists/,
+    // Another caller's start is refused; this caller's own, after a lost answer, goes on.
+    const other = { ...CLAIM, token: 'f'.repeat(32) };
+    await expect(rebuildStep(d(), { action: 'start', runId: 'r', claim: other })).rejects.toThrow(
+      /already exists, and another caller/,
     );
+    await expect(
+      rebuildStep(d(), { action: 'continue', runId: 'r', claim: other }),
+    ).rejects.toThrow(/started by another caller/);
+    expect((await rebuildStep(d(), { action: 'start', runId: 'r' })).done).toBe(true);
     const status = await rebuildStep(d(), { action: 'status', runId: 'r' });
     expect(status.done).toBe(true);
   });
@@ -1556,10 +1565,81 @@ describe('repair rebuild: requests and checkpoints', () => {
         { action: 'continue', runId: 'r' },
       ),
     ).rejects.toThrow(/fills muster-dev-inventory-g2/);
-    rb.runs.set('bad', { runId: 'bad', phase: 'nowhere' });
+    rb.runs.set('old', { runId: 'old', phase: 'config', targetTable: 'x' });
+    await expect(rebuildStep(d(), { action: 'continue', runId: 'old' })).rejects.toThrow(
+      /another version of the rebuild/,
+    );
+    for (const broken of [{ token: 'x' }, { targetTableId: undefined }, { claimed: 'yes' }]) {
+      rb.runs.set('bad', { ...rb.runs.get('r'), runId: 'bad', ...broken });
+      await expect(rebuildStep(d(), { action: 'continue', runId: 'bad' })).rejects.toThrow(
+        /malformed/,
+      );
+    }
+    rb.runs.set('bad', { runId: 'bad', version: 2, phase: 'nowhere' });
     await expect(rebuildStep(d(), { action: 'continue', runId: 'bad' })).rejects.toThrow(
       /malformed/,
     );
+  });
+
+  const owner = () => rb.target.get('REBUILD#OWNER\u0000RUN');
+
+  it('lets one run fill a table: a second run, under another ID, writes nothing', async () => {
+    await process(observe('cmdb'));
+    await rebuildStep({ ...d(), remainingMs: () => 0 }, { action: 'start', runId: 'r' });
+    expect(owner()).toMatchObject({ runId: 'r', ...CLAIM });
+    for (const claim of [CLAIM, { ...CLAIM, token: 'f'.repeat(32) }])
+      await expect(rebuildStep(d(), { action: 'start', runId: 's', claim })).rejects.toThrow(
+        /belongs to another run/,
+      );
+    expect(rb.runs.has('s')).toBe(false);
+    expect(owner()).toMatchObject({ runId: 'r', ...CLAIM });
+    expect((await rebuildStep(d(), { action: 'continue', runId: 'r' })).done).toBe(true);
+  });
+
+  it('settles a start whose answer was lost, or that a competing start beat, by what is stored', async () => {
+    rb.loseNextClaim = true;
+    const s = await rebuildStep(d(), { action: 'start', runId: 'r' });
+    expect(s.stopped ?? s.done).toBeTruthy();
+    // The other caller's start lands between this one's look and its write.
+    const other = { ...CLAIM, token: 'f'.repeat(32) };
+    rb.target.clear();
+    rb.beforeClaim = () => {
+      delete rb.beforeClaim;
+      rb.runs.set('q', { ...rb.runs.get('r'), runId: 'q', token: other.token });
+    };
+    await expect(rebuildStep(d(), { action: 'start', runId: 'q' })).rejects.toThrow(
+      /already exists, and another caller/,
+    );
+    // Nothing was stored: the failure itself is reported.
+    rb.beforeClaim = () => {
+      throw new Error('denied');
+    };
+    await expect(rebuildStep(d(), { action: 'start', runId: 'n' })).rejects.toThrow('denied');
+  });
+
+  it('stops working once the table is not the one it claimed', async () => {
+    await process(observe('cmdb'));
+    await rebuildStep({ ...d(), remainingMs: () => 0 }, { action: 'start', runId: 'r' });
+    const go = (claim = CLAIM) => rebuildStep(d(), { action: 'continue', runId: 'r', claim });
+    // Made again: the caller reads its new id.
+    await expect(go({ ...CLAIM, targetTableId: 'another-table-id' })).rejects.toThrow(
+      /deleted and made again/,
+    );
+    const mine = owner()!;
+    for (const now of [
+      undefined,
+      { ...mine, runId: 's' },
+      { ...mine, token: 'f'.repeat(32) },
+      { ...mine, targetTableId: 'another-table-id' },
+    ]) {
+      if (now) rb.target.set('REBUILD#OWNER\u0000RUN', now);
+      else rb.target.clear();
+      const before = structuredClone([...rb.target]);
+      await expect(go()).rejects.toThrow(/does not name run r as its owner/);
+      expect([...rb.target]).toEqual(before);
+    }
+    rb.target.set('REBUILD#OWNER\u0000RUN', mine);
+    expect((await go()).done).toBe(true);
   });
 
   it('keeps going from a checkpoint after a failure mid-phase', async () => {

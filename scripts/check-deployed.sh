@@ -9,7 +9,8 @@
 # storage stack, or copy (bin/evidence-copy.ts), which holds the evidence-copy stack alone. STACK names (CDK's patterns, * allowed), --all and --exclusively say which
 # stacks the command acts on, as they do for CDK. --profile NAME reads AWS as that profile.
 # The overrides, each for one deliberate change to a stack the command acts on:
-#   --allow STACK/LOGICAL-ID:remove     remove a table, bucket or user pool from a stack
+#   --allow STACK/LOGICAL-ID:remove     remove a table, bucket or user pool from a stack, or the log
+#                                       group an earlier version's rebuild runner had to itself
 #   --allow STACK/LOGICAL-ID:deletable  let a retained resource be deleted with its stack
 #   --allow STACK/LOGICAL-ID:rename     give a bucket another name (which replaces it)
 #   --allow STACK/LogGroups:rename      rename a stack's log groups, deleting the old ones
@@ -31,7 +32,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 die() { echo "check-deployed: $*" >&2; exit 2; }
-usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 for tool in aws jq; do command -v "$tool" >/dev/null || die "$tool is required"; done
 
 [[ $# -ge 3 ]] || usage
