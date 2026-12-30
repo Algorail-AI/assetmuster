@@ -1445,6 +1445,86 @@ describe('repair rebuild: conditions that stop the run', () => {
   });
 });
 
+describe('repair rebuild: a long ledger, folded a page at a time', () => {
+  const contents = () => structuredClone([...rb.target.entries()].sort());
+
+  /** One asset with more ledger entries than the test store's pages of two, from two sources. */
+  async function longLedger() {
+    for (let n = 0; n < 9; n++)
+      await process(
+        observe(n % 3 === 0 ? 'hv' : 'cmdb', {
+          attributes: { deviceName: `d-${n}`, hypervisor: 'hv-a', cpuCount: n + 1 },
+        }),
+      );
+    await rebuild();
+    const whole = contents();
+    rb.target.clear();
+    rb.runs.clear();
+    rb.shardStates.clear();
+    return whole;
+  }
+
+  it('gives the same table wherever a crash cuts the saving of a view', async () => {
+    const whole = await longLedger();
+    let crashes = 0;
+    for (let at = 1; ; at++) {
+      rb.target.clear();
+      rb.runs.clear();
+      rb.shardStates.clear();
+      let n = 0;
+      rb.beforeViewWrite = () => {
+        if (++n === at) throw new Error('simulated lost response');
+      };
+      await rebuild(4);
+      expect(contents()).toEqual(whole);
+      if (n < at) break;
+      crashes++;
+    }
+    expect(crashes).toBeGreaterThan(4);
+  });
+
+  it('gives the same table when the crash falls between the views and the checkpoint, or after the head', async () => {
+    const whole = await longLedger();
+    const putShard = rb.putShard.bind(rb);
+    const putHead = rb.putHead.bind(rb);
+    let views = 0;
+    let lost = 0;
+    rb.beforeViewWrite = () => void views++;
+    rb.putShard = async (...a) => {
+      if (views > 0 && lost < 3) {
+        views = 0;
+        lost++;
+        throw new Error('simulated lost response');
+      }
+      return putShard(...a);
+    };
+    let heads = 0;
+    rb.putHead = async (h) => {
+      await putHead(h);
+      if (heads++ === 0) throw new Error('simulated lost response');
+    };
+    await rebuild(4);
+    expect(lost).toBe(3);
+    expect(heads).toBeGreaterThan(1);
+    expect(contents()).toEqual(whole);
+  });
+
+  it('saves a view that may be read back in one transaction, and holds one page of evidence', async () => {
+    await longLedger();
+    const writes: { items: number; together: boolean }[] = [];
+    rb.beforeViewWrite = (w) => void writes.push(w);
+    await rebuild(4);
+    expect(writes.length).toBeGreaterThan(1);
+    expect(writes.every((w) => w.together)).toBe(true);
+    rb.target.clear();
+    rb.runs.clear();
+    rb.shardStates.clear();
+    writes.length = 0;
+    await rebuild(); // never cut short: the cheaper separate puts
+    expect(writes.every((w) => !w.together)).toBe(true);
+  });
+});
+
 describe('repair rebuild: requests and checkpoints', () => {
   const d = (): RebuildDeps => ({
     store: rb,

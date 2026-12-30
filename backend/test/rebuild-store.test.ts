@@ -285,6 +285,22 @@ describe('DynamoRebuildStore', () => {
     ]);
   });
 
+  it('reads a ledger at most 32 entries at a time, and saves a view whole when asked to', async () => {
+    const { store, sent } = stub();
+    await store.queryLedger('A');
+    expect(sent[0]!.input.Limit).toBe(32);
+    await store.putView('A', emptyView('cmdb'), true);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.constructor.name).toBe('TransactWriteCommand');
+    const puts = sent[1]!.input.TransactItems as { Put: Record<string, any> }[];
+    expect(puts.map((p) => p.Put.Item.sk)).toEqual([
+      'SRC#cmdb#VALUES',
+      'SRC#cmdb#ORIGINS',
+      'SRC#cmdb#ARTIFACTS',
+    ]);
+    expect(puts.every((p) => p.Put.TableName === 'inv-g2')).toBe(true);
+  });
+
   it('writes only the target table, in the worker shapes, returning nothing', async () => {
     const { store, sent } = stub();
     await store.putHolder(

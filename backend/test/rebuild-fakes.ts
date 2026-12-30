@@ -286,8 +286,15 @@ export class FakeRebuildStore implements RebuildStore {
     if (!it) throw new Error('ConditionalCheckFailedException');
     this.putItem({ ...it, gen });
   }
-  async putView(assetId: string, view: SourceView) {
-    for (const part of VIEW_PARTS) this.putItem(viewItem(assetId, view, part, 1));
+  /** Runs before each write of a view (each item, or the whole transaction); it may throw. */
+  beforeViewWrite?: (written: { items: number; together: boolean }) => void;
+  async putView(assetId: string, view: SourceView, together = false) {
+    const items = VIEW_PARTS.map((part) => viewItem(assetId, view, part, 1));
+    if (together) this.beforeViewWrite?.({ items: 3, together });
+    for (const item of items) {
+      if (!together) this.beforeViewWrite?.({ items: 1, together });
+      this.putItem(structuredClone(item));
+    }
   }
   async getAllViews(assetId: string) {
     const views = new Map<string, SourceView>();

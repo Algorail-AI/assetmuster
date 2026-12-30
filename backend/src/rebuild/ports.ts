@@ -26,6 +26,9 @@ export interface ScannedItem {
 
 export type Cursor = Record<string, unknown>;
 
+/** Most ledger entries in one page, and so most pieces of evidence folded from memory at once. */
+export const LEDGER_PAGE = 32;
+
 export { MAX_OBJECT_BYTES } from '../store/bounded-object.js';
 
 /** An open or closed review item, as far as the rebuild reads it. */
@@ -183,14 +186,21 @@ export interface RebuildStore {
   ): Promise<'ok' | 'conflict'>;
   putTypeListing(assetType: string, assetId: string): Promise<void>;
   putLedger(assetId: string, entry: LedgerEntry): Promise<void>;
-  /** One page of an asset's ledger entries, in sort-key order. */
+  /**
+   * One page of an asset's ledger entries, in sort-key order: at most `LEDGER_PAGE`, because the
+   * run holds the evidence of every entry of a page in memory while it folds them.
+   */
   queryLedger(
     assetId: string,
     cursor?: Cursor,
   ): Promise<{ entries: LedgerEntry[]; cursor?: Cursor }>;
   setLedgerGen(assetId: string, sk: string, gen: number): Promise<void>;
-  /** Write a source view's three items whole. */
-  putView(assetId: string, view: SourceView): Promise<void>;
+  /**
+   * Write a source view's three items whole. `together` writes them in one transaction, for a view
+   * that may be read back to go on folding, so that what is read is always a view that was whole:
+   * with only some items new, a value could name an origin the stored view does not hold.
+   */
+  putView(assetId: string, view: SourceView, together?: boolean): Promise<void>;
   getAllViews(assetId: string): Promise<SourceView[]>;
   /** Write the head's identity and generations: `assignGen = foldedGen`, views folded. */
   putHead(head: RebuildHead): Promise<void>;

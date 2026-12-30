@@ -1573,7 +1573,9 @@ interface FoldProgress {
 /**
  * Fold an asset's whole ledger directly into its source views, without pending markers. Folding
  * is order-independent, so the result equals the worker's. Generations are housekeeping, numbered
- * in ledger order. A long ledger is resumed from its checkpoint, with the views written so far.
+ * in ledger order. The evidence of one page (`LEDGER_PAGE` entries) is loaded, folded and dropped
+ * before the next. A long ledger is resumed from its checkpoint, with the views written so far,
+ * which is why those are written whole or not at all.
  */
 const views: Runner = async (deps, run, s) =>
   overAssets(deps, run, s, async (assetId, assetType) => {
@@ -1600,12 +1602,13 @@ const views: Runner = async (deps, run, s) =>
       }
       cursor = page.cursor;
       if (cursor && !budgetLeft(deps)) {
-        for (const v of byView.values()) await store.putView(assetId, v);
+        for (const v of byView.values()) await store.putView(assetId, v, true);
         s.cursor = { ...s.cursor, asset: { assetId, ledger: cursor, gens } };
         return false;
       }
     } while (cursor);
-    for (const v of byView.values()) await store.putView(assetId, v);
+    // A checkpointed asset reads its views back if this is cut short; any other starts again from none.
+    for (const v of byView.values()) await store.putView(assetId, v, resume !== undefined);
     await store.putHead({
       assetId,
       assetType,

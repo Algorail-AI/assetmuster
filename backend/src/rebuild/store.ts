@@ -29,6 +29,7 @@ import { CURRENT_ATTRIBUTES } from '../read/handler.js';
 import { readBoundedObject } from '../store/bounded-object.js';
 import { at, type EvidenceBucket } from '../store/evidence-bucket.js';
 import type { SourceRecord } from '../store/types.js';
+import { LEDGER_PAGE } from './ports.js';
 import type {
   Cursor,
   LedgerEntry,
@@ -478,6 +479,7 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
         KeyConditionExpression: 'pk = :pk AND begins_with(sk, :l)',
         ExpressionAttributeValues: { ':pk': `ASSET#${assetId}`, ':l': 'LEDGER#' },
         ConsistentRead: true,
+        Limit: LEDGER_PAGE,
         ...(cursor ? { ExclusiveStartKey: cursor } : {}),
       }),
     );
@@ -504,9 +506,20 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
     );
   }
 
-  async putView(assetId: string, view: SourceView) {
+  async putView(assetId: string, view: SourceView, together = false) {
     // Each item at version 1: the worker's compare-and-swap only needs the version it reads.
-    for (const part of VIEW_PARTS) await this.put(viewItem(assetId, view, part, 1));
+    const items = VIEW_PARTS.map((part) => viewItem(assetId, view, part, 1));
+    if (!together) {
+      for (const item of items) await this.put(item);
+      return;
+    }
+    await this.doc.send(
+      new TransactWriteCommand({
+        TransactItems: items.map((item) => ({
+          Put: { TableName: this.t.target, Item: measured(item) },
+        })),
+      }),
+    );
   }
 
   getAllViews(assetId: string) {
