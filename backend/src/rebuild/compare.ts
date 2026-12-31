@@ -168,7 +168,14 @@ export function compareInventories(
       let form = logical(item);
       if (!form) continue;
       if (item.sk === 'CURRENT' && older.has(item.pk)) form = withoutRuleStamps(form);
-      m.set(keyOf(item), canonicalJson(plain(form)));
+      let content: string;
+      try {
+        content = canonicalJson(plain(form));
+      } catch {
+        // No canonical form: never equal to anything, and the error's text could hold a value.
+        content = `no canonical form (${side})`;
+      }
+      m.set(keyOf(item), content);
     }
     return m;
   };
@@ -239,5 +246,21 @@ export function compareInventories(
     olderRules: older.size,
     history: { copied, runItems, notCarried },
     items: { old: a.size, new: b.size },
+  };
+}
+
+/** One comparison of two tables compared in parts that share nothing (spool.ts). */
+export function addComparison(total: Comparison, part: Comparison): Comparison {
+  return {
+    equal: total.equal && part.equal,
+    differences: [...total.differences, ...part.differences].slice(0, MAX_DIFFERENCES),
+    differenceCount: total.differenceCount + part.differenceCount,
+    olderRules: total.olderRules + part.olderRules,
+    history: {
+      copied: total.history.copied + part.history.copied,
+      runItems: total.history.runItems + part.history.runItems,
+      notCarried: total.history.notCarried + part.history.notCarried,
+    },
+    items: { old: total.items.old + part.items.old, new: total.items.new + part.items.new },
   };
 }

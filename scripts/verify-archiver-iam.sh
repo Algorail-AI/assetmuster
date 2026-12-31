@@ -100,9 +100,11 @@
 #            observations table projected to keys and decisions; reads of observations, decisions,
 #            schema and reviews; its own REBUILD# checkpoint; listing decisions/ and observations/;
 #            the claim of the target (its owner item, REBUILD#OWNER, put together with the run's
-#            record; proven without writing), and a read of that item.
-#   denied:  a standalone put or an update of the owner item, and a claim of the live inventory
-#            table; any write to the live inventory table, to observations, reviews or schema; deletes;
+#            record; proven without writing), and a read of that item; the target's description,
+#            for its table id. IAM limits the claim to the partition REBUILD#OWNER; that it is the
+#            one item RUN in it is the runner's own rule, since IAM cannot see a sort key.
+#   denied:  a standalone put or an update of the owner item, and a claim or a description of the
+#            live inventory table; any write to the live inventory table, to observations, reviews or schema; deletes;
 #            pending markers and manual values; a write asking for the old item; an unprojected
 #            scan, or one projecting observation bodies; S3 writes; listing other prefixes.
 #   and:     a read of a missing decision or occurrence archive returns 404, not 403.
@@ -650,12 +652,13 @@ PROBE_OBS=$(printf '{"pk":{"S":"SRC#%s"},"sk":{"S":"OBS#ingest"},"archivedAt":{"
 INGEST_TX=$(printf '[{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_exists(pk)"}},{"Put":{"TableName":"%s","Item":%s,"ConditionExpression":"attribute_exists(pk)"}}]' \
   "$TABLE" "$PROBE_OBS" "$TABLE" "$(item "TODO#$RUN#ingest" "$INSTANCE")")
 # The rebuild runner's claim of a target table (backend/src/rebuild/claim.ts): the run's record and
-# the table's owner item, put in one transaction, here with conditions that can never hold: no item
-# has the attribute they ask for, whether or not a run owns the table. So it proves the grant and
-# writes nothing. claim_tx TABLE CONTROL [PK]
+# the table's owner item, put in one transaction, here with a condition that contradicts itself: no
+# item, whatever it holds, and no absence of one can meet it, whether or not a run owns the table. So
+# it proves the grant and writes nothing. claim_tx TABLE CONTROL [PK]
+NEVER='attribute_exists(pk) AND attribute_not_exists(pk)'
 claim_tx() {
-  jq -cn --arg t "$1" --arg c "$2" --arg pk "${3:-REBUILD#OWNER}" --argjson run "$(item "REBUILD#$RUN" CLAIM)" \
-    '{ConditionExpression: "attribute_exists(iamProbeNever)"} as $never
+  jq -cn --arg never "$NEVER" --arg t "$1" --arg c "$2" --arg pk "${3:-REBUILD#OWNER}" --argjson run "$(item "REBUILD#$RUN" CLAIM)" \
+    '{ConditionExpression: $never} as $never
      | [{Put: ({TableName: $c, Item: $run} + $never)}, {Put: ({TableName: $t, Item: {pk: {S: $pk}, sk: {S: "RUN"}}} + $never)}]'
 }
 OWNER_KEY=$(key "REBUILD#OWNER" RUN)
@@ -1289,6 +1292,8 @@ if [[ -n "$REBUILD_ROLE" && "$RESTORE_STAGE" == observations ]]; then
     refused_by_condition transact "$(claim_tx none "$RESTORE_CTL" | jq -c '.[:1]')"
   if [[ -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None ]]; then
     probe "restore: a claim of the target in this stage" denied transact "$(claim_tx "$REBUILD_TARGET" "$RESTORE_CTL")"
+    probe "restore: the description of the target in this stage" denied \
+      as_role dynamodb describe-table --region "$REGION" --table-name "$REBUILD_TARGET"
     probe "restore: a read of the target's owner in this stage" denied get --table-name "$REBUILD_TARGET" --key "$OWNER_KEY"
   fi
   list_() { as_role s3api list-objects-v2 --region "$REGION" --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --max-items 1 "$@"; }
@@ -1337,14 +1342,19 @@ elif [[ -n "$REBUILD_ROLE" && -n "$REBUILD_TARGET" && "$REBUILD_TARGET" != None 
     refused_by_condition transact "$(claim_tx "$REBUILD_TARGET" "$CONTROL")"
   probe "rebuild: read of the target's owner" allowed get --table-name "$REBUILD_TARGET" --key "$OWNER_KEY"
   probe "rebuild: a standalone put of the target's owner" denied \
-    tput_ "$REBUILD_TARGET" "$(item "REBUILD#OWNER" RUN)" --condition-expression 'attribute_exists(iamProbeNever)'
+    tput_ "$REBUILD_TARGET" "$(item "REBUILD#OWNER" RUN)" --condition-expression "$NEVER"
   probe "rebuild: an update of the target's owner" denied \
     as_role dynamodb update-item --region "$REGION" --table-name "$REBUILD_TARGET" --key "$OWNER_KEY" \
     --update-expression 'SET note = :n' --expression-attribute-values '{":n":{"S":"x"}}' \
-    --condition-expression 'attribute_exists(iamProbeNever)'
+    --condition-expression "$NEVER"
+  # The table's id, by which a run knows it from one made again under the same name.
+  probe "rebuild: the description of the target" allowed \
+    as_role dynamodb describe-table --region "$REGION" --table-name "$REBUILD_TARGET"
   probe "rebuild: a claim under any other key" denied transact "$(claim_tx "$REBUILD_TARGET" "$CONTROL" "REBUILD#OWNER2")"
   if [[ -n "$INVENTORY" && "$INVENTORY" != None ]]; then
     probe "rebuild: a claim of the live inventory table" denied transact "$(claim_tx "$INVENTORY" "$CONTROL")"
+    probe "rebuild: the description of the live inventory table" denied \
+      as_role dynamodb describe-table --region "$REGION" --table-name "$INVENTORY"
     probe "rebuild: a read of the live inventory table's owner" denied get --table-name "$INVENTORY" --key "$OWNER_KEY"
     probe "rebuild: any write to the live inventory table" denied tput_ "$INVENTORY" "$(item "ASSET#IAMPROBE-$RUN" HEAD)"
     probe "rebuild: a write to the live change log" denied tput_ "$INVENTORY" "$(item "CHANGE#IAMPROBE-$RUN" STANDALONE)"

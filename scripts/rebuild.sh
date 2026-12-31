@@ -38,10 +38,12 @@
 #      next. A failed invocation is retried in the next round, and the run resumes.
 #
 #   6. Once the run is done, sets the runner's reserved concurrency to zero, so nothing can start,
-#      and waits 16 minutes for anything already running to end. Then it proves the rebuilt table
-#      against the run's own record, and compares it with the live table (compare-cli.ts); the
-#      answer is kept in compare.json beside the receipt. Only then does it exit with 0. A restore's
-#      table is proven alone: its original may be lost.
+#      and waits 16 minutes for anything already running to end; each new attempt at the proof waits
+#      again. Then it proves the rebuilt table against the run's own record, and compares it with
+#      the live table (compare-cli.ts); the answer is kept in compare.json beside the receipt. Only
+#      then does it exit with 0. A restore's table is proven alone: its original may be lost. The
+#      comparison needs free disk space there, about the size of the tables it reads (encrypted
+#      temporary files, removed at the end).
 #
 # Afterwards, switch by deploying with inventory.tableGeneration set to the target generation, the old
 # one in inventory.retainedGenerations, rebuild.enabled false and processing.paused false.
@@ -76,21 +78,33 @@ DRAIN_SECONDS=${MUSTER_REBUILD_DRAIN_SECONDS:-1800}
 [[ "$DRAIN_SECONDS" =~ ^[0-9]+$ ]] || { echo "rebuild: MUSTER_REBUILD_DRAIN_SECONDS must be a whole number of seconds" >&2; exit 2; }
 DRAIN_POLL_SECONDS=60
 DOLLARS_PER_MILLION=3.50
+# The version of the runner's records and requests: RUN_VERSION in backend/src/rebuild/claim.ts, and
+# the deployed runner's RebuildProtocol output.
+PROTOCOL=2
 
 die() {
   echo "rebuild: $*" >&2
   exit 2
 }
+# one FILTER [JQ-OPTIONS]: standard input's one JSON object, when FILTER holds for it; otherwise
+# nothing, and a failure. Nothing at all, or two answers, is never an object: `jq -e` alone calls
+# empty input a success in older versions.
+one() {
+  local filter=$1
+  shift
+  jq -cs "$@" "if length == 1 and (.[0] | type == \"object\" and ($filter)) then .[0] else error(\"not one\") end" 2>/dev/null
+}
 usage() { sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'; }
 
 CONFIG=""
+RUN_ID_GIVEN=0
 RUN_ID="rebuild-$(date -u +%Y%m%d%H%M%S)"
 CONFIRM=0
 STATE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h | --help) usage; exit 0 ;;
-    --run-id) [[ $# -ge 2 ]] || die "--run-id needs a value"; RUN_ID=$2; shift 2 ;;
+    --run-id) [[ $# -ge 2 ]] || die "--run-id needs a value"; RUN_ID=$2 RUN_ID_GIVEN=1; shift 2 ;;
     --confirm) CONFIRM=1; shift ;;
     --state) [[ -n "${2:-}" ]] || die "--state needs a folder"; STATE=$2; shift 2 ;;
     -*) die "unknown option $1 (see --help)" ;;
@@ -134,6 +148,9 @@ output() { # output processing|storage KEY: the value; fails when that stack has
 }
 FUNCTION=$(output processing RebuildFunctionName) ||
   die "the rebuild runner is not deployed; deploy $CONFIG (rebuild.enabled) first"
+# A runner of another version would misread this script's requests, or not look for an owner at all.
+[[ $(output processing RebuildProtocol) == "$PROTOCOL" ]] ||
+  die "the deployed rebuild runner is of another version than this script; deploy $CONFIG from this checkout first"
 WORKER=$(output processing WorkerFunctionName) || die "cannot read WorkerFunctionName"
 # Every stack with this version's runner names these. A name that is missing never means that there
 # is nothing to wait for: the function may be there, and writing.
@@ -163,7 +180,8 @@ else
 fi
 [[ $(output processing Paused) == true ]] || die "the deployed pipeline is not paused (processing.paused)"
 TMP=$(mktemp -d) || { echo "rebuild: cannot create a temporary directory" >&2; exit 1; }
-trap 'rm -rf "$TMP"' EXIT
+WORK=""
+trap 'rm -rf "$TMP" ${WORK:+"$WORK"}' EXIT
 
 echo "rebuild: $PREFIX-$ENVIRONMENT, $MODE run $RUN_ID, into $TARGET"
 
@@ -188,7 +206,7 @@ since=$(epoch "$modified" "the mapping was disabled") || exit 2
 wait_for=$((since + QUIESCE_SECONDS - $(date -u +%s)))
 if [[ $wait_for -gt 0 ]]; then
   echo "rebuild: waiting $(((wait_for + 59) / 60)) minutes, until 15 minutes after the pause, for running workers to finish"
-  sleep "$wait_for"
+  sleep "$wait_for" || die "the wait was cut short; run this again"
 fi
 busy=$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace AWS/Lambda \
   --metric-name ConcurrentExecutions --dimensions "Name=FunctionName,Value=$WORKER" \
@@ -224,7 +242,7 @@ long_runner_quiet() { # long_runner_quiet FUNCTION LABEL
   wait_for=$((since + LONG_RUN_SECONDS - $(date -u +%s)))
   if [[ $wait_for -gt 0 ]]; then
     echo "rebuild: waiting $(((wait_for + 59) / 60)) minutes, until 16 minutes after the $label was paused, for a run that started before to end"
-    sleep "$wait_for"
+    sleep "$wait_for" || die "the wait was cut short; run this again"
     # Still paused, and not changed by another deploy or a rollback meanwhile; the metric below
     # could not tell, since it reads a missing datapoint as zero.
     long_runner_state "$fn" "$label"
@@ -269,8 +287,8 @@ fi
 # ---- 2. A fresh target, unless this run is being resumed.
 STATE=${STATE:-${MUSTER_REBUILD_STATE:-$HOME/.muster-rebuild}/$PREFIX-$ENVIRONMENT-$RUN_ID}
 RECEIPT="$STATE/claim.json"
-TARGET_ID=$(aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableId --output text) &&
-  [[ "$TARGET_ID" =~ ^[A-Za-z0-9-]{8,64}$ ]] || die "cannot read $TARGET's table id"
+target_id() { aws dynamodb describe-table --region "$REGION" --table-name "$TARGET" --query Table.TableId --output text; }
+TARGET_ID=$(target_id) && [[ "$TARGET_ID" =~ ^[A-Za-z0-9-]{8,64}$ ]] || die "cannot read $TARGET's table id"
 # What the receipt is for. It never fits another run, installation or table, nor a table made again
 # under the same name, which has another id.
 BOUND=$(jq -cn --arg account "$ACCOUNT" --arg region "$REGION" --arg storage "$(stack_id "$STORAGE")" \
@@ -288,10 +306,19 @@ receipt() {
     die "$RECEIPT is not for this run: it names another account, region, stack, mode or table"
   CLAIM=$(jq -c '{token, targetTableId}' <<<"$held")
 }
+# When the runner's function last changed, as CloudFormation has it: "STATUS TIMESTAMP".
+runner_changed() {
+  aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$(stack_id "$PROCESSING")" \
+    --query "StackResources[?PhysicalResourceId=='$FUNCTION' && ResourceType=='AWS::Lambda::Function'].[ResourceStatus, Timestamp]" \
+    --output text
+}
 run_key=$(jq -cn --arg p "REBUILD#$RUN_ID" '{pk: {S: $p}, sk: {S: "RUN"}}')
 existing=$(aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --consistent-read \
   --key "$run_key" --output json) || die "cannot read the run checkpoint"
-if jq -e .Item <<<"$existing" >/dev/null 2>&1; then
+# The CLI prints nothing at all when there is no such item.
+[[ -n "$existing" ]] || existing='{}'
+existing=$(one '.Item == null or (.Item | type) == "object"' <<<"$existing") || die "cannot read the run checkpoint"
+if one '.Item != null' <<<"$existing" >/dev/null; then
   ACTION=continue
   [[ $(jq -r '.Item.version.N // empty' <<<"$existing") == 2 ]] ||
     die "run $RUN_ID was started by another version of Muster, which this one cannot go on with. Finish it, or give it up, from the checkout that started it (docs/operations/deployment.md, \"Rebuilding the inventory\")"
@@ -314,19 +341,15 @@ else
   ACTION=start
   # An invocation of the runner as it was before its last deploy does not look for an owner, if it
   # was of an earlier version, and could still write here. It ends within 15 minutes of the deploy.
-  runner_changed() {
-    aws cloudformation describe-stack-resources --region "$REGION" --stack-name "$(stack_id "$PROCESSING")" \
-      --query "StackResources[?PhysicalResourceId=='$FUNCTION' && ResourceType=='AWS::Lambda::Function'].[ResourceStatus, Timestamp]" \
-      --output text
-  }
   changed=$(runner_changed) && read -r status since <<<"$changed" && [[ "$status" == *_COMPLETE ]] ||
     die "cannot read when the rebuild runner last changed, or a deploy is under way"
   since=$(epoch "$since" "the rebuild runner last changed") || exit 2
   wait_for=$((since + LONG_RUN_SECONDS - $(date -u +%s)))
   if [[ $wait_for -gt 0 ]]; then
     echo "rebuild: waiting $(((wait_for + 59) / 60)) minutes, until 16 minutes after the runner was deployed, for anything an earlier one still ran to end"
-    sleep "$wait_for"
+    sleep "$wait_for" || die "the wait was cut short; run this again"
     [[ $(runner_changed) == "$changed" ]] || die "the rebuild runner changed during the wait (another deploy?); run this again"
+    [[ $(target_id) == "$TARGET_ID" ]] || die "$TARGET was deleted and made again during the wait; run this again"
   fi
   count=$(aws dynamodb scan --region "$REGION" --table-name "$TARGET" --select COUNT --limit 1 \
     --query Count --output text) || die "cannot read $TARGET"
@@ -371,14 +394,18 @@ STATE=$(cd "$STATE" 2>/dev/null && pwd -P) || die "cannot use the folder $STATE"
   die "$STATE must be yours, and writable by no one else"
 RECEIPT="$STATE/claim.json"
 if [[ "$ACTION" == start ]]; then
-  if [[ ! -e "$RECEIPT" ]]; then
+  if [[ -e "$RECEIPT" ]]; then
+    [[ $RUN_ID_GIVEN -eq 1 ]] || die "another start took the run id $RUN_ID; run this again"
+  else
     token=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
     [[ "$token" =~ ^[a-f0-9]{64}$ ]] || die "cannot make a token"
     jq -c --arg t "$token" '{token: $t} + .' <<<"$BOUND" > "$STATE/claim.$$.json" &&
       sync "$STATE/claim.$$.json" || die "cannot write in $STATE"
-    # A link never replaces a receipt that another start of this run saved meanwhile.
-    ln "$STATE/claim.$$.json" "$RECEIPT" 2>/dev/null
+    # A link never replaces a receipt that another start saved meanwhile. That start has the run:
+    # with its receipt, this one would drive the same run beside it.
+    ln "$STATE/claim.$$.json" "$RECEIPT" 2>/dev/null && rc=0 || rc=$?
     rm -f "$STATE/claim.$$.json"
+    [[ $rc -eq 0 ]] || die "another start of run $RUN_ID saved its receipt first; leave the run to it, or run this again once it has ended"
     sync "$STATE" || die "cannot write in $STATE"
   fi
   receipt
@@ -401,7 +428,7 @@ invoke() {
     '{action: $a, runId: $r, shard: $s, claim: $c}')
   meta=$(aws lambda invoke --region "$REGION" --function-name "$FUNCTION" --cli-read-timeout 960 \
     --cli-binary-format raw-in-base64-out --payload "$payload" "$TMP/out.$1.json" --output json 2>"$TMP/err.$1") || return 1
-  ! jq -e '.FunctionError' <<<"$meta" >/dev/null 2>&1
+  one '.FunctionError == null' <<<"$meta" >/dev/null && one true < "$TMP/out.$1.json" >/dev/null
 }
 failure() { (jq -r '.errorMessage // empty' "$TMP/out.$1.json" 2>/dev/null; head -c 300 "$TMP/err.$1" 2>/dev/null) | head -3; }
 # ---- 6. The proof. Anything the runner still did after it was asked would make it worthless, so the
@@ -419,35 +446,38 @@ cannot_prove() {
   exit 1
 }
 prove() {
-  local now since="" left tables=() rc
+  local runner new held rc said tables=()
   same_runner || cannot_prove "the rebuild runner changed, or cannot be read"
-  now=$(runner_reserved) || cannot_prove "cannot read the runner's concurrency"
-  # Stopped by an earlier attempt: the wait counts from then.
-  if [[ "$now" == 0 ]]; then
-    since=$(cat "$STATE/stopped-at" 2>/dev/null)
-    [[ "$since" =~ ^[1-9][0-9]{0,11}$ ]] && ((since <= $(date -u +%s))) || since=""
-  fi
-  if [[ -z "$since" ]]; then
-    rm -f "$STATE/stopped-at"
-    set_runner 0 || cannot_prove "cannot stop the runner (its reserved concurrency must be 0)"
-    since=$(date -u +%s)
-    echo "$since" > "$STATE/stopped-at" || cannot_prove "cannot write in $STATE"
-  fi
-  left=$((since + LONG_RUN_SECONDS - $(date -u +%s)))
-  if ((left > 0)); then
-    echo "rebuild: the runner is stopped; waiting $(((left + 59) / 60)) minutes for anything still running to end, before the proof"
-    sleep "$left"
-  fi
-  same_runner && [[ $(runner_reserved) == 0 ]] || cannot_prove "the rebuild runner changed during the wait"
+  runner=$(runner_changed) && [[ "$runner" == *_COMPLETE[[:space:]]* ]] ||
+    cannot_prove "cannot read when the rebuild runner last changed, or a deploy is under way"
+  # The whole wait, every time: that the runner is stopped now does not say that nobody set it going
+  # since an earlier attempt stopped it.
+  set_runner 0 || cannot_prove "cannot stop the runner (its reserved concurrency must be 0)"
+  echo "rebuild: the runner is stopped; waiting $((LONG_RUN_SECONDS / 60)) minutes for anything still running to end, before the proof"
+  sleep "$LONG_RUN_SECONDS" || cannot_prove "the wait was cut short"
+  same_runner && [[ $(runner_changed) == "$runner" && $(runner_reserved) == 0 ]] ||
+    cannot_prove "the rebuild runner changed during the wait"
   if [[ "$MODE" == restore ]]; then tables=(--rebuilt-only "$TARGET" --restore); else tables=("$LIVE" "$TARGET"); fi
   rm -f "$STATE/compare.json"
-  compare_cli "$REGION" "${tables[@]}" --control "$CONTROL" --run-id "$RUN_ID" --claim "$RECEIPT" > "$STATE/compare.json" 2> "$TMP/compare.err" && rc=0 || rc=$?
-  if [[ $rc -eq 1 ]] && jq -e '.equal == false' "$STATE/compare.json" >/dev/null 2>&1; then
+  WORK=$(mktemp -d "$STATE/work.XXXXXX") && new="$WORK/compare.json" || cannot_prove "cannot write in $STATE"
+  compare_cli "$REGION" "${tables[@]}" --control "$CONTROL" --run-id "$RUN_ID" --claim "$RECEIPT" --work "$WORK" \
+    > "$new" 2> "$STATE/compare.err" && rc=0 || rc=$?
+  [[ -s "$STATE/compare.err" ]] || rm -f "$STATE/compare.err"
+  # One whole answer, about this run and table, that says the same as the exit code; only then is
+  # it put where a person looks for it.
+  held=$(one '(.equal | type) == "boolean" and .run.runId == $run and .run.rebuilt == $target and .run.targetTableId == $id' \
+    --arg run "$RUN_ID" --arg target "$TARGET" --arg id "$TARGET_ID" < "$new") || held=""
+  if [[ $rc -le 1 && -n "$held" && $(jq -r .equal <<<"$held") == "$([[ $rc -eq 0 ]] && echo true || echo false)" ]]; then
+    mv "$new" "$STATE/compare.json" || cannot_prove "cannot write in $STATE"
+  else
+    said=$(head -c 300 "$new" | grep -m1 '^compare: ')
+    [[ ! -e "$STATE/compare.err" ]] || said+=" (more in $STATE/compare.err)"
+    cannot_prove "the comparison did not finish${said:+: $said}"
+  fi
+  if [[ $rc -eq 1 ]]; then
     jq -r '((.problems // []) + (.differences // []))[:10][] | "rebuild:   \(.)"' "$STATE/compare.json" >&2
     cannot_prove "$TARGET is not what this run should have left (all of it: $STATE/compare.json)"
   fi
-  [[ $rc -eq 0 ]] && jq -e '.equal == true' "$STATE/compare.json" >/dev/null 2>&1 ||
-    cannot_prove "the comparison did not finish: $(cat "$STATE/compare.json" "$TMP/compare.err" 2>/dev/null | head -c 300)"
   if [[ "$MODE" == restore ]]; then
     echo "rebuild: proven: $TARGET is run $RUN_ID's own, with every asset it made and every search entry their records give"
   else
@@ -473,6 +503,7 @@ finish() {
     [[ "$n" -gt 0 ]] && echo "rebuild: $n report(s) need a look; they did not stop the run"
     echo "rebuild: done. $TARGET holds the rebuilt inventory, not proven yet."
     prove
+    exit 1 # never back to the loop: prove ends the script itself
   fi
 }
 

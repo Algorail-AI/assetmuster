@@ -486,6 +486,26 @@ check deploy --all; refuses "deleting an earlier runner's log group" "would dele
 check deploy --all --allow processing/RebuildLogs1A2B3C4D:remove; passes "the same, named"
 fixture muster qa; dep processing "$old_logs"' | .Resources.RebuildLogs1A2B3C4D.DeletionPolicy = "Retain"'
 check deploy --all; passes "an earlier runner's log group that is retained stays behind, so nothing is asked"
+# The rebuilds' permanent log group: an older commit's stack has none, so a deploy of one removes it.
+for policy in Delete Retain; do
+  run_logs='.Resources.RebuildRunLogs1A2B3C4D = {Type: "AWS::Logs::LogGroup", Properties: {LogGroupName: "/muster/qa/rebuildruns"}, DeletionPolicy: "'$policy'", UpdateReplacePolicy: "'$policy'"}'
+  [[ $policy == Delete ]] && says="would delete the log group of every rebuild and restore" || says="would leave behind the log group of every rebuild and restore"
+  fixture muster qa; dep processing "$run_logs"
+  check deploy --all; refuses "a rollback that removes the rebuilds' log group ($policy)" "$says" "--allow processing/RebuildRunLogs1A2B3C4D:remove"
+  check deploy --all --allow processing/RebuildRunLogs1A2B3C4D:remove; passes "the same, named ($policy)"
+  fixture muster qa; new processing "$run_logs"; check deploy --all; passes "the upgrade after it makes the group again ($policy)"
+  fixture muster qa; both processing "$run_logs"; check deploy --all; passes "and it stays from then on ($policy)"
+done
+# A runner of another version cannot go on with a run under way, whichever of the two is newer.
+runner() { echo '.Outputs.RebuildFunctionName = {Value: "muster-qa-rebuild"}'"${1:+ | .Outputs.RebuildProtocol = {Value: \"$1\"\}}"; }
+for pair in ":2" "2:" "2:3"; do
+  fixture muster qa; dep processing "$(runner "${pair%:*}")"; new processing "$(runner "${pair#*:}")"
+  check deploy --all; refuses "a rebuild runner replaced by another version's ($pair)" "finish that run first with the version that started it, or give it up" "--allow processing/RebuildRunner:replace"
+  check deploy --all --allow processing/RebuildRunner:replace; passes "the same, named ($pair)"
+done
+fixture muster qa; both processing "$(runner 2)"; check deploy --all; passes "a runner of the same version may be deployed again"
+fixture muster qa; dep processing "$(runner)"; check deploy --all; passes "and one may be removed"
+fixture muster qa; new processing "$(runner 2)"; check deploy --all; passes "or a first one deployed"
 renamed='.Resources.WorkerLogs.Properties.LogGroupName = "/muster/other/qa/worker"'
 fixture muster qa; new processing "$renamed"
 check deploy --all; passes "renaming a log group retained on both sides keeps the old one"

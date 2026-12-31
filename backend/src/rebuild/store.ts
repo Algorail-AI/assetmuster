@@ -10,6 +10,7 @@
  * never an overwrite.
  */
 import { ListObjectsV2Command, type S3Client } from '@aws-sdk/client-s3';
+import { DescribeTableCommand } from '@aws-sdk/client-dynamodb';
 import {
   GetCommand,
   PutCommand,
@@ -356,6 +357,11 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
     }
   }
 
+  async targetTableId() {
+    const r = await this.doc.send(new DescribeTableCommand({ TableName: this.t.target }));
+    return r.Table?.TableId;
+  }
+
   async getOwner() {
     return this.get(this.t.target, OWNER_KEY);
   }
@@ -593,13 +599,9 @@ export class DynamoRebuildStore implements RebuildStore, RestoreStore {
     );
   }
 
-  async putView(assetId: string, view: SourceView, together = false) {
+  async putView(assetId: string, view: SourceView) {
     // Each item at version 1: the worker's compare-and-swap only needs the version it reads.
     const items = VIEW_PARTS.map((part) => viewItem(assetId, view, part, 1));
-    if (!together) {
-      for (const item of items) await this.put(item);
-      return;
-    }
     await this.doc.send(
       new TransactWriteCommand({
         TransactItems: items.map((item) => ({

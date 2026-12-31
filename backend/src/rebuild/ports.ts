@@ -181,6 +181,8 @@ export interface RebuildStore {
   getLiveCurrent(assetId: string): Promise<Record<string, unknown> | undefined>;
 
   // ----- The fresh target inventory table (the only table it writes)
+  /** DynamoDB's own id of the table that has the target's name now. */
+  targetTableId(): Promise<string | undefined>;
   /** Strong read of the target's owner item. */
   getOwner(): Promise<unknown>;
   /**
@@ -216,11 +218,11 @@ export interface RebuildStore {
   ): Promise<{ entries: LedgerEntry[]; cursor?: Cursor }>;
   setLedgerGen(assetId: string, sk: string, gen: number): Promise<void>;
   /**
-   * Write a source view's three items whole. `together` writes them in one transaction, for a view
-   * that may be read back to go on folding, so that what is read is always a view that was whole:
-   * with only some items new, a value could name an origin the stored view does not hold.
+   * Write a source view's three items in one transaction. Any of them may be read back to go on
+   * folding, so what is read is always a view that was whole: with only some items new, a value
+   * could name an origin the stored view does not hold.
    */
-  putView(assetId: string, view: SourceView, together?: boolean): Promise<void>;
+  putView(assetId: string, view: SourceView): Promise<void>;
   getAllViews(assetId: string): Promise<SourceView[]>;
   /** Write the head's identity and generations: `assignGen = foldedGen`, views folded. */
   putHead(head: RebuildHead): Promise<void>;

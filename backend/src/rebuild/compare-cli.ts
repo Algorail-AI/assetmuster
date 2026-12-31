@@ -4,7 +4,7 @@
  * uses the operator's own credentials, and reads only.
  *
  *   pnpm --filter @muster/backend exec tsx src/rebuild/compare-cli.ts <region> <original> <rebuilt> \\
- *     --control <control table> --run-id <run> --claim <receipt file> [--restore]
+ *     --control <control table> --run-id <run> --claim <receipt file> [--restore] [--work <folder>]
  *   … compare-cli.ts <region> --rebuilt-only <rebuilt> --control … --run-id … --claim … [--restore]
  *
  * The receipt is the file rebuild.sh saved before the run began, with the run's token and the
@@ -14,9 +14,14 @@
  * compared. `--rebuilt-only` leaves the original out: it proves the rebuilt table alone, for a
  * restore whose original is lost.
  *
- * Prints a JSON summary. Exit codes: 0 equal and proven, 1 not, 2 usage or read failure.
+ * Tables can be larger than memory, so what is read goes through encrypted temporary files (spool.ts)
+ * in the `--work` folder, or the system's own: they need about the two tables' size there.
+ *
+ * Prints a JSON summary, or one line saying what could not be done: never an error's own text, which
+ * can hold an inventory value. Exit codes: 0 equal and proven, 1 not, 2 usage or read failure.
  */
 import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename } from 'node:path';
 import { parseArgs } from 'node:util';
 import { DescribeTableCommand, DynamoDBClient } from '@aws-sdk/client-dynamodb';
@@ -25,19 +30,21 @@ import { ScanCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 import type { CompiledSchema } from '@muster/shared';
 import { documentClient } from '../store/dynamo.js';
 import { parseClaim, type Claim } from './claim.js';
-import { compareInventories, type Item } from './compare.js';
-import { runProblems, tableProblems } from './proof.js';
+import { addComparison, compareInventories, type Comparison, type Item } from './compare.js';
+import { receiptProblems, runProblems, TableProof } from './proof.js';
 import type { RunState } from './run.js';
+import { BUCKETS, Spool } from './spool.js';
 import { DynamoRebuildStore } from './store.js';
 
 const TABLE = /^[A-Za-z0-9_.-]{3,255}$/;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const USAGE =
-  'usage: compare-cli.ts <region> <original-table> <rebuilt-table> --control <table> --run-id <run> --claim <file> [--restore]\n' +
-  '       compare-cli.ts <region> --rebuilt-only <rebuilt-table> --control <table> --run-id <run> --claim <file> [--restore]';
+  'usage: compare-cli.ts <region> <original-table> <rebuilt-table> --control <table> --run-id <run> --claim <file> [--restore] [--work <folder>]\n' +
+  '       compare-cli.ts <region> --rebuilt-only <rebuilt-table> --control <table> --run-id <run> --claim <file> [--restore] [--work <folder>]';
 
 export interface ComparePorts {
-  scan(table: string): Promise<Item[]>;
+  /** The whole table, a page at a time. */
+  scan(table: string): AsyncIterable<Item[]>;
   /** DynamoDB's own id of the table that has this name now. */
   tableId(table: string): Promise<string | undefined>;
   run(control: string, runId: string): Promise<unknown>;
@@ -45,8 +52,10 @@ export interface ComparePorts {
   readFile(path: string): Promise<string>;
 }
 
-export async function scanAll(doc: DynamoDBDocumentClient, table: string): Promise<Item[]> {
-  const items: Item[] = [];
+export async function* scanPages(
+  doc: DynamoDBDocumentClient,
+  table: string,
+): AsyncGenerator<Item[]> {
   let cursor: Record<string, unknown> | undefined;
   do {
     const r = await doc.send(
@@ -56,13 +65,31 @@ export async function scanAll(doc: DynamoDBDocumentClient, table: string): Promi
         ...(cursor ? { ExclusiveStartKey: cursor } : {}),
       }),
     );
-    items.push(...((r.Items ?? []) as Item[]));
+    yield (r.Items ?? []) as Item[];
     cursor = r.LastEvaluatedKey;
   } while (cursor);
+}
+
+/** A whole table in memory: for the small ones of a smoke test (restore-compare-cli.ts). */
+export async function scanAll(doc: DynamoDBDocumentClient, table: string): Promise<Item[]> {
+  const items: Item[] = [];
+  for await (const page of scanPages(doc, table)) for (const item of page) items.push(item);
   return items;
 }
 
+/**
+ * What an error is, without what it says: its kind, and a system error's code. The database client
+ * puts a value it cannot read into its message, and a canonical-form error a map's key.
+ */
+export function errorKind(err: unknown): string {
+  const { name, code } = err as { name?: unknown; code?: unknown };
+  const kind = typeof name === 'string' && /^[A-Za-z]{1,60}$/.test(name) ? name : 'Error';
+  return typeof code === 'string' && /^E[A-Z]{2,20}$/.test(code) ? `${kind} ${code}` : kind;
+}
+
 interface Asked {
+  region: string;
+  work: string;
   /** Absent with --rebuilt-only. */
   original?: string;
   rebuilt: string;
@@ -84,6 +111,7 @@ function parse(args: string[]): Asked | undefined {
         claim: { type: 'string' },
         restore: { type: 'boolean' },
         'rebuilt-only': { type: 'boolean' },
+        work: { type: 'string' },
       },
     });
   } catch {
@@ -99,7 +127,8 @@ function parse(args: string[]): Asked | undefined {
   if (![...tables, control].every((t) => TABLE.test(t))) return undefined;
   return {
     ...(original !== undefined ? { original } : {}),
-    ...{ rebuilt, control, runId, claimFile, restore: restore === true },
+    ...{ region, rebuilt, control, runId, claimFile, restore: restore === true },
+    work: parsed.values.work ?? tmpdir(),
   };
 }
 
@@ -113,52 +142,93 @@ export async function main(
     print(USAGE);
     return 2;
   }
-  const { original, rebuilt, control, runId, restore } = asked;
-  let claim: Claim | undefined;
+  const { region, original, rebuilt, control, runId, restore } = asked;
+  let receipt: unknown;
   try {
-    claim = parseClaim(JSON.parse(await ports.readFile(asked.claimFile)));
+    receipt = JSON.parse(await ports.readFile(asked.claimFile));
   } catch {
-    claim = undefined;
+    receipt = undefined;
   }
+  const claim: Claim | undefined = parseClaim(receipt);
   if (!claim) {
     print(`compare: cannot read a run's token and table id in ${asked.claimFile}`);
     return 2;
   }
-  const want = { runId, claim, table: rebuilt, restore, controlTable: control };
+  // What this answer is about, so that a saved one cannot pass for another run's.
+  const about = {
+    runId,
+    mode: restore ? 'restore' : 'repair',
+    region,
+    control,
+    ...(original !== undefined ? { original } : {}),
+    rebuilt,
+    targetTableId: claim.targetTableId,
+  };
   const refuse = (problems: string[]) => {
-    print(JSON.stringify({ equal: false, problems, problemCount: problems.length }, null, 2));
+    const answer = { run: about, equal: false, problems, problemCount: problems.length };
+    print(JSON.stringify(answer, null, 2));
     return 1;
   };
+  const want = { runId, region, claim, table: rebuilt, restore, controlTable: control };
+  let doing = "read the run's record";
+  let spool: Spool | undefined;
   try {
     const [record, tableId] = await Promise.all([
       ports.run(control, runId),
       ports.tableId(rebuilt),
     ]);
-    const wrong = runProblems(record, { ...want, tableId: tableId ?? '' });
+    const expected = { ...want, tableId: tableId ?? '' };
+    const wrong = [...receiptProblems(receipt, expected), ...runProblems(record, expected)];
     if (wrong.length > 0) return refuse(wrong);
     const run = record as RunState;
+    doing = "read the run's schema";
     const schema = await ports.schema(control, run.schemaRevision!);
     if (!schema) return refuse([`the run's schema revision ${run.schemaRevision} is missing`]);
-    const [a, b] = await Promise.all([
-      original === undefined ? undefined : ports.scan(original),
-      ports.scan(rebuilt),
+
+    doing = 'read the tables into temporary files';
+    const files = (spool = new Spool(asked.work));
+    const heads = new Set<string>();
+    let scanned = 0;
+    const read = async (table: string, side: 'old' | 'new') => {
+      for await (const page of ports.scan(table))
+        for (const item of page) {
+          files.add(side, item);
+          if (side === 'old') continue;
+          scanned++;
+          if (item.pk.startsWith('ASSET#') && item.sk === 'HEAD') heads.add(item.pk);
+        }
+    };
+    await Promise.all([
+      ...(original === undefined ? [] : [read(original, 'old')]),
+      read(rebuilt, 'new'),
     ]);
-    const proof = tableProblems(b, run, schema);
-    const result = a
-      ? compareInventories(a, b, { restore })
-      : { equal: true, items: { new: b.length } };
+
+    doing = 'compare the tables';
+    const proof = new TableProof(run, schema, heads);
+    let compared: Comparison | undefined;
+    for (let bucket = 0; bucket < BUCKETS; bucket++) {
+      const items = files.read('new', bucket);
+      proof.add(items);
+      if (original === undefined) continue;
+      const part = compareInventories(files.read('old', bucket), items, { restore });
+      compared = compared ? addComparison(compared, part) : part;
+    }
+    const proven = proof.finish();
+    const result = compared ?? { equal: true, items: { new: scanned } };
     // Read again: the table scanned must still be the one the run filled.
+    doing = "read the rebuilt table's id";
     if ((await ports.tableId(rebuilt)) !== claim.targetTableId)
       return refuse([`${rebuilt} was deleted and made again during the comparison`]);
-    const equal = result.equal && proof.count === 0;
+    const equal = result.equal && proven.count === 0;
     print(
       JSON.stringify(
         {
+          run: about,
           ...result,
           equal,
-          problems: proof.problems,
-          problemCount: proof.count,
-          indexEntries: proof.indexEntries,
+          problems: proven.problems,
+          problemCount: proven.count,
+          indexEntries: proven.indexEntries,
         },
         null,
         2,
@@ -166,8 +236,10 @@ export async function main(
     );
     return equal ? 0 : 1;
   } catch (err) {
-    print(`compare: cannot read the tables: ${(err as Error).message}`);
+    print(`compare: cannot ${doing}: ${errorKind(err)}`);
     return 2;
+  } finally {
+    spool?.close();
   }
 }
 
@@ -187,7 +259,7 @@ if (basename(process.argv[1] ?? '') === 'compare-cli.ts') {
   void main(
     args,
     {
-      scan: (t) => scanAll(doc, t),
+      scan: (t) => scanPages(doc, t),
       tableId: async (t) =>
         (await client.send(new DescribeTableCommand({ TableName: t }))).Table?.TableId,
       run: (control, runId) => reads(control).getRun(runId),
@@ -196,6 +268,12 @@ if (basename(process.argv[1] ?? '') === 'compare-cli.ts') {
       readFile: (path) => readFile(path, 'utf8'),
     },
     console.log,
-  ).then((code) => process.exit(code));
+  ).then(
+    (code) => process.exit(code),
+    (err: unknown) => {
+      console.log(`compare: failed: ${errorKind(err)}`);
+      process.exit(2);
+    },
+  );
 }
 /* v8 ignore stop */

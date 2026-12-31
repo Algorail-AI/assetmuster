@@ -21,7 +21,6 @@ import { decisionObjectKey, processingKeys, reviewKey } from '../src/processing/
 import type { Decision } from '../src/processing/model.js';
 import { ValidationFailure } from '../src/processing/validate.js';
 import { targetKeyOf } from '../src/processing/merge.js';
-import { tableProblems } from '../src/rebuild/proof.js';
 import { compareInventories } from '../src/rebuild/compare.js';
 import {
   decisionKeyOfOccurrenceObject,
@@ -35,7 +34,13 @@ import type { SourceRecord } from '../src/store/types.js';
 import { createLogger, type Logger } from '../src/logging.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
-import { rebuildStep, CLAIM, FakeRebuildStore, inventoryItems } from './rebuild-fakes.js';
+import {
+  rebuildStep,
+  CLAIM,
+  FakeRebuildStore,
+  inventoryItems,
+  tableProblems,
+} from './rebuild-fakes.js';
 
 // A small record budget, so one deliberately large asset is published as a blocked envelope.
 vi.mock('../src/processing/model.js', async (original) => ({
@@ -1516,19 +1521,59 @@ describe('repair rebuild: a long ledger, folded a page at a time', () => {
     expect(contents()).toEqual(whole);
   });
 
-  it('saves a view that may be read back in one transaction, and holds one page of evidence', async () => {
-    await longLedger();
-    const writes: { items: number; together: boolean }[] = [];
-    rb.beforeViewWrite = (w) => void writes.push(w);
-    await rebuild(4);
-    expect(writes.length).toBeGreaterThan(1);
-    expect(writes.every((w) => w.together)).toBe(true);
-    rb.target.clear();
-    rb.runs.clear();
-    rb.shardStates.clear();
-    writes.length = 0;
-    await rebuild(); // never cut short: the cheaper separate puts
-    expect(writes.every((w) => !w.together)).toBe(true);
+  it('gives the same table and counts when a long attempt is lost and shorter ones follow', async () => {
+    const whole = await longLedger();
+    await rebuild();
+    const counts = (rb.runs.get('run-1') as { counts: object }).counts;
+    // Each attempt's own time: how many page reads it may make in the views phase.
+    let left = 0;
+    const deps: RebuildDeps = {
+      store: rb,
+      log: silentLog,
+      now: () => new Date('2026-10-18T09:00:00.000Z'),
+      remainingMs: () => (left > 0 ? RESERVE_MS + 1 : 0),
+      targetTable: 'muster-dev-inventory-g2',
+      shards: 1,
+    };
+    const queryLedger = rb.queryLedger.bind(rb);
+    // Lost after 1 to every view of the last writes, from the start and from a later cursor.
+    for (const checkpoints of [0, 1, 2])
+      for (const lostAt of [1, 2]) {
+        rb.target.clear();
+        rb.runs.clear();
+        rb.shardStates.clear();
+        delete rb.beforeViewWrite;
+        left = 1000;
+        rb.queryLedger = async (...a) => {
+          left--;
+          return queryLedger(...a);
+        };
+        // Up to the views phase, without starting it.
+        const realList = rb.listTypeAssets.bind(rb);
+        rb.listTypeAssets = async (...a) => {
+          rb.listTypeAssets = realList;
+          left = 0;
+          return realList(...a);
+        };
+        await rebuildStep(deps, { action: 'start', runId: 'run-1' });
+        expect(rb.runs.get('run-1')!.phase).toBe('views');
+        const go = (pages: number) => {
+          left = pages;
+          return rebuildStep(deps, { action: 'continue', runId: 'run-1' });
+        };
+        for (let n = 0; n < checkpoints; n++) await go(1);
+        // A long attempt folds the whole ledger and is lost while it saves the last views.
+        let written = 0;
+        rb.beforeViewWrite = () => {
+          if (++written > lostAt - 1) throw new Error('simulated lost response');
+        };
+        await expect(go(1000)).rejects.toThrow('simulated');
+        delete rb.beforeViewWrite;
+        let s = await go(1);
+        for (let n = 0; !s.done && n < 50; n++) s = await go(n < 6 ? 1 : 1000);
+        expect(s).toMatchObject({ done: true, counts });
+        expect(contents()).toEqual(whole);
+      }
   });
 });
 
@@ -1644,6 +1689,59 @@ describe('repair rebuild: requests and checkpoints', () => {
     }
     rb.target.set('REBUILD#OWNER\u0000RUN', mine);
     expect((await go()).done).toBe(true);
+  });
+
+  it('claims nothing with a table id read before the table was made again', async () => {
+    await process(observe('cmdb'));
+    for (const now of ['another-table-id', undefined]) {
+      rb.tableId = now;
+      await expect(rebuildStep(d(), { action: 'start', runId: 'r' })).rejects.toThrow(
+        /is not the table run r is for: it was deleted and made again/,
+      );
+      expect(rb.runs.size).toBe(0);
+      expect(rb.target.size).toBe(0);
+    }
+    // The caller that read the new id can still have the table.
+    const claim = { ...CLAIM, targetTableId: 'another-table-id' };
+    rb.tableId = claim.targetTableId;
+    expect((await rebuildStep(d(), { action: 'start', runId: 's', claim })).done).toBe(true);
+  });
+
+  it('answers for a finished or stopped run only from the table it claimed', async () => {
+    await process(observe('cmdb'));
+    expect((await rebuildStep(d(), { action: 'start', runId: 'r' })).done).toBe(true);
+    const ask = (action: 'start' | 'continue' | 'status') =>
+      rebuildStep(d(), { action, runId: 'r' });
+    const mine = owner()!;
+    for (const stopped of [undefined, { phase: 'views', reason: 'x' }]) {
+      if (stopped) rb.runs.set('r', { ...rb.runs.get('r'), stopped });
+      for (const action of ['start', 'continue', 'status'] as const) {
+        expect((await ask(action)).stopped).toEqual(stopped);
+        rb.tableId = 'another-table-id';
+        await expect(ask(action)).rejects.toThrow(/deleted and made again/);
+        rb.tableId = CLAIM.targetTableId;
+        rb.target.delete('REBUILD#OWNER\u0000RUN');
+        await expect(ask(action)).rejects.toThrow(/does not name run r as its owner/);
+        expect(owner()).toBeUndefined();
+        rb.target.set('REBUILD#OWNER\u0000RUN', mine);
+      }
+    }
+  });
+
+  it('stops before it publishes under other rules than the run began with', async () => {
+    await process(observe('cmdb'));
+    // Cut short as the publish begins; the next invocation is of a runner deployed since.
+    const getHead = rb.getHead.bind(rb);
+    rb.getHead = async () => Promise.reject(new Error('cut short'));
+    await expect(rebuildStep(d(), { action: 'start', runId: 'r' })).rejects.toThrow('cut short');
+    rb.getHead = getHead;
+    rb.runs.set('r', { ...rb.runs.get('r'), targetKey: '1|x|merge-1' });
+    const s = await rebuildStep(d(), { action: 'continue', runId: 'r' });
+    expect(s.stopped).toMatchObject({
+      phase: 'publish',
+      reason: expect.stringContaining('began under the rules 1|x|merge-1'),
+    });
+    expect(rb.publishes).toBe(0);
   });
 
   it('keeps going from a checkpoint after a failure mid-phase', async () => {

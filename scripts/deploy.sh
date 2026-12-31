@@ -108,8 +108,8 @@ approval_ok() { [[ $1 =~ ^(never|any-change|broadening)$ ]] || die "--require-ap
 check_opt() {
   [[ $COMMAND != diff ]] || die "$1 is for deploy or destroy: a preview changes nothing"
   case $1 in
-    --allow) [[ $2 =~ ^[A-Za-z0-9-]+/[A-Za-z0-9]+:(remove|deletable|rename|redirect|enable)$ ]] ||
-        die "--allow takes STACK/LOGICAL-ID:remove, :deletable, :rename, :redirect or :enable" ;;
+    --allow) [[ $2 =~ ^[A-Za-z0-9-]+/[A-Za-z0-9]+:(remove|deletable|rename|redirect|enable|replace)$ ]] ||
+        die "--allow takes STACK/LOGICAL-ID:remove, :deletable, :rename, :redirect, :enable or :replace" ;;
     --adopt) [[ $2 =~ ^arn:[a-z-]+:cloudformation:[a-z0-9-]+:[0-9]{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]{36}$ ]] ||
         die "--adopt takes a stack ID (arn:...:cloudformation:...:stack/NAME/ID)" ;;
     --switch) [[ $COMMAND == deploy ]] || die "--switch is for deploy"

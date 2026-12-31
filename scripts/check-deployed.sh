@@ -16,6 +16,7 @@
 #   --allow STACK/LogGroups:rename      rename a stack's log groups, deleting the old ones
 #   --allow storage/EvidenceCopy:redirect   replicate evidence elsewhere, or stop replicating it
 #   --allow ingestion/IamRoutes:enable      serve the IAM administration routes again
+#   --allow processing/RebuildRunner:replace  replace the rebuild runner with another version's
 #   --switch inventory:FROM:TO --rebuild-run RUN-ID   make a rebuilt inventory generation live
 #   --adopt STACK-ID                    an untagged stack is this installation's
 # STACK in --allow is the stack's name, or its last part (storage, ingestion, archive,
@@ -49,8 +50,8 @@ while [[ $# -gt 0 ]]; do
     --all) ALL=true ;;
     --exclusively | -e) EXCLUSIVELY=true ;;
     --profile) [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] || die "--profile takes a profile name"; PROFILE=$2; shift ;;
-    --allow) [[ ${2:-} =~ ^[A-Za-z0-9-]+/[A-Za-z0-9]+:(remove|deletable|rename|redirect|enable)$ ]] ||
-        die "--allow takes STACK/LOGICAL-ID:remove, :deletable, :rename, :redirect or :enable"
+    --allow) [[ ${2:-} =~ ^[A-Za-z0-9-]+/[A-Za-z0-9]+:(remove|deletable|rename|redirect|enable|replace)$ ]] ||
+        die "--allow takes STACK/LOGICAL-ID:remove, :deletable, :rename, :redirect, :enable or :replace"
       ALLOW+=("$2"); shift ;;
     --adopt) [[ ${2:-} =~ ^arn:[a-z-]+:cloudformation:[a-z0-9-]+:[0-9]{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]{36}$ ]] ||
         die "--adopt takes a stack ID (arn:...:cloudformation:...:stack/NAME/ID)"

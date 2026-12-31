@@ -28,6 +28,18 @@ call="REBUILD $(jq -r .rebuild.restore.stage "$1") $*"
 echo "$call" >> "$AWS_LOG"; stub_when "$call"
 echo "rebuild: 4 shard(s)"
 [[ -z "${STUB_SLOW:-}" ]] || command -p sleep 1.1 # so the drill has a rate to work out
+# As the real one: this caller's receipt, and the run's record, which `aws` below answers with.
+run='' folder='' prev=''
+for a in "$@"; do [[ $prev == --run-id ]] && run=$a; [[ $prev == --state ]] && folder=$a; prev=$a; done
+if [[ ! -e "$folder/claim.json" ]]; then
+  jq -c --arg r "$run" '.rebuild as $b | def name($f; $g): "muster-dev-" + $f + if $g == 1 and $f != "inventory" then "" else "-g\($g)" end;
+    {token: ("ab" * 32), targetTableId: "11111111-2222-3333-4444-555555555555", runId: $r, mode: "restore",
+     control: name("control"; $b.restore.controlGeneration), target: name("inventory"; $b.targetGeneration)}' "$1" > "$folder/claim.json"
+  jq -c --slurpfile c "$1" '{pk: {S: "REBUILD#\(.runId)"}, sk: {S: "RUN"}, runId: {S: .runId}, version: {N: "2"}, mode: {S: "restore"},
+    token: {S: .token}, targetTableId: {S: .targetTableId}, targetTable: {S: .target}, controlTable: {S: .control},
+    observationsTable: {S: "muster-dev-observations-g\($c[0].rebuild.restore.observationsGeneration)"}, claimed: {BOOL: true}}' \
+    "$folder/claim.json" > "$DEPLOYED/record-$run.json"
+fi
 if [[ $(jq -r .rebuild.restore.stage "$1") == observations ]]; then echo "rebuild: this stage is finished"; exit "${STUB_OBS_RC:-3}"; fi
 echo "rebuild: done."; exit "${STUB_INV_RC:-0}"
 EOF
@@ -119,11 +131,17 @@ case "$*" in
     case "${STUB_STATUS:-normal}" in
       normal) [[ $n -gt 1 ]] || phase=identity ;;
       evidence) phase=evidence ;;
+      # The observations stage's own record, as it stands when that stage is done.
+      identity) phase=identity ;;
+      empty) exit 0 ;; # what the CLI prints for an item that is not there
+      none) echo '{}'; exit 0 ;;
       stopped) phase=evidence stopped='{"M":{"phase":{"S":"evidence"},"reason":{"S":"an archive does not match its digest"}}}' ;;
       error) denied GetItem ;;
     esac
-    jq -cn --arg p "$phase" --argjson s "$stopped" '{Item: ({phase: {S: $p}, cutoff: {S: "2026-01-01T00:00:00.000Z"}, counts: {M: {occurrences: {N: "50"}}}}
-      + (if $s then {stopped: $s} else {} end))}' ;;
+    id=$(sed 's/.*"REBUILD#\([^"]*\)".*/\1/' <<<"$*")
+    # STUB_RECORD=JQ: a change to the record; STUB_ECHO=2: the answer comes twice.
+    for _ in $(seq "${STUB_ECHO:-1}"); do jq -c --arg p "$phase" --argjson s "$stopped" '{Item: (. + {phase: {S: $p}, cutoff: {S: "2026-01-01T00:00:00.000Z"}, counts: {M: {occurrences: {N: "50"}}}}
+      + (if $s then {stopped: $s} else {} end))} | '"${STUB_RECORD:-.}" "$DEPLOYED/record-$id.json"; done ;;
   *"s3api list-objects-v2"*) [[ "$*" == *"--expected-bucket-owner 123456789012"* ]] || { echo "AccessDenied: no expected bucket owner" >&2; exit 254; }; echo "${STUB_OCCURRENCES:-1000}" ;;
   "dynamodb restore-table-to-point-in-time "*)
     [[ "${STUB_RECOVERY:-}" != refused ]] || denied RestoreTableToPointInTime

@@ -188,6 +188,6 @@ describe('restore-compare-cli main', () => {
     expect(
       await main(['r', 'live', 'fresh', CUTOFF], () => Promise.reject(new Error('denied')), print),
     ).toBe(2);
-    expect(lines.at(-1)).toContain('denied');
+    expect(lines.at(-1)).toBe('restore-compare: cannot read the tables: Error');
   });
 });

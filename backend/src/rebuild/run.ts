@@ -166,6 +166,8 @@ export interface RunState {
   /** The pointers at the start; the publish requires them unchanged. */
   schemaRevision?: string;
   registryVersion?: string;
+  /** The rules it publishes under, whole: those two and the merge engine that read them. */
+  targetKey?: string;
   /** Month of schema revision 1's activation; the review check also covers the month before. */
   reviewsFrom?: string;
   /**
@@ -371,6 +373,14 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
     let failed: unknown;
     let answer: string | undefined;
     if (existing === undefined) {
+      // Both before the first write. The caller read the table's id some time ago, and a claim with
+      // an id that is gone would take the table that has its name now. And a restore's record in a
+      // control table still to be copied into would make that copy refuse the table.
+      if (!deps.restore) await sameTable(deps, fresh);
+      else if (!(await controlCopied(deps, req.runId)))
+        throw new Error(
+          `${deps.restore.controlTable} holds no finished control copy for run ${req.runId}; copy the control table first`,
+        );
       try {
         answer = await deps.store.createRun(
           fresh.runId,
@@ -421,7 +431,12 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
     throw new Error(
       `run ${req.runId} restores into ${run.observationsTable} and ${run.controlTable}, but this deployment's are ${deps.restore.observationsTable} and ${deps.restore.controlTable}`,
     );
-  if (req.action === 'status' || run.stopped || run.phase === 'done') return summary(run, deps);
+  if (req.action === 'status' || run.stopped || run.phase === 'done') {
+    // What a claimed run did is in the table it claimed: never answer for another. An unclaimed
+    // restore has nothing there yet, and the observations stage cannot look.
+    if (run.claimed && deps.restore?.stage !== 'observations') await ownsTarget(deps, run);
+    return summary(run, deps);
+  }
   // A restore phase of the other stage: nothing for this deployment to do.
   if (awaiting(run, deps)) return summary(run, deps);
   // The observations stage has no access to the target; every other run holds it before it works.
@@ -556,6 +571,7 @@ const ownerOfRun = (run: RunState, claimedAt: string): Owner => ({
  */
 async function holdTarget(deps: RebuildDeps, read: RunState): Promise<RunState> {
   let run = read;
+  if (!run.claimed) await sameTable(deps, run);
   for (let attempt = 1; !run.claimed; attempt++) {
     const now = deps.now().toISOString();
     const claimed: RunState = { ...run, claimed: true, updatedAt: now };
@@ -582,14 +598,32 @@ async function holdTarget(deps: RebuildDeps, read: RunState): Promise<RunState> 
       throw new Error(`run ${run.runId} kept meeting other claims; retry the invocation`);
     await (deps.sleep ?? sleep)(Math.min(1000, 20 * 2 ** attempt) + Math.random() * 20);
   }
+  await ownsTarget(deps, run);
+  return run;
+}
+
+/** The table that has the target's name now is the very one the run is for (claim.ts). */
+async function sameTable(deps: RebuildDeps, run: RunState): Promise<void> {
+  if ((await deps.store.targetTableId()) !== run.targetTableId)
+    throw new Error(
+      `${run.targetTable} is not the table run ${run.runId} is for: it was deleted and made again`,
+    );
+}
+
+/** The target is the table the run claimed, and names the run as its owner. Reads only. */
+async function ownsTarget(deps: RebuildDeps, run: RunState): Promise<void> {
+  await sameTable(deps, run);
   const raw = await deps.store.getOwner();
   const owner = parseClaim(raw);
   if (!owner || (raw as Partial<Owner>).runId !== run.runId || !sameClaim(owner, run))
     throw new Error(
       `${run.targetTable} does not name run ${run.runId} as its owner: the table was made again, or another run holds it`,
     );
-  return run;
 }
+
+/** The control copy (control-copy.ts) wrote its last item: it finished, and was checked. */
+const controlCopied = async (deps: RebuildDeps, runId: string) =>
+  !!(await deps.restore!.store.getControlItem({ pk: `REBUILD#${runId}`, sk: 'CONTROLCOPY' }));
 
 /** The stage a restore waits for, when its current phase is not this deployment's stage. */
 function awaiting(run: RunState, deps: RebuildDeps): Stage | undefined {
@@ -796,10 +830,7 @@ type PhaseEnd = (run: RunState, shards: ShardState[]) => Promise<void> | void;
 
 const config: Runner = async (deps, run, s) => {
   // A restore reads its configuration from the fresh control copy, made before the run.
-  if (
-    deps.restore &&
-    !(await deps.restore.store.getControlItem({ pk: `REBUILD#${run.runId}`, sk: 'CONTROLCOPY' }))
-  )
+  if (deps.restore && !(await controlCopied(deps, run.runId)))
     throw new StopRun(
       `${deps.restore.controlTable} holds no control copy for run ${run.runId}; copy the control table first`,
     );
@@ -832,6 +863,7 @@ const configEnd: PhaseEnd = (run, shards) => {
   const c = shards[0]!.config!;
   run.schemaRevision = c.schemaRevision;
   run.registryVersion = c.registryVersion;
+  run.targetKey = targetKeyOf(c.schemaRevision, c.registryVersion);
   run.reviewsFrom = c.reviewsFrom;
 };
 
@@ -1680,8 +1712,9 @@ interface FoldProgress {
  * Fold an asset's whole ledger directly into its source views, without pending markers. Folding
  * is order-independent, so the result equals the worker's. Generations are housekeeping, numbered
  * in ledger order. The evidence of one page (`LEDGER_PAGE` entries) is loaded, folded and dropped
- * before the next. A long ledger is resumed from its checkpoint, with the views written so far,
- * which is why those are written whole or not at all.
+ * before the next. A long ledger is resumed from its checkpoint, with the views in the table: those
+ * written so far, or by an attempt that got further and was lost. Folding an entry again changes
+ * nothing, but a view must be whole to be read back, so each is written whole or not at all.
  */
 const views: Runner = async (deps, run, s) =>
   overAssets(deps, run, s, async (assetId, assetType) => {
@@ -1708,13 +1741,12 @@ const views: Runner = async (deps, run, s) =>
       }
       cursor = page.cursor;
       if (cursor && !budgetLeft(deps)) {
-        for (const v of byView.values()) await store.putView(assetId, v, true);
+        for (const v of byView.values()) await store.putView(assetId, v);
         s.cursor = { ...s.cursor, asset: { assetId, ledger: cursor, gens } };
         return false;
       }
     } while (cursor);
-    // A checkpointed asset reads its views back if this is cut short; any other starts again from none.
-    for (const v of byView.values()) await store.putView(assetId, v, resume !== undefined);
+    for (const v of byView.values()) await store.putView(assetId, v);
     await store.putHead({
       assetId,
       assetType,
@@ -1815,6 +1847,10 @@ const publish: Runner = async (deps, run, s) => {
   if (!schema) throw new StopRun(`the active schema revision ${run.schemaRevision} is missing`);
   const pointers = { schemaRevision: run.schemaRevision!, registryVersion: run.registryVersion! };
   const targetKey = targetKeyOf(pointers.schemaRevision, pointers.registryVersion);
+  if (run.targetKey !== targetKey)
+    throw new StopRun(
+      `the run began under the rules ${run.targetKey}, but this deployment merges under ${targetKey}`,
+    );
   return overAssets(deps, run, s, async (assetId, assetType) => {
     const head = await store.getHead(assetId);
     if (!head) throw new StopRun(`asset ${assetId} is listed but has no head`);

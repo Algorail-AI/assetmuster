@@ -67,6 +67,8 @@ function decisionHousekeeping(observationsTableArn: string): iam.PolicyStatement
  *
  * Deployed only when `processing.enabled` is set (off by default; any environment may set it).
  */
+/** Must be RUN_VERSION in backend/src/rebuild/claim.ts, and PROTOCOL in scripts/rebuild.sh. */
+export const REBUILD_PROTOCOL = '2';
 /** What the rebuild's observations scan may return (ADR-0017 section 13): keys, and decisions. */
 export const REBUILD_SCAN_ATTRIBUTES = ['pk', 'sk', 'instance', 'receivedAt', 'decision'];
 
@@ -1110,10 +1112,20 @@ export class ProcessingStack extends Stack {
         targetArn,
         keys(['ASSET#*', 'ID#*', 'TYPE#*', 'CHANGE#*']),
       );
-      // Whose table it is: one item, created with the run's claim and never written again.
+      // Whose table it is: one item, created with the run's claim and never written again. IAM sees
+      // the partition only; that its one item is `RUN` is the runner's own rule.
       // The key must match OWNER_KEY in backend/src/rebuild/claim.ts.
       const ownerKey = ['REBUILD#OWNER'];
       grant('TargetOwnerRead', ['dynamodb:GetItem'], targetArn, keys(ownerKey));
+      // The table's own id, which a table made again under the same name does not have: the run
+      // compares it with the one it was started for. A description holds no item.
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: 'TargetIdentity',
+          actions: ['dynamodb:DescribeTable'],
+          resources: [targetArn],
+        }),
+      );
       grant('TargetOwnerPut', ['dynamodb:PutItem'], targetArn, {
         ...keys(ownerKey),
         StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
@@ -1215,6 +1227,9 @@ export class ProcessingStack extends Stack {
     new CfnOutput(this, 'RebuildFunctionName', { value: fn.functionName });
     new CfnOutput(this, 'RebuildRoleName', { value: fn.role!.roleName });
     new CfnOutput(this, 'RebuildTargetTable', { value: target });
+    // The version of the runner's records and requests: scripts/rebuild.sh starts and continues runs
+    // only with its own, and a deploy that would change it says so (scripts/check-deployed.jq).
+    new CfnOutput(this, 'RebuildProtocol', { value: REBUILD_PROTOCOL });
     new CfnOutput(this, 'RebuildShards', { value: String(config.rebuild.shards) });
     new CfnOutput(this, 'RebuildMode', { value: config.rebuild.mode });
     if (restore) {

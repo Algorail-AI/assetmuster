@@ -5,7 +5,7 @@
  * processing fake's state into the items the DynamoDB store would have written, so the two tables
  * can be compared as the smoke test compares the real ones.
  */
-import { encodeKeyComponent } from '@muster/shared';
+import { encodeKeyComponent, type CompiledSchema } from '@muster/shared';
 import { observationKeys } from '../src/keys.js';
 import { processingKeys, VIEW_PARTS, type OccurrenceId } from '../src/processing/keys.js';
 import { OWNER_KEY, type Owner } from '../src/rebuild/claim.js';
@@ -30,7 +30,16 @@ import {
   type RebuildDeps,
   type RebuildRequest,
 } from '../src/rebuild/run.js';
+import { TableProof, type ProofRun } from '../src/rebuild/proof.js';
 import type { FakeProcessingStore } from './processing-fakes.js';
+
+/** The proof of a table small enough to hold (rebuild/proof.ts). */
+export function tableProblems(items: Item[], run: ProofRun, schema: CompiledSchema) {
+  const heads = items.filter((i) => i.pk.startsWith('ASSET#') && i.sk === 'HEAD').map((i) => i.pk);
+  const proof = new TableProof(run, schema, new Set(heads));
+  proof.add(items);
+  return proof.finish();
+}
 
 /** The claim the tests' one caller holds (rebuild/claim.ts). */
 export const CLAIM = {
@@ -226,6 +235,11 @@ export class FakeRebuildStore implements RebuildStore {
     this.putOwner(owner);
     return this.claimed();
   }
+  /** The id of the table there now; a test that makes the table again changes it. */
+  tableId: string | undefined = CLAIM.targetTableId;
+  async targetTableId() {
+    return this.tableId;
+  }
   async getOwner() {
     return structuredClone(this.getItem(OWNER_KEY));
   }
@@ -344,15 +358,12 @@ export class FakeRebuildStore implements RebuildStore {
     if (!it) throw new Error('ConditionalCheckFailedException');
     this.putItem({ ...it, gen });
   }
-  /** Runs before each write of a view (each item, or the whole transaction); it may throw. */
-  beforeViewWrite?: (written: { items: number; together: boolean }) => void;
-  async putView(assetId: string, view: SourceView, together = false) {
+  /** Runs before each view is written, whole; it may throw. */
+  beforeViewWrite?: (view: SourceView) => void;
+  async putView(assetId: string, view: SourceView) {
     const items = VIEW_PARTS.map((part) => viewItem(assetId, view, part, 1));
-    if (together) this.beforeViewWrite?.({ items: 3, together });
-    for (const item of items) {
-      if (!together) this.beforeViewWrite?.({ items: 1, together });
-      this.putItem(structuredClone(item));
-    }
+    this.beforeViewWrite?.(view);
+    for (const item of items) this.putItem(structuredClone(item));
   }
   async getAllViews(assetId: string) {
     const views = new Map<string, SourceView>();

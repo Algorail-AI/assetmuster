@@ -213,6 +213,35 @@ jq '.rebuild.enabled = false' "$DEPLOYED/processing.json" > "$TMPD/p" && cp "$TM
 run "$TMPD/cfg.json" --run-id r10 --yes
 [[ $rc -eq 2 && "$out" == *"not where run r10 left it"*"but deployed is no rebuild runner"* ]] && unchanged && ok "without the runner and without the switch, nothing is deployed" || bad "switch guard ($rc): $out"
 
+# ---- The deploy that opens ingestion, and the switch, go by the run's record: whole, and its own.
+for change in '.Item.token.S = "x"' '.Item.targetTableId.S = "another-table"' '.Item.version.N = "1"' 'del(.Item.version)' \
+  'del(.Item.mode)' '.Item.runId.S = "other"' '.Item.pk.S = "REBUILD#other"' '.Item.observationsTable.S = "muster-dev-observations"' \
+  '.Item.controlTable.S = "muster-dev-control"' '.Item.targetTable.S = "muster-dev-inventory-g1"' '.Item.phase.S = "somewhere"' 'del(.Item.phase)' '.Item = null'; do
+  fresh_state; STUB_STATUS=identity STUB_RECORD="$change" run "$TMPD/cfg.json" --run-id rec1 --yes
+  [[ $rc -eq 1 && "$out" == *"it is not this run's own"* && "$(deploys)" != *inventory* && "$(deploys)" != *switch* ]] &&
+    ok "a record with $change does not open the inventory stage" || bad "record $change ($rc): $(deploys) $out"
+done
+for status in empty none; do
+  fresh_state; STUB_STATUS=$status run "$TMPD/cfg.json" --run-id rec2 --yes
+  [[ $rc -eq 1 && "$out" == *"it is not this run's own"* && "$(deploys)" != *inventory* ]] && ok "nor does an absent record ($status)" || bad "absent record $status ($rc): $out"
+done
+fresh_state; STUB_STATUS=identity STUB_ECHO=2 run "$TMPD/cfg.json" --run-id rec3 --yes
+[[ $rc -eq 1 && "$(deploys)" != *inventory* ]] && ok "nor do two answers" || bad "two records ($rc): $out"
+fresh_state; run "$TMPD/cfg.json" --run-id rec4 --yes --until inventory
+for change in '.Item.stopped = {M: {phase: {S: "verify"}, reason: {S: "x"}}}' '.Item.claimed.BOOL = false' '.Item.token.S = "x"' '.Item.phase.S = "verify"'; do
+  STUB_STATUS=done STUB_RECORD="$change" run "$TMPD/cfg.json" --run-id rec4 --yes
+  [[ $rc -eq 1 && -z "$(deploys)" ]] && ok "a run whose record has $change is not switched to" || bad "switch on $change ($rc): $(deploys) $out"
+done
+cp "$(state rec4)/claim.json" "$TMPD/claim.good"
+for change in '.runId = "x"' '.mode = "repair"' '.control = "x"' '.target = "x"' 'del(.token)'; do
+  jq -c "$change" "$TMPD/claim.good" > "$(state rec4)/claim.json"
+  STUB_STATUS=done run "$TMPD/cfg.json" --run-id rec4 --yes
+  [[ $rc -eq 1 && -z "$(deploys)" ]] && ok "nor with a receipt that has $change" || bad "receipt $change ($rc): $(deploys)"
+done
+cp "$TMPD/claim.good" "$(state rec4)/claim.json"
+STUB_STATUS=done run "$TMPD/cfg.json" --run-id rec4 --yes
+[[ $rc -eq 0 && "$(deploys)" == "switch.json " ]] && ok "the run's own record, done, is" || bad "switch ($rc): $out"
+
 # ---- A stop is final; an interruption is not.
 fresh_state; STUB_OBS_RC=1 STUB_STATUS=stopped run "$TMPD/cfg.json" --run-id st1 --yes
 [[ $rc -eq 1 && "$out" == *"STOPPED in its observations stage (phase evidence): an archive does not match its digest"* && "$out" == *"a stopped run stays stopped"* && "$out" != *"to resume"* && "$out" == *"still exists"* ]] &&

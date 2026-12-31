@@ -1,13 +1,16 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- these tests assert on SDK command and response shapes */
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { S3Client } from '@aws-sdk/client-s3';
 import { compileSchema } from '@muster/shared';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { describe, expect, it } from 'vitest';
 import { emptyView } from '../src/processing/views.js';
 import { compareInventories, type Item } from '../src/rebuild/compare.js';
-import { main, type ComparePorts } from '../src/rebuild/compare-cli.js';
+import { main, scanPages, type ComparePorts } from '../src/rebuild/compare-cli.js';
+import { BUCKETS, bucketOf, Spool } from '../src/rebuild/spool.js';
 import { keyRef } from '../src/keys.js';
-import { tableProblems } from '../src/rebuild/proof.js';
 import { indexItems } from '../src/field-index.js';
 import { targetKeyOf } from '../src/processing/merge.js';
 import { CURRENT_ATTRIBUTES } from '../src/read/handler.js';
@@ -16,7 +19,7 @@ import { DynamoRebuildStore, SCAN_ATTRIBUTES } from '../src/rebuild/store.js';
 import { evidenceBucket } from '../src/store/evidence-bucket.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
-import { CLAIM, FakeRebuildStore } from './rebuild-fakes.js';
+import { CLAIM, FakeRebuildStore, tableProblems } from './rebuild-fakes.js';
 
 interface Sent {
   constructor: { name: string };
@@ -354,11 +357,19 @@ describe('DynamoRebuildStore', () => {
     await expect(claimWith(stub(() => err('AccessDeniedException')).store)).rejects.toThrow();
   });
 
-  it('reads a ledger at most 32 entries at a time, and saves a view whole when asked to', async () => {
+  it("asks DynamoDB for the id of the target's table", async () => {
+    const { store, sent } = stub((_c, n) => (n === 0 ? { Table: { TableId: 'id-1' } } : {}));
+    expect(await store.targetTableId()).toBe('id-1');
+    expect(sent[0]!.constructor.name).toBe('DescribeTableCommand');
+    expect(sent[0]!.input).toEqual({ TableName: 'inv-g2' });
+    expect(await store.targetTableId()).toBeUndefined();
+  });
+
+  it('reads a ledger at most 32 entries at a time, and saves a view whole', async () => {
     const { store, sent } = stub();
     await store.queryLedger('A');
     expect(sent[0]!.input.Limit).toBe(32);
-    await store.putView('A', emptyView('cmdb'), true);
+    await store.putView('A', emptyView('cmdb'));
     expect(sent).toHaveLength(2);
     expect(sent[1]!.constructor.name).toBe('TransactWriteCommand');
     const puts = sent[1]!.input.TransactItems as { Put: Record<string, any> }[];
@@ -394,11 +405,15 @@ describe('DynamoRebuildStore', () => {
       sources: ['cmdb'],
       assignGen: 2,
     });
-    for (const c of sent) {
-      expect(c.input.TableName).toBe('inv-g2');
-      expect(c.input.ReturnValues).toBe('NONE');
-    }
-    expect(sent.map((c) => c.input.Item ?? c.input.Key)).toEqual([
+    // A view's three items go in one transaction, which returns nothing anyway.
+    const written = sent.flatMap((c): Record<string, any>[] =>
+      c.input.TransactItems
+        ? c.input.TransactItems.map((i: any) => i.Put)
+        : [{ ...c.input, returns: c.input.ReturnValues }],
+    );
+    for (const w of written) expect(w.TableName).toBe('inv-g2');
+    expect(written.filter((w) => 'returns' in w && w.returns !== 'NONE')).toEqual([]);
+    expect(written.map((w) => w.Item ?? w.Key)).toEqual([
       { pk: 'ID#a', sk: 'CLAIM', assetId: 'A', version: 1, raws: ['x'], rawOverflow: true },
       { pk: 'ID#a', sk: 'ASSET#A', assetId: 'A', raws: ['x', 'y'] },
       { pk: 'TYPE#virtual-system', sk: 'ASSET#A', assetId: 'A' },
@@ -901,19 +916,41 @@ describe('compare-cli and the proof of a rebuilt table', () => {
     phase: 'done',
     schemaRevision: '3',
     registryVersion: '7',
+    targetKey: targetKeyOf('3', '7'),
     counts: { assets: 2, published: 1, alreadyPublished: 1, ledgerEntries: 2 } as Record<
       string,
       number
     >,
   };
   const rules = targetKeyOf('3', '7');
+  const stamps = {
+    schemaRevision: '3',
+    schemaVersion: '1.0',
+    registryVersion: '7',
+    mergeEngineVersion: 'merge-2',
+  };
   const record = (id: string, name?: string): Item => ({
     pk: `ASSET#${id}`,
     sk: 'CURRENT',
     assetId: id,
     assetType: 'vs',
-    attributes: name ? { deviceName: { value: name } } : {},
+    attributes: name ? { deviceName: { value: name, provenance: { rule: 'x', ...stamps } } } : {},
+    ...stamps,
   });
+  const RECEIPT = {
+    ...CLAIM,
+    runId: 'r',
+    region: 'us-east-1',
+    mode: 'repair',
+    control: 'ctl',
+    target: 'inv-g2',
+    more: 1,
+  };
+  /** A table as the scan gives it: in pages, here of three items. */
+  async function* pages(items: Item[] | Promise<Item[]>) {
+    const all = await items;
+    for (let i = 0; i < all.length; i += 3) yield all.slice(i, i + 3);
+  }
   /** A small rebuilt table: two assets, one of them without the indexed value. */
   const rebuilt = (): Item[] => [
     { pk: 'REBUILD#OWNER', sk: 'RUN', runId: 'r', ...CLAIM },
@@ -931,6 +968,7 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       {
         pk: `CHANGE#${String(c.assetId)}`,
         sk: '000000000001#0',
+        assetId: c.assetId,
         kind: 'rebuild',
         mergeGen: 1,
         part: 0,
@@ -962,11 +1000,11 @@ describe('compare-cli and the proof of a rebuilt table', () => {
     const code = await main(
       args,
       {
-        scan: async (t) => (t === 'inv' ? original() : items),
+        scan: (t) => pages(t === 'inv' ? original() : items),
         tableId: async () => CLAIM.targetTableId,
         run: async () => RUN,
         schema: async () => schema,
-        readFile: async () => JSON.stringify({ ...CLAIM, more: 1 }),
+        readFile: async () => JSON.stringify(RECEIPT),
         ...over,
       },
       (l) => lines.push(l),
@@ -1048,9 +1086,9 @@ describe('compare-cli and the proof of a rebuilt table', () => {
 
   it("fails before it scans anything when the record is not the finished run's", async () => {
     let scans = 0;
-    const scan = async () => {
+    const scan = () => {
       scans++;
-      return [];
+      return pages([]);
     };
     const bad: [string, unknown][] = [
       ['is not in the control table', undefined],
@@ -1064,11 +1102,28 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       ['not a repair', { ...RUN, mode: 'restore' }],
       ['fills inv-g3', { ...RUN, targetTable: 'inv-g3' }],
       ['names no schema', { ...RUN, registryVersion: undefined }],
+      ['ran under the rules undefined', { ...RUN, targetKey: undefined }],
+      ['ran under the rules 3|7|merge-9', { ...RUN, targetKey: '3|7|merge-9' }],
     ];
     for (const [why, record] of bad) {
       const r = await run({ scan, run: async () => record });
       expect(r.code, why).toBe(1);
       expect(r.json.problems.join('\n')).toContain(why);
+    }
+    // Nor when the receipt is for something else, though its token and table id are the run's.
+    for (const [name, value] of [
+      ['runId', 'x'],
+      ['region', 'eu-west-1'],
+      ['mode', 'restore'],
+      ['control', 'a-copy-of-ctl'],
+      ['target', 'inv-g3'],
+    ] as const) {
+      const readFile = async () => JSON.stringify({ ...RECEIPT, [name]: value });
+      const r = await run({ scan, readFile });
+      expect(r.code, name).toBe(1);
+      expect(r.json.problems).toEqual([
+        expect.stringMatching(`^the receipt is for another run or table: its ${name} is not `),
+      ]);
     }
     const again = await run({ scan, tableId: async () => 'another-table' });
     expect(again.json.problems).toEqual(['run r: inv-g2 was deleted and made again since']);
@@ -1103,6 +1158,7 @@ describe('compare-cli and the proof of a rebuilt table', () => {
           { pk: 'ID#k#stray', sk: 'CLAIM', assetId: GONE },
           { pk: 'ID#host#stray', sk: `ASSET#${GONE}` },
           { pk: `CHANGE#${GONE}`, sk: '000000000001#0', kind: 'rebuild', mergeGen: 1 },
+          { pk: `ASSET#${GONE}`, sk: 'LEDGER#x' },
         ] as Item[]
       ).map((i): [string, Item[]] => ['its asset is not there', [...rebuilt(), i]]),
       ...(
@@ -1123,6 +1179,110 @@ describe('compare-cli and the proof of a rebuilt table', () => {
     expect(lost.json.problems).toEqual(['the table has 2 assets; the run made 2 and published 1']);
     const more = await only(rebuilt(), { ...RUN.counts, assets: 3 });
     expect(more.json.problems).toEqual(['the table has 2 assets; the run made 3 and published 2']);
+  });
+
+  it('fails on a record published under other rules, or that is not a whole record', async () => {
+    const alone = ['us-east-1', '--rebuilt-only', 'inv-g2', '--control', 'ctl', '--run-id', 'r'];
+    const withRecord = (over: Record<string, unknown>, head: Record<string, unknown> = {}) =>
+      rebuilt().map((i) =>
+        i.pk !== `ASSET#${A}`
+          ? i
+          : i.sk === 'CURRENT'
+            ? { ...i, ...over }
+            : i.sk === 'HEAD'
+              ? { ...i, ...head }
+              : i,
+      );
+    const value = (provenance: unknown) => ({ deviceName: { value: 'web-01', provenance } });
+    const rulesWrong = "was not merged under the run's rules";
+    for (const [why, items] of [
+      [rulesWrong, withRecord({ schemaRevision: '2' })],
+      [rulesWrong, withRecord({ schemaVersion: '0.9' })],
+      [rulesWrong, withRecord({ registryVersion: undefined })],
+      [rulesWrong, withRecord({ mergeEngineVersion: 'merge-1' })],
+      ["value not merged under the run's rules", withRecord({ attributes: value({}) })],
+      [
+        "value not merged under the run's rules",
+        withRecord({ attributes: value({ ...stamps, mergeEngineVersion: 'merge-1' }) }),
+      ],
+      ["is not of its head's type", withRecord({ assetType: 'nothing-known' })],
+      ['is malformed', withRecord({ attributes: undefined })],
+      ['is malformed', withRecord({ attributes: value(undefined) })],
+      ['is malformed', withRecord({ blocked: false })],
+      ['do not agree whether', withRecord({ blocked: true })],
+      ['do not agree whether', withRecord({}, { mergeBlocked: { targetKey: rules } })],
+      ['is malformed', withRecord({ blocked: true }, { mergeBlocked: { targetKey: rules } })],
+    ] as [string, Item[]][])
+      for (const args of [undefined, [...alone, '--claim', 'f']]) {
+        const r = await run({}, items, args);
+        expect(r.code, why).toBe(1);
+        expect(r.json.problems.join('\n')).toContain(`asset ${A}: its record`);
+        expect(r.json.problems.join('\n')).toContain(why);
+      }
+    // An unknown type gives no search entries: with those gone too, only the type tells.
+    const hidden = withRecord({ assetType: 'nothing-known' }).filter(
+      (i) => !(i.pk.startsWith('IDX#') && i.assetId === A),
+    );
+    expect((await run({}, hidden, [...alone, '--claim', 'f'])).json.problems).toEqual([
+      `asset ${A}: its record is not of its head's type`,
+    ]);
+    // A blocked merge's envelope has no values, and a "no value" search entry.
+    const envelope = { blocked: true, sizes: { record: 1 }, attributes: undefined };
+    const blocked = withRecord(
+      { ...envelope, schemaVersion: undefined },
+      { mergeBlocked: { targetKey: rules } },
+    ).map((i) => (i.pk.startsWith('IDX#') && i.assetId === A ? { ...i, sk: `~#ASSET#${A}` } : i));
+    expect((await run({}, blocked, [...alone, '--claim', 'f'])).json.problems).toEqual([]);
+  });
+
+  it("fails on a listing that leads elsewhere, and on a restore's history that is not its own", async () => {
+    const args = ['us-east-1', '--rebuilt-only', 'inv-g2', '--control', 'ctl', '--run-id', 'r'];
+    for (const over of [{ assetId: B }, { assetId: undefined }, { more: 1 }]) {
+      const items = rebuilt().map((i) =>
+        i.pk === 'TYPE#vs' && i.assetId === A ? { ...i, ...over } : i,
+      );
+      const r = await run({}, items, [...args, '--claim', 'f']);
+      expect(r.json.problems).toEqual([
+        expect.stringContaining(
+          `its listing is not the one a rebuild makes: type listing of asset ${A}`,
+        ),
+      ]);
+    }
+    const restored = {
+      run: async () => ({ ...RUN, mode: 'restore', controlTable: 'ctl' }),
+      readFile: async () => JSON.stringify({ ...RECEIPT, mode: 'restore' }),
+    };
+    const own = rebuilt().map((i) => (i.kind === 'rebuild' ? { ...i, kind: 'restore' } : i));
+    const restore = [...args, '--claim', 'f', '--restore'];
+    expect((await run(restored, own, restore)).json).toMatchObject({ equal: true });
+    const entry = own.find((i) => i.pk === `CHANGE#${A}`)!;
+    for (const over of [
+      { sk: '000000000002#0', mergeGen: 2, runId: 'x' },
+      { sk: '000000000002#0', mergeGen: 2 },
+      { sk: '000000000002#0', mergeGen: 2, kind: 'merge', runId: undefined },
+    ]) {
+      const r = await run(restored, [...own, { ...entry, ...over }], restore);
+      expect(r.json.problems).toEqual([
+        expect.stringContaining(`a restore makes no such history: history entry of asset ${A}`),
+      ]);
+    }
+    // The right entry under a key that is not its own, or naming another asset.
+    for (const over of [{ sk: '000000000001#1' }, { assetId: B }]) {
+      const r = await run(
+        restored,
+        own.map((i) => (i === entry ? { ...i, ...over } : i)),
+        restore,
+      );
+      expect(r.json.problems).toEqual([
+        `asset ${A} has no whole history entry of run r at its own generation`,
+      ]);
+    }
+    const misnamed = own.map((i) =>
+      i.pk === `ASSET#${A}` && i.sk === 'HEAD' ? { ...i, assetId: B } : i,
+    );
+    expect((await run(restored, misnamed, restore)).json.problems).toEqual([
+      `asset ${A}: its head names another asset`,
+    ]);
   });
 
   it('fails on a difference from the original, however sound the rebuilt table is by itself', async () => {
@@ -1169,11 +1329,16 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       '--restore',
     ];
     const restored = { ...RUN, mode: 'restore', controlTable: 'ctl' };
+    const readFile = async () => JSON.stringify({ ...RECEIPT, mode: 'restore' });
     const items = rebuilt().map((i) => (i.kind === 'rebuild' ? { ...i, kind: 'restore' } : i));
-    expect((await run({ run: async () => restored }, items, args)).code).toBe(0);
-    const other = await run({ run: async () => ({ ...restored, controlTable: 'x' }) }, items, args);
+    expect((await run({ readFile, run: async () => restored }, items, args)).code).toBe(0);
+    const other = await run(
+      { readFile, run: async () => ({ ...restored, controlTable: 'x' }) },
+      items,
+      args,
+    );
     expect(other.json.problems).toEqual(['run r: its control table is x']);
-    expect((await run({}, items, args)).json.problems).toEqual([
+    expect((await run({ readFile }, items, args)).json.problems).toEqual([
       'run r: it is not a restore',
       'run r: its control table is undefined',
     ]);
@@ -1184,14 +1349,14 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       ...['us-east-1', '--rebuilt-only', 'inv-g2'],
       ...['--control', 'ctl', '--run-id', 'r', '--claim', 'f'],
     ];
-    const scan = async (t: string) => {
+    const scan = (t: string) => {
       if (t !== 'inv-g2') throw new Error('gone');
-      return rebuilt();
+      return pages(rebuilt());
     };
     const good = await run({ scan }, [], args);
     expect(good.json).toMatchObject({ equal: true, problemCount: 0, indexEntries: 2 });
     expect(good.code).toBe(0);
-    const less = async () => rebuilt().filter((i) => !i.pk.startsWith('IDX#'));
+    const less = () => pages(rebuilt().filter((i) => !i.pk.startsWith('IDX#')));
     expect((await run({ scan: less }, [], args)).code).toBe(1);
     // With an original named as well, or without the option, it is a mistake.
     expect((await run({}, [], ['us-east-1', 'inv', ...args.slice(1)])).code).toBe(2);
@@ -1225,9 +1390,163 @@ describe('compare-cli and the proof of a rebuilt table', () => {
     }
     for (const text of ['', '{}', 'null', JSON.stringify({ token: CLAIM.token })])
       expect((await run({ readFile: async () => text })).code).toBe(2);
-    const denied = await run({ scan: () => Promise.reject(new Error('no such table')) });
-    expect(denied.code).toBe(2);
-    expect(denied.text).toMatch(/cannot read the tables: no such table/);
+  });
+
+  it('says what it could not do and the kind of error, never the text of the error', async () => {
+    const secret = 'db-7.example.com';
+    const fails = (over: object) => () => {
+      throw Object.assign(new Error(`cannot convert ${secret}`), over);
+    };
+    const reading = 'cannot read the tables into temporary files';
+    const cases: [Partial<ComparePorts>, string][] = [
+      [{ scan: fails({ name: 'AccessDeniedException' }) }, `${reading}: AccessDeniedException`],
+      [{ scan: fails({ name: secret, code: secret }) }, `${reading}: Error`],
+      [{ scan: fails({ code: 'ENOSPC' }) }, `${reading}: Error ENOSPC`],
+      [{ run: fails({}) }, "cannot read the run's record: Error"],
+      [{ schema: fails({}) }, "cannot read the run's schema: Error"],
+    ];
+    for (const [over, says] of cases) {
+      const r = await run(over);
+      expect(r.code).toBe(2);
+      expect(r.text).toBe(`compare: ${says}`);
+    }
+    // A value with no canonical form, a map's key among it, is a difference named by reference.
+    const odd = rebuilt().map((i) => (i.sk === 'CLAIM' ? { ...i, raws: { [secret]: 1n } } : i));
+    const r = await run({}, odd);
+    expect(r.code).toBe(1);
+    expect(r.json.differenceCount).toBe(2);
+    expect(r.text).not.toContain('example.com');
+  });
+
+  it('reads a table of several pages whole, and gives no answer when a later page fails', async () => {
+    const all = rebuilt();
+    const asked: unknown[] = [];
+    const doc = (failAt?: number) =>
+      ({
+        async send(cmd: Sent) {
+          const n = asked.push(cmd.input) - 1;
+          if (n === failAt) throw err('ThrottlingException');
+          return {
+            Items: all.slice(n * 4, n * 4 + 4),
+            ...(n * 4 + 4 < all.length ? { LastEvaluatedKey: { n } } : {}),
+          };
+        },
+      }) as unknown as DynamoDBDocumentClient;
+    const args = ['us-east-1', '--rebuilt-only', 'inv-g2', '--control', 'ctl', '--run-id', 'r'];
+    const good = await run({ scan: (t) => scanPages(doc(), t) }, [], [...args, '--claim', 'f']);
+    expect(good.json).toMatchObject({ equal: true, items: { new: all.length } });
+    expect(asked).toHaveLength(Math.ceil(all.length / 4));
+    expect(asked[0]).toEqual({ TableName: 'inv-g2', ConsistentRead: true });
+    expect(asked[1]).toEqual({
+      TableName: 'inv-g2',
+      ConsistentRead: true,
+      ExclusiveStartKey: { n: 0 },
+    });
+    asked.length = 0;
+    const work = mkdtempSync(join(tmpdir(), 'muster-compare-test-'));
+    try {
+      const cut = await run(
+        { scan: (t) => scanPages(doc(1), t) },
+        [],
+        [...args, '--claim', 'f', '--work', work],
+      );
+      expect(cut.code).toBe(2);
+      expect(cut.text).toBe(
+        'compare: cannot read the tables into temporary files: ThrottlingException',
+      );
+      expect(readdirSync(work)).toEqual([]);
+    } finally {
+      rmSync(work, { recursive: true });
+    }
+  });
+});
+
+describe('the temporary files of a comparison (spool.ts)', () => {
+  const inFolder = (check: (dir: string) => void) => {
+    const dir = mkdtempSync(join(tmpdir(), 'muster-spool-test-'));
+    try {
+      check(dir);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  };
+
+  it('gives back every item, sets and binary values too, with a bucket at a time in memory', () =>
+    inFolder((dir) => {
+      const spool = new Spool(dir);
+      const items: Item[] = Array.from({ length: 3000 }, (_, n) => ({
+        pk: `ASSET#${n % 40}`,
+        sk: `LEDGER#${n}`,
+        set: new Set(['b', 'a']),
+        bytes: new Uint8Array([n % 256]),
+        text: 'secret-value'.repeat(500),
+      }));
+      for (const i of items) spool.add('new', i);
+      spool.add('old', items[0]!);
+      const back = Array.from({ length: BUCKETS }, (_, b) => spool.read('new', b));
+      expect(Math.max(...back.map((b) => b.length))).toBeLessThan(200);
+      const byKey = (a: Item, b: Item) => (a.sk < b.sk ? -1 : 1);
+      expect(back.flat().sort(byKey)).toEqual([...items].sort(byKey));
+      expect(spool.read('old', bucketOf(items[0]!))).toEqual([items[0]]);
+      // Private, and unreadable without the key, which is only in this process.
+      const folder = join(dir, readdirSync(dir)[0]!);
+      expect(statSync(folder).mode & 0o077).toBe(0);
+      const files = readdirSync(folder);
+      expect(files.length).toBeGreaterThan(1);
+      for (const f of files) {
+        expect(statSync(join(folder, f)).mode & 0o077).toBe(0);
+        expect(readFileSync(join(folder, f)).includes('secret-value')).toBe(false);
+      }
+      spool.close();
+      expect(readdirSync(dir)).toEqual([]);
+    }));
+
+  it('refuses a file cut short, changed, or put in the place of another', () =>
+    inFolder((dir) => {
+      const spool = new Spool(dir);
+      const item = { pk: 'x', sk: 'LEDGER#1', text: 'v'.repeat(300_000) };
+      const bucket = bucketOf(item);
+      spool.add('new', item);
+      spool.add('new', item);
+      spool.add('old', item);
+      spool.add('old', item);
+      const file = (t: string) => join(dir, readdirSync(dir)[0]!, `${t}-${bucket}`);
+      const whole = readFileSync(file('new'));
+      expect(spool.read('new', bucket)).toHaveLength(2);
+      const changed = Buffer.from(whole);
+      changed[1000]! ^= 1;
+      const half = whole.length / 2;
+      const swapped = Buffer.concat([whole.subarray(half), whole.subarray(0, half)]);
+      for (const bad of [
+        whole.subarray(0, half),
+        whole.subarray(0, -1),
+        changed,
+        swapped,
+        readFileSync(file('old')),
+      ]) {
+        writeFileSync(file('new'), bad);
+        expect(() => spool.read('new', bucket)).toThrow();
+      }
+      spool.close();
+    }));
+
+  it("keeps an asset's items together, and spreads one asset's ledger", () => {
+    const id = '1'.padStart(26, '0');
+    const together: Item[] = [
+      { pk: `ASSET#${id}`, sk: 'HEAD' },
+      { pk: `ASSET#${id}`, sk: 'SRC#a#VALUES' },
+      { pk: `CHANGE#${id}`, sk: '000000000001#0' },
+      { pk: 'TYPE#vs', sk: `ASSET#${id}`, assetId: 'other' },
+      { pk: 'IDX#vs#x', sk: `=a#ASSET#${id}`, assetId: 'other' },
+      { pk: 'ID#k', sk: `ASSET#${id}` },
+      { pk: 'ID#k', sk: 'CLAIM', assetId: id },
+    ];
+    expect(new Set(together.map(bucketOf)).size).toBe(1);
+    const ledger = Array.from({ length: 500 }, (_, n) => ({
+      pk: `ASSET#${id}`,
+      sk: `LEDGER#${n}`,
+    }));
+    expect(new Set(ledger.map(bucketOf)).size).toBeGreaterThan(BUCKETS / 2);
   });
 });
 

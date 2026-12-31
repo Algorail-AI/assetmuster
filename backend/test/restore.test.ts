@@ -24,7 +24,6 @@ import { processTodo, type DecideDeps } from '../src/processing/decide.js';
 import { decisionObjectKey, reviewKey, type OccurrenceId } from '../src/processing/keys.js';
 import type { Decision } from '../src/processing/model.js';
 import { compareInventories, type Item } from '../src/rebuild/compare.js';
-import { tableProblems } from '../src/rebuild/proof.js';
 import { copyControl, type AttrMap, type ControlCopyReport } from '../src/rebuild/control-copy.js';
 import type { CallTimes } from '../src/rebuild/timing.js';
 import {
@@ -39,7 +38,13 @@ import type { SourceRecord } from '../src/store/types.js';
 import { createLogger, type Logger } from '../src/logging.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
-import { CLAIM, rebuildStep, FakeRestoreStore, inventoryItems } from './rebuild-fakes.js';
+import {
+  CLAIM,
+  rebuildStep,
+  FakeRestoreStore,
+  inventoryItems,
+  tableProblems,
+} from './rebuild-fakes.js';
 
 // A small record budget, so one deliberately large asset is published as a blocked envelope.
 vi.mock('../src/processing/model.js', async (original) => ({
@@ -1079,9 +1084,19 @@ describe('evidence restore: stops', () => {
   it('stops before anything is written when the control table was not copied', async () => {
     await process(observe('cmdb'));
     const { fresh, rs } = freshTables();
-    await stopsWith(rs, /holds no control copy for run r-1/);
+    const start = () =>
+      rebuildStep(
+        stepDeps(rs, 'observations', 1, () => RESERVE_MS + 1),
+        { action: 'start', runId: 'r-1' },
+      );
+    await expect(start()).rejects.toThrow(/holds no finished control copy for run r-1/);
     expect(rs.writes).toBe(0);
+    expect(rs.runs.size).toBe(0);
+    expect(rs.shardStates.size).toBe(0);
     expect(fresh.todos.size).toBe(0);
+    // Nothing is in the copy's way: it is made, and the same run then starts.
+    await copy(rs, controlSnapshot(store));
+    expect(await start()).toMatchObject({ phase: 'identity', awaiting: 'inventory' });
   });
 });
 
@@ -1135,6 +1150,12 @@ describe('evidence restore: stages and binding', () => {
     await expect(go()).rejects.toThrow(/cannot claim .* belongs to another run/);
     expect(rs.targetItems()).toEqual([theirs]);
     rs.target.clear();
+    // Nor is a table made again since the run began.
+    rs.tableId = 'another-table-id';
+    await expect(go()).rejects.toThrow(/deleted and made again/);
+    expect(rs.runs.get('r-1')).toMatchObject({ claimed: false });
+    expect(rs.targetItems()).toEqual([]);
+    rs.tableId = CLAIM.targetTableId;
     // Two shards at once: the loser finds the table claimed for its own run, and goes on.
     const claimRun = rs.claimRun.bind(rs);
     let contended = 0;
