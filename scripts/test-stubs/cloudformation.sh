@@ -23,7 +23,7 @@
 #   STUB_SETTINGS=JSON   the ingest and admin functions' settings, or denied
 #   STUB_WHEN=PATTERN STUB_DO=COMMANDS   run once, just before the first call that matches
 #   STUB_REMERGE, STUB_TODOSWEEP, STUB_PROJSWEEP, STUB_ARCHIVE   those functions' names (None: no
-#       such output); STUB_FUNCTION, STUB_PAUSED, STUB_SHARDS, STUB_MODE, STUB_STAGE   override an
+#       such output); STUB_FUNCTION, STUB_PAUSED, STUB_SHARDS, STUB_MODE, STUB_STAGE, STUB_PROTOCOL   override an
 #       output that otherwise follows the configuration
 #   STUB_DROPPED_TABLES   tables the storage stack once had and no longer holds
 
@@ -142,14 +142,14 @@ stub_cfn() {
     processing)
       outputs=$(jq -c --arg remerge "${STUB_REMERGE:-None}" --arg todo "${STUB_TODOSWEEP:-None}" --arg proj "${STUB_PROJSWEEP:-None}" \
         --arg archive "${STUB_ARCHIVE:-None}" --arg fn "${STUB_FUNCTION-muster-dev-rebuild}" --arg paused "${STUB_PAUSED:-}" \
-        --arg shards "${STUB_SHARDS:-}" --arg mode "${STUB_MODE:-}" --arg stage "${STUB_STAGE:-}" '
+        --arg shards "${STUB_SHARDS:-}" --arg mode "${STUB_MODE:-}" --arg stage "${STUB_STAGE:-}" --arg protocol "${STUB_PROTOCOL:-}" '
         def dflt($v): if . == "" then $v else . end;
         . as $c
         | {WorkerFunctionName: "muster-dev-processworker", Paused: ($paused | dflt(($c.processing.paused // false) | tostring)),
          RemergeFunctionName: $remerge, TodoSweepFunctionName: $todo, ProjectionSweepFunctionName: $proj, DecisionArchiveFunctionName: $archive}
         + if $c.rebuild.enabled != true then {} else
             {RebuildFunctionName: $fn, RebuildRoleName: "muster-dev-rebuild-role", RebuildTargetTable: "muster-dev-inventory-g\($c.rebuild.targetGeneration)",
-             RebuildShards: ($shards | dflt(($c.rebuild.shards // 32) | tostring)), RebuildMode: ($mode | dflt($c.rebuild.mode // "repair"))} end
+             RebuildShards: ($shards | dflt(($c.rebuild.shards // 32) | tostring)), RebuildMode: ($mode | dflt($c.rebuild.mode // "repair")), RebuildProtocol: ($protocol | dflt("2"))} end
         + if $c.rebuild.enabled != true or $c.rebuild.mode != "restore" then {} else
             {RestoreStage: ($stage | dflt($c.rebuild.restore.stage)),
              RestoreObservationsTable: ("muster-dev-observations" + if $c.rebuild.restore.observationsGeneration == 1 then "" else "-g\($c.rebuild.restore.observationsGeneration)" end),

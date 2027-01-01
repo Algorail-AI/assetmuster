@@ -8,6 +8,7 @@
  * inventory table and the run's own checkpoint item.
  */
 import type { IndexItem } from '../field-index.js';
+import type { Owner } from './claim.js';
 import type { ChangeItem } from '../processing/change-log.js';
 import type { BoundedObject } from '../store/bounded-object.js';
 import type { SourceRecord } from '../store/types.js';
@@ -25,6 +26,9 @@ export interface ScannedItem {
 }
 
 export type Cursor = Record<string, unknown>;
+
+/** Most ledger entries in one page, and so most pieces of evidence folded from memory at once. */
+export const LEDGER_PAGE = 32;
 
 export { MAX_OBJECT_BYTES } from '../store/bounded-object.js';
 
@@ -127,13 +131,30 @@ export interface RebuildStore {
   listReviews(month: string, cursor?: Cursor): Promise<{ items: ReviewItem[]; cursor?: Cursor }>;
   getRun(runId: string): Promise<unknown>;
   /**
-   * Write the run's checkpoint; with `expectedPhase`, only while the stored run is still in that
-   * phase (a new run is written unconditionally).
+   * Create the run's checkpoint, only where there is none. With `owner`, together with the target
+   * table's owner item, in one transaction, which also needs that to be absent.
    */
+  createRun(
+    runId: string,
+    run: Record<string, unknown>,
+    owner?: Owner,
+  ): Promise<'ok' | 'conflict' | 'contended'>;
+  /**
+   * A restore's claim of its target: replace exactly the unclaimed checkpoint read (its token,
+   * table id, phase and `updatedAt`, not stopped) with `run`, and create the owner item, in one
+   * transaction.
+   */
+  claimRun(
+    runId: string,
+    run: Record<string, unknown>,
+    owner: Owner,
+    read: { phase: string; updatedAt: string },
+  ): Promise<'ok' | 'conflict' | 'contended'>;
+  /** Write the run's checkpoint, only while the stored run is still in `expectedPhase`. */
   putRun(
     runId: string,
     run: Record<string, unknown>,
-    expectedPhase?: string,
+    expectedPhase: string,
   ): Promise<'ok' | 'conflict'>;
   /** One shard's checkpoint. */
   getShard(runId: string, shard: number): Promise<unknown>;
@@ -160,6 +181,10 @@ export interface RebuildStore {
   getLiveCurrent(assetId: string): Promise<Record<string, unknown> | undefined>;
 
   // ----- The fresh target inventory table (the only table it writes)
+  /** DynamoDB's own id of the table that has the target's name now. */
+  targetTableId(): Promise<string | undefined>;
+  /** Strong read of the target's owner item. */
+  getOwner(): Promise<unknown>;
   /**
    * Copy one change-log item unchanged: a standalone put, only where its key is absent. `exists`
    * when the key is taken; the runner then reads it back and compares.
@@ -183,13 +208,20 @@ export interface RebuildStore {
   ): Promise<'ok' | 'conflict'>;
   putTypeListing(assetType: string, assetId: string): Promise<void>;
   putLedger(assetId: string, entry: LedgerEntry): Promise<void>;
-  /** One page of an asset's ledger entries, in sort-key order. */
+  /**
+   * One page of an asset's ledger entries, in sort-key order: at most `LEDGER_PAGE`, because the
+   * run holds the evidence of every entry of a page in memory while it folds them.
+   */
   queryLedger(
     assetId: string,
     cursor?: Cursor,
   ): Promise<{ entries: LedgerEntry[]; cursor?: Cursor }>;
   setLedgerGen(assetId: string, sk: string, gen: number): Promise<void>;
-  /** Write a source view's three items whole. */
+  /**
+   * Write a source view's three items in one transaction. Any of them may be read back to go on
+   * folding, so what is read is always a view that was whole: with only some items new, a value
+   * could name an origin the stored view does not hold.
+   */
   putView(assetId: string, view: SourceView): Promise<void>;
   getAllViews(assetId: string): Promise<SourceView[]>;
   /** Write the head's identity and generations: `assignGen = foldedGen`, views folded. */

@@ -208,7 +208,7 @@ rewind i13 inventory-stage inventory; deployed_at i13 switch; run "$TMPD/cfg.jso
 [[ $rc -eq 2 && "$out" == *"not where run i13 left it"* ]] && unchanged && ok "the inventory stage does not run over another stage" || bad "inventory stage ($rc): $out"
 # A runner that does not answer is not taken for one that a switch begun before has removed.
 fresh_state; run "$TMPD/cfg.json" --run-id i17 --yes --until inventory; STUB_STATUS=error run "$TMPD/cfg.json" --run-id i17 --yes
-[[ $rc -eq 1 && "$out" == *"cannot read run i17's status"* ]] && unchanged && ok "nor is the switch deployed while the runner cannot be asked whether it is done" || bad "unread status ($rc): $out"
+[[ $rc -eq 1 && "$out" == *"cannot read run i17's record"* ]] && unchanged && ok "nor is the switch deployed while the runner cannot be asked whether it is done" || bad "unread status ($rc): $out"
 fresh_state; STUB_FAIL=freeze run "$TMPD/cfg.json" --run-id i5 --yes
 [[ $rc -eq 1 && "$(cat "$(state i5)/deployed")" == "base freeze" ]] && ok "a failed first deploy counts as begun" || bad "deployed record ($rc)"
 run "$TMPD/cfg.json" --run-id i5 --yes --until inventory; [[ $rc -eq 0 ]] && ok "and its run resumes" || bad "resume after a failed freeze ($rc): $out"

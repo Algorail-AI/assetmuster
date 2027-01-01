@@ -29,7 +29,6 @@ import type { CallTimes } from '../src/rebuild/timing.js';
 import {
   decisionKeyOfOccurrenceObject,
   RESERVE_MS,
-  rebuildStep,
   type RebuildDeps,
   type RunSummary,
   type Stage,
@@ -39,7 +38,13 @@ import type { SourceRecord } from '../src/store/types.js';
 import { createLogger, type Logger } from '../src/logging.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
-import { FakeRestoreStore, inventoryItems } from './rebuild-fakes.js';
+import {
+  CLAIM,
+  rebuildStep,
+  FakeRestoreStore,
+  inventoryItems,
+  tableProblems,
+} from './rebuild-fakes.js';
 
 // A small record budget, so one deliberately large asset is published as a blocked envelope.
 vi.mock('../src/processing/model.js', async (original) => ({
@@ -479,6 +484,11 @@ describe('evidence restore: acceptance', () => {
     const cmp = compareInventories(original.inventory, rs.targetItems(), { restore: true });
     expect(cmp.differences).toEqual([]);
     expect(cmp.equal).toBe(true);
+    expect(
+      tableProblems(rs.targetItems(), [...rs.runs.values()][0] as never, compiled),
+    ).toMatchObject({
+      problems: [],
+    });
     // History is not evidence: none is carried over, and each asset's history starts at the
     // restore, with what it holds now.
     expect(cmp.history.notCarried).toBeGreaterThan(0);
@@ -1074,9 +1084,19 @@ describe('evidence restore: stops', () => {
   it('stops before anything is written when the control table was not copied', async () => {
     await process(observe('cmdb'));
     const { fresh, rs } = freshTables();
-    await stopsWith(rs, /holds no control copy for run r-1/);
+    const start = () =>
+      rebuildStep(
+        stepDeps(rs, 'observations', 1, () => RESERVE_MS + 1),
+        { action: 'start', runId: 'r-1' },
+      );
+    await expect(start()).rejects.toThrow(/holds no finished control copy for run r-1/);
     expect(rs.writes).toBe(0);
+    expect(rs.runs.size).toBe(0);
+    expect(rs.shardStates.size).toBe(0);
     expect(fresh.todos.size).toBe(0);
+    // Nothing is in the copy's way: it is made, and the same run then starts.
+    await copy(rs, controlSnapshot(store));
+    expect(await start()).toMatchObject({ phase: 'identity', awaiting: 'inventory' });
   });
 });
 
@@ -1106,6 +1126,81 @@ describe('evidence restore: stages and binding', () => {
     const fin = await rebuildStep(d('inventory'), { action: 'continue', runId: 'r-1' });
     expect(fin).toMatchObject({ done: true, phase: 'done' });
     expect(fin.awaiting).toBeUndefined();
+  });
+
+  it('claims the target in the inventory stage only, once, whichever shard comes first', async () => {
+    await process(observe('cmdb'));
+    const { rs } = freshTables();
+    await copy(rs, controlSnapshot(store));
+    const d = (stage: Stage, remaining = RESERVE_MS + 1) => ({
+      ...stepDeps(rs, stage, 1, () => remaining),
+      sleep: async () => undefined,
+    });
+    await rebuildStep(d('observations'), { action: 'start', runId: 'r-1' });
+    expect(rs.runs.get('r-1')).toMatchObject({ claimed: false, phase: 'identity' });
+    expect(await rs.getOwner()).toBeUndefined();
+    const go = (action: 'continue' | 'status' = 'continue') =>
+      rebuildStep(d('inventory'), { action, runId: 'r-1' });
+    // A status changes nothing.
+    await go('status');
+    expect(rs.runs.get('r-1')).toMatchObject({ claimed: false });
+    // Another run holds the table.
+    const theirs = { pk: 'REBUILD#OWNER', sk: 'RUN', runId: 'other', ...CLAIM };
+    rs.target.set('REBUILD#OWNER\u0000RUN', theirs);
+    await expect(go()).rejects.toThrow(/cannot claim .* belongs to another run/);
+    expect(rs.targetItems()).toEqual([theirs]);
+    rs.target.clear();
+    // Nor is a table made again since the run began.
+    rs.tableId = 'another-table-id';
+    await expect(go()).rejects.toThrow(/deleted and made again/);
+    expect(rs.runs.get('r-1')).toMatchObject({ claimed: false });
+    expect(rs.targetItems()).toEqual([]);
+    rs.tableId = CLAIM.targetTableId;
+    // Two shards at once: the loser finds the table claimed for its own run, and goes on.
+    const claimRun = rs.claimRun.bind(rs);
+    let contended = 0;
+    rs.claimRun = async (...a) => {
+      if (contended++ < 2) return 'contended';
+      await claimRun(...a);
+      return 'conflict';
+    };
+    const s = await go();
+    expect(contended).toBe(3);
+    expect(s.done).toBe(true);
+    expect(await rs.getOwner()).toMatchObject({ runId: 'r-1', ...CLAIM });
+  });
+
+  it('settles a claim whose answer was lost, and gives up on one that never lands', async () => {
+    await process(observe('cmdb'));
+    const { rs } = freshTables();
+    await copy(rs, controlSnapshot(store));
+    const d = (stage: Stage) => ({
+      ...stepDeps(rs, stage, 1, () => RESERVE_MS + 1),
+      sleep: async () => undefined,
+    });
+    await rebuildStep(d('observations'), { action: 'start', runId: 'r-1' });
+    const go = () => rebuildStep(d('inventory'), { action: 'continue', runId: 'r-1' });
+    const claimRun = rs.claimRun.bind(rs);
+    let tries = 0;
+    rs.claimRun = async () => (tries++, 'contended');
+    await expect(go()).rejects.toThrow(/kept meeting other claims/);
+    expect(tries).toBe(6);
+    // Made again between two attempts: the next one claims nothing.
+    tries = 0;
+    rs.claimRun = async () => {
+      tries++;
+      rs.tableId = 'another-table-id';
+      return 'contended';
+    };
+    await expect(go()).rejects.toThrow(/deleted and made again/);
+    expect(tries).toBe(1);
+    expect(rs.targetItems()).toEqual([]);
+    rs.tableId = CLAIM.targetTableId;
+    rs.claimRun = async () => Promise.reject(new Error('denied'));
+    await expect(go()).rejects.toThrow('denied');
+    rs.claimRun = claimRun;
+    rs.loseNextClaim = true;
+    expect((await go()).done).toBe(true);
   });
 
   it('binds a run to its mode and to its fresh tables', async () => {
@@ -1212,6 +1307,20 @@ describe('control copy', () => {
     await expect(copyControl(ports([toAttrs({ pk: 'x' } as never)]).ports, 'r-1')).rejects.toThrow(
       /no string key/,
     );
+  });
+
+  it("leaves an earlier restore's copy markers behind, and keeps its run record", async () => {
+    const t = ports([
+      item('REBUILD#old', 'RUN', { phase: 'done' }),
+      item('REBUILD#old', 'CONTROLCOPY', { report: '{}' }),
+      item('REBUILD#old', 'CONTROLCOPY-STARTED'),
+    ]);
+    expect(await copyControl(t.ports, 'r-1')).toMatchObject({ copied: 1, setAsideCount: 0 });
+    expect([...t.fresh.keys()].sort()).toEqual([
+      'REBUILD#old|RUN',
+      'REBUILD#r-1|CONTROLCOPY',
+      'REBUILD#r-1|CONTROLCOPY-STARTED',
+    ]);
   });
 
   it('sets aside open reviews without a decision archive, or naming no occurrence', async () => {

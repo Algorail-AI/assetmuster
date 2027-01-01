@@ -21,6 +21,11 @@
  * **report** is recorded and the run carries on: a review without its parked decision, a parked
  * decision without its review, a to-do that already has a decision.
  *
+ * **One run owns a target table** (claim.ts). A repair's start creates the run and claims the target
+ * in one transaction; a restore's start creates an unclaimed run, since its observations stage may
+ * not touch the target, and its first inventory-stage invocation claims it. Every invocation then
+ * reads both records back and works only if they carry its caller's own token and table id.
+ *
  * An **evidence restore** (ADR-0018 section 5) runs the same machinery in restore mode, against
  * fresh generations of all three tables, in two stages. The observations stage (configuration,
  * then the evidence pass) puts every hot occurrence, still-hot decision and to-do back into the
@@ -63,6 +68,7 @@ import { loadOccurrence, readArchivedOccurrence } from '../processing/load.js';
 import { changeItems } from '../processing/change-log.js';
 import { blockedEnvelope, mergeRecord, targetKeyOf } from '../processing/merge.js';
 import {
+  MERGE_ENGINE_VERSION,
   MAX_CURRENT_RECORD_BYTES,
   MAX_RAW_SPELLINGS,
   type Decision,
@@ -83,6 +89,7 @@ import type {
   TypeListingEntry,
 } from './ports.js';
 import { addCalls, timed, type CallTimes } from './timing.js';
+import { parseClaim, RUN_VERSION, sameClaim, type Claim, type Owner } from './claim.js';
 
 export const PHASES = [
   'config',
@@ -137,6 +144,12 @@ export interface Report {
 /** The run's checkpoint, kept in the control table as `REBUILD#<runId>` / `RUN`. */
 export interface RunState {
   runId: string;
+  /** `RUN_VERSION`; and whose run it is, and the one table it may fill (claim.ts). */
+  version: number;
+  token: string;
+  targetTableId: string;
+  /** The target's owner item names this run. False in a restore until its inventory stage. */
+  claimed: boolean;
   /** `restore` for an evidence restore; absent for a repair rebuild. */
   mode?: 'restore';
   targetTable: string;
@@ -154,6 +167,8 @@ export interface RunState {
   /** The pointers at the start; the publish requires them unchanged. */
   schemaRevision?: string;
   registryVersion?: string;
+  /** The rules it publishes under, whole: those two and the merge engine that read them. */
+  targetKey?: string;
   /** Month of schema revision 1's activation; the review check also covers the month before. */
   reviewsFrom?: string;
   /**
@@ -243,6 +258,8 @@ export interface RebuildRequest {
   runId: string;
   /** The shard this invocation works as, 0 to shards - 1. Defaults to 0. */
   shard?: number;
+  /** The caller's claim; needed by `start` and `continue`. */
+  claim?: Claim;
 }
 
 export interface RunSummary {
@@ -275,6 +292,8 @@ export const IN_FLIGHT = 32;
 export const MAX_REPORTS = 50;
 /** Most shards a run may have (rebuild.shards). */
 export const MAX_SHARDS = 256;
+/** Attempts at claiming a table while other shards do, before the invocation fails. */
+const CLAIM_ATTEMPTS = 6;
 /** Attempts at one contended publish before the invocation fails and is retried. */
 const PUBLISH_ATTEMPTS = 10;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -318,16 +337,20 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
   const shard = req.shard ?? 0;
   if (!Number.isInteger(shard) || shard < 0 || shard >= deps.shards)
     throw new Error(`shard must be an integer from 0 to ${deps.shards - 1}`);
-  const existing = await deps.store.getRun(req.runId);
-  let run: RunState;
+  const claim = parseClaim(req.claim);
+  if (!claim && req.action !== 'status')
+    throw new Error('a run is started and continued with a claim: its token and table id');
+  let existing = await deps.store.getRun(req.runId);
   if (req.action === 'start') {
-    if (existing !== undefined) throw new Error(`run ${req.runId} already exists; continue it`);
     if (shard !== 0) throw new Error('a run is started by shard 0');
     if (deps.restore && deps.restore.stage !== 'observations')
       throw new Error('a restore is started by a runner deployed in its observations stage');
     const now = deps.now().toISOString();
-    run = {
+    const fresh: RunState = {
       runId: req.runId,
+      version: RUN_VERSION,
+      ...claim!,
+      claimed: !deps.restore,
       ...(deps.restore
         ? {
             mode: 'restore' as const,
@@ -346,35 +369,79 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
       reports: [],
       reportCount: 0,
     };
-    await deps.store.putRun(run.runId, run as unknown as Record<string, unknown>);
-  } else {
-    if (existing === undefined) throw new Error(`run ${req.runId} does not exist`);
-    run = checkRun(existing, req.runId);
-    if (run.targetTable !== deps.targetTable)
+    // Whatever the answer, or with none, what is stored decides: another caller's run is refused,
+    // and this caller's own, from a start whose answer was lost, goes on.
+    let failed: unknown;
+    let answer: string | undefined;
+    if (existing === undefined) {
+      // Both before the first write. The caller read the table's id some time ago, and a claim with
+      // an id that is gone would take the table that has its name now. And a restore's record in a
+      // control table still to be copied into would make that copy refuse the table.
+      if (!deps.restore) await sameTable(deps, fresh);
+      else if (!(await controlCopied(deps, req.runId)))
+        throw new Error(
+          `${deps.restore.controlTable} holds no finished control copy for run ${req.runId}; copy the control table first`,
+        );
+      try {
+        answer = await deps.store.createRun(
+          fresh.runId,
+          fresh as unknown as Record<string, unknown>,
+          deps.restore ? undefined : ownerOfRun(fresh, now),
+        );
+      } catch (err) {
+        failed = err;
+      }
+      existing = await deps.store.getRun(req.runId);
+    }
+    if (existing === undefined) {
+      if (failed) throw failed;
       throw new Error(
-        `run ${req.runId} fills ${run.targetTable}, but this deployment's target is ${deps.targetTable}`,
+        answer === 'contended'
+          ? `another request was claiming ${deps.targetTable}; try again`
+          : `${deps.targetTable} belongs to another run; a rebuild needs a fresh table`,
       );
-    if (run.shards !== deps.shards)
-      throw new Error(
-        `run ${req.runId} has ${run.shards} shards, but this deployment runs ${deps.shards}`,
-      );
-    const mode: Mode = deps.restore ? 'restore' : 'repair';
-    if ((run.mode ?? 'repair') !== mode)
-      throw new Error(
-        `run ${req.runId} is a ${run.mode ?? 'repair'}, but this runner is a ${mode}`,
-      );
-    if (
-      deps.restore &&
-      (run.observationsTable !== deps.restore.observationsTable ||
-        run.controlTable !== deps.restore.controlTable)
-    )
-      throw new Error(
-        `run ${req.runId} restores into ${run.observationsTable} and ${run.controlTable}, but this deployment's are ${deps.restore.observationsTable} and ${deps.restore.controlTable}`,
-      );
+    }
+    const there = existing as Partial<RunState>;
+    if (there.token !== claim!.token)
+      throw new Error(`run ${req.runId} already exists, and another caller started it`);
   }
-  if (req.action === 'status' || run.stopped || run.phase === 'done') return summary(run, deps);
+  if (existing === undefined) throw new Error(`run ${req.runId} does not exist`);
+  let run = checkRun(existing, req.runId);
+  if (claim && !sameClaim(run, claim))
+    throw new Error(
+      run.token === claim.token
+        ? `run ${req.runId} fills table ${run.targetTableId}, but the table there now is ${claim.targetTableId}: it was deleted and made again`
+        : `run ${req.runId} was started by another caller; only the one that started it can continue it`,
+    );
+  if (run.targetTable !== deps.targetTable)
+    throw new Error(
+      `run ${req.runId} fills ${run.targetTable}, but this deployment's target is ${deps.targetTable}`,
+    );
+  if (run.shards !== deps.shards)
+    throw new Error(
+      `run ${req.runId} has ${run.shards} shards, but this deployment runs ${deps.shards}`,
+    );
+  const mode: Mode = deps.restore ? 'restore' : 'repair';
+  if ((run.mode ?? 'repair') !== mode)
+    throw new Error(`run ${req.runId} is a ${run.mode ?? 'repair'}, but this runner is a ${mode}`);
+  if (
+    deps.restore &&
+    (run.observationsTable !== deps.restore.observationsTable ||
+      run.controlTable !== deps.restore.controlTable)
+  )
+    throw new Error(
+      `run ${req.runId} restores into ${run.observationsTable} and ${run.controlTable}, but this deployment's are ${deps.restore.observationsTable} and ${deps.restore.controlTable}`,
+    );
+  if (req.action === 'status' || run.stopped || run.phase === 'done') {
+    // What a claimed run did is in the table it claimed: never answer for another. An unclaimed
+    // restore has nothing there yet, and the observations stage cannot look.
+    if (run.claimed && deps.restore?.stage !== 'observations') await ownsTarget(deps, run);
+    return summary(run, deps);
+  }
   // A restore phase of the other stage: nothing for this deployment to do.
   if (awaiting(run, deps)) return summary(run, deps);
+  // The observations stage has no access to the target; every other run holds it before it works.
+  if (deps.restore?.stage !== 'observations') run = await holdTarget(deps, run);
 
   const log = deps.log.child({ runId: run.runId, shard });
   // One invocation per shard at a time: claim the shard until this invocation's deadline, by
@@ -491,6 +558,77 @@ export async function rebuildStep(deps: RebuildDeps, req: RebuildRequest): Promi
   };
 }
 
+const ownerOfRun = (run: RunState, claimedAt: string): Owner => ({
+  runId: run.runId,
+  token: run.token,
+  targetTableId: run.targetTableId,
+  claimedAt,
+});
+
+/**
+ * Make sure this run owns the target table, claiming it first for a restore that has not. The
+ * records decide, not the answer to a write: many shards claim at the same moment, and an answer
+ * can be lost.
+ */
+async function holdTarget(deps: RebuildDeps, read: RunState): Promise<RunState> {
+  let run = read;
+  for (let attempt = 1; !run.claimed; attempt++) {
+    // Right before each attempt, not once for all: the table can be made again in between. A
+    // transaction names its table and cannot ask for its id, so this is as near as it gets, and
+    // the check after the claim refuses what happened in the moment between.
+    await sameTable(deps, run);
+    const now = deps.now().toISOString();
+    const claimed: RunState = { ...run, claimed: true, updatedAt: now };
+    let failed: unknown;
+    let answer: string | undefined;
+    try {
+      answer = await deps.store.claimRun(
+        run.runId,
+        claimed as unknown as Record<string, unknown>,
+        ownerOfRun(run, now),
+        { phase: run.phase, updatedAt: run.updatedAt },
+      );
+    } catch (err) {
+      failed = err;
+    }
+    run = checkRun(await deps.store.getRun(run.runId), run.runId);
+    if (run.claimed) break;
+    if (failed) throw failed;
+    if (answer !== 'contended')
+      throw new Error(
+        `run ${run.runId} cannot claim ${run.targetTable}: it belongs to another run, or the run changed`,
+      );
+    if (attempt >= CLAIM_ATTEMPTS)
+      throw new Error(`run ${run.runId} kept meeting other claims; retry the invocation`);
+    await (deps.sleep ?? sleep)(Math.min(1000, 20 * 2 ** attempt) + Math.random() * 20);
+  }
+  await ownsTarget(deps, run);
+  return run;
+}
+
+/** The table that has the target's name now is the very one the run is for (claim.ts). */
+async function sameTable(deps: RebuildDeps, run: RunState): Promise<void> {
+  if ((await deps.store.targetTableId()) !== run.targetTableId)
+    throw new Error(
+      `${run.targetTable} is not the table run ${run.runId} is for: it was deleted and made again`,
+    );
+}
+
+/** The target is the table the run claimed, and names the run as its owner. Reads only. */
+async function ownsTarget(deps: RebuildDeps, run: RunState): Promise<void> {
+  await sameTable(deps, run);
+  const raw = await deps.store.getOwner();
+  const owner = parseClaim(raw);
+  if (!owner || (raw as Partial<Owner>).runId !== run.runId || !sameClaim(owner, run))
+    throw new Error(
+      `${run.targetTable} does not name run ${run.runId} as its owner: the table was made again, or another run holds it`,
+    );
+}
+
+/** The control copy (control-copy.ts) wrote its last item: it finished, and was checked. */
+const controlCopied = async (deps: RebuildDeps, runId: string) =>
+  !!(await deps.restore!.store.getControlItem({ pk: `REBUILD#${runId}`, sk: 'CONTROLCOPY' }));
+
 /** The stage a restore waits for, when its current phase is not this deployment's stage. */
 function awaiting(run: RunState, deps: RebuildDeps): Stage | undefined {
   if (!deps.restore || run.phase === 'done') return undefined;
@@ -537,10 +675,16 @@ function profiled(deps: RebuildDeps, s: ShardState): RebuildDeps {
 /** The checkpoints are this module's own items, but they are still read back with care. */
 function checkRun(raw: unknown, runId: string): RunState {
   const s = raw as Partial<RunState>;
+  if (typeof raw === 'object' && raw !== null && s.version !== RUN_VERSION)
+    throw new Error(
+      `run ${runId} was started by another version of the rebuild, and cannot go on with this one`,
+    );
   if (
     typeof raw !== 'object' ||
     raw === null ||
     s.runId !== runId ||
+    !parseClaim(s) ||
+    typeof s.claimed !== 'boolean' ||
     typeof s.targetTable !== 'string' ||
     typeof s.cutoff !== 'string' ||
     !Number.isInteger(s.shards) ||
@@ -690,10 +834,7 @@ type PhaseEnd = (run: RunState, shards: ShardState[]) => Promise<void> | void;
 
 const config: Runner = async (deps, run, s) => {
   // A restore reads its configuration from the fresh control copy, made before the run.
-  if (
-    deps.restore &&
-    !(await deps.restore.store.getControlItem({ pk: `REBUILD#${run.runId}`, sk: 'CONTROLCOPY' }))
-  )
+  if (deps.restore && !(await controlCopied(deps, run.runId)))
     throw new StopRun(
       `${deps.restore.controlTable} holds no control copy for run ${run.runId}; copy the control table first`,
     );
@@ -726,6 +867,7 @@ const configEnd: PhaseEnd = (run, shards) => {
   const c = shards[0]!.config!;
   run.schemaRevision = c.schemaRevision;
   run.registryVersion = c.registryVersion;
+  run.targetKey = targetKeyOf(c.schemaRevision, c.registryVersion);
   run.reviewsFrom = c.reviewsFrom;
 };
 
@@ -1573,7 +1715,10 @@ interface FoldProgress {
 /**
  * Fold an asset's whole ledger directly into its source views, without pending markers. Folding
  * is order-independent, so the result equals the worker's. Generations are housekeeping, numbered
- * in ledger order. A long ledger is resumed from its checkpoint, with the views written so far.
+ * in ledger order. The evidence of one page (`LEDGER_PAGE` entries) is loaded, folded and dropped
+ * before the next. A long ledger is resumed from its checkpoint, with the views in the table: those
+ * written so far, or by an attempt that got further and was lost. Folding an entry again changes
+ * nothing, but a view must be whole to be read back, so each is written whole or not at all.
  */
 const views: Runner = async (deps, run, s) =>
   overAssets(deps, run, s, async (assetId, assetType) => {
@@ -1703,9 +1848,14 @@ const history: Runner = async (deps, run, s) =>
 const publish: Runner = async (deps, run, s) => {
   const { store } = deps;
   const schema = await activeSchema(deps, run.schemaRevision!);
-  if (!schema) throw new StopRun(`the active schema revision ${run.schemaRevision} is missing`);
+  if (!schema) throw new StopRun("the run's schema revision is missing");
   const pointers = { schemaRevision: run.schemaRevision!, registryVersion: run.registryVersion! };
+  // Neither message repeats the record's own text: damaged, it could hold any value.
   const targetKey = targetKeyOf(pointers.schemaRevision, pointers.registryVersion);
+  if (run.targetKey !== targetKey)
+    throw new StopRun(
+      `the run did not begin under the rules this deployment merges under (${MERGE_ENGINE_VERSION})`,
+    );
   return overAssets(deps, run, s, async (assetId, assetType) => {
     const head = await store.getHead(assetId);
     if (!head) throw new StopRun(`asset ${assetId} is listed but has no head`);

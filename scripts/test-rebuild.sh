@@ -25,9 +25,8 @@ case "$*" in
   *get-caller-identity*) echo "${STUB_ACCOUNT:-123456789012}" ;;
   "cloudformation describe-stacks "*|"cloudformation list-stack-resources "*|"cloudformation get-template "*) stub_cfn "$@" ;;
   *list-tags-of-resource*) printf '%s\t%s\n' "${STUB_TAG_TARGET:-None}" "${STUB_TAG_STACK:-None}" ;;
-  *list-tags-log-group*) printf '%s\t%s\n' "${STUB_LOG_STACK:-None}" "${STUB_LOG_LOGICAL:-None}" ;;
   *list-event-source-mappings*"[0].State "*) echo "${STUB_STATE:-Disabled}" ;;
-  *list-event-source-mappings*) printf '%s\t%s\n' "${STUB_STATE:-Disabled}" "${STUB_MODIFIED:-2020-01-01T00:00:00.000+00:00}" ;;
+  *list-event-source-mappings*) printf '%s\t%s\n' "${STUB_STATE:-Disabled}" "${STUB_MODIFIED-2020-01-01T00:00:00.000+00:00}" ;;
   *get-function-concurrency*projectionsweep*) echo "${STUB_PROJSWEEP_RESERVED:-0}" ;;
   *describe-stack-resources*projectionsweep*) printf 'UPDATE_COMPLETE\t%s\n' "${STUB_PROJSWEEP_CHANGED:-2020-01-01T00:00:00.000+00:00}" ;;
   *get-metric-statistics*projectionsweep*) echo "${STUB_PROJSWEEP_BUSY:-0.0}" ;;
@@ -47,14 +46,30 @@ case "$*" in
     changed=${STUB_TODOSWEEP_CHANGED:-2020-01-01T00:00:00.000+00:00}
     [[ $n -gt 1 && -n "${STUB_TODOSWEEP_CHANGED_AFTER:-}" ]] && changed=$STUB_TODOSWEEP_CHANGED_AFTER
     printf '%s\t%s\n' "${STUB_TODOSWEEP_STATUS:-UPDATE_COMPLETE}" "$changed" ;;
+  *describe-stack-resources*"muster-dev-rebuild'"*)
+    printf '%s\t%s\n' "${STUB_RUNNER_STATUS:-UPDATE_COMPLETE}" "$(cat "$TMPD_STUB/runner-changed" 2>/dev/null || echo "${STUB_RUNNER_CHANGED:-2020-01-01T00:00:00.000+00:00}")" ;;
   *describe-stack-resources*) printf 'UPDATE_COMPLETE\t2020-01-01T00:00:00.000+00:00\n' ;;
+  *get-function-concurrency*"muster-dev-rebuild "*) cat "$TMPD_STUB/runner" 2>/dev/null || echo "${STUB_RUNNER_RESERVED:-1}" ;;
+  *put-function-concurrency*"muster-dev-rebuild "*)
+    # STUB_NO_STOP: AWS answers, and nothing changes. STUB_RESTARTED: someone sets it again meanwhile.
+    n=${STUB_RESTARTED:-$(sed 's/.*--reserved-concurrent-executions \([0-9]*\).*/\1/' <<<"$*")}
+    [[ -n "${STUB_NO_STOP:-}" ]] || echo "$n" > "$TMPD_STUB/runner" ;;
   *get-function-concurrency*) echo "${STUB_RESERVED:-0}" ;;
   *NumberOfObjects*) echo "${STUB_OBJECTS:-10.0}" ;;
   *"s3api list-objects-v2"*) [[ "$*" == *"--expected-bucket-owner 123456789012"* ]] || { echo "AccessDenied: no expected bucket owner" >&2; exit 254; }; printf '%b\n' "${STUB_LISTED:-7}" ;;
   *get-metric-statistics*remerge*) echo "${STUB_REMERGE_BUSY:-0.0}" ;;
   *get-metric-statistics*todosweep*) echo "${STUB_TODOSWEEP_BUSY:-0.0}" ;;
   *get-metric-statistics*) echo "${STUB_BUSY:-0.0}" ;;
-  *"dynamodb get-item"*) [[ -n "${STUB_RUN_EXISTS:-}" ]] && echo "{\"Item\":{\"phase\":{\"S\":\"views\"},\"shards\":{\"N\":\"${STUB_RUN_SHARDS:-1}\"}}}" || echo '{}' ;;
+  *"dynamodb get-item"*"REBUILD#"*)
+    # STUB_RUN_EXISTS: the run's record, as this caller's receipt has it unless told otherwise.
+    # STUB_RUN_LATE: only from the second read on, as after a start whose answer was lost.
+    n=$(($(cat "$TMPD_STUB/runs" 2>/dev/null || echo 0) + 1)); echo "$n" > "$TMPD_STUB/runs"
+    [[ -n "${STUB_RUN_EXISTS:-}" || ( -n "${STUB_RUN_LATE:-}" && $n -gt 1 ) ]] || { [[ -n "${STUB_RUN_NOTHING:-}" ]] || echo '{}'; exit 0; }
+    [[ -z "${STUB_RUN_TWICE:-}" ]] || echo '{}'
+    [[ -z "${STUB_RUN_RAW:-}" ]] || { echo "$STUB_RUN_RAW"; exit 0; }
+    jq -cn --arg t "${STUB_RUN_TOKEN:-$(jq -r .token "$MUSTER_REBUILD_STATE"/*/claim.json 2>/dev/null)}" --arg v "${STUB_RUN_VERSION:-2}" \
+      --arg s "${STUB_RUN_SHARDS:-1}" --arg p "${STUB_RUN_PHASE:-views}" '{Item: ({phase: {S: $p}, shards: {N: $s}, token: {S: $t},
+        reports: {L: [{M: {kind: {S: "orphaned-review"}, detail: {S: "R0"}}}]}} + (if $v == "none" then {} else {version: {N: $v}} end))}' ;;
   *"dynamodb scan"*) echo "${STUB_TARGET_COUNT:-0}" ;;
   *describe-table*Table.TableArn*)
     # smoke-rebuild's check for a target table an earlier cycle left behind.
@@ -62,6 +77,7 @@ case "$*" in
     name=$(sed 's/.*--table-name \([^ ]*\).*/\1/' <<<"$*")
     [[ -n "${STUB_TARGET_LEFT:-}" ]] && { echo "arn:aws:dynamodb:example-region-1:123456789012:table/muster-dev-inventory-g2"; exit 0; }
     echo "An error occurred (ResourceNotFoundException) when calling the DescribeTable operation: Requested resource not found: Table: ${STUB_GONE_TARGET:-$name} not found" >&2; exit 254 ;;
+  *describe-table*Table.TableId*) cat "$TMPD_STUB/table-id" 2>/dev/null || echo "${STUB_TABLE_ID-11111111-2222-3333-4444-555555555555}" ;;
   *describe-table*Table.TableStatus*)
     source "$TEST_STUBS/cloudformation.sh"
     name=$(sed 's/.*--table-name \([^ ]*\).*/\1/' <<<"$*"); ! stub_tables | grep -qxF "$name" || { echo ACTIVE; exit 0; }
@@ -80,6 +96,8 @@ case "$*" in
       done) if [[ $n -lt 2 ]]; then echo '{"phase":"identity","done":false,"counts":{},"reports":[],"reportCount":0}' > "$out"
             else echo '{"phase":"done","done":true,"counts":{"assets":3},"reports":[{"kind":"orphaned-review","detail":"R1"}],"reportCount":1}' > "$out"; fi
             echo '{"StatusCode":200}' ;;
+      nothing) : > "$out"; echo '{"StatusCode":200}' ;;
+      twice) echo '{"phase":"done","done":true,"reports":[],"reportCount":0}{"phase":"done","done":true,"reports":[],"reportCount":0}' > "$out"; echo '{"StatusCode":200}' ;;
       awaiting) if [[ $n -lt 2 ]]; then echo '{"phase":"config","done":false,"counts":{},"reports":[],"reportCount":0}' > "$out"
             else echo '{"phase":"identity","done":false,"awaiting":"inventory","counts":{},"reports":[{"kind":"parked-without-review","detail":"P1"}],"reportCount":1}' > "$out"; fi
             echo '{"StatusCode":200}' ;;
@@ -104,8 +122,25 @@ source "$TEST_STUBS/cloudformation.sh"
 if [[ "$*" == *check-config.ts* ]]; then
   echo "CHECK $*" >> "$AWS_LOG"; [[ "${STUB_CHECK_RC:-0}" == 0 ]] || echo "${*: -1}: namePrefix is not valid"; exit "${STUB_CHECK_RC:-0}"
 fi
+# Asked for nothing, the comparison only says how it is used: rebuild.sh checks that it can run.
+if [[ "$*" == *compare-cli.ts ]]; then
+  [[ -z "${STUB_NO_COMPARE:-}" ]] || exit 1
+  echo "usage: compare-cli.ts <region>"; exit 2
+fi
 call="PNPM ${MUSTER_CONFIG:+$(basename "$MUSTER_CONFIG") }$*"
 echo "$call" >> "$AWS_LOG"; stub_when "$call"
+if [[ "$*" == *compare-cli.ts* ]]; then
+  [[ -z "${STUB_COMPARE_ERR:-}" ]] || { echo "$STUB_COMPARE_ERR" >&2; exit 1; }
+  # STUB_COMPARE_RAW: exactly this text; otherwise the answer names the run and table asked about.
+  # STUB_COMPARE_FULL: nothing more can be written to its compare.err, as on a full disk.
+  [[ -z "${STUB_COMPARE_FULL:-}" ]] || ln -sf /dev/full "$STUB_COMPARE_FULL/compare.err"
+  [[ -z "${STUB_COMPARE_RAW+set}" ]] || { printf '%s' "$STUB_COMPARE_RAW"; exit "${STUB_COMPARE_RC:-0}"; }
+  about=$(jq -cn --arg a "$*" '($a | capture("(?<t>[^ ]+)( --restore)? --control")).t as $t
+    | {runId: ($a | capture("--run-id (?<r>[^ ]+)")).r, rebuilt: (if $t == "--restore" then ($a | capture("--rebuilt-only (?<t>[^ ]+)")).t else $t end),
+       targetTableId: "11111111-2222-3333-4444-555555555555"}')
+  echo "${STUB_COMPARE:-{\"equal\":true,\"problemCount\":0,\"items\":{\"new\":3\},\"indexEntries\":2,\"olderRules\":0,\"history\":{\"copied\":0\}\}}" | jq -c --argjson r "$about" '{run: $r} + .'
+  exit "${STUB_COMPARE_RC:-0}"
+fi
 [[ "$*" != *"cdk synth"* || "${STUB_SYNTH_FAIL:-}" != "$(basename "$MUSTER_CONFIG" .json)" ]] || exit 1
 if [[ "$*" == *"cdk deploy"* ]]; then
   cp "$MUSTER_CONFIG" "$DEPLOYED/storage.json"
@@ -116,21 +151,39 @@ if [[ "$*" == *"cdk deploy"* ]]; then
 fi
 exit 0
 EOF
-printf '#!/usr/bin/env bash\nexit 0\n' > "$TMPD/bin/sleep"
+cat > "$TMPD/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+echo "SLEEP $*" >> "$AWS_LOG"
+# STUB_ASLEEP: what happens during a long wait. STUB_WOKEN=SECONDS: a wait that long is cut short.
+[[ -z "${STUB_ASLEEP:-}" || $1 -lt 850 ]] || eval "$STUB_ASLEEP"
+[[ -z "${STUB_WOKEN:-}" || $1 -lt $STUB_WOKEN ]] || exit 1
+EOF
+# With OLD_JQ, jq as before version 1.7: `-e` calls it a success when there was no input at all.
+REAL_JQ=$(command -v jq); export REAL_JQ
+cat > "$TMPD/bin/jq" <<'EOF'
+#!/usr/bin/env bash
+"$REAL_JQ" "$@"; rc=$?
+[[ -n "${OLD_JQ:-}" && $rc -eq 4 ]] && exit 0
+exit $rc
+EOF
+chmod +x "$TMPD/bin/jq"
 chmod +x "$TMPD/bin/aws" "$TMPD/bin/pnpm" "$TMPD/bin/sleep"
 mkdir -p "$TMPD/stubstate"
 export PATH="$TMPD/bin:$PATH" AWS_LOG="$TMPD/aws.log" INVOKES="$TMPD/invokes" TMPD_STUB="$TMPD/stubstate"
 # What is deployed follows the configuration a test starts from (test-stubs/cloudformation.sh).
 export DEPLOYED="$TMPD/deployed" UNKNOWN="$TMPD/unknown-calls" TEST_STUBS="$HERE/test-stubs"
 export STUB_REMERGE=muster-dev-remerge STUB_TODOSWEEP=muster-dev-todosweep STUB_PROJSWEEP=muster-dev-projectionsweep
+export MUSTER_REBUILD_STATE="$TMPD/state"
 mkdir -p "$DEPLOYED"
 cfg() { # cfg ENVIRONMENT [jq-edit]
   jq -n --arg e "$1" '{namePrefix: "muster", environment: $e, region: "example-region-1", account: "123456789012",
     removalPolicy: "destroy", processing: {enabled: true, paused: true}, rebuild: {enabled: true, targetGeneration: 2, shards: 1}}' |
     jq "${2:-.}" > "$TMPD/cfg.json"
 }
+# KEEP=1: the run folders of the test before are still there.
 run() {
   rm -f "$INVOKES" "$TMPD_STUB"/*; : > "$AWS_LOG"
+  [[ -n "${KEEP:-}" ]] || rm -rf "$MUSTER_REBUILD_STATE"
   tee "$DEPLOYED"/{storage,ingestion,archive,processing}.json < "$TMPD/cfg.json" > /dev/null
   out=$(bash "$SCRIPT" "$@" 2>&1); rc=$?
 }
@@ -184,8 +237,16 @@ STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_RESERVED_AFTER=1 run "$TMPD
 STUB_TODOSWEEP_CHANGED=$(date -u +%s) STUB_TODOSWEEP_CHANGED_AFTER=$(($(date -u +%s) + 5)) run "$TMPD/cfg.json"
 [[ $rc -eq 2 && "$out" == *"to-do sweep changed during the wait"* && ! -f "$INVOKES" ]] &&
   ok "a to-do sweep changed by a deploy during the wait is refused" || bad "sweep changed during wait ($rc)"
-STUB_TODOSWEEP=None run "$TMPD/cfg.json"
-[[ $rc -eq 0 ]] && ! grep -q 'todosweep' "$AWS_LOG" && ok "a deployment without the to-do sweep skips its checks" || bad "no sweep ($rc)"
+for name in "REMERGE re-merge pass" "TODOSWEEP to-do sweep" "PROJSWEEP projection sweep"; do
+  out=$(export "STUB_${name%% *}=None"; run "$TMPD/cfg.json"; echo "$out"; exit $rc); rc=$?
+  [[ $rc -eq 2 && "$out" == *"does not name its ${name#* }"* && ! -f "$INVOKES" ]] &&
+    ok "a stack that does not name its ${name#* } is refused, not taken for one without it" || bad "no ${name#* } ($rc): $out"
+done
+for t in "" None yesterday; do
+  STUB_MODIFIED="$t" run "$TMPD/cfg.json"
+  [[ $rc -eq 2 && "$out" == *"cannot read when the mapping was disabled"* && ! -f "$INVOKES" ]] &&
+    ok "a pause time of '$t' is refused, not read as some other time" || bad "pause time '$t' ($rc): $out"
+done
 # The projection sweep (#75) is quiesced like the to-do sweep.
 STUB_PROJSWEEP_RESERVED=1 run "$TMPD/cfg.json"
 [[ $rc -eq 2 && "$out" == *"projection sweep's reserved concurrency is 1"* && ! -f "$INVOKES" ]] && ok "a projection sweep that may still run is refused" || bad "projection reserved ($rc)"
@@ -193,8 +254,6 @@ STUB_PROJSWEEP_BUSY=1.0 run "$TMPD/cfg.json"
 [[ $rc -eq 2 && "$out" == *"projection sweep ran in the last"* && ! -f "$INVOKES" ]] && ok "a recently busy projection sweep is refused" || bad "projection busy ($rc)"
 STUB_PROJSWEEP_CHANGED=$(date -u +%s) run "$TMPD/cfg.json"
 [[ $rc -eq 0 && "$out" == *"16 minutes after the projection sweep was paused"* ]] && ok "waits until 16 minutes after the projection sweep was paused" || bad "projection wait ($rc): $out"
-STUB_PROJSWEEP=None run "$TMPD/cfg.json"
-[[ $rc -eq 0 ]] && ! grep -q 'projectionsweep' "$AWS_LOG" && ok "a deployment without the projection sweep skips its checks" || bad "no projection sweep ($rc)"
 # The drain (ADR-0017 section 13, step 3): a repair rebuild starts only once every decision is in S3.
 run "$TMPD/cfg.json"
 [[ $rc -eq 0 && "$out" == *"every decision is in S3"* ]] && grep -q "scan.*--index-name byArchivePending.*begins_with(archivePending, :s)" "$AWS_LOG" &&
@@ -216,23 +275,188 @@ STUB_OBJECTS=-1 run "$TMPD/cfg.json"; [[ "$out" == *"at most 1000 decisions"* ]]
 STUB_OBJECTS=-1 STUB_ITEMS=5 STUB_LISTED='1000\n1' run "$TMPD/cfg.json"; [[ "$out" == *"at most 1001 decisions"* ]] && ok "a listing over several pages adds up its page counts" || bad "multi-page listing: $out"
 
 run "$TMPD/cfg.json" --run-id r1
-[[ $rc -eq 0 && "$out" == *"done."* && "$out" == *"report orphaned-review: R1"* && $(wc -l < "$INVOKES") == 2 ]] && ok "invokes until done and prints reports" || bad "done ($rc): $out"
+[[ $rc -eq 0 && "$out" == *"done."* && "$out" == *"report orphaned-review: R1"* && "$out" == *"proven: muster-dev-inventory-g2"*"equals muster-dev-inventory-g1"* && $(wc -l < "$INVOKES") == 2 ]] && ok "invokes until done and prints reports" || bad "done ($rc): $out"
 grep -q '"action":"start","runId":"r1","shard":0' "$AWS_LOG" && grep -q '"action":"continue","runId":"r1","shard":0' "$AWS_LOG" &&
   ok "starts, then continues the same run" || bad "actions"
-STUB_RUN_EXISTS=1 run "$TMPD/cfg.json" --run-id r1
+KEEP=1 STUB_RUN_EXISTS=1 run "$TMPD/cfg.json" --run-id r1
 [[ $rc -eq 0 && "$out" == *"resuming run r1 at phase views"* ]] && ! grep -q '"action":"start"' "$AWS_LOG" && ! grep -q 'dynamodb scan.*--table-name muster-dev-inventory-g2' "$AWS_LOG" &&
   ok "resumes an existing run without the fresh-table check" || bad "resume ($rc)"
+run "$TMPD/cfg.json" --run-id r1 # leaves r1's receipt for the tests below
 STUB_INVOKE=stopped run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"STOPPED in phase identity: claimed twice"* ]] && ok "a stopped run exits 1 with its reason" || bad "stopped ($rc)"
 STUB_INVOKE=error run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"boom"* && "$out" == *"giving up"* && $(wc -l < "$INVOKES") == 4 ]] && ok "retries a failing start, then gives up" || bad "error ($rc)"
 STUB_INVOKE=later-error run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"shard 0 failed (4 in a row): shard boom"* && "$out" == *"giving up"* && $(wc -l < "$INVOKES") == 5 ]] && ok "retries a failing shard each round, then gives up" || bad "shard error ($rc): $out"
+for how in nothing twice; do
+  OLD_JQ=1 STUB_INVOKE=$how run "$TMPD/cfg.json"; [[ $rc -eq 1 && "$out" == *"giving up"* && "$out" != *"done."* ]] && ok "an answer that is $how is a failed invocation" || bad "answer $how ($rc): $out"
+done
+for p in None 1 3; do
+  STUB_PROTOCOL=$p run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"of another version than this script"* && ! -f "$INVOKES" ]] && ok "a deployed runner of another version ($p) is never asked for anything" || bad "protocol $p ($rc): $out"
+done
 STUB_SHARDS=2 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"deployed runner has 2 shards"* && ! -f "$INVOKES" ]] && ok "a configuration that disagrees with the deployed runner exits 2" || bad "deployed shards ($rc)"
-STUB_RUN_EXISTS=1 STUB_RUN_SHARDS=4 run "$TMPD/cfg.json" --run-id r1; [[ $rc -eq 2 && "$out" == *"started with 4 shards"* && ! -f "$INVOKES" ]] && ok "resuming a run started with another shard count exits 2" || bad "resume shards ($rc)"
+run "$TMPD/cfg.json" --run-id r1
+KEEP=1 STUB_RUN_EXISTS=1 STUB_RUN_SHARDS=4 run "$TMPD/cfg.json" --run-id r1; [[ $rc -eq 2 && "$out" == *"started with 4 shards"* && ! -f "$INVOKES" ]] && ok "resuming a run started with another shard count exits 2" || bad "resume shards ($rc)"
 cfg dev '.rebuild.shards = 3'
 STUB_SHARDS=3 run "$TMPD/cfg.json" --run-id r3
 [[ $rc -eq 0 && "$out" == *"3 shard(s)"* ]] && for i in 0 1 2; do grep -q "\"action\":\"continue\",\"runId\":\"r3\",\"shard\":$i" "$AWS_LOG" || false; done &&
   ok "invokes every shard of the run" || bad "shards ($rc): $out"
 cfg dev '.rebuild.shards = 0'
 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"rebuild.shards"* ]] && ok "a bad shard count exits 2" || bad "shard count ($rc)"
+
+# ---- One run owns its target table: the receipt is saved before the run exists, and names both.
+cfg dev
+folder="$MUSTER_REBUILD_STATE/muster-dev-r1"
+STUB_WHEN='lambda invoke *' STUB_DO='cp "$MUSTER_REBUILD_STATE/muster-dev-r1/claim.json" "$TMPD_STUB/saved"' run "$TMPD/cfg.json" --run-id r1
+rm -f "$DEPLOYED/did"
+[[ $rc -eq 0 ]] && cmp -s "$TMPD_STUB/saved" "$folder/claim.json" &&
+  jq -e '(.token | test("^[a-f0-9]{64}$")) and .targetTableId == "11111111-2222-3333-4444-555555555555" and .target == "muster-dev-inventory-g2"
+    and .control == "muster-dev-control" and .mode == "repair" and .runId == "r1" and .account == "123456789012" and .region == "example-region-1"
+    and (.storage | endswith("stack/muster-dev-storage/s1")) and (.processing | endswith("stack/muster-dev-processing/p1"))' "$folder/claim.json" >/dev/null &&
+  ok "saves a whole receipt before the run is asked for" || bad "receipt ($rc): $(cat "$folder/claim.json")"
+[[ $(stat -c '%a %a' "$folder") == "700 700" && $(stat -c %a "$folder/claim.json") == 600 && -z $(compgen -G "$folder/claim.*.json") ]] &&
+  ok "the receipt is this user's alone, and nothing half-written is left" || bad "receipt modes: $(ls -la "$folder")"
+token=$(jq -r .token "$folder/claim.json")
+[[ $(grep -c "lambda invoke.*\"claim\":{\"token\":\"$token\",\"targetTableId\":\"11111111-2222-3333-4444-555555555555\"}" "$AWS_LOG") == 2 ]] &&
+  ok "every invocation carries it" || bad "claims sent: $(grep 'lambda invoke' "$AWS_LOG")"
+KEEP=1 run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 0 && $(jq -r .token "$folder/claim.json") == "$token" ]] && ok "a start that never came to a run is tried again with the same receipt" || bad "receipt again ($rc): $out"
+run "$TMPD/cfg.json" --run-id r1; [[ $(jq -r .token "$folder/claim.json") != "$token" ]] && ok "each run's token is its own" || bad "token reused"
+STUB_INVOKE=error STUB_RUN_LATE=1 run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 1 && $(grep -c '"action":"start"' "$AWS_LOG") == 1 && $(grep -c '"action":"continue"' "$AWS_LOG") == 4 ]] &&
+  ok "a start whose answer was lost goes on with the run it made" || bad "late run ($rc): $out"
+STUB_INVOKE=error STUB_RUN_LATE=1 STUB_RUN_TWICE=1 run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 1 && "$out" == *"giving up"* ]] && ! grep -q '"action":"continue"' "$AWS_LOG" &&
+  ok "nor on two answers about the run" || bad "late run, two answers ($rc): $out"
+STUB_INVOKE=error STUB_RUN_LATE=1 STUB_RUN_TOKEN=ffff run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 1 && "$out" == *"another caller started run r1"* ]] && ! grep -q '"action":"continue"' "$AWS_LOG" &&
+  ok "but not with one that another caller made meanwhile" || bad "late foreign run ($rc): $out"
+refused() { # refused NAME TEXT: the run just asked for was refused, and the runner never invoked
+  [[ $rc -eq 2 && "$out" == *"$2"* && ! -f "$INVOKES" ]] && ok "$1" || bad "$1 ($rc): $out"
+}
+export KEEP=1
+KEEP='' run "$TMPD/cfg.json" --run-id r1
+STUB_RUN_EXISTS=1 STUB_RUN_TOKEN=ffff run "$TMPD/cfg.json" --run-id r1; refused "a run another caller started is refused" "started by another caller"
+STUB_RUN_EXISTS=1 STUB_TABLE_ID=99999999-2222 run "$TMPD/cfg.json" --run-id r1; refused "a target made again under the same name is refused" "was deleted and made again"
+STUB_TABLE_ID=99999999-2222 run "$TMPD/cfg.json" --run-id r1; refused "also before the run exists" "was deleted and made again"
+KEEP='' STUB_RUNNER_CHANGED=$(date -u +%Y-%m-%dT%H:%M:%SZ) STUB_ASLEEP='echo 99999999-2222 > "$TMPD_STUB/table-id"' run "$TMPD/cfg.json" --run-id r1
+refused "nor one made again while a start waits" "was deleted and made again during the wait"; [[ ! -e "$folder/claim.json" ]] || bad "a receipt for a table that is gone"
+KEEP='' run "$TMPD/cfg.json" --run-id r1
+STUB_TABLE_ID='' run "$TMPD/cfg.json" --run-id r1; refused "a table id that cannot be read is refused" "table id"
+OLD_JQ=1 STUB_RUN_NOTHING=1 KEEP='' run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 0 ]] && grep -q '"action":"start"' "$AWS_LOG" && ok "no answer at all about a run is no run, with an old jq too" || bad "absent run ($rc): $out"
+for raw in '[]' '{"Item":"x"}' '{"Item":{}}{"Item":{}}' 'text'; do
+  STUB_RUN_EXISTS=1 STUB_RUN_RAW=$raw run "$TMPD/cfg.json" --run-id r1; refused "an answer that is no record ($raw) is refused" "cannot read the run checkpoint"
+done
+for v in none 1 3; do
+  STUB_RUN_EXISTS=1 STUB_RUN_VERSION=$v run "$TMPD/cfg.json" --run-id r1; refused "a run of another version ($v) is refused" "another version of Muster"
+done
+for change in account region storage processing mode runId control target; do
+  cp "$folder/claim.json" "$TMPD/good.json"
+  jq -c --arg k "$change" '.[$k] = "other"' "$TMPD/good.json" > "$folder/claim.json"
+  STUB_RUN_EXISTS=1 run "$TMPD/cfg.json" --run-id r1; refused "a receipt with another $change is refused" "is not for this run"
+  cp "$TMPD/good.json" "$folder/claim.json"
+done
+# Only a run id the caller names may use a receipt that is already there.
+cat > "$TMPD/bin/date" <<'EOS'
+#!/usr/bin/env bash
+[[ -n "${STUB_STAMP:-}" && "$*" == "-u +%Y%m%d%H%M%S" ]] && { echo "$STUB_STAMP"; exit 0; }
+exec -a date "$REAL_DATE" "$@"
+EOS
+REAL_DATE=$(type -ap date | grep -v "^$TMPD" | head -1); export REAL_DATE; chmod +x "$TMPD/bin/date"
+KEEP='' STUB_STAMP=20260101000000 run "$TMPD/cfg.json"; [[ $rc -eq 0 && -f "$MUSTER_REBUILD_STATE/muster-dev-rebuild-20260101000000/claim.json" ]] || bad "default run id ($rc): $out"
+STUB_STAMP=20260101000000 run "$TMPD/cfg.json"; refused "a second start in the same second does not take the first one's run" "another start took the run id"
+KEEP=1 STUB_RUN_EXISTS=1 STUB_STAMP=20260101000000 run "$TMPD/cfg.json"; refused "nor once that run exists" "another start took the run id"
+# And of two that both saw no receipt, the one that comes second to save it stops.
+cat > "$TMPD/bin/ln" <<'EOS'
+#!/usr/bin/env bash
+[[ -z "${STUB_BEATEN:-}" ]] || echo '{"theirs":true}' > "$2"
+exec -a ln "$REAL_LN" "$@"
+EOS
+REAL_LN=$(type -ap ln | grep -v "^$TMPD" | head -1); export REAL_LN; chmod +x "$TMPD/bin/ln"
+KEEP='' STUB_BEATEN=1 run "$TMPD/cfg.json" --run-id r1; refused "of two starts at once, the loser stops" "saved its receipt first"
+[[ $(cat "$folder/claim.json") == '{"theirs":true}' && -z $(compgen -G "$folder/claim.*.json") ]] && ok "and leaves the winner's receipt alone" || bad "beaten receipt: $(ls "$folder")"
+rm -f "$TMPD/bin/ln" "$TMPD/bin/date"
+KEEP='' run "$TMPD/cfg.json" --run-id r1
+for text in '' '{}' '{"token":"short"}'; do
+  echo "$text" > "$folder/claim.json"; run "$TMPD/cfg.json" --run-id r1; refused "a damaged receipt ('$text') is refused, never replaced" "receipt"
+done
+KEEP='' STUB_RUN_EXISTS=1 run "$TMPD/cfg.json" --run-id r1; refused "a run whose receipt is not here is refused" "its receipt is not in"
+run "$TMPD/cfg.json" --run-id r1 --state "$TMPD/elsewhere"
+[[ $rc -eq 0 && -f "$TMPD/elsewhere/claim.json" && -f "$TMPD/elsewhere/compare.json" && ! -e "$folder/compare.json" ]] && ok "--state keeps the run's files in that folder" || bad "--state ($rc): $out"
+
+mkdir -p "$TMPD/open" && chmod 777 "$TMPD/open"
+KEEP='' run "$TMPD/cfg.json" --run-id r1 --state "$TMPD/open"; refused "a folder that others can write in is refused" "writable by no one else"
+chmod 755 "$TMPD/open"; run "$TMPD/cfg.json" --run-id r1 --state "$TMPD/open"
+[[ $rc -eq 0 && $(stat -c %a "$TMPD/open"/{claim,compare}.json | sort -u) == 600 && $(ls "$TMPD/open" | wc -l) == 2 ]] && ok "in a folder that others can read, no file of the run is readable" || bad "file modes ($rc): $(ls -la "$TMPD/open")"
+STUB_NO_COMPARE=1 run "$TMPD/cfg.json" --run-id r1; refused "a comparison that cannot run is found before anything starts" "install the packages first"
+# A runner deployed just now may still have an earlier one's invocation at work.
+STUB_RUNNER_CHANGED=$(date -u -d '-1 minute' +%Y-%m-%dT%H:%M:%SZ) KEEP='' run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 0 && "$out" == *"until 16 minutes after the runner was deployed"* && $(grep -n "SLEEP [89]" "$AWS_LOG" | head -1 | cut -d: -f1) -lt $(grep -n "lambda invoke" "$AWS_LOG" | head -1 | cut -d: -f1) ]] &&
+  ok "a new run waits for what an earlier runner still ran" || bad "runner wait ($rc): $out"
+STUB_RUNNER_STATUS=UPDATE_IN_PROGRESS KEEP='' run "$TMPD/cfg.json" --run-id r1; refused "a runner being deployed is refused" "a deploy is under way"
+STUB_RUNNER_CHANGED=None KEEP='' run "$TMPD/cfg.json" --run-id r1; refused "a runner whose last change cannot be read is refused" "cannot read when the rebuild runner last changed"
+
+# ---- The proof: the runner is stopped, what it had running has ended, and only then is it asked.
+export KEEP=''
+before() { awk -v a="$1" -v b="$2" 'index($0, a) && !x { x = NR } index($0, b) { y = NR } END { exit !(x && y && x < y) }' "$AWS_LOG"; }
+run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 0 ]] && before "--reserved-concurrent-executions 0" "SLEEP 9" && before "SLEEP 9" "compare-cli.ts" && [[ $(cat "$TMPD_STUB/runner") == 0 ]] &&
+  ok "stops the runner, waits 16 minutes, then proves the table, and leaves the runner stopped" || bad "proof order ($rc): $(tail -8 "$AWS_LOG")"
+grep -q "compare-cli.ts example-region-1 muster-dev-inventory-g1 muster-dev-inventory-g2 --control muster-dev-control --run-id r1 --claim $folder/claim.json --work $folder/work\.[A-Za-z0-9]*$" "$AWS_LOG" &&
+  ok "the proof names the run, its control table and its receipt" || bad "proof call: $(grep compare-cli "$AWS_LOG")"
+unproven() { [[ $rc -eq 1 && "$out" == *"$2"* && "$out" == *"NOT PROVEN"* && "$out" != *"rebuild: proven:"* ]] && ok "$1" || bad "$1 ($rc): $out"; }
+STUB_COMPARE='{"equal":false,"problems":["a search entry is missing: X"],"differences":["differs: Y"]}' STUB_COMPARE_RC=1 run "$TMPD/cfg.json" --run-id r1
+unproven "a table that is not what the run should have left ends with exit 1" "a search entry is missing: X"
+[[ "$out" == *"differs: Y"* && -s "$folder/compare.json" ]] && ok "and names what is wrong" || bad "proof detail: $out"
+STUB_COMPARE_ERR='no such module' run "$TMPD/cfg.json" --run-id r1; unproven "a comparison that breaks is no proof" "did not finish"
+[[ "$out" != *"no such module"* && $(cat "$folder/compare.err") == "no such module" && "$out" == *"$folder/compare.err"* && $(stat -c %a "$folder/compare.err") == 600 ]] &&
+  ok "what it said by accident is kept, and never printed" || bad "stray output: $out"
+STUB_COMPARE_RAW='compare: cannot read the tables: ThrottlingException' STUB_COMPARE_RC=2 run "$TMPD/cfg.json" --run-id r1
+unproven "one that could not read says why" "did not finish: compare: cannot read the tables: ThrottlingException"
+own='{"run":{"runId":"r1","rebuilt":"muster-dev-inventory-g2","targetTableId":"11111111-2222-3333-4444-555555555555"},"equal":true}'
+[[ $(cat "$folder/compare.err") == "compare: cannot read the tables: ThrottlingException" ]] && ok "and what it said is kept" || bad "kept output: $(cat "$folder/compare.err")"
+STUB_COMPARE_RAW='some value' run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 1 && "$out" != *"some value"* && "$out" == *"$folder/compare.err"* && $(cat "$folder/compare.err") == "some value" ]] && ok "also when it is not shown" || bad "kept stdout ($rc): $out"
+# A full disk: what cannot be copied stays where it is.
+STUB_COMPARE_FULL=$folder STUB_COMPARE_RAW='some value' run "$TMPD/cfg.json" --run-id r1
+left=$(compgen -G "$folder/work.*/compare.json")
+[[ $rc -eq 1 && -n "$left" && $(cat "$left") == "some value" && "$out" == *"${left%/compare.json}"* && "$out" != *"some value"* ]] && ok "and when it cannot be copied" || bad "full disk ($rc): $left $out"
+for raw in '' ' ' '{}' '[]' 'true' '{"equal":true}' "$own$own" "{\"equal\":false}$own" "${own/r1/r2}" "${own/g2/g3}" "${own/11111111/99999999}" "${own/true/\"true\"}"; do
+  OLD_JQ=1 STUB_COMPARE_RAW="$raw" run "$TMPD/cfg.json" --run-id r1; unproven "nor is one whose whole answer is '$raw'" "did not finish"
+  [[ ! -e "$folder/compare.json" ]] || bad "saved an answer that is none: $raw"
+done
+OLD_JQ=1 STUB_COMPARE_RAW="$own" run "$TMPD/cfg.json" --run-id r1; [[ $rc -eq 0 ]] && ok "the one whole answer about this run is" || bad "own answer ($rc): $out"
+[[ -z $(compgen -G "$folder/work.*") ]] && ok "no temporary file of the comparison is left" || bad "left: $(ls "$folder")"
+STUB_WOKEN=900 run "$TMPD/cfg.json" --run-id r1; unproven "a wait that was cut short is no proof" "the wait was cut short"
+! grep -q compare-cli "$AWS_LOG" && ok "and nothing is compared after it" || bad "compared after a short wait"
+STUB_WOKEN=850 STUB_RUNNER_CHANGED=$(date -u +%Y-%m-%dT%H:%M:%SZ) run "$TMPD/cfg.json" --run-id r1; refused "nor does a run start after one" "the wait was cut short"
+STUB_WOKEN=800 STUB_MODIFIED=$(date -u +%s) run "$TMPD/cfg.json" --run-id r1; refused "nor when the workers were waited for" "the wait was cut short"
+STUB_WOKEN=850 STUB_TODOSWEEP_CHANGED=$(date -u +%s) run "$TMPD/cfg.json" --run-id r1; refused "nor when a sweep was" "the wait was cut short"
+for code in 1 2; do STUB_COMPARE_RC=$code run "$TMPD/cfg.json" --run-id r1; unproven "nor one that says equal but exits $code" "did not finish"; done
+STUB_NO_STOP=1 run "$TMPD/cfg.json" --run-id r1; unproven "a runner that does not stop is no proof" "cannot stop the runner"
+! grep -q compare-cli "$AWS_LOG" && ok "and is not asked for one" || bad "compared anyway"
+# While it waits: someone sets the runner going again, the stack is another's, or another target.
+for what in 'echo 4 > "$TMPD_STUB/runner"' 'echo processing > "$DEPLOYED/foreign"' 'echo processing > "$DEPLOYED/again"' 'date -u +%Y-%m-%dT%H:%M:%SZ > "$TMPD_STUB/runner-changed"'; do
+  STUB_ASLEEP="$what" run "$TMPD/cfg.json" --run-id r1; rm -f "$DEPLOYED"/{foreign,again}
+  unproven "a change during the wait ($what) is no proof" "changed during the wait"
+  ! grep -q compare-cli "$AWS_LOG" || bad "compared anyway after $what"
+done
+STUB_RUNNER_CHANGED=$(date -u -d '-10 seconds' +%Y-%m-%dT%H:%M:%SZ) STUB_ASLEEP='date -u +%Y-%m-%dT%H:%M:%SZ > "$TMPD_STUB/runner-changed"' run "$TMPD/cfg.json" --run-id r1
+refused "a runner deployed again during that wait is refused" "changed during the wait"; rm -f "$TMPD_STUB/runner-changed"
+# Asked again once the run is done: from its record, since its runner cannot answer.
+export KEEP=1
+again() { STUB_RUN_EXISTS=1 STUB_RUN_PHASE=done run "$TMPD/cfg.json" --run-id r1; }
+KEEP='' run "$TMPD/cfg.json" --run-id r1
+STUB_RUNNER_RESERVED=0 again
+[[ $rc -eq 0 && ! -f "$INVOKES" && "$out" == *"report orphaned-review: R0"* && "$out" == *"done before"*"proven:"* ]] &&
+  ok "a finished run is proven again without its runner" || bad "proven again ($rc): $out"
+for r in 0 1; do
+  STUB_RUNNER_RESERVED=$r again
+  [[ $rc -eq 0 ]] && before "--reserved-concurrent-executions 0" "SLEEP 960" && before "SLEEP 960" "compare-cli.ts" &&
+    ok "after the whole wait again, whether or not the runner (at $r) was stopped before" || bad "wait again at $r ($rc): $out"
+done
+KEEP='' STUB_RUNNER_RESERVED=0 run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 0 && "$out" == *"setting its reserved concurrency to 1"* ]] && before "--reserved-concurrent-executions 1" "lambda invoke" && ok "a new run sets a stopped runner going" || bad "start stopped ($rc): $out"
+STUB_RUN_EXISTS=1 STUB_RUNNER_RESERVED=0 run "$TMPD/cfg.json" --run-id r1; refused "a run under way that someone stopped is not set going" "find out who stopped it"
+export KEEP=''
 
 # ---- Restore mode (ADR-0018): the checkpoint is in the fresh control copy; a finished stage exits 3.
 cfg dev '.rebuild.mode = "restore" | .rebuild.restore = {stage: "observations", observationsGeneration: 2, controlGeneration: 2}'
@@ -250,6 +474,8 @@ cfg dev '.rebuild.mode = "restore" | .rebuild.restore = {stage: "inventory", obs
 STUB_MODE=restore STUB_STAGE=inventory STUB_TARGET_COUNT=1 run "$TMPD/cfg.json"; [[ $rc -eq 2 && "$out" == *"needs a fresh inventory generation"* && ! -f "$INVOKES" ]] && ok "a restore into a non-empty target is refused" || bad "restore target ($rc)"
 STUB_MODE=restore STUB_STAGE=inventory STUB_UNCOPIED=5 run "$TMPD/cfg.json" --run-id rs3
 [[ $rc -eq 0 ]] && ! grep -q 'index-name byArchivePending' "$AWS_LOG" && ok "a restore's inventory stage does not drain either" || bad "restore drain inv ($rc): $out"
+grep -q "compare-cli.ts example-region-1 --rebuilt-only muster-dev-inventory-g2 --restore --control muster-dev-control-g2 --run-id rs3 " "$AWS_LOG" &&
+  ok "a restored table is proven alone, against the fresh control table" || bad "restore proof: $(grep compare-cli "$AWS_LOG")"
 cfg dev
 
 # ---- smoke-rebuild.sh: refusals happen before any deploy.
@@ -272,12 +498,11 @@ STUB_TARGET_LEFT=1 srun
 [[ $rc -eq 2 && "$out" == *"table muster-dev-inventory-g3 exists"* ]] && ok "smoke-rebuild checks the generation it would create" || bad "smoke left table g3 ($rc): $out"
 scfg dev; STUB_TARGET_ERR=1 srun
 [[ $rc -eq 2 && "$out" == *"cannot tell whether muster-dev-inventory-g2 exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses when it cannot read the target table" || bad "smoke table error ($rc): $out"
-scfg dev; STUB_RUNNER_LOGS=1 srun
-[[ $rc -eq 2 && "$out" == *"log group /muster/dev/rebuild exists"* ]] && ! grep -q PNPM "$AWS_LOG" && ok "smoke-rebuild refuses the runner's log group left by an earlier cycle" || bad "smoke left logs ($rc): $out"
+scfg dev; STUB_RUNNER_LOGS=1 bash "$SMOKE" --preflight "$TMPD/s.json" > "$TMPD/o" 2>&1
+[[ $? -eq 0 ]] && ! grep -q 'log-group' "$AWS_LOG" && ok "smoke-rebuild does not mind an earlier runner's log group" || bad "smoke logs: $(cat "$TMPD/o")"
 
 # Something is called a leftover, with the guide's deletion steps, only on positive proof that an
-# earlier rebuild of this deployment made it. A same-named table or log group without that proof
-# is not ours: the run stops without suggesting deletion.
+# earlier rebuild of this deployment made it. A same-named table without that proof is not ours: the run stops without suggesting deletion.
 P=arn:aws:cloudformation:example-region-1:123456789012:stack
 scfg dev; STUB_TARGET_LEFT=1 STUB_TAG_TARGET=g2 STUB_TAG_STACK="$P/muster-dev-storage/s1" srun
 [[ $rc -eq 2 && "$out" == *"earlier, discarded rebuild of this deployment; delete it"* ]] && ! grep -q PNPM "$AWS_LOG" &&
@@ -288,20 +513,6 @@ for tags in "STUB_TAG_TARGET=None STUB_TAG_STACK=None" "STUB_TAG_TARGET=g2 STUB_
   [[ $rc -eq 2 && "$out" == *"will not call it a leftover"* && "$out" != *"delete it ("* ]] &&
     ok "a same-named table without matching tags ($tags) is not called a leftover" || bad "untagged table ($rc): $out"
 done
-scfg dev; STUB_RUNNER_LOGS=1 STUB_LOG_STACK="$P/muster-dev-processing/p1" STUB_LOG_LOGICAL=RebuildLogs1A2B3C4D srun
-[[ $rc -eq 2 && "$out" == *"an earlier rebuild of this deployment left it; delete it"* ]] &&
-  ok "the runner's log group from this deployment's earlier rebuild is named a leftover" || bad "tagged logs ($rc): $out"
-# A half-finished deploy can leave the runner deployed: its log group, with the right tags, is then
-# still the stack's, and is not called a leftover.
-scfg dev; STUB_RUNNER_LOGS=1 STUB_LOGS_IN_STACK=1 STUB_LOG_STACK="$P/muster-dev-processing/p1" STUB_LOG_LOGICAL=RebuildLogs1A2B3C4D srun
-[[ $rc -eq 2 && "$out" == *"still belongs to stack muster-dev-processing"* && "$out" != *"delete it ("* ]] &&
-  ok "a log group the processing stack still holds is not called a leftover" || bad "deployed logs ($rc): $out"
-scfg dev; STUB_RUNNER_LOGS=1 STUB_LOG_STACK="$P/muster-dev-processing/OTHER" STUB_LOG_LOGICAL=RebuildLogs1A2B3C4D srun
-[[ $rc -eq 2 && "$out" == *"will not call it a leftover"* ]] && ok "a same-named log group from another stack is not called a leftover" || bad "foreign logs ($rc): $out"
-# Both resources are judged, each on its own proof: a proven table does not vouch for a log group.
-scfg dev; STUB_TARGET_LEFT=1 STUB_TAG_TARGET=g2 STUB_TAG_STACK="$P/muster-dev-storage/s1" STUB_RUNNER_LOGS=1 STUB_LOG_STACK="$P/muster-dev-processing/OTHER" srun
-[[ $rc -eq 2 && "$out" == *"table muster-dev-inventory-g2: its tags show"* && "$out" == *"log group /muster/dev/rebuild exists without the tags"* ]] &&
-  ok "a proven table and an unproven log group are each reported as what they are" || bad "mixed proof ($rc): $out"
 # The paused deploy redeploys the whole storage stack, so every table family is checked.
 scfg dev '.control = {tableGeneration: 1}'
 deployed '.control = {tableGeneration: 2, retainedGenerations: [1]}'; srun

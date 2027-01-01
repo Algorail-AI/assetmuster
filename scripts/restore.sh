@@ -313,6 +313,7 @@ LIVE_OBS_TABLE=$(installation_table observations "$OBS_LIVE")
 LIVE_CTL_TABLE=$(installation_table control "$CTL_LIVE")
 NEW_OBS_TABLE=$(installation_table observations "$OBS_NEW")
 NEW_CTL_TABLE=$(installation_table control "$CTL_NEW")
+NEW_INV_TABLE=$(installation_table inventory "$INV_NEW")
 SHARDS=$(jq -r '.rebuild.shards // 32' "$BASE")
 # The deployment's own bound, before any use: shell arithmetic would run a crafted value.
 [[ $SHARDS =~ ^[1-9][0-9]{0,2}$ ]] && ((SHARDS <= 256)) || die "rebuild.shards must be a whole number from 1 to 256"
@@ -403,7 +404,7 @@ long_runner_quiet() {
   wait_for=$((since + seconds - $(date -u +%s)))
   if [[ $wait_for -gt 0 ]]; then
     echo "restore: waiting $(((wait_for + 59) / 60)) minutes, until $((seconds / 60)) minutes after $step $verb the $label, for a run that started before it to end"
-    sleep "$wait_for"
+    sleep "$wait_for" || die "the wait was cut short; run this again"
     # Still paused, and not changed by another deploy or a rollback meanwhile; the metric below
     # could not tell, since it reads a missing datapoint as zero.
     long_runner_state "$fn" "$label" "$step"
@@ -476,12 +477,31 @@ wait_until() { # wait_until WHAT SECONDS COMMAND...: poll every 30 seconds until
     sleep 30
   done
 }
-run_status() { # the run's summary from the deployed runner, as JSON
-  local fn
-  fn=$(output processing RebuildFunctionName) && [[ -n "$fn" ]] || return 1
-  aws lambda invoke --region "$REGION" --function-name "$fn" --cli-binary-format raw-in-base64-out \
-    --payload "$(jq -cn --arg r "$RUN_ID" '{action: "status", runId: $r}')" "$STATE/status.json" --output json \
-    | jq -e '.FunctionError | not' >/dev/null && cat "$STATE/status.json"
+# run_status: the run as its record in the fresh control table has it, as JSON. The runner itself
+# cannot always answer: it is stopped once its work is done, and the switch removes it. The next
+# deploy opens ingestion, or goes live, on what this says, so the record must be whole and this
+# run's own: its version, the receipt rebuild.sh saved (claim.json), and every table it was given.
+# A phase it does not know is a failure, never "the next stage".
+run_status() {
+  local held raw
+  held=$(jq -cs 'if length == 1 and (.[0].token | type) == "string" and (.[0].targetTableId | type) == "string" then .[0] else error("x") end' \
+    "$STATE/claim.json" 2>/dev/null) || return 1
+  raw=$(aws dynamodb get-item --region "$REGION" --table-name "$NEW_CTL_TABLE" --consistent-read \
+    --key "$(jq -cn --arg p "REBUILD#$RUN_ID" '{pk: {S: $p}, sk: {S: "RUN"}}')" --output json) || return 1
+  jq -cs --argjson held "$held" --arg run "$RUN_ID" --arg observations "$NEW_OBS_TABLE" --arg control "$NEW_CTL_TABLE" --arg target "$NEW_INV_TABLE" '
+    if length != 1 then error("x") else .[0].Item end
+    | if type == "object" and .pk.S == "REBUILD#\($run)" and .sk.S == "RUN" and .runId.S == $run
+        and .version.N == "2" and .mode.S == "restore"
+        and .token.S == $held.token and .targetTableId.S == $held.targetTableId
+        and $held.runId == $run and $held.mode == "restore" and $held.control == $control and $held.target == $target
+        and .observationsTable.S == $observations and .controlTable.S == $control and .targetTable.S == $target
+      then . else error("x") end
+    | .phase.S as $phase
+    | {config: "observations", evidence: "observations", identity: "inventory", views: "inventory", publish: "inventory", verify: "inventory", done: "done"}[$phase] as $stage
+    | if $stage == null then error("x") else . end
+    | (if .stopped == null then null else {phase: .stopped.M.phase.S, reason: .stopped.M.reason.S} end) as $stopped
+    | {phase: $phase, stopped: $stopped, claimed: .claimed.BOOL, done: ($stage == "done" and $stopped == null and .claimed.BOOL == true),
+       awaiting: (if $stage == "done" then null else $stage end)}' <<<"$raw" 2>/dev/null
 }
 
 echo "restore: $PREFIX-$ENVIRONMENT, run $RUN_ID"
@@ -509,7 +529,7 @@ if ! done_step freeze; then
   deploy freeze base
   # Requests and workers that started before the freeze finish within their timeouts. Only then
   # is the recovery boundary set: every change made before it is in the copy.
-  sleep "$QUIET_SECONDS"
+  sleep "$QUIET_SECONDS" || fail "the wait was cut short"
   function_name RemergeFunctionName "re-merge pass"; long_runner_quiet "$FUNCTION_NAME" "re-merge pass"
   function_name TodoSweepFunctionName "to-do sweep"; long_runner_quiet "$FUNCTION_NAME" "to-do sweep"
   function_name ProjectionSweepFunctionName "projection sweep"; long_runner_quiet "$FUNCTION_NAME" "projection sweep"
@@ -708,7 +728,7 @@ fi
 # ---- 4. The observations stage.
 if ! done_step observations-stage; then
   expect_stage observations
-  bash "$ROOT/scripts/rebuild.sh" "$STATE/observations.json" --run-id "$RUN_ID" --confirm
+  bash "$ROOT/scripts/rebuild.sh" "$STATE/observations.json" --run-id "$RUN_ID" --confirm --state "$STATE"
   rc=$?
   [[ $rc -eq 3 ]] || stop_or_fail "the observations stage did not finish (rebuild.sh exit $rc)"
   mark observations-stage
@@ -716,11 +736,13 @@ fi
 
 # ---- 5. The inventory stage, only once the run is waiting for it.
 if ! done_step inventory-deployed; then
-  summary=$(run_status) || fail "cannot read run $RUN_ID's status"
-  jq -e '.stopped | not' <<<"$summary" >/dev/null || stop_or_fail "run $RUN_ID stopped: $(jq -c .stopped <<<"$summary")"
-  # Once this run has begun deploying that stage, it has seen the run wait for it.
-  [[ "${STAGES[*]}" != observations ]] || jq -e '.awaiting == "inventory"' <<<"$summary" >/dev/null ||
-    fail "run $RUN_ID is not waiting for the inventory stage: $(jq -c '{phase, awaiting}' <<<"$summary")"
+  summary=$(run_status) || fail "cannot read run $RUN_ID's record in $NEW_CTL_TABLE, or it is not this run's own"
+  [[ $(jq -r '.stopped == null' <<<"$summary") == true ]] || stop_or_fail "run $RUN_ID stopped: $(jq -c .stopped <<<"$summary")"
+  # Exactly as the observations stage leaves it: at the next stage's first phase, the target still
+  # unclaimed. Also when that deploy was begun before: nothing of the inventory stage runs until
+  # this step is recorded.
+  [[ $(jq -r '.phase == "identity" and .claimed == false' <<<"$summary") == true ]] ||
+    fail "run $RUN_ID is not waiting for the inventory stage: $(jq -c '{phase, awaiting, claimed}' <<<"$summary")"
   deploy inventory observations
   mark inventory-deployed
 fi
@@ -728,7 +750,7 @@ fi
 # ---- 6. The inventory phases and the verification.
 if ! done_step inventory-stage; then
   expect_stage inventory
-  bash "$ROOT/scripts/rebuild.sh" "$STATE/inventory.json" --run-id "$RUN_ID" --confirm ||
+  bash "$ROOT/scripts/rebuild.sh" "$STATE/inventory.json" --run-id "$RUN_ID" --confirm --state "$STATE" ||
     stop_or_fail "the inventory stage did not finish"
   mark inventory-stage
 fi
@@ -739,14 +761,8 @@ fi
 
 # ---- 7. The switch.
 if ! done_step switched; then
-  if summary=$(run_status); then
-    jq -e '.done == true' <<<"$summary" >/dev/null || stop_or_fail "run $RUN_ID is not done: $(jq -c '{phase, stopped}' <<<"$summary")"
-  else
-    # The runner goes with the switch deploy, which this run begins only once the runner is done. So
-    # if it has begun, the switch went through, or part of the way, and only needs finishing.
-    [[ "${STAGES[*]}" != inventory ]] || fail "cannot read run $RUN_ID's status"
-    echo "restore: the switch was begun before; finishing it"
-  fi
+  summary=$(run_status) || fail "cannot read run $RUN_ID's record in $NEW_CTL_TABLE, or it is not this run's own"
+  [[ $(jq -r .done <<<"$summary") == true ]] || stop_or_fail "run $RUN_ID is not done: $(jq -c '{phase, stopped}' <<<"$summary")"
   deploy switch inventory
   mark switched
 fi

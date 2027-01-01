@@ -280,7 +280,15 @@ def resources($s; $sel):
   | (.proposed.Resources // {}) as $new
   | .deployed | entries[] | . as $r | ($new[$r.key] // null) as $n
   | if $n == null then
-      if ($r.value.Type | stateful | not) then empty
+      # Before the rebuilds' log group was the stack's own (RebuildRunLogs), each runner had one,
+      # removed with it. An older commit's stack has no such group, so a deploy of one removes it.
+      if ($r.value | .Type == "AWS::Logs::LogGroup" and (deletion | retaining | not)) and ($r.key | startswith("RebuildLogs")) then
+        {need: "\($st.short)/\($r.key):remove", text: "\($st.name) would delete an earlier rebuild runner's log group \($r.key)\($r.value | physical) and every line in it: export what you want to keep first"}
+      elif $r.value.Type == "AWS::Logs::LogGroup" and ($r.key | startswith("RebuildRunLogs")) then
+        {need: "\($st.short)/\($r.key):remove", text: "\($st.name) would "
+          + (if ($r.value | deletion | retaining) then "leave behind the log group of every rebuild and restore, \($r.key)\($r.value | physical): the next upgrade cannot make it again while it is there, so export its lines and delete it before that"
+             else "delete the log group of every rebuild and restore, \($r.key)\($r.value | physical), and every line in it: export what you want to keep first" end)}
+      elif ($r.value.Type | stateful | not) then empty
       elif $r.value.Type == "AWS::KMS::Key" then
         {never: true, text: "\($st.name) would lose its KMS key \($r.key): older evidence, the tables and their backups depend on it, so it is never removed"}
       else {need: "\($st.short)/\($r.key):remove", text: "\($st.name) would remove its \($r.value.Type) \($r.key)\($r.value | physical)"} end
@@ -297,6 +305,15 @@ def resources($s; $sel):
          else {need: "\($st.short)/\($r.key):deletable", text: "\($st.name) would make its \($r.value.Type) \($r.key)\($r.value | physical) deletable (DeletionPolicy or UpdateReplacePolicy Retain to Delete)"} end
        else empty end)
     end;
+
+# A rebuild runner goes on only with a run of its own version, and an older one looks for no owner of
+# the table it fills. So replacing it with another version's strands a run under way.
+def runner($s; $sel):
+  $s.stacks[] | select(.short == "processing" and .described != null and selected($sel))
+  | (.proposed.Outputs // {}) as $new
+  | select(output("RebuildFunctionName") != null and $new.RebuildFunctionName != null
+      and output("RebuildProtocol") != ($new.RebuildProtocol.Value // null))
+  | {need: "\(.short)/RebuildRunner:replace", text: "\(.name) would replace its rebuild runner with one of another version, which cannot go on with a run that is under way: finish that run first with the version that started it, or give it up"};
 
 # The storage stack marks only a table it creates as a rebuild's target: marking one it already
 # holds, a retained generation say, would let a later rebuild fill it. A held table counts as
@@ -374,7 +391,7 @@ def printable: gsub("[[:cntrl:]]"; "?");
 | ($s.others //= [])
 | . as $s
 | selection($s) as $sel
-| [if $s.command == "deploy" then ownership($s), statuses($s), paused($s), tables($s; $sel), marking($s; $sel), resources($s; $sel), loggroups($s; $sel), redirect($s; $sel), iam($s; $sel)
+| [if $s.command == "deploy" then ownership($s), statuses($s), paused($s), tables($s; $sel), marking($s; $sel), runner($s; $sel), resources($s; $sel), loggroups($s; $sel), redirect($s; $sel), iam($s; $sel)
    else ownership($s), statuses($s), destroy($s; $sel) end] as $reasons
 | [$reasons[] | .note // empty] as $told
 | [$reasons[] | select(.note == null)] as $reasons

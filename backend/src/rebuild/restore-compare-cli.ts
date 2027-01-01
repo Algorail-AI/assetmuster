@@ -12,7 +12,7 @@ import { basename } from 'node:path';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { documentClient } from '../store/dynamo.js';
 import type { Item } from './compare.js';
-import { scanAll } from './compare-cli.js';
+import { errorKind, scanAll } from './compare-cli.js';
 import { compareObservations } from './restore-compare.js';
 
 const TABLE = /^[A-Za-z0-9_.-]{3,255}$/;
@@ -40,7 +40,7 @@ export async function main(
   try {
     [a, b] = await Promise.all([scan(live!), scan(restored!)]);
   } catch (err) {
-    print(`restore-compare: cannot read the tables: ${(err as Error).message}`);
+    print(`restore-compare: cannot read the tables: ${errorKind(err)}`);
     return 2;
   }
   const result = compareObservations(a, b, cutoff!, now().toISOString());

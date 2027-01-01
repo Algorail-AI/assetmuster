@@ -655,7 +655,7 @@ WAS=$(cat "$REPO2/scripts/recovery-accepted.txt")
 later bash -c 'echo "echo a safeguard" >> scripts/scratch-table.sh; bash scripts/recovery-checksum.sh > scripts/recovery-accepted.txt' || bad "cannot commit a later safeguard"
 for s in restore.sh smoke-rebuild.sh smoke-restore.sh; do
   dep "$REPO2" --commit "$OLD" "$C/rv.json" run "$s"
-  [[ $rc -eq 2 && $(<"$TMP/out") == *"has other recovery scripts than those main's latest commit accepts"* ]] && ! grep -q '^RAN ' "$LOG" &&
+  [[ $rc -eq 2 && $(<"$TMP/out") == *"has other recovery scripts than those main's latest commit accepts"*"A restore that commit began can be finished only while"* ]] && ! grep -q '^RAN ' "$LOG" &&
     ok "an older commit's $s without main's safeguards does not run" || bad "older $s ($rc): $(tail -2 "$TMP/out")"
 done
 dep "$REPO2" "$C/rv.json" run restore.sh

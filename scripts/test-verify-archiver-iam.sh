@@ -36,6 +36,17 @@ if [[ -n "${STUB_DENY:-}" && "$*" == *"$STUB_DENY"* ]]; then
     exit 254
   fi
 fi
+# STUB_RUNNER_POLICY: around a table's owner, what the rebuild runner's own policy refuses.
+# In a restore's observations stage (=observations) it has no access to the target at all.
+if [[ "${STUB_RUNNER_POLICY:-}" == observations && "$*" == *dynamodb* && "$*" == *muster-dev-inventory-g2* ]]; then
+  echo "An error occurred (AccessDeniedException) when calling the operation: refused" >&2; exit 254
+elif [[ -n "${STUB_RUNNER_POLICY:-}" ]]; then
+  case "$* " in
+    *put-item*'REBUILD#OWNER"'*|*update-item*'REBUILD#OWNER"'*|*transact-write-items*'REBUILD#OWNER2"'*|*transact-write-items*'"TableName":"muster-dev-inventory"'*|\
+    *"get-item "*"--table-name muster-dev-inventory "*|*"describe-table "*"--table-name muster-dev-inventory "*)
+      echo "An error occurred (AccessDeniedException) when calling the operation: refused" >&2; exit 254 ;;
+  esac
+fi
 case "$*" in
   *get-caller-identity*) echo "{\"Account\":\"${STUB_ACCOUNT:-123456789012}\",\"Arn\":\"${STUB_ARN:-arn:aws:sts::123456789012:assumed-role/r/s}\"}" ;;
   *ArchiverRoleName*) echo "${STUB_ROLE-muster-dev-archiverrole}" ;;
@@ -202,6 +213,43 @@ out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations S
   bash "$SCRIPT" "$TMPD/cfg.json" 2>&1); rc=$?
 [[ $rc -eq 2 && "$out" == *"fresh tables are the live ones"* ]] && ok "fresh tables equal to live ones are refused" ||
   bad "fresh = live (rc=$rc)"
+
+# A run's claim of its target (rebuild/claim.ts) is proven under conditions that never hold, so no
+# probe can make a table look owned; and it is refused where a run must not claim.
+: > "$AWS_LOG"
+out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_INVENTORY=muster-dev-inventory bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+claims=$(grep "REBUILD#OWNER" "$AWS_LOG" | grep -v "get-item")
+never='attribute_exists(pk) AND attribute_not_exists(pk)'
+# Each write by itself: every put of a claim, and each standalone one.
+unguarded=$(while read -r call; do
+  if [[ "$call" == *transact-write-items* ]]; then
+    sed 's/.*--transact-items //; s/\(.*\]\).*/\1/' <<<"$call" | jq -r --arg n "$never" '.[].Put | select(.ConditionExpression != $n) | .TableName'
+  else [[ "$call" == *"--condition-expression $never"* ]] || echo "$call"; fi
+done <<<"$claims")
+[[ -n "$claims" && -z "$unguarded" ]] && ! grep "delete-item" "$AWS_LOG" | grep "REBUILD#OWNER" >/dev/null &&
+  ok "every write a probe makes to an owner item has a condition that never holds, and none is deleted" || bad "owner probes: $(head -3 <<<"$claims" | cut -c1-200)"
+grep -q "^ok   rebuild: the claim of the target, with the run's record" <<<"$out" && grep -q "^ok   rebuild: read of the target's owner" <<<"$out" &&
+  grep -q "^ok   rebuild: the description of the target" <<<"$out" &&
+  grep -q 'transact-write-items.*"TableName":"muster-dev-control".*"TableName":"muster-dev-inventory-g2".*REBUILD#OWNER' "$AWS_LOG" &&
+  ok "the rebuild's claim is probed on its target, and on the live table" || bad "claim probes: $(grep -i "claim\|owner" <<<"$out" | head -5)"
+# What the role must not do, refused as the real one refuses it: each is an ok, not only mentioned.
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_INVENTORY=muster-dev-inventory \
+  STUB_RUNNER_POLICY=1 bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+for name in "a standalone put of the target's owner" "an update of the target's owner" "a claim under any other key" \
+  "a claim of the live inventory table" "the description of the live inventory table" "a read of the live inventory table's owner"; do
+  grep -q "^ok   rebuild: $name  *denied$" <<<"$out" && ok "$name is refused" || bad "$name: $(grep -F "$name" <<<"$out")"
+done
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_DENY="REBUILD#OWNER" bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^FAIL rebuild: the claim of the target, with the run's record" <<<"$out" &&
+  ok "a claim the role may not make fails the check" || bad "denied claim: $(grep "claim of the target" <<<"$out")"
+out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+grep -q "^ok   restore: a new run's record, created in a transaction" <<<"$out" &&
+  ok "a restore's observations stage may create its run" || bad "restore claim probes: $(grep -i "claim\|record" <<<"$out" | head -5)"
+
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations STUB_RUNNER_POLICY=observations bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+for name in "a claim of the target in this stage" "the description of the target in this stage" "a read of the target's owner in this stage"; do
+  grep -q "^ok   restore: $name  *denied$" <<<"$out" && ok "$name is refused" || bad "$name: $(grep -F "$name" <<<"$out")"
+done
 
 # A role whose copied policies never take effect within the wait is one timeout failure, with the
 # error. Its allowed probes are skipped, an action allowed where it should be denied still fails,

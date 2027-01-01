@@ -283,6 +283,18 @@ printed too, so you see what you allowed.
 - **Renaming log groups that would not be kept**, which deletes the old ones and every line in them:
   `--allow <stack>/LogGroups:rename`, one for all of a stack's. See
   [Log group names](#log-group-names-and-sharing-an-account) for keeping them.
+- **Deleting an earlier rebuild runner's log group.** Before the rebuilds had one log group of their
+  own, each runner brought one and took it along. Upgrading while such a runner is deployed would
+  delete it, with every line in it, unless it is kept (`retain`): export what you want to keep, then
+  `--allow processing/<logical ID>:remove`.
+- **Going back to a version without the rebuilds' own log group.** That version's processing stack
+  has no `/muster/<env>/rebuildruns`, so deploying it removes the group from the stack: deleted with
+  every line in it under `destroy`, left behind under `retain`, where its name then blocks the next
+  upgrade until you delete it. Export its lines first, then `--allow processing/<logical ID>:remove`.
+- **Replacing the rebuild runner with one of another version**, newer or older:
+  `--allow processing/RebuildRunner:replace`. A runner goes on only with runs of its own version, so
+  a repair or a restore under way would be stranded. Finish it first with the version that started
+  it, or give it up. Removing the runner needs no override, and neither does deploying a first one.
 - **Replicating evidence elsewhere**, or no longer replicating it:
   `--allow storage/EvidenceCopy:redirect` (see [Moving the copy](#moving-the-copy)). "Where" is
   the copy's bucket, its region and its account, read from the replication rule and the
@@ -859,7 +871,9 @@ it waited. A probe allowed where it should be refused fails at once, and every r
 twice, so one out-of-date answer cannot make a grant look refused.
 No probe writes a to-do the processing worker could read, because the worker would find it gone
 after cleanup and count corruption. The ingest role's observation-and-to-do transaction, and the
-restore runner's to-do put, are proven with a condition that cannot hold. IAM is checked before
+restore runner's to-do put, are proven with a condition that only an item under a new synthetic key
+would meet, and there is none. The rebuild runner's claim of its table, whose key can exist, is
+proven with a condition that contradicts itself. IAM is checked before
 any condition, so a refusal by the condition alone means the grant is there, and nothing is
 written. Outside dev and test (with `VERIFY_CONFIRM`), the processing roles' probes that commit
 a synthetic item to the live inventory or review queue are skipped, each with a `skip` line: they
@@ -1470,7 +1484,24 @@ see [Restoring from the evidence](#restoring-from-the-evidence).)
 The rebuild runs as a Lambda function that exists only while `rebuild.enabled` is set. Its role
 trusts only Lambda acting for that one function, and nothing in Muster may invoke it: only your
 own deployment credentials can start a rebuild. Deploying with `rebuild.enabled` false removes
-the function and its role.
+the function and its role. What its runs logged stays: the log group `/muster/<env>/rebuildruns`
+belongs to the processing stack, whether or not the runner is there.
+
+**One run owns a target table.** Two runs filling one table would mix their results without either
+noticing. So before a run exists, `scripts/rebuild.sh` makes a random token, reads the target
+table's own id (DynamoDB gives every table a new one, even under an old name), and saves both in a
+private **receipt**: `~/.muster-rebuild/<prefix>-<env>-<run id>/claim.json` (`MUSTER_REBUILD_STATE`
+names another place for these folders, `--state` one run's own folder). Starting the run
+writes them into the run's record and into the target table in one step, only if neither is there
+yet, and every invocation checks both again before it works. A second run into the same table, a
+second person using the same run ID, and a table that was deleted and made again are all refused.
+One moment stays open: DynamoDB cannot tie a write to a table's id. So a table made again while the
+claim is being written can receive the run's owner item. That usually takes milliseconds, and longer
+when AWS slows the write down and it is tried again. The run then stops before it writes anything
+else; start a new run into a fresh generation.
+It also means that **only the machine and user that started a run can resume it**. If the receipt
+is lost, start a new run into a fresh generation. The token is not a password: it opens nothing in
+AWS, and holding it without your deployment credentials is of no use.
 
 The rebuild runs as **shards**: `rebuild.shards` copies of the runner at once (default 32, at
 most 256; ADR-0018 section 8). Each takes its own share of the work: a part of the observations
@@ -1506,6 +1537,16 @@ deployed runner's (and, when resuming, the run's).
    until the run is done; each round's line shows the phase and how many shards have finished
    their part of it. A shard whose invocation fails is retried in the next round; four failures
    in a row end the script, and re-running with the same `--run-id` resumes the run.
+   **Finish or give up a run before you update Muster.** The script works only with a runner of its
+   own version, and the deploy that would replace a runner by another version's is refused until you
+   name it. A run that another version started is refused: finish it from the checkout that started
+   it, while that version is still deployed, or give it up by discarding its target (step 4) and
+   start again. **For a restore the deadline is earlier: finish it before you update the `main` of
+   your `deployRepository`.** `deploy.sh` runs only the recovery scripts that main's latest commit
+   accepts, so from that moment the older scripts no longer run, although their runner is still
+   deployed, and the unfinished restore cannot be finished at all.
+   Export what you want to keep of its log group first: the deploy of this version removes
+   that group, and says so (see [the deployed-state check](#the-deployed-state-check)).
    - A **stop** needs you: a decision that differs from its S3 copy, evidence that does not match
      its decision, a decision whose occurrence archive is missing (the count of decision archives
      differs from the decisions found through their occurrences), two decisions claiming one
@@ -1529,12 +1570,35 @@ deployed runner's (and, when resuming, the run's).
      `unchecked-reviews` appears only on a run that had passed its review check before you
      upgraded to a version that also checks the month before the first schema activation; start
      a new run if you want that month checked.
-3. **Compare.** `pnpm --filter @muster/backend exec tsx src/rebuild/compare-cli.ts <region>
-   <prefix>-<env>-inventory-g1 <prefix>-<env>-inventory-g2` compares the two tables' content,
-   ignoring housekeeping counters. An asset last merged under older rules (an earlier schema
-   revision or registry version) is compared without those version stamps and counted. Every
-   change-history entry must be copied unchanged (`history.copied`), and each asset must have
-   exactly one new rebuild entry (`history.runItems`).
+3. **The proof** is the last part of the same command. Once the run is done, the script sets the
+   runner's reserved concurrency to zero, so that nothing can start, and waits 16 minutes for
+   anything still running to end. Every attempt waits the whole 16 minutes: that the runner is
+   stopped now does not show that nobody set it going in between. Then it checks two things, and
+   exits with 0 only if both hold:
+   - *The table is what this run should have left.* The run's record says it finished; the table
+     and its owner are the run's own; it holds as many assets and ledger entries as the run made,
+     each published by the run under the rules it froze at its start and listed under its type;
+     nothing in it belongs to an asset that is not there; and the search entries are exactly the
+     ones the records give, none missing, extra or left over. This holds whatever the live table
+     looks like. What the runner reads and writes later is checked too: each record's version stamps,
+     type and shape, that a type listing holds the asset's id and nothing more, and that a history
+     entry sits under its own key.
+   - *It equals the live table,* apart from housekeeping counters. An asset last merged under older
+     rules (an earlier schema revision or registry version) is compared without those version
+     stamps, and counted. Every change-history entry must be copied unchanged (`history.copied`),
+     and each asset must have exactly one new rebuild entry (`history.runItems`).
+
+   The full answer is in `compare.json`, beside the receipt, and says which run and table it is
+   about. It names items by reference, as above. The comparison reads both tables whole, more than
+   fits in memory, so it keeps them in temporary files in the same folder: allow free disk space of
+   about the size of the two tables. The files are encrypted with a key that is never saved, and
+   removed at the end; a killed script can leave a `work.*` folder behind, which nobody can read and
+   you can delete. If the script says `NOT PROVEN`, do not
+   switch. Run it again with the same `--run-id` if the check itself could not finish: it does not
+   repeat the rebuild, only the wait and the check. Anything unexpected the check printed is in
+   `compare.err` in that folder and not on the screen, because it can hold inventory values. If it found differences, look at them, and
+   discard the table. The runner stays stopped afterwards: the switch removes it, and a new run
+   sets it going again.
 4. **Switch, or discard.** To switch, deploy with `inventory.tableGeneration` set to the new
    generation, the old one in `inventory.retainedGenerations`, `rebuild.enabled` false and
    processing **still paused**, naming the switch and the run that filled the new table:
@@ -1557,17 +1621,16 @@ deployed runner's (and, when resuming, the run's).
 
 `make smoke` runs this whole cycle in dev or test after the quick smoke test
 (`scripts/smoke-rebuild.sh`): it pauses, proves the rebuild role's permissions live, rebuilds into
-a fresh generation with 4 shards (unless your configuration names `rebuild.shards`), compares,
-and deploys your configuration again, checking that the runner, its role and the target table are
-gone and the pipeline is running. It takes about 30 minutes and never edits your configuration
+a fresh generation with 4 shards (unless your configuration names `rebuild.shards`), proves the
+result, and deploys your configuration again, checking that the runner, its role and the target table are
+gone and the pipeline is running. It takes about 45 minutes and never edits your configuration
 file. `make smoke-quick` skips it. `make smoke` runs the cycle as
 `scripts/deploy.sh <config> run smoke-rebuild.sh`, which for a configuration other than a
 disposable one runs it from a fresh copy of the checked-out commit, on `main` (see [Deploy](#deploy)).
 
 Under `removalPolicy: retain`, discarding a rebuild (by hand or by `make smoke`) removes the
-runner and its role, but leaves two things for you to delete: the target table and the runner's
-log group, `/muster/<env>/rebuild`. The rebuild cycle refuses to start while either exists, because
-it would create both again.
+runner and its role, but leaves the target table for you to delete. The rebuild cycle refuses to
+start while it exists, because it would create it again.
 
 The quick smoke test runs first. Then, before the rebuild cycle changes anything, it checks that
 every stack is this installation's, by its tags, and settled, and that these are what your
@@ -1582,14 +1645,12 @@ noticed, and your configuration goes over it. Run
 `scripts/deploy.sh <config> run smoke-rebuild.sh --preflight` to see those checks on their own; it
 changes nothing.
 
-`make smoke` calls something a leftover only on proof that an earlier rebuild of this deployment
-made it. A rebuild's target table carries two tags, `muster:rebuild-target` (its generation, `gN`)
-and `muster:stack-id` (the storage stack that made it); the runner's log group carries
-CloudFormation's own `aws:cloudformation:stack-id` and `aws:cloudformation:logical-id`
-(`RebuildLogs…`). A same-named table or log group without matching tags is not one, and the
-refusal says so: find out what it is, and do not delete it.
+`make smoke` calls a table a leftover only on proof that an earlier rebuild of this deployment made
+it. A rebuild's target table carries two tags, `muster:rebuild-target` (its generation, `gN`) and
+`muster:stack-id` (the storage stack that made it). A same-named table without matching tags is not
+one, and the refusal says so: find out what it is, and do not delete it.
 
-Delete the leftovers once you no longer need the table. `gN` is the generation named in
+Delete the leftover once you no longer need it. `gN` is the generation named in
 `make smoke`'s refusal. Check the proof yourself first. Both commands must succeed, and the two
 lines they print must be identical:
 
@@ -1609,26 +1670,9 @@ aws dynamodb update-table --region REGION --table-name <prefix>-<env>-inventory-
 aws dynamodb delete-table --region REGION --table-name <prefix>-<env>-inventory-gN
 ```
 
-The log group needs its own proof; the table's does not cover it. (With a prefix other than
-`muster` it is `/muster/<prefix>/<env>/rebuild`; see [Log group names](#log-group-names-and-sharing-an-account).) All three commands must succeed.
-The first must print `0`: the processing stack no longer holds the log group (a deploy that
-stopped halfway can leave the runner deployed, and then its logs are not a leftover). The third's
-first line must equal the second's output, and its second line must start with `RebuildLogs`:
-
-```bash
-aws cloudformation list-stack-resources --region REGION --stack-name <prefix>-<env>-processing \
-  --query "length(StackResourceSummaries[?ResourceType=='AWS::Logs::LogGroup' && PhysicalResourceId=='/muster/<env>/rebuild'])" --output json
-aws cloudformation describe-stacks --region REGION --stack-name <prefix>-<env>-processing \
-  --query 'Stacks[0].StackId' --output text
-aws logs list-tags-log-group --region REGION --log-group-name /muster/<env>/rebuild \
-  --query '[tags."aws:cloudformation:stack-id", tags."aws:cloudformation:logical-id"]' --output text | tr '\t' '\n'
-```
-
-Then, and only then:
-
-```bash
-aws logs delete-log-group --region REGION --log-group-name /muster/<env>/rebuild
-```
+An earlier version of Muster gave each runner a log group of its own, `/muster/<env>/rebuild` (with
+a prefix other than `muster`, `/muster/<prefix>/<env>/rebuild`). Under `retain` one may still be
+there. Nothing uses it or minds it any more, so keep it for as long as its lines are of use.
 
 Not rebuilt yet, because they do not exist yet: steward decisions, findings.
 
@@ -1925,8 +1969,10 @@ lost; open reviews come from a point-in-time recovery of the control table.
 **Change history is not carried over by a restore.** It is not evidence, so each asset's history
 starts again at the restore, with one line saying earlier history was not carried over. Copying it
 from a point-in-time recovery of the inventory table is planned (#102). If the old inventory table
-still exists, keep it retained until you have what you need from it. Compare a restore with
-`compare-cli.ts … --restore`, which counts the old history instead of comparing it.
+still exists, keep it retained until you have what you need from it. The restore proves
+its new inventory table on its own, since the original may be lost: the first of the two checks in
+[Rebuilding the inventory](#rebuilding-the-inventory), step 3. Without the original it cannot tell
+whether a source's view of an asset, or an identifier's claim, went missing after the run wrote it.
 
 **Not for an installation whose data matters yet.** Batch 4a of #138 is still being built: it adds a
 supported way forward for a restore that stops after ingestion has reopened (see
@@ -2041,11 +2087,8 @@ evidence. What you can do depends on where it stopped:
      refuses it first, and prints the `--allow storage/<logical ID>:remove` for each fresh table.
      Check that they name only the fresh generations, then run it with them. Under
      `removalPolicy: retain` the fresh tables leave the stack but are not deleted; a later restore
-     passes over their numbers. The runner's log group, `/muster/<env>/rebuild` (with a prefix other
-     than `muster`, `/muster/<prefix>/<env>/rebuild`), stays too, and a
-     later restore cannot make its runner beside it: before that restore, save the group's log
-     events somewhere safe (they say why the run stopped), then delete it on the proof that
-     [Rebuilding the inventory](#rebuilding-the-inventory) describes.
+     passes over their numbers. What the
+     runner logged, which says why the run stopped, stays in `/muster/<env>/rebuildruns`.
   2. `scripts/deploy.sh <config> deploy --all`, with the configuration you started from, reopens
      everything. It is refused if you skip the first one.
 
@@ -2290,7 +2333,7 @@ delete_recorded() {
 delete_recorded
 
 # 4. List what no stack held at the end: inventory generations retired from the configuration,
-#    a discarded rebuild's table and log group, and log groups Lambda made itself (the web
+#    a discarded rebuild's table, an earlier version's runner's log group, and log groups Lambda made itself (the web
 #    deployment helper's). These only list; delete each one that is this deployment's by its
 #    exact name, with the functions above.
 aws dynamodb list-tables --region "$REGION" --query "TableNames[?starts_with(@, '$P-')]" --output text

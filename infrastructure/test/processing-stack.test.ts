@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { Template } from 'aws-cdk-lib/assertions';
 import type { Stack } from 'aws-cdk-lib';
 import type { AwsSolutionsChecks } from 'cdk-nag';
@@ -5,6 +6,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/app.js';
 import { configWarnings, parseConfig } from '../lib/config.js';
 import { CURRENT_RECORD_ATTRIBUTES } from '../lib/ingestion-stack.js';
+import { REBUILD_PROTOCOL } from '../lib/processing-stack.js';
 
 function nagFindings(nag: AwsSolutionsChecks, stack: Stack): string[] {
   return nag
@@ -797,13 +799,34 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
     });
     expect(tagsOf('muster-dev-inventory-g1')).not.toHaveProperty('muster:rebuild-target');
     expect(tagsOf('muster-dev-inventory-g1')).not.toHaveProperty('muster:stack-id');
-    // scripts/smoke-rebuild.sh knows the runner's log group by this logical id (its CloudFormation
-    // tag) when it decides whether a retained log group is an earlier rebuild's.
-    const runnerLogs = Object.entries(template.findResources('AWS::Logs::LogGroup')).filter(
-      ([, r]) => r.Properties.LogGroupName === '/muster/dev/rebuild',
-    );
-    expect(runnerLogs).toHaveLength(1);
-    expect(runnerLogs[0]![0]).toMatch(/^RebuildLogs/);
+  });
+
+  it('keeps one log group for every rebuild, whether or not the runner is deployed', () => {
+    const groups = (t: Template) =>
+      Object.entries(t.findResources('AWS::Logs::LogGroup')).filter(([, r]) =>
+        String(r.Properties.LogGroupName).includes('rebuild'),
+      );
+    const withRunner = groups(template);
+    expect(withRunner).toHaveLength(1);
+    expect(withRunner[0]![1].Properties.LogGroupName).toBe('/muster/dev/rebuildruns');
+    const without: Partial<typeof config> = { ...config };
+    delete without.rebuild;
+    const plain = Template.fromStack(buildApp(parseConfig(without)).processing!);
+    expect(Object.keys(plain.findResources('AWS::Lambda::Function')).join()).not.toMatch(/Rebuild/);
+    // The very same resource, so a deploy that adds or removes the runner never touches it.
+    expect(groups(plain)).toEqual(withRunner);
+    // The runner writes there, and may write to no other group.
+    const [id] = withRunner[0]!;
+    const fn = Object.values(template.findResources('AWS::Lambda::Function')).find(
+      (f) => f.Properties.FunctionName === 'muster-dev-rebuild',
+    )!;
+    expect(fn.Properties.LoggingConfig.LogGroup).toEqual({ Ref: id });
+    const role = Object.values(template.findResources('AWS::IAM::Role')).find((r) =>
+      String(r.Properties.Description).includes('Rebuild'),
+    )!;
+    expect(role.Properties.Policies[0].PolicyDocument.Statement[0].Resource).toEqual({
+      'Fn::GetAtt': [id, 'Arn'],
+    });
   });
 
   it('its role trusts only the Lambda service acting for this one function', () => {
@@ -829,6 +852,16 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
       TargetReads: [
         ['dynamodb:GetItem', 'dynamodb:Query'],
         keys(['ASSET#*', 'ID#*', 'TYPE#*', 'CHANGE#*']),
+      ],
+      // Whose table it is: that one key, read, and put only in the claim's transaction.
+      TargetOwnerRead: [['dynamodb:GetItem'], keys(['REBUILD#OWNER'])],
+      TargetOwnerPut: [
+        ['dynamodb:PutItem'],
+        {
+          ...keys(['REBUILD#OWNER']),
+          StringEquals: { 'dynamodb:EnclosingOperation': 'TransactWriteItems' },
+          ...noReturn,
+        },
       ],
       TargetWrites: [
         ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
@@ -877,6 +910,13 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
       expect([...acts(sid(id))].sort(), id).toEqual([...actions].sort());
       expect(sid(id).Condition, id).toEqual(condition);
     }
+    // The target's description, for its table id, which a table made again does not have. That action
+    // has no key to limit it by; it returns no item, and no other table may be described.
+    expect(sid('TargetIdentity')).toMatchObject({ Action: 'dynamodb:DescribeTable' });
+    expect(JSON.stringify(sid('TargetIdentity').Resource)).toMatch(
+      /table\/muster-dev-inventory-g2"[^/]*$/,
+    );
+    expect(statements.filter((s) => acts(s).includes('dynamodb:DescribeTable'))).toHaveLength(1);
     // Every DynamoDB write lands on the target table, or the run's own item in control.
     for (const s of statements.filter((x) => acts(x).some((a) => /Put|Update|Delete/.test(a)))) {
       const resource = JSON.stringify(s.Resource);
@@ -972,4 +1012,12 @@ describe('inventory tables are found by name, never through an export', () => {
       expect(json).not.toMatch(/ImportValue[^}]*Inventory/);
     }
   });
+});
+
+it('names one version of the rebuild in the runner, its stack and the script that drives it', () => {
+  const read = (file: string) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
+  expect(
+    /^export const RUN_VERSION = (\d+);$/m.exec(read('backend/src/rebuild/claim.ts'))?.[1],
+  ).toBe(REBUILD_PROTOCOL);
+  expect(/^PROTOCOL=(\d+)$/m.exec(read('scripts/rebuild.sh'))?.[1]).toBe(REBUILD_PROTOCOL);
 });

@@ -108,8 +108,8 @@ approval_ok() { [[ $1 =~ ^(never|any-change|broadening)$ ]] || die "--require-ap
 check_opt() {
   [[ $COMMAND != diff ]] || die "$1 is for deploy or destroy: a preview changes nothing"
   case $1 in
-    --allow) [[ $2 =~ ^[A-Za-z0-9-]+/[A-Za-z0-9]+:(remove|deletable|rename|redirect|enable)$ ]] ||
-        die "--allow takes STACK/LOGICAL-ID:remove, :deletable, :rename, :redirect or :enable" ;;
+    --allow) [[ $2 =~ ^[A-Za-z0-9-]+/[A-Za-z0-9]+:(remove|deletable|rename|redirect|enable|replace)$ ]] ||
+        die "--allow takes STACK/LOGICAL-ID:remove, :deletable, :rename, :redirect, :enable or :replace" ;;
     --adopt) [[ $2 =~ ^arn:[a-z-]+:cloudformation:[a-z0-9-]+:[0-9]{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]{36}$ ]] ||
         die "--adopt takes a stack ID (arn:...:cloudformation:...:stack/NAME/ID)" ;;
     --switch) [[ $COMMAND == deploy ]] || die "--switch is for deploy"
@@ -537,7 +537,7 @@ if [[ $COMMAND == run ]]; then
     [[ -f $accepted && -f $sum ]] ||
       die "main's latest commit does not say which recovery scripts are safe to run (scripts/recovery-accepted.txt); nothing run"
     have=$(bash "$sum" "$TMP/src/scripts") && [[ $have =~ ^[0-9a-f]{64}$ ]] && grep -qE "^$have( |\$)" "$accepted" ||
-      die "commit $COMMIT has other recovery scripts than those main's latest commit accepts, so they may lack a safeguard: run it from main's latest commit; nothing run"
+      die "commit $COMMIT has other recovery scripts than those main's latest commit accepts, so they may lack a safeguard: run it from main's latest commit; nothing run. A restore that commit began can be finished only while main's latest commit accepts its scripts"
   fi
   # The file as you wrote it, read by this commit's rules (main's latest are read above for any
   # other commit). The script then rewrites its own copies, and a key written twice would be gone

@@ -1303,9 +1303,27 @@ holds `lambda:InvokeFunction` on it or `iam:PassRole` for its role; only the ope
 deployment credentials can invoke it. Deploying with `rebuild.enabled` false removes the function
 and the role. Deployed-policy tests check all of this.
 
+**One run owns a target table (added 2026-12-30).** The caller makes a random token, reads the
+target's `TableId`, and saves both in a private receipt before the run exists. Starting a run is
+one transaction: it creates the run's record in the control table and an owner item
+(`REBUILD#OWNER` / `RUN`) in the target, each only where there is none, both carrying the run, the
+token and the table id. Every invocation brings the token and id, reads both items strongly, and
+works only if all three agree. The items decide, never the answer to a write, so a lost answer, two
+callers with one run ID, two runs into one table, and a table made again under the same name each
+end in one owner or a refusal. Each invocation also asks
+the table itself for its id (`DescribeTable`), before a claim and whenever it checks the owner, so
+a run whose table was made again is refused. The record carries
+`version: 2`; a record without it is refused, not migrated. The runner's stack states the same
+version (`RebuildProtocol`), the script works only with its own, and a deploy that would replace a
+runner by another version's must be told to. The owner item stays in the table after a switch, as metadata no live role can read or
+write. In an evidence restore, the observations stage may not touch the target, so it creates the
+run unclaimed, and the first invocation of the inventory stage claims it (ADR-0018 section 5).
+
 **Procedure.**
-1. **Quiesce.** Set `processing.enabled` false and deploy. That removes the event source mapping
-   and the to-do, projection and re-merge functions' schedules, and sets the stream consumer's
+1. **Quiesce.** Set `processing.paused` true, keeping `processing.enabled` true (corrected
+   2026-12-31: a rebuild runner is part of the processing stack, so disabling that would remove it),
+   and deploy, with the fresh inventory generation and the runner. The pause disables the event
+   source mapping and the to-do, projection and re-merge functions' schedules, and sets their
    reserved concurrency to zero. Wait 15 minutes, the Lambda maximum, and confirm every processing
    function's concurrent-executions metric is zero. Ingestion and both archivers keep running.
 2. **Cutoff.** Write `REBUILD#<runId>` / `RUN`, with the cutoff time. No decision can commit after
@@ -1318,7 +1336,16 @@ and the role. Deployed-policy tests check all of this.
    Above `rebuild.confirmAboveUsd` (default $100), `scripts/rebuild.sh` stops until the operator
    confirms.
 5. Run the phases below.
-6. **Switch.** Deploy with the new inventory generation and `processing.enabled` true.
+6. **Prove** (added 2026-12-30). Set the runner's reserved concurrency to zero, wait 16 minutes for
+   an invocation that had started to end, check that the runner is still the same and still stopped,
+   and only then compare. The proof does not rest on the original: the run's record, the owner item
+   and every head must name this run; assets and ledger entries must be as many as the run counted;
+   every asset must be listed under its type, and no item may belong to an asset that is not there;
+   and the field-index entries must equal those derived from every rebuilt record under the run's own
+   frozen rules. Only then is it compared with the original. Neither prints a key: keys hold values.
+7. **Switch.** Deploy with the new inventory generation live, the old one retained and the runner
+   removed, processing still paused. Once every stack uses the new table, a second deploy sets
+   `processing.paused` false.
 
 **Phases.** Each phase is checkpointed in `REBUILD#<runId>` and finishes completely before the
 next starts. Every write is idempotent, so a lost response or a resumed run repeats it harmlessly.
@@ -1384,7 +1411,9 @@ next starts. Every write is idempotent, so a lost response or a resumed run repe
   `PutItem` and `UpdateItem` on `ASSET#*`, `ID#*` and `TYPE#*`, for the idempotent identity, view
   and history phases; transaction-only `PutItem` and `UpdateItem` on `ASSET#*`, transaction-only
   `PutItem` on `IDX#*` (the field index, added 2026-10-26), and condition checks on `ASSET#*`,
-  for the publish.
+  for the publish; `GetItem` and transaction-only `PutItem` on exactly `REBUILD#OWNER`, for the
+  claim (added 2026-12-30); and `DescribeTable`, for the table's id
+  (added 2026-12-31; it returns no item).
 - **Previous inventory table:** `Query` on `ASSET#*`, read-only, for belief history.
 - **Observations table:** `Scan` restricted to `dynamodb:Select = SPECIFIC_ATTRIBUTES` and the
   exact attributes it needs (keys, `instance`, `receivedAt`, and the decision payload). A

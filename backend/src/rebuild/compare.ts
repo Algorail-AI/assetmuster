@@ -8,7 +8,8 @@
  * record was merged under older rules (an earlier schema revision, registry version or merge
  * engine than the rebuild's) is compared without those version stamps, and without its
  * field-index entries, which follow the rules they were merged under (a `merge-1` record has
- * none). Its values and provenance must still match. The re-merge pass (section 7) is what will
+ * none). Its values and provenance must still match. The rebuilt table's own entries are proven
+ * against its records whatever the original holds (proof.ts). The re-merge pass (section 7) is what will
  * keep originals current; it is not built yet.
  *
  * **Belief history** (the change log, section 8) is carried, not rebuilt. After a repair rebuild,
@@ -18,12 +19,15 @@
  * exactly one `restore` entry.
  */
 import { canonicalJson } from '@muster/shared';
+import { isUlid } from '../ids.js';
+import { keyRef } from '../keys.js';
+import { OWNER_KEY } from './claim.js';
 
 export type Item = Record<string, unknown> & { pk: string; sk: string };
 
 export interface Comparison {
   equal: boolean;
-  /** At most 50, each naming the item and how it differs. */
+  /** At most 50, each naming the item (itemName) and how it differs. */
   differences: string[];
   differenceCount: number;
   /** Assets compared without rule-version stamps, because the original was merged under older rules. */
@@ -39,6 +43,11 @@ export interface Comparison {
 export interface CompareOptions {
   /** The rebuilt table came from an evidence restore, which does not carry history over. */
   restore?: boolean;
+  /**
+   * The highest generation of each asset's copied history, by asset id, when that history is
+   * compared in other parts than the asset (spool.ts).
+   */
+  historyTop?: ReadonlyMap<string, number>;
 }
 
 const HEAD_HOUSEKEEPING = [
@@ -83,6 +92,9 @@ function withoutRuleStamps(current: Record<string, unknown>) {
 /** The logical form of an item, or undefined for housekeeping-only items. */
 function logical(item: Item): Record<string, unknown> | undefined {
   if (item.pk.startsWith('PENDING#') || item.sk === 'GUARD') return undefined;
+  // Which run made the table (claim.ts): the rebuilt one's is checked by proof.ts, and the
+  // original has one of its own when a rebuild made it too. Exactly this key, no other.
+  if (item.pk === OWNER_KEY.pk && item.sk === OWNER_KEY.sk) return undefined;
   if (item.pk.startsWith('ASSET#')) {
     if (item.sk === 'HEAD') return omit(item, HEAD_HOUSEKEEPING);
     if (item.sk.startsWith('LEDGER#')) return omit(item, ['gen']);
@@ -92,7 +104,33 @@ function logical(item: Item): Record<string, unknown> | undefined {
   return item;
 }
 
-const keyOf = (i: { pk: string; sk: string }) => `${i.pk} / ${i.sk}`;
+const keyOf = (i: { pk: string; sk: string }) => JSON.stringify([i.pk, i.sk]);
+
+/** An asset, by its id once that is known to be one: a damaged id could hold any text. */
+export const assetName = (id: string) =>
+  isUlid(id) ? `asset ${id}` : `an asset with a malformed id (${keyRef(id)})`;
+
+const KINDS: [pk: string, sk: string, kind: string][] = [
+  ['ASSET#', 'HEAD', 'head'],
+  ['ASSET#', 'CURRENT', 'current record'],
+  ['ASSET#', 'LEDGER#', 'ledger entry'],
+  ['ASSET#', 'SRC#', 'source view'],
+  ['CHANGE#', '', 'history entry'],
+  ['TYPE#', '', 'type listing'],
+  ['IDX#', '', 'search entry'],
+  ['ID#', '', 'identifier'],
+];
+
+/**
+ * An item, for a message on a terminal or in a saved result: what it is, the asset its key names,
+ * and a reference to the key. Never the key, which holds identifier and field values, and source
+ * and observation ids.
+ */
+export function itemName({ pk, sk }: { pk: string; sk: string }): string {
+  const kind = KINDS.find((k) => pk.startsWith(k[0]) && sk.startsWith(k[1]))?.[2] ?? 'item';
+  const id = /^(?:ASSET|CHANGE)#(.*)$/s.exec(pk)?.[1] ?? /(?:^|#)ASSET#([^#]*)$/.exec(sk)?.[1];
+  return `${kind}${id !== undefined && isUlid(id) ? ` of asset ${id}` : ''} (${keyRef({ pk, sk })})`;
+}
 
 function targetKeys(items: Item[]) {
   const out = new Map<string, unknown>();
@@ -103,7 +141,7 @@ function targetKeys(items: Item[]) {
 }
 
 /** Every part of one entry, each once: parts 0 to `parts - 1`. */
-function wholeEntry(parts: Item[]): boolean {
+export function wholeEntry(parts: Item[]): boolean {
   const sorted = [...parts].sort((x, y) => Number(x.part) - Number(y.part));
   const n = Number(sorted[0]?.parts);
   return (
@@ -124,6 +162,13 @@ export function compareInventories(
   for (const [pk, t] of oldTargets)
     if (newTargets.has(pk) && newTargets.get(pk) !== t) older.add(pk);
 
+  const differences: string[] = [];
+  let count = 0;
+  const note = (d: string) => {
+    count++;
+    if (differences.length < MAX_DIFFERENCES) differences.push(d);
+  };
+  const unreadable = new Set<string>();
   const index = (items: Item[], side: 'old' | 'new') => {
     const m = new Map<string, string>();
     for (const item of items) {
@@ -135,23 +180,33 @@ export function compareInventories(
       let form = logical(item);
       if (!form) continue;
       if (item.sk === 'CURRENT' && older.has(item.pk)) form = withoutRuleStamps(form);
-      m.set(keyOf(item), canonicalJson(plain(form)));
+      let content: string;
+      try {
+        content = canonicalJson(plain(form));
+      } catch {
+        // A difference by itself, also where there is nothing to compare it with. The error's text
+        // could hold a value.
+        const where = side === 'old' ? 'original' : 'rebuild';
+        note(`has no canonical form, in the ${where}: ${itemName(item)}`);
+        content = '';
+        unreadable.add(keyOf(item));
+      }
+      m.set(keyOf(item), content);
     }
     return m;
   };
   const a = index(oldItems, 'old');
   const b = index(newItems, 'new');
-  const differences: string[] = [];
-  let count = 0;
-  const note = (d: string) => {
-    count++;
-    if (differences.length < MAX_DIFFERENCES) differences.push(d);
+  const named = (key: string) => {
+    const [pk, sk] = JSON.parse(key) as [string, string];
+    return itemName({ pk, sk });
   };
   let copied = 0;
   for (const [k, v] of a) {
-    if (!b.has(k)) note(`only in the original: ${k}`);
-    else if (b.get(k) !== v) note(`differs: ${k}`);
-    else if (k.startsWith('CHANGE#')) copied++;
+    if (!b.has(k)) note(`only in the original: ${named(k)}`);
+    else if (unreadable.has(k)) continue;
+    else if (b.get(k) !== v) note(`differs: ${named(k)}`);
+    else if (k.startsWith('["CHANGE#')) copied++;
   }
   // The run's own history entries are the only items the rebuild may add. Each asset holds one:
   // every part of it, from one run, above all its copied history, at its head's merge generation
@@ -171,7 +226,7 @@ export function compareInventories(
     if (id !== undefined && item.kind === runKind) {
       runItems++;
       runParts.set(id, [...(runParts.get(id) ?? []), item]);
-    } else note(`only in the rebuild: ${k}`);
+    } else note(`only in the rebuild: ${named(k)}`);
   }
   for (const head of newItems) {
     if (!head.pk.startsWith('ASSET#') || head.sk !== 'HEAD') continue;
@@ -180,20 +235,21 @@ export function compareInventories(
     runParts.delete(id);
     const gens = new Set(parts.map((p) => p.mergeGen));
     if (gens.size !== 1) {
-      note(`asset ${id} has ${gens.size} ${runKind} entries in its history, not 1`);
+      note(`${assetName(id)} has ${gens.size} ${runKind} entries in its history, not 1`);
       continue;
     }
     const gen = Number(parts[0]!.mergeGen);
     if (!wholeEntry(parts) || new Set(parts.map((p) => p.runId)).size !== 1)
-      note(`asset ${id}'s ${runKind} entry is missing a part or mixes runs`);
-    if (!(gen > (copiedTop.get(id) ?? 0)))
-      note(`asset ${id}'s ${runKind} entry is not above its copied history`);
+      note(`${assetName(id)}: its ${runKind} entry is missing a part or mixes runs`);
+    if (!(gen > Math.max(copiedTop.get(id) ?? 0, options.historyTop?.get(id) ?? 0)))
+      note(`${assetName(id)}: its ${runKind} entry is not above its copied history`);
     if (head.mergeGen !== gen)
       note(
-        `asset ${id}'s head is at generation ${String(head.mergeGen)}, not its ${runKind} entry's ${gen}`,
+        `${assetName(id)}: its head is at generation ${Number(head.mergeGen)}, not its ${runKind} entry's ${gen}`,
       );
   }
-  for (const id of runParts.keys()) note(`a ${runKind} entry for ${id}, which has no head`);
+  for (const id of runParts.keys())
+    note(`a ${runKind} entry for ${assetName(id)}, which has no head`);
   return {
     equal: count === 0,
     differences,
@@ -201,5 +257,21 @@ export function compareInventories(
     olderRules: older.size,
     history: { copied, runItems, notCarried },
     items: { old: a.size, new: b.size },
+  };
+}
+
+/** One comparison of two tables compared in parts that share nothing (spool.ts). */
+export function addComparison(total: Comparison, part: Comparison): Comparison {
+  return {
+    equal: total.equal && part.equal,
+    differences: [...total.differences, ...part.differences].slice(0, MAX_DIFFERENCES),
+    differenceCount: total.differenceCount + part.differenceCount,
+    olderRules: total.olderRules + part.olderRules,
+    history: {
+      copied: total.history.copied + part.history.copied,
+      runItems: total.history.runItems + part.history.runItems,
+      notCarried: total.history.notCarried + part.history.notCarried,
+    },
+    items: { old: total.items.old + part.items.old, new: total.items.new + part.items.new },
   };
 }

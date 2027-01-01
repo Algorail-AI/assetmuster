@@ -299,6 +299,7 @@ describe('restore observations stage: the fresh generations only', () => {
     r.template.hasOutput('RestoreObservationsTable', { Value: 'muster-dev-observations-g2' });
     r.template.hasOutput('RestoreControlTable', { Value: 'muster-dev-control-g2' });
     r.template.hasOutput('RebuildMode', { Value: 'restore' });
+    r.template.hasOutput('RebuildProtocol', { Value: '2' });
   });
 
   it('holds exactly the restore grants, none of them on a live table or the target', () => {

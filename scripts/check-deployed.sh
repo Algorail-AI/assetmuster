@@ -9,12 +9,14 @@
 # storage stack, or copy (bin/evidence-copy.ts), which holds the evidence-copy stack alone. STACK names (CDK's patterns, * allowed), --all and --exclusively say which
 # stacks the command acts on, as they do for CDK. --profile NAME reads AWS as that profile.
 # The overrides, each for one deliberate change to a stack the command acts on:
-#   --allow STACK/LOGICAL-ID:remove     remove a table, bucket or user pool from a stack
+#   --allow STACK/LOGICAL-ID:remove     remove a table, bucket or user pool from a stack, or the log
+#                                       group an earlier version's rebuild runner had to itself
 #   --allow STACK/LOGICAL-ID:deletable  let a retained resource be deleted with its stack
 #   --allow STACK/LOGICAL-ID:rename     give a bucket another name (which replaces it)
 #   --allow STACK/LogGroups:rename      rename a stack's log groups, deleting the old ones
 #   --allow storage/EvidenceCopy:redirect   replicate evidence elsewhere, or stop replicating it
 #   --allow ingestion/IamRoutes:enable      serve the IAM administration routes again
+#   --allow processing/RebuildRunner:replace  replace the rebuild runner with another version's
 #   --switch inventory:FROM:TO --rebuild-run RUN-ID   make a rebuilt inventory generation live
 #   --adopt STACK-ID                    an untagged stack is this installation's
 # STACK in --allow is the stack's name, or its last part (storage, ingestion, archive,
@@ -31,7 +33,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 die() { echo "check-deployed: $*" >&2; exit 2; }
-usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 for tool in aws jq; do command -v "$tool" >/dev/null || die "$tool is required"; done
 
 [[ $# -ge 3 ]] || usage
@@ -48,8 +50,8 @@ while [[ $# -gt 0 ]]; do
     --all) ALL=true ;;
     --exclusively | -e) EXCLUSIVELY=true ;;
     --profile) [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] || die "--profile takes a profile name"; PROFILE=$2; shift ;;
-    --allow) [[ ${2:-} =~ ^[A-Za-z0-9-]+/[A-Za-z0-9]+:(remove|deletable|rename|redirect|enable)$ ]] ||
-        die "--allow takes STACK/LOGICAL-ID:remove, :deletable, :rename, :redirect or :enable"
+    --allow) [[ ${2:-} =~ ^[A-Za-z0-9-]+/[A-Za-z0-9]+:(remove|deletable|rename|redirect|enable|replace)$ ]] ||
+        die "--allow takes STACK/LOGICAL-ID:remove, :deletable, :rename, :redirect, :enable or :replace"
       ALLOW+=("$2"); shift ;;
     --adopt) [[ ${2:-} =~ ^arn:[a-z-]+:cloudformation:[a-z0-9-]+:[0-9]{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]{36}$ ]] ||
         die "--adopt takes a stack ID (arn:...:cloudformation:...:stack/NAME/ID)"

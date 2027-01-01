@@ -26,7 +26,6 @@ import {
   decisionKeyOfOccurrenceObject,
   ownerOf,
   RESERVE_MS,
-  rebuildStep,
   type RebuildDeps,
   type RunSummary,
 } from '../src/rebuild/run.js';
@@ -35,7 +34,13 @@ import type { SourceRecord } from '../src/store/types.js';
 import { createLogger, type Logger } from '../src/logging.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
-import { FakeRebuildStore, inventoryItems } from './rebuild-fakes.js';
+import {
+  rebuildStep,
+  CLAIM,
+  FakeRebuildStore,
+  inventoryItems,
+  tableProblems,
+} from './rebuild-fakes.js';
 
 // A small record budget, so one deliberately large asset is published as a blocked envelope.
 vi.mock('../src/processing/model.js', async (original) => ({
@@ -162,6 +167,8 @@ async function rebuild(
         shards,
       };
       const action = rb.runs.has(runId) ? 'continue' : 'start';
+      // Many tests run several rebuilds into one table; each stands for a table of its own.
+      if (action === 'start') rb.target.delete('REBUILD#OWNER\u0000RUN');
       let s: RunSummary;
       try {
         s = await rebuildStep(d, { action, runId, shard });
@@ -295,6 +302,9 @@ describe('repair rebuild: acceptance', () => {
     expect(cmp.differences).toEqual([]);
     expect(cmp).toMatchObject({ equal: true, olderRules: 0 });
     expect(cmp.items.new).toBeGreaterThan(40);
+    expect(tableProblems(rb.targetItems(), rb.runs.get('run-1') as never, compiled)).toMatchObject({
+      problems: [],
+    });
 
     // The worker would treat every rebuilt asset as current for the active rules.
     const head = rb.target.get(`ASSET#${asset}\u0000HEAD`)!;
@@ -339,7 +349,8 @@ describe('repair rebuild: acceptance', () => {
         detail: expect.stringContaining('names no occurrence'),
       }),
     ]);
-    expect(rb.target.size).toBe(0);
+    // Only the item that says whose table it is.
+    expect(rb.targetItems().map((i) => i.pk)).toEqual(['REBUILD#OWNER']);
   });
 
   it('names an orphaned review by its id only when its whole key is the one its occurrence gives it', async () => {
@@ -695,7 +706,8 @@ describe('repair rebuild in shards (ADR-0018 section 8)', () => {
       );
       expect(again.stopped?.phase).toBe('archive-decisions');
     }
-    expect(rb.target.size).toBe(0);
+    // Only the item that says whose table it is.
+    expect(rb.targetItems().map((i) => i.pk)).toEqual(['REBUILD#OWNER']);
   });
 
   it('runs one invocation per shard at a time: an overlapping one does nothing', async () => {
@@ -1024,22 +1036,22 @@ describe('repair rebuild: conditions that stop the run', () => {
       phase: 'table-decisions',
       reason: expect.stringContaining('differs from its archive copy'),
     });
-    expect(rb.target.size).toBe(0);
-    // A stopped run stays stopped, and cannot be started again.
+    // Only the item that says whose table it is.
+    expect(rb.targetItems().map((i) => i.pk)).toEqual(['REBUILD#OWNER']);
+    // A stopped run stays stopped, continued or started again.
     expect((await rebuild(1_000_000, 'run-1')).stopped?.phase).toBe('table-decisions');
-    await expect(
-      rebuildStep(
-        {
-          store: rb,
-          log: silentLog,
-          now: () => new Date(),
-          remainingMs: () => RESERVE_MS + 1,
-          targetTable: 'muster-dev-inventory-g2',
-          shards: 1,
-        },
-        { action: 'start', runId: 'run-1' },
-      ),
-    ).rejects.toThrow(/already exists/);
+    const again = await rebuildStep(
+      {
+        store: rb,
+        log: silentLog,
+        now: () => new Date(),
+        remainingMs: () => RESERVE_MS + 1,
+        targetTable: 'muster-dev-inventory-g2',
+        shards: 1,
+      },
+      { action: 'start', runId: 'run-1' },
+    );
+    expect(again.stopped?.phase).toBe('table-decisions');
   });
 
   it('a table decision with no archive copy', async () => {
@@ -1445,6 +1457,126 @@ describe('repair rebuild: conditions that stop the run', () => {
   });
 });
 
+describe('repair rebuild: a long ledger, folded a page at a time', () => {
+  const contents = () => structuredClone([...rb.target.entries()].sort());
+
+  /** One asset with more ledger entries than the test store's pages of two, from two sources. */
+  async function longLedger() {
+    for (let n = 0; n < 9; n++)
+      await process(
+        observe(n % 3 === 0 ? 'hv' : 'cmdb', {
+          attributes: { deviceName: `d-${n}`, hypervisor: 'hv-a', cpuCount: n + 1 },
+        }),
+      );
+    await rebuild();
+    const whole = contents();
+    rb.target.clear();
+    rb.runs.clear();
+    rb.shardStates.clear();
+    return whole;
+  }
+
+  it('gives the same table wherever a crash cuts the saving of a view', async () => {
+    const whole = await longLedger();
+    let crashes = 0;
+    for (let at = 1; ; at++) {
+      rb.target.clear();
+      rb.runs.clear();
+      rb.shardStates.clear();
+      let n = 0;
+      rb.beforeViewWrite = () => {
+        if (++n === at) throw new Error('simulated lost response');
+      };
+      await rebuild(4);
+      expect(contents()).toEqual(whole);
+      if (n < at) break;
+      crashes++;
+    }
+    expect(crashes).toBeGreaterThan(4);
+  });
+
+  it('gives the same table when the crash falls between the views and the checkpoint, or after the head', async () => {
+    const whole = await longLedger();
+    const putShard = rb.putShard.bind(rb);
+    const putHead = rb.putHead.bind(rb);
+    let views = 0;
+    let lost = 0;
+    rb.beforeViewWrite = () => void views++;
+    rb.putShard = async (...a) => {
+      if (views > 0 && lost < 3) {
+        views = 0;
+        lost++;
+        throw new Error('simulated lost response');
+      }
+      return putShard(...a);
+    };
+    let heads = 0;
+    rb.putHead = async (h) => {
+      await putHead(h);
+      if (heads++ === 0) throw new Error('simulated lost response');
+    };
+    await rebuild(4);
+    expect(lost).toBe(3);
+    expect(heads).toBeGreaterThan(1);
+    expect(contents()).toEqual(whole);
+  });
+
+  it('gives the same table and counts when a long attempt is lost and shorter ones follow', async () => {
+    const whole = await longLedger();
+    await rebuild();
+    const counts = (rb.runs.get('run-1') as { counts: object }).counts;
+    // Each attempt's own time: how many page reads it may make in the views phase.
+    let left = 0;
+    const deps: RebuildDeps = {
+      store: rb,
+      log: silentLog,
+      now: () => new Date('2026-10-18T09:00:00.000Z'),
+      remainingMs: () => (left > 0 ? RESERVE_MS + 1 : 0),
+      targetTable: 'muster-dev-inventory-g2',
+      shards: 1,
+    };
+    const queryLedger = rb.queryLedger.bind(rb);
+    // Lost after 1 to every view of the last writes, from the start and from a later cursor.
+    for (const checkpoints of [0, 1, 2])
+      for (const lostAt of [1, 2]) {
+        rb.target.clear();
+        rb.runs.clear();
+        rb.shardStates.clear();
+        delete rb.beforeViewWrite;
+        left = 1000;
+        rb.queryLedger = async (...a) => {
+          left--;
+          return queryLedger(...a);
+        };
+        // Up to the views phase, without starting it.
+        const realList = rb.listTypeAssets.bind(rb);
+        rb.listTypeAssets = async (...a) => {
+          rb.listTypeAssets = realList;
+          left = 0;
+          return realList(...a);
+        };
+        await rebuildStep(deps, { action: 'start', runId: 'run-1' });
+        expect(rb.runs.get('run-1')!.phase).toBe('views');
+        const go = (pages: number) => {
+          left = pages;
+          return rebuildStep(deps, { action: 'continue', runId: 'run-1' });
+        };
+        for (let n = 0; n < checkpoints; n++) await go(1);
+        // A long attempt folds the whole ledger and is lost while it saves the last views.
+        let written = 0;
+        rb.beforeViewWrite = () => {
+          if (++written > lostAt - 1) throw new Error('simulated lost response');
+        };
+        await expect(go(1000)).rejects.toThrow('simulated');
+        delete rb.beforeViewWrite;
+        let s = await go(1);
+        for (let n = 0; !s.done && n < 50; n++) s = await go(n < 6 ? 1 : 1000);
+        expect(s).toMatchObject({ done: true, counts });
+        expect(contents()).toEqual(whole);
+      }
+  });
+});
+
 describe('repair rebuild: requests and checkpoints', () => {
   const d = (): RebuildDeps => ({
     store: rb,
@@ -1461,9 +1593,15 @@ describe('repair rebuild: requests and checkpoints', () => {
       /does not exist/,
     );
     await rebuildStep(d(), { action: 'start', runId: 'r' });
-    await expect(rebuildStep(d(), { action: 'start', runId: 'r' })).rejects.toThrow(
-      /already exists/,
+    // Another caller's start is refused; this caller's own, after a lost answer, goes on.
+    const other = { ...CLAIM, token: 'f'.repeat(32) };
+    await expect(rebuildStep(d(), { action: 'start', runId: 'r', claim: other })).rejects.toThrow(
+      /already exists, and another caller/,
     );
+    await expect(
+      rebuildStep(d(), { action: 'continue', runId: 'r', claim: other }),
+    ).rejects.toThrow(/started by another caller/);
+    expect((await rebuildStep(d(), { action: 'start', runId: 'r' })).done).toBe(true);
     const status = await rebuildStep(d(), { action: 'status', runId: 'r' });
     expect(status.done).toBe(true);
   });
@@ -1476,10 +1614,142 @@ describe('repair rebuild: requests and checkpoints', () => {
         { action: 'continue', runId: 'r' },
       ),
     ).rejects.toThrow(/fills muster-dev-inventory-g2/);
-    rb.runs.set('bad', { runId: 'bad', phase: 'nowhere' });
+    rb.runs.set('old', { runId: 'old', phase: 'config', targetTable: 'x' });
+    await expect(rebuildStep(d(), { action: 'continue', runId: 'old' })).rejects.toThrow(
+      /another version of the rebuild/,
+    );
+    for (const broken of [{ token: 'x' }, { targetTableId: undefined }, { claimed: 'yes' }]) {
+      rb.runs.set('bad', { ...rb.runs.get('r'), runId: 'bad', ...broken });
+      await expect(rebuildStep(d(), { action: 'continue', runId: 'bad' })).rejects.toThrow(
+        /malformed/,
+      );
+    }
+    rb.runs.set('bad', { runId: 'bad', version: 2, phase: 'nowhere' });
     await expect(rebuildStep(d(), { action: 'continue', runId: 'bad' })).rejects.toThrow(
       /malformed/,
     );
+  });
+
+  const owner = () => rb.target.get('REBUILD#OWNER\u0000RUN');
+
+  it('lets one run fill a table: a second run, under another ID, writes nothing', async () => {
+    await process(observe('cmdb'));
+    await rebuildStep({ ...d(), remainingMs: () => 0 }, { action: 'start', runId: 'r' });
+    expect(owner()).toMatchObject({ runId: 'r', ...CLAIM });
+    for (const claim of [CLAIM, { ...CLAIM, token: 'f'.repeat(32) }])
+      await expect(rebuildStep(d(), { action: 'start', runId: 's', claim })).rejects.toThrow(
+        /belongs to another run/,
+      );
+    expect(rb.runs.has('s')).toBe(false);
+    expect(owner()).toMatchObject({ runId: 'r', ...CLAIM });
+    expect((await rebuildStep(d(), { action: 'continue', runId: 'r' })).done).toBe(true);
+  });
+
+  it('settles a start whose answer was lost, or that a competing start beat, by what is stored', async () => {
+    rb.loseNextClaim = true;
+    const s = await rebuildStep(d(), { action: 'start', runId: 'r' });
+    expect(s.stopped ?? s.done).toBeTruthy();
+    // The other caller's start lands between this one's look and its write.
+    const other = { ...CLAIM, token: 'f'.repeat(32) };
+    rb.target.clear();
+    rb.beforeClaim = () => {
+      delete rb.beforeClaim;
+      rb.runs.set('q', { ...rb.runs.get('r'), runId: 'q', token: other.token });
+    };
+    await expect(rebuildStep(d(), { action: 'start', runId: 'q' })).rejects.toThrow(
+      /already exists, and another caller/,
+    );
+    // Nothing was stored: the failure itself is reported.
+    rb.beforeClaim = () => {
+      throw new Error('denied');
+    };
+    await expect(rebuildStep(d(), { action: 'start', runId: 'n' })).rejects.toThrow('denied');
+  });
+
+  it('stops working once the table is not the one it claimed', async () => {
+    await process(observe('cmdb'));
+    await rebuildStep({ ...d(), remainingMs: () => 0 }, { action: 'start', runId: 'r' });
+    const go = (claim = CLAIM) => rebuildStep(d(), { action: 'continue', runId: 'r', claim });
+    // Made again: the caller reads its new id.
+    await expect(go({ ...CLAIM, targetTableId: 'another-table-id' })).rejects.toThrow(
+      /deleted and made again/,
+    );
+    const mine = owner()!;
+    for (const now of [
+      undefined,
+      { ...mine, runId: 's' },
+      { ...mine, token: 'f'.repeat(32) },
+      { ...mine, targetTableId: 'another-table-id' },
+    ]) {
+      if (now) rb.target.set('REBUILD#OWNER\u0000RUN', now);
+      else rb.target.clear();
+      const before = structuredClone([...rb.target]);
+      await expect(go()).rejects.toThrow(/does not name run r as its owner/);
+      expect([...rb.target]).toEqual(before);
+    }
+    rb.target.set('REBUILD#OWNER\u0000RUN', mine);
+    expect((await go()).done).toBe(true);
+  });
+
+  it('claims nothing with a table id read before the table was made again', async () => {
+    await process(observe('cmdb'));
+    for (const now of ['another-table-id', undefined]) {
+      rb.tableId = now;
+      await expect(rebuildStep(d(), { action: 'start', runId: 'r' })).rejects.toThrow(
+        /is not the table run r is for: it was deleted and made again/,
+      );
+      expect(rb.runs.size).toBe(0);
+      expect(rb.target.size).toBe(0);
+    }
+    // The caller that read the new id can still have the table.
+    const claim = { ...CLAIM, targetTableId: 'another-table-id' };
+    rb.tableId = claim.targetTableId;
+    expect((await rebuildStep(d(), { action: 'start', runId: 's', claim })).done).toBe(true);
+  });
+
+  it('answers for a finished or stopped run only from the table it claimed', async () => {
+    await process(observe('cmdb'));
+    expect((await rebuildStep(d(), { action: 'start', runId: 'r' })).done).toBe(true);
+    const ask = (action: 'start' | 'continue' | 'status') =>
+      rebuildStep(d(), { action, runId: 'r' });
+    const mine = owner()!;
+    for (const stopped of [undefined, { phase: 'views', reason: 'x' }]) {
+      if (stopped) rb.runs.set('r', { ...rb.runs.get('r'), stopped });
+      for (const action of ['start', 'continue', 'status'] as const) {
+        expect((await ask(action)).stopped).toEqual(stopped);
+        rb.tableId = 'another-table-id';
+        await expect(ask(action)).rejects.toThrow(/deleted and made again/);
+        rb.tableId = CLAIM.targetTableId;
+        rb.target.delete('REBUILD#OWNER\u0000RUN');
+        await expect(ask(action)).rejects.toThrow(/does not name run r as its owner/);
+        expect(owner()).toBeUndefined();
+        rb.target.set('REBUILD#OWNER\u0000RUN', mine);
+      }
+    }
+  });
+
+  it('stops before it publishes under other rules than the run began with', async () => {
+    await process(observe('cmdb'));
+    // Cut short as the publish begins; the next invocation is of a runner deployed since.
+    const getHead = rb.getHead.bind(rb);
+    rb.getHead = async () => Promise.reject(new Error('cut short'));
+    await expect(rebuildStep(d(), { action: 'start', runId: 'r' })).rejects.toThrow('cut short');
+    rb.getHead = getHead;
+    const begun = rb.runs.get('r')!;
+    rb.runs.set('r', { ...begun, targetKey: '1|x|merge-1' });
+    const s = await rebuildStep(d(), { action: 'continue', runId: 'r' });
+    // A damaged record's own text, which could be an inventory value, is not repeated.
+    for (const field of ['registryVersion', 'schemaRevision']) {
+      rb.runs.set('r', { ...begun, [field]: 'web-01.example.com' });
+      const damaged = await rebuildStep(d(), { action: 'continue', runId: 'r' });
+      expect(damaged.stopped).toMatchObject({ phase: 'publish' });
+      expect(JSON.stringify(damaged)).not.toContain('example.com');
+    }
+    expect(s.stopped).toMatchObject({
+      phase: 'publish',
+      reason: expect.stringContaining('did not begin under the rules this deployment merges under'),
+    });
+    expect(rb.publishes).toBe(0);
   });
 
   it('keeps going from a checkpoint after a failure mid-phase', async () => {

@@ -11,6 +11,21 @@ import { logGroupName, type DeploymentConfig } from './config.js';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BACKEND_SRC = join(HERE, '..', '..', 'backend', 'src');
 
+/** A function's log group, kept as long as the configuration says. */
+export function functionLogs(
+  scope: Construct,
+  id: string,
+  suffix: string,
+  config: DeploymentConfig,
+  retention: logs.RetentionDays = retentionFor(config.logging.retentionDays),
+): logs.LogGroup {
+  return new logs.LogGroup(scope, id, {
+    logGroupName: logGroupName(config, suffix),
+    retention,
+    removalPolicy: config.removalPolicy === 'retain' ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY,
+  });
+}
+
 /**
  * One Muster Lambda function: its own log group, and its own role holding exactly the log
  * permissions it needs, instead of the AWSLambdaBasicExecutionRole managed policy (which is not
@@ -25,16 +40,22 @@ export function musterFunction(
   extra: Partial<lambda.FunctionProps> = {},
   /** Who may assume the role. Defaults to the Lambda service, unconditioned. */
   assumedBy: iam.IPrincipal = new iam.ServicePrincipal('lambda.amazonaws.com'),
-  /** The function writes audit records, so its log group keeps them for the audit retention. */
-  options: { audit?: boolean } = {},
+  options: {
+    /** It writes audit records, so its log group keeps them for the audit retention. */
+    audit?: boolean;
+    /** A log group the stack keeps whether or not the function is deployed, in place of its own. */
+    logGroup?: logs.LogGroup;
+  } = {},
 ): NodejsFunction {
-  const removalPolicy =
-    config.removalPolicy === 'retain' ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
-  const logGroup = new logs.LogGroup(scope, `${id}Logs`, {
-    logGroupName: logGroupName(config, id.toLowerCase()),
-    retention: options.audit ? auditRetention(config) : retentionFor(config.logging.retentionDays),
-    removalPolicy,
-  });
+  const logGroup =
+    options.logGroup ??
+    functionLogs(
+      scope,
+      `${id}Logs`,
+      id.toLowerCase(),
+      config,
+      options.audit ? auditRetention(config) : undefined,
+    );
   const role = new iam.Role(scope, `${id}Role`, {
     assumedBy,
     description: `Muster ${id} function execution role`,

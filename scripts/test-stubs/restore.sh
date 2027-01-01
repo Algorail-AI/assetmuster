@@ -28,6 +28,22 @@ call="REBUILD $(jq -r .rebuild.restore.stage "$1") $*"
 echo "$call" >> "$AWS_LOG"; stub_when "$call"
 echo "rebuild: 4 shard(s)"
 [[ -z "${STUB_SLOW:-}" ]] || command -p sleep 1.1 # so the drill has a rate to work out
+# As the real one: this caller's receipt, and the run's record, which `aws` below answers with.
+run='' folder='' prev=''
+for a in "$@"; do [[ $prev == --run-id ]] && run=$a; [[ $prev == --state ]] && folder=$a; prev=$a; done
+if [[ ! -e "$folder/claim.json" ]]; then
+  jq -c --arg r "$run" '.rebuild as $b | def name($f; $g): "muster-dev-" + $f + if $g == 1 and $f != "inventory" then "" else "-g\($g)" end;
+    {token: ("ab" * 32), targetTableId: "11111111-2222-3333-4444-555555555555", runId: $r, mode: "restore",
+     control: name("control"; $b.restore.controlGeneration), target: name("inventory"; $b.targetGeneration)}' "$1" > "$folder/claim.json"
+  jq -c --slurpfile c "$1" '{pk: {S: "REBUILD#\(.runId)"}, sk: {S: "RUN"}, runId: {S: .runId}, version: {N: "2"}, mode: {S: "restore"},
+    token: {S: .token}, targetTableId: {S: .targetTableId}, targetTable: {S: .target}, controlTable: {S: .control},
+    observationsTable: {S: "muster-dev-observations-g\($c[0].rebuild.restore.observationsGeneration)"}, claimed: {BOOL: false}}' \
+    "$folder/claim.json" > "$DEPLOYED/record-$run.json"
+fi
+# The inventory stage claims the target first.
+if [[ $(jq -r .rebuild.restore.stage "$1") != observations ]]; then
+  jq -c '.claimed.BOOL = true' "$DEPLOYED/record-$run.json" > "$DEPLOYED/record.new" && mv "$DEPLOYED/record.new" "$DEPLOYED/record-$run.json"
+fi
 if [[ $(jq -r .rebuild.restore.stage "$1") == observations ]]; then echo "rebuild: this stage is finished"; exit "${STUB_OBS_RC:-3}"; fi
 echo "rebuild: done."; exit "${STUB_INV_RC:-0}"
 EOF
@@ -113,7 +129,23 @@ case "$*" in
     [[ -z "${STUB_ADMIN:-}" || "$(opt --table-name)" != muster-dev-control-g* || "$*" != *"$STUB_ADMIN"* ]] || { echo '{"Item":{"version":{"S":"changed"}}}'; exit 0; }
     # No schema was ever activated: the CLI then prints nothing at all.
     [[ "$*" == *SCHEMA* ]] || echo '{"Item":{"version":{"S":"1"}}}' ;;
-  "dynamodb get-item "*) echo '{"Item":{"cutoff":{"S":"2026-01-01T00:00:00.000Z"},"counts":{"M":{"occurrences":{"N":"50"}}}}}' ;;
+  "dynamodb get-item "*'"REBUILD#'*'"RUN"'*) # the run's record, only ever in the fresh control table
+    [[ "$(opt --table-name)" == muster-dev-control-g* && "$*" == *--consistent-read* ]] || { echo "UNKNOWN $*" >> "$UNKNOWN"; exit 99; }
+    n=$(count status) phase=done stopped=null
+    case "${STUB_STATUS:-normal}" in
+      normal) [[ $n -gt 1 ]] || phase=identity ;;
+      evidence) phase=evidence ;;
+      # The observations stage's own record, as it stands when that stage is done.
+      identity) phase=identity ;;
+      empty) exit 0 ;; # what the CLI prints for an item that is not there
+      none) echo '{}'; exit 0 ;;
+      stopped) phase=evidence stopped='{"M":{"phase":{"S":"evidence"},"reason":{"S":"an archive does not match its digest"}}}' ;;
+      error) denied GetItem ;;
+    esac
+    id=$(sed 's/.*"REBUILD#\([^"]*\)".*/\1/' <<<"$*")
+    # STUB_RECORD=JQ: a change to the record; STUB_ECHO=2: the answer comes twice.
+    for _ in $(seq "${STUB_ECHO:-1}"); do jq -c --arg p "$phase" --argjson s "$stopped" '{Item: (. + {phase: {S: $p}, cutoff: {S: "2026-01-01T00:00:00.000Z"}, counts: {M: {occurrences: {N: "50"}}}}
+      + (if $s then {stopped: $s} else {} end))} | '"${STUB_RECORD:-.}" "$DEPLOYED/record-$id.json"; done ;;
   *"s3api list-objects-v2"*) [[ "$*" == *"--expected-bucket-owner 123456789012"* ]] || { echo "AccessDenied: no expected bucket owner" >&2; exit 254; }; echo "${STUB_OCCURRENCES:-1000}" ;;
   "dynamodb restore-table-to-point-in-time "*)
     [[ "${STUB_RECOVERY:-}" != refused ]] || denied RestoreTableToPointInTime
@@ -137,18 +169,6 @@ case "$*" in
     f="$DEPLOYED/tables/$(opt --table-name).json"
     [[ -f "$f" ]] || no_table
     jq -c --arg id "${STUB_DELETED_ID:-}" '{TableDescription: (del(.tags) | if $id != "" then .TableId = $id else . end)}' "$f" && rm -f "$f" ;;
-  *"lambda invoke"*)
-    n=$(count status)
-    case "${STUB_STATUS:-normal}" in
-      normal) [[ $n -le 1 ]] && s='{"phase":"identity","awaiting":"inventory","done":false}' || s='{"phase":"done","done":true}' ;;
-      evidence) s='{"phase":"evidence","done":false}' ;;
-      done) s='{"phase":"done","done":true}' ;;
-      stopped) s='{"phase":"evidence","done":false,"stopped":{"phase":"evidence","reason":"an archive does not match its digest"}}' ;;
-    esac
-    [[ "${STUB_STATUS:-normal}" != error ]] || s='{"errorMessage":"Task timed out"}'
-    for a in "$@"; do [[ "$a" == *status.json ]] && echo "$s" > "$a"; done
-    [[ "${STUB_STATUS:-normal}" != error ]] || { echo '{"StatusCode":200,"FunctionError":"Unhandled"}'; exit 0; }
-    echo '{"StatusCode":200}' ;;
   *) echo "UNKNOWN $*" >> "$UNKNOWN"; echo "stub aws: unknown call: $*" >&2; exit 99 ;;
 esac
 EOF
@@ -226,6 +246,10 @@ deploys() { grep -oE 'PNPM [a-z]+\.json -s cdk deploy' "$AWS_LOG" | awk '{ print
 rewind() {
   sed -i "/^$2\$/,\$d" "$(state "$1")/steps"
   [[ -z "${3:-}" ]] || echo "$3" > "$(state "$1")/deployed"
+  # Before the inventory stage ran, the run had not claimed its target.
+  [[ $2 == inventory-stage || $2 == switched || ! -e "$DEPLOYED/record-$1.json" ]] || {
+    jq -c '.claimed.BOOL = false' "$DEPLOYED/record-$1.json" > "$DEPLOYED/record.new" && mv "$DEPLOYED/record.new" "$DEPLOYED/record-$1.json"
+  }
 }
 no_aws() { ! grep -qv '^CHECK ' "$AWS_LOG"; } # no call to AWS, and nothing built
 # Every processing stack has these four functions (infrastructure/lib/processing-stack.ts).
