@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { Template } from 'aws-cdk-lib/assertions';
 import type { Stack } from 'aws-cdk-lib';
 import type { AwsSolutionsChecks } from 'cdk-nag';
@@ -5,6 +6,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/app.js';
 import { configWarnings, parseConfig } from '../lib/config.js';
 import { CURRENT_RECORD_ATTRIBUTES } from '../lib/ingestion-stack.js';
+import { REBUILD_PROTOCOL } from '../lib/processing-stack.js';
 
 function nagFindings(nag: AwsSolutionsChecks, stack: Stack): string[] {
   return nag
@@ -908,6 +910,13 @@ describe('processing paused and the temporary rebuild runner (ADR-0017 section 1
       expect([...acts(sid(id))].sort(), id).toEqual([...actions].sort());
       expect(sid(id).Condition, id).toEqual(condition);
     }
+    // The target's description, for its table id, which a table made again does not have. That action
+    // has no key to limit it by; it returns no item, and no other table may be described.
+    expect(sid('TargetIdentity')).toMatchObject({ Action: 'dynamodb:DescribeTable' });
+    expect(JSON.stringify(sid('TargetIdentity').Resource)).toMatch(
+      /table\/muster-dev-inventory-g2"[^/]*$/,
+    );
+    expect(statements.filter((s) => acts(s).includes('dynamodb:DescribeTable'))).toHaveLength(1);
     // Every DynamoDB write lands on the target table, or the run's own item in control.
     for (const s of statements.filter((x) => acts(x).some((a) => /Put|Update|Delete/.test(a)))) {
       const resource = JSON.stringify(s.Resource);
@@ -1003,4 +1012,12 @@ describe('inventory tables are found by name, never through an export', () => {
       expect(json).not.toMatch(/ImportValue[^}]*Inventory/);
     }
   });
+});
+
+it('names one version of the rebuild in the runner, its stack and the script that drives it', () => {
+  const read = (file: string) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
+  expect(
+    /^export const RUN_VERSION = (\d+);$/m.exec(read('backend/src/rebuild/claim.ts'))?.[1],
+  ).toBe(REBUILD_PROTOCOL);
+  expect(/^PROTOCOL=(\d+)$/m.exec(read('scripts/rebuild.sh'))?.[1]).toBe(REBUILD_PROTOCOL);
 });

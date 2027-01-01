@@ -287,6 +287,14 @@ printed too, so you see what you allowed.
   own, each runner brought one and took it along. Upgrading while such a runner is deployed would
   delete it, with every line in it, unless it is kept (`retain`): export what you want to keep, then
   `--allow processing/<logical ID>:remove`.
+- **Going back to a version without the rebuilds' own log group.** That version's processing stack
+  has no `/muster/<env>/rebuildruns`, so deploying it removes the group from the stack: deleted with
+  every line in it under `destroy`, left behind under `retain`, where its name then blocks the next
+  upgrade until you delete it. Export its lines first, then `--allow processing/<logical ID>:remove`.
+- **Replacing the rebuild runner with one of another version**, newer or older:
+  `--allow processing/RebuildRunner:replace`. A runner goes on only with runs of its own version, so
+  a repair or a restore under way would be stranded. Finish it first with the version that started
+  it, or give it up. Removing the runner needs no override, and neither does deploying a first one.
 - **Replicating evidence elsewhere**, or no longer replicating it:
   `--allow storage/EvidenceCopy:redirect` (see [Moving the copy](#moving-the-copy)). "Where" is
   the copy's bucket, its region and its account, read from the replication rule and the
@@ -863,7 +871,8 @@ it waited. A probe allowed where it should be refused fails at once, and every r
 twice, so one out-of-date answer cannot make a grant look refused.
 No probe writes a to-do the processing worker could read, because the worker would find it gone
 after cleanup and count corruption. The ingest role's observation-and-to-do transaction, and the
-restore runner's to-do put, are proven with a condition that cannot hold. IAM is checked before
+restore runner's to-do put, and the rebuild runner's claim of its table, are proven with a condition
+that contradicts itself, so it cannot hold whatever is in the table. IAM is checked before
 any condition, so a refusal by the condition alone means the grant is there, and nothing is
 written. Outside dev and test (with `VERIFY_CONFIRM`), the processing roles' probes that commit
 a synthetic item to the live inventory or review queue are skipped, each with a `skip` line: they
@@ -1523,9 +1532,13 @@ deployed runner's (and, when resuming, the run's).
    until the run is done; each round's line shows the phase and how many shards have finished
    their part of it. A shard whose invocation fails is retried in the next round; four failures
    in a row end the script, and re-running with the same `--run-id` resumes the run.
-   A run that an earlier version of Muster started is refused, because it has no receipt: finish it
-   from the checkout that started it, or give it up by discarding its target (step 4) and start
-   again. Export what you want to keep of its log group first: the deploy of this version removes
+   **Finish or give up a run before you update Muster.** The script works only with a runner of its
+   own version, and the deploy that would replace a runner by another version's is refused until you
+   name it. A run that another version started is refused: finish it from the checkout that started
+   it, while that version is still deployed, or give it up by discarding its target (step 4) and
+   start again. The same holds for a restore, except that after the update an unfinished one cannot
+   be finished at all: `deploy.sh` does not run older recovery scripts that lack these checks.
+   Export what you want to keep of its log group first: the deploy of this version removes
    that group, and says so (see [the deployed-state check](#the-deployed-state-check)).
    - A **stop** needs you: a decision that differs from its S3 copy, evidence that does not match
      its decision, a decision whose occurrence archive is missing (the count of decision archives
@@ -1552,21 +1565,31 @@ deployed runner's (and, when resuming, the run's).
      a new run if you want that month checked.
 3. **The proof** is the last part of the same command. Once the run is done, the script sets the
    runner's reserved concurrency to zero, so that nothing can start, and waits 16 minutes for
-   anything still running to end. Then it checks two things, and exits with 0 only if both hold:
+   anything still running to end. Every attempt waits the whole 16 minutes: that the runner is
+   stopped now does not show that nobody set it going in between. Then it checks two things, and
+   exits with 0 only if both hold:
    - *The table is what this run should have left.* The run's record says it finished; the table
      and its owner are the run's own; it holds as many assets and ledger entries as the run made,
      each published by the run under the rules it froze at its start and listed under its type;
      nothing in it belongs to an asset that is not there; and the search entries are exactly the
      ones the records give, none missing, extra or left over. This holds whatever the live table
-     looks like.
+     looks like. What the runner reads and writes later is checked too: each record's version stamps,
+     type and shape, that a type listing holds the asset's id and nothing more, and that a history
+     entry sits under its own key.
    - *It equals the live table,* apart from housekeeping counters. An asset last merged under older
      rules (an earlier schema revision or registry version) is compared without those version
      stamps, and counted. Every change-history entry must be copied unchanged (`history.copied`),
      and each asset must have exactly one new rebuild entry (`history.runItems`).
 
-   The full answer is in `compare.json`, beside the receipt. It names items by reference, as above. If the script says `NOT PROVEN`, do not
+   The full answer is in `compare.json`, beside the receipt, and says which run and table it is
+   about. It names items by reference, as above. The comparison reads both tables whole, more than
+   fits in memory, so it keeps them in temporary files in the same folder: allow free disk space of
+   about the size of the two tables. The files are encrypted with a key that is never saved, and
+   removed at the end; a killed script can leave a `work.*` folder behind, which nobody can read and
+   you can delete. If the script says `NOT PROVEN`, do not
    switch. Run it again with the same `--run-id` if the check itself could not finish: it does not
-   repeat the rebuild, nor a wait that is already over. If it found differences, look at them, and
+   repeat the rebuild, only the wait and the check. Anything unexpected the check printed is in
+   `compare.err` in that folder and not on the screen, because it can hold inventory values. If it found differences, look at them, and
    discard the table. The runner stays stopped afterwards: the switch removes it, and a new run
    sets it going again.
 4. **Switch, or discard.** To switch, deploy with `inventory.tableGeneration` set to the new

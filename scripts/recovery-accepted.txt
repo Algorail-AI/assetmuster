@@ -2,4 +2,4 @@
 # --commit, scripts/deploy.sh starts an older commit's only if main's latest commit lists them here.
 # First the scripts as they are. An older line may stay below it only if those scripts are as safe
 # to run as today's, with the reason after the checksum.
-427708f63c6eded2ecfc0b0837fd4dfc549c759371bae92f88e2f1384329738b
+fa7848c5f97171f8951355c3ca80fcf754ad963c61811056a2eb35611816f0fa
