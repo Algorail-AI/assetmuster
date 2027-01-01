@@ -19,6 +19,7 @@ import { DynamoRebuildStore, SCAN_ATTRIBUTES } from '../src/rebuild/store.js';
 import { evidenceBucket } from '../src/store/evidence-bucket.js';
 import { silentLog } from './fakes.js';
 import { FakeProcessingStore } from './processing-fakes.js';
+import type { ProofRun } from '../src/rebuild/proof.js';
 import { CLAIM, FakeRebuildStore, tableProblems } from './rebuild-fakes.js';
 
 interface Sent {
@@ -1077,6 +1078,12 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       expect(r.code, why).toBe(1);
       expect(r.json.problems.join('\n')).toContain(why);
     }
+    // Another run's entry usually is in another part than its asset; here both are in one.
+    const foreign = rebuilt().map((i) => (i.pk === `CHANGE#${A}` ? { ...i, runId: 'other' } : i));
+    expect(tableProblems(rebuilt(), RUN as unknown as ProofRun, schema).problems).toEqual([]);
+    expect(tableProblems(foreign, RUN as unknown as ProofRun, schema).problems).toEqual([
+      `asset ${A} has no whole history entry of run r at its own generation`,
+    ]);
     for (const over of [{ runId: 'other' }, { kind: 'merge' }, { mergeGen: 2 }, { parts: 2 }]) {
       const history = rebuilt().map((i) => (i.pk === `CHANGE#${A}` ? { ...i, ...over } : i));
       const r = await run({}, history);
@@ -1236,13 +1243,15 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       ['do not agree whether', withRecord({ blocked: true })],
       ['do not agree whether', withRecord({}, { mergeBlocked: { targetKey: rules } })],
       ['is malformed', withRecord({ blocked: true }, { mergeBlocked: { targetKey: rules } })],
-      ...[{}, { record: 0 }, { record: 'x' }, { record: 1, more: 1 }].map((sizes) => [
-        'is malformed',
-        withRecord(
-          { blocked: true, attributes: undefined, sizes },
-          { mergeBlocked: { targetKey: rules } },
-        ),
-      ]),
+      ...[{}, { record: 0 }, { record: 'x' }, { record: 1.5 }, { record: 1, more: 1 }].map(
+        (sizes) => [
+          'is malformed',
+          withRecord(
+            { blocked: true, attributes: undefined, sizes },
+            { mergeBlocked: { targetKey: rules } },
+          ),
+        ],
+      ),
     ] as [string, Item[]][])
       for (const args of [undefined, [...alone, '--claim', 'f']]) {
         const r = await run({}, items, args);
