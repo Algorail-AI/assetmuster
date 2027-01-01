@@ -43,6 +43,11 @@ export interface Comparison {
 export interface CompareOptions {
   /** The rebuilt table came from an evidence restore, which does not carry history over. */
   restore?: boolean;
+  /**
+   * The highest generation of each asset's copied history, by asset id, when that history is
+   * compared in other parts than the asset (spool.ts).
+   */
+  historyTop?: ReadonlyMap<string, number>;
 }
 
 const HEAD_HOUSEKEEPING = [
@@ -157,6 +162,13 @@ export function compareInventories(
   for (const [pk, t] of oldTargets)
     if (newTargets.has(pk) && newTargets.get(pk) !== t) older.add(pk);
 
+  const differences: string[] = [];
+  let count = 0;
+  const note = (d: string) => {
+    count++;
+    if (differences.length < MAX_DIFFERENCES) differences.push(d);
+  };
+  const unreadable = new Set<string>();
   const index = (items: Item[], side: 'old' | 'new') => {
     const m = new Map<string, string>();
     for (const item of items) {
@@ -172,8 +184,12 @@ export function compareInventories(
       try {
         content = canonicalJson(plain(form));
       } catch {
-        // No canonical form: never equal to anything, and the error's text could hold a value.
-        content = `no canonical form (${side})`;
+        // A difference by itself, also where there is nothing to compare it with. The error's text
+        // could hold a value.
+        const where = side === 'old' ? 'original' : 'rebuild';
+        note(`has no canonical form, in the ${where}: ${itemName(item)}`);
+        content = '';
+        unreadable.add(keyOf(item));
       }
       m.set(keyOf(item), content);
     }
@@ -181,12 +197,6 @@ export function compareInventories(
   };
   const a = index(oldItems, 'old');
   const b = index(newItems, 'new');
-  const differences: string[] = [];
-  let count = 0;
-  const note = (d: string) => {
-    count++;
-    if (differences.length < MAX_DIFFERENCES) differences.push(d);
-  };
   const named = (key: string) => {
     const [pk, sk] = JSON.parse(key) as [string, string];
     return itemName({ pk, sk });
@@ -194,6 +204,7 @@ export function compareInventories(
   let copied = 0;
   for (const [k, v] of a) {
     if (!b.has(k)) note(`only in the original: ${named(k)}`);
+    else if (unreadable.has(k)) continue;
     else if (b.get(k) !== v) note(`differs: ${named(k)}`);
     else if (k.startsWith('["CHANGE#')) copied++;
   }
@@ -230,7 +241,7 @@ export function compareInventories(
     const gen = Number(parts[0]!.mergeGen);
     if (!wholeEntry(parts) || new Set(parts.map((p) => p.runId)).size !== 1)
       note(`${assetName(id)}: its ${runKind} entry is missing a part or mixes runs`);
-    if (!(gen > (copiedTop.get(id) ?? 0)))
+    if (!(gen > Math.max(copiedTop.get(id) ?? 0, options.historyTop?.get(id) ?? 0)))
       note(`${assetName(id)}: its ${runKind} entry is not above its copied history`);
     if (head.mergeGen !== gen)
       note(

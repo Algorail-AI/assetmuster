@@ -33,7 +33,7 @@ import { parseClaim, type Claim } from './claim.js';
 import { addComparison, compareInventories, type Comparison, type Item } from './compare.js';
 import { receiptProblems, runProblems, TableProof } from './proof.js';
 import type { RunState } from './run.js';
-import { BUCKETS, Spool } from './spool.js';
+import { Spool } from './spool.js';
 import { DynamoRebuildStore } from './store.js';
 
 const TABLE = /^[A-Za-z0-9_.-]{3,255}$/;
@@ -186,8 +186,10 @@ export async function main(
     if (!schema) return refuse([`the run's schema revision ${run.schemaRevision} is missing`]);
 
     doing = 'read the tables into temporary files';
-    const files = (spool = new Spool(asked.work));
+    const files = (spool = new Spool(asked.work, runId));
     const heads = new Set<string>();
+    // The highest generation of each asset's copied history, which is compared apart from it.
+    const historyTop = new Map<string, number>();
     let scanned = 0;
     const read = async (table: string, side: 'old' | 'new') => {
       for await (const page of ports.scan(table))
@@ -196,6 +198,10 @@ export async function main(
           if (side === 'old') continue;
           scanned++;
           if (item.pk.startsWith('ASSET#') && item.sk === 'HEAD') heads.add(item.pk);
+          if (item.pk.startsWith('CHANGE#') && item.runId !== runId) {
+            const id = item.pk.slice('CHANGE#'.length);
+            historyTop.set(id, Math.max(historyTop.get(id) ?? 0, Number(item.mergeGen) || 0));
+          }
         }
     };
     await Promise.all([
@@ -206,11 +212,10 @@ export async function main(
     doing = 'compare the tables';
     const proof = new TableProof(run, schema, heads);
     let compared: Comparison | undefined;
-    for (let bucket = 0; bucket < BUCKETS; bucket++) {
-      const items = files.read('new', bucket);
+    for (const { old, new: items } of files.parts()) {
       proof.add(items);
       if (original === undefined) continue;
-      const part = compareInventories(files.read('old', bucket), items, { restore });
+      const part = compareInventories(old, items, { restore, historyTop });
       compared = compared ? addComparison(compared, part) : part;
     }
     const proven = proof.finish();

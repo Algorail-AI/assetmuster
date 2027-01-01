@@ -871,8 +871,9 @@ it waited. A probe allowed where it should be refused fails at once, and every r
 twice, so one out-of-date answer cannot make a grant look refused.
 No probe writes a to-do the processing worker could read, because the worker would find it gone
 after cleanup and count corruption. The ingest role's observation-and-to-do transaction, and the
-restore runner's to-do put, and the rebuild runner's claim of its table, are proven with a condition
-that contradicts itself, so it cannot hold whatever is in the table. IAM is checked before
+restore runner's to-do put, are proven with a condition that only an item under a new synthetic key
+would meet, and there is none. The rebuild runner's claim of its table, whose key can exist, is
+proven with a condition that contradicts itself. IAM is checked before
 any condition, so a refusal by the condition alone means the grant is there, and nothing is
 written. Outside dev and test (with `VERIFY_CONFIRM`), the processing roles' probes that commit
 a synthetic item to the live inventory or review queue are skipped, each with a `skip` line: they
@@ -1494,6 +1495,9 @@ names another place for these folders, `--state` one run's own folder). Starting
 writes them into the run's record and into the target table in one step, only if neither is there
 yet, and every invocation checks both again before it works. A second run into the same table, a
 second person using the same run ID, and a table that was deleted and made again are all refused.
+One moment stays open: DynamoDB cannot tie a write to a table's id, so a table made again within
+milliseconds of the claim can receive the run's owner item. The run then stops before it writes
+anything else.
 It also means that **only the machine and user that started a run can resume it**. If the receipt
 is lost, start a new run into a fresh generation. The token is not a password: it opens nothing in
 AWS, and holding it without your deployment credentials is of no use.
@@ -1536,8 +1540,10 @@ deployed runner's (and, when resuming, the run's).
    own version, and the deploy that would replace a runner by another version's is refused until you
    name it. A run that another version started is refused: finish it from the checkout that started
    it, while that version is still deployed, or give it up by discarding its target (step 4) and
-   start again. The same holds for a restore, except that after the update an unfinished one cannot
-   be finished at all: `deploy.sh` does not run older recovery scripts that lack these checks.
+   start again. **For a restore the deadline is earlier: finish it before you update the `main` of
+   your `deployRepository`.** `deploy.sh` runs only the recovery scripts that main's latest commit
+   accepts, so from that moment the older scripts no longer run, although their runner is still
+   deployed, and the unfinished restore cannot be finished at all.
    Export what you want to keep of its log group first: the deploy of this version removes
    that group, and says so (see [the deployed-state check](#the-deployed-state-check)).
    - A **stop** needs you: a decision that differs from its S3 copy, evidence that does not match

@@ -37,8 +37,12 @@ if [[ ! -e "$folder/claim.json" ]]; then
      control: name("control"; $b.restore.controlGeneration), target: name("inventory"; $b.targetGeneration)}' "$1" > "$folder/claim.json"
   jq -c --slurpfile c "$1" '{pk: {S: "REBUILD#\(.runId)"}, sk: {S: "RUN"}, runId: {S: .runId}, version: {N: "2"}, mode: {S: "restore"},
     token: {S: .token}, targetTableId: {S: .targetTableId}, targetTable: {S: .target}, controlTable: {S: .control},
-    observationsTable: {S: "muster-dev-observations-g\($c[0].rebuild.restore.observationsGeneration)"}, claimed: {BOOL: true}}' \
+    observationsTable: {S: "muster-dev-observations-g\($c[0].rebuild.restore.observationsGeneration)"}, claimed: {BOOL: false}}' \
     "$folder/claim.json" > "$DEPLOYED/record-$run.json"
+fi
+# The inventory stage claims the target first.
+if [[ $(jq -r .rebuild.restore.stage "$1") != observations ]]; then
+  jq -c '.claimed.BOOL = true' "$DEPLOYED/record-$run.json" > "$DEPLOYED/record.new" && mv "$DEPLOYED/record.new" "$DEPLOYED/record-$run.json"
 fi
 if [[ $(jq -r .rebuild.restore.stage "$1") == observations ]]; then echo "rebuild: this stage is finished"; exit "${STUB_OBS_RC:-3}"; fi
 echo "rebuild: done."; exit "${STUB_INV_RC:-0}"
@@ -242,6 +246,10 @@ deploys() { grep -oE 'PNPM [a-z]+\.json -s cdk deploy' "$AWS_LOG" | awk '{ print
 rewind() {
   sed -i "/^$2\$/,\$d" "$(state "$1")/steps"
   [[ -z "${3:-}" ]] || echo "$3" > "$(state "$1")/deployed"
+  # Before the inventory stage ran, the run had not claimed its target.
+  [[ $2 == inventory-stage || $2 == switched || ! -e "$DEPLOYED/record-$1.json" ]] || {
+    jq -c '.claimed.BOOL = false' "$DEPLOYED/record-$1.json" > "$DEPLOYED/record.new" && mv "$DEPLOYED/record.new" "$DEPLOYED/record-$1.json"
+  }
 }
 no_aws() { ! grep -qv '^CHECK ' "$AWS_LOG"; } # no call to AWS, and nothing built
 # Every processing stack has these four functions (infrastructure/lib/processing-stack.ts).

@@ -500,7 +500,7 @@ run_status() {
     | {config: "observations", evidence: "observations", identity: "inventory", views: "inventory", publish: "inventory", verify: "inventory", done: "done"}[$phase] as $stage
     | if $stage == null then error("x") else . end
     | (if .stopped == null then null else {phase: .stopped.M.phase.S, reason: .stopped.M.reason.S} end) as $stopped
-    | {phase: $phase, stopped: $stopped, done: ($stage == "done" and $stopped == null and .claimed.BOOL == true),
+    | {phase: $phase, stopped: $stopped, claimed: .claimed.BOOL, done: ($stage == "done" and $stopped == null and .claimed.BOOL == true),
        awaiting: (if $stage == "done" then null else $stage end)}' <<<"$raw" 2>/dev/null
 }
 
@@ -738,9 +738,11 @@ fi
 if ! done_step inventory-deployed; then
   summary=$(run_status) || fail "cannot read run $RUN_ID's record in $NEW_CTL_TABLE, or it is not this run's own"
   [[ $(jq -r '.stopped == null' <<<"$summary") == true ]] || stop_or_fail "run $RUN_ID stopped: $(jq -c .stopped <<<"$summary")"
-  # Once this run has begun deploying that stage, it has seen the run wait for it.
-  [[ "${STAGES[*]}" != observations || $(jq -r .awaiting <<<"$summary") == inventory ]] ||
-    fail "run $RUN_ID is not waiting for the inventory stage: $(jq -c '{phase, awaiting}' <<<"$summary")"
+  # Exactly as the observations stage leaves it: at the next stage's first phase, the target still
+  # unclaimed. Also when that deploy was begun before: nothing of the inventory stage runs until
+  # this step is recorded.
+  [[ $(jq -r '.phase == "identity" and .claimed == false' <<<"$summary") == true ]] ||
+    fail "run $RUN_ID is not waiting for the inventory stage: $(jq -c '{phase, awaiting, claimed}' <<<"$summary")"
   deploy inventory observations
   mark inventory-deployed
 fi

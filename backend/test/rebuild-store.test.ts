@@ -929,12 +929,22 @@ describe('compare-cli and the proof of a rebuilt table', () => {
     registryVersion: '7',
     mergeEngineVersion: 'merge-2',
   };
+  const origin = {
+    sourceId: 'cmdb',
+    observationId: 'o',
+    instance: 'i',
+    receivedAt: 't',
+    observedAt: 't',
+    rule: 'priority:deviceName',
+    frozenSchemaRevision: '1',
+    frozenSchemaVersion: '1.0',
+  };
   const record = (id: string, name?: string): Item => ({
     pk: `ASSET#${id}`,
     sk: 'CURRENT',
     assetId: id,
     assetType: 'vs',
-    attributes: name ? { deviceName: { value: name, provenance: { rule: 'x', ...stamps } } } : {},
+    attributes: name ? { deviceName: { value: name, provenance: { ...origin, ...stamps } } } : {},
     ...stamps,
   });
   const RECEIPT = {
@@ -1098,12 +1108,12 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       ['another table', { ...RUN, targetTableId: 'another-table' }],
       ['never claimed', { ...RUN, claimed: false }],
       ['stopped', { ...RUN, stopped: { phase: 'views', reason: 'x' } }],
-      ['not finished (phase views)', { ...RUN, phase: 'views' }],
+      ['it is not finished', { ...RUN, phase: 'views' }],
       ['not a repair', { ...RUN, mode: 'restore' }],
-      ['fills inv-g3', { ...RUN, targetTable: 'inv-g3' }],
+      ['does not fill inv-g2', { ...RUN, targetTable: 'inv-g3' }],
       ['names no schema', { ...RUN, registryVersion: undefined }],
-      ['ran under the rules undefined', { ...RUN, targetKey: undefined }],
-      ['ran under the rules 3|7|merge-9', { ...RUN, targetKey: '3|7|merge-9' }],
+      ['did not run under the rules', { ...RUN, targetKey: undefined }],
+      ['did not run under the rules', { ...RUN, targetKey: '3|7|merge-9' }],
     ];
     for (const [why, record] of bad) {
       const r = await run({ scan, run: async () => record });
@@ -1203,8 +1213,22 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       ["value not merged under the run's rules", withRecord({ attributes: value({}) })],
       [
         "value not merged under the run's rules",
-        withRecord({ attributes: value({ ...stamps, mergeEngineVersion: 'merge-1' }) }),
+        withRecord({ attributes: value({ ...origin, ...stamps, mergeEngineVersion: 'merge-1' }) }),
       ],
+      ...Object.keys(stamps).map((n) => [
+        "value not merged under the run's rules",
+        withRecord({ attributes: value({ ...origin, ...stamps, [n]: undefined }) }),
+      ]),
+      ...Object.keys(origin).map((n) => [
+        'without its whole origin',
+        withRecord({ attributes: value({ ...origin, ...stamps, [n]: undefined }) }),
+      ]),
+      ...[
+        { ...origin, ...stamps, more: 1 },
+        { default: true, rule: 'default:other', schemaRevision: '3' },
+        { default: false, rule: 'default:deviceName', schemaRevision: '3' },
+        { default: true, rule: 'default:deviceName', schemaRevision: '3', more: 1 },
+      ].map((p) => ['without its whole origin', withRecord({ attributes: value(p) })]),
       ["is not of its head's type", withRecord({ assetType: 'nothing-known' })],
       ['is malformed', withRecord({ attributes: undefined })],
       ['is malformed', withRecord({ attributes: value(undefined) })],
@@ -1212,6 +1236,13 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       ['do not agree whether', withRecord({ blocked: true })],
       ['do not agree whether', withRecord({}, { mergeBlocked: { targetKey: rules } })],
       ['is malformed', withRecord({ blocked: true }, { mergeBlocked: { targetKey: rules } })],
+      ...[{}, { record: 0 }, { record: 'x' }, { record: 1, more: 1 }].map((sizes) => [
+        'is malformed',
+        withRecord(
+          { blocked: true, attributes: undefined, sizes },
+          { mergeBlocked: { targetKey: rules } },
+        ),
+      ]),
     ] as [string, Item[]][])
       for (const args of [undefined, [...alone, '--claim', 'f']]) {
         const r = await run({}, items, args);
@@ -1248,6 +1279,13 @@ describe('compare-cli and the proof of a rebuilt table', () => {
         ),
       ]);
     }
+    // The same text in all, but divided otherwise between the key's two parts.
+    const moved = rebuilt().map((i) =>
+      i.pk === 'TYPE#vs' && i.assetId === A ? { ...i, pk: 'TYPE#vsASSET#', sk: A } : i,
+    );
+    expect((await run({}, moved, [...args, '--claim', 'f'])).json.problems).toContain(
+      `asset ${A} is not listed under its type`,
+    );
     const restored = {
       run: async () => ({ ...RUN, mode: 'restore', controlTable: 'ctl' }),
       readFile: async () => JSON.stringify({ ...RECEIPT, mode: 'restore' }),
@@ -1295,6 +1333,24 @@ describe('compare-cli and the proof of a rebuilt table', () => {
     expect(r.code).toBe(1);
   });
 
+  it("fails on the run's own history entry when it cannot be compared, or is not above the copied", async () => {
+    const own = (i: Item) => i.pk === `CHANGE#${A}`;
+    const bad = rebuilt().map((i) => (own(i) ? { ...i, changes: { x: Number.NaN } } : i));
+    const r = await run({}, bad);
+    expect(r.code).toBe(1);
+    expect(r.json.differences).toEqual([
+      expect.stringContaining(`has no canonical form, in the rebuild: history entry of asset ${A}`),
+    ]);
+    // Copied history is compared apart from its asset; its highest generation still counts.
+    const older = { ...rebuilt().find(own)!, sk: '000000000005#0', mergeGen: 5, runId: 'before' };
+    const both = await run({
+      scan: (t) => pages([...(t === 'inv' ? original() : rebuilt()), older]),
+    });
+    expect(both.json.differences).toEqual([
+      `asset ${A}: its rebuild entry is not above its copied history`,
+    ]);
+  });
+
   it('never prints an inventory value: items are named by reference', async () => {
     const secret = 'db-7.example.com\u009b31m';
     const stray: Item[] = [
@@ -1337,10 +1393,10 @@ describe('compare-cli and the proof of a rebuilt table', () => {
       items,
       args,
     );
-    expect(other.json.problems).toEqual(['run r: its control table is x']);
+    expect(other.json.problems).toEqual(['run r: its control table is not ctl']);
     expect((await run({ readFile }, items, args)).json.problems).toEqual([
       'run r: it is not a restore',
-      'run r: its control table is undefined',
+      'run r: its control table is not ctl',
     ]);
   });
 
@@ -1473,7 +1529,7 @@ describe('the temporary files of a comparison (spool.ts)', () => {
 
   it('gives back every item, sets and binary values too, with a bucket at a time in memory', () =>
     inFolder((dir) => {
-      const spool = new Spool(dir);
+      const spool = new Spool(dir, 'r');
       const items: Item[] = Array.from({ length: 3000 }, (_, n) => ({
         pk: `ASSET#${n % 40}`,
         sk: `LEDGER#${n}`,
@@ -1483,11 +1539,12 @@ describe('the temporary files of a comparison (spool.ts)', () => {
       }));
       for (const i of items) spool.add('new', i);
       spool.add('old', items[0]!);
-      const back = Array.from({ length: BUCKETS }, (_, b) => spool.read('new', b));
+      const parts = [...spool.parts()];
+      const back = parts.map((p) => p.new);
       expect(Math.max(...back.map((b) => b.length))).toBeLessThan(200);
       const byKey = (a: Item, b: Item) => (a.sk < b.sk ? -1 : 1);
       expect(back.flat().sort(byKey)).toEqual([...items].sort(byKey));
-      expect(spool.read('old', bucketOf(items[0]!))).toEqual([items[0]]);
+      expect(parts[bucketOf(items[0]!, 'r')]!.old).toEqual([items[0]]);
       // Private, and unreadable without the key, which is only in this process.
       const folder = join(dir, readdirSync(dir)[0]!);
       expect(statSync(folder).mode & 0o077).toBe(0);
@@ -1503,16 +1560,18 @@ describe('the temporary files of a comparison (spool.ts)', () => {
 
   it('refuses a file cut short, changed, or put in the place of another', () =>
     inFolder((dir) => {
-      const spool = new Spool(dir);
+      const spool = new Spool(dir, 'r');
       const item = { pk: 'x', sk: 'LEDGER#1', text: 'v'.repeat(300_000) };
-      const bucket = bucketOf(item);
+      const bucket = bucketOf(item, 'r');
       spool.add('new', item);
       spool.add('new', item);
       spool.add('old', item);
       spool.add('old', item);
       const file = (t: string) => join(dir, readdirSync(dir)[0]!, `${t}-${bucket}`);
       const whole = readFileSync(file('new'));
-      expect(spool.read('new', bucket)).toHaveLength(2);
+      expect([...spool.parts()][bucket]!.new).toHaveLength(2);
+      const long = Buffer.from(whole);
+      long.writeUInt32BE(0xffffffff, 0);
       const changed = Buffer.from(whole);
       changed[1000]! ^= 1;
       const half = whole.length / 2;
@@ -1521,32 +1580,69 @@ describe('the temporary files of a comparison (spool.ts)', () => {
         whole.subarray(0, half),
         whole.subarray(0, -1),
         changed,
+        long,
         swapped,
         readFileSync(file('old')),
       ]) {
         writeFileSync(file('new'), bad);
-        expect(() => spool.read('new', bucket)).toThrow();
+        expect(() => [...spool.parts()]).toThrow();
       }
       spool.close();
     }));
 
-  it("keeps an asset's items together, and spreads one asset's ledger", () => {
+  it('divides a bucket that is too large to hold, until every part is small', () =>
+    inFolder((dir) => {
+      // One asset with a long history and ledger, in both tables, and another asset beside it.
+      const id = '1'.padStart(26, '0');
+      const of = (asset: string): Item[] => [
+        { pk: `ASSET#${asset}`, sk: 'HEAD' },
+        { pk: `ASSET#${asset}`, sk: 'CURRENT' },
+        { pk: `CHANGE#${asset}`, sk: '000000009999#0', runId: 'r' },
+      ];
+      const long = Array.from({ length: 600 }, (_, n): Item => ({
+        pk: n % 2 ? `CHANGE#${id}` : `ASSET#${id}`,
+        sk: n % 2 ? `${String(n).padStart(12, '0')}#0` : `LEDGER#${n}`,
+        text: 'v'.repeat(10_000),
+      }));
+      const spool = new Spool(dir, 'r', 40_000);
+      for (const side of ['old', 'new'] as const)
+        for (const i of [...of(id), ...of('2'.padStart(26, '0')), ...long]) spool.add(side, i);
+      const sizes: number[] = [];
+      const seen: string[] = [];
+      const keys = (items: Item[]) => items.map((i) => JSON.stringify([i.pk, i.sk])).sort();
+      for (const p of spool.parts()) {
+        sizes.push(JSON.stringify([p.old, p.new]).length);
+        // The same keys from both tables are in the same part, and an asset's own items too.
+        expect(keys(p.old)).toEqual(keys(p.new));
+        for (const h of p.new.filter((i) => i.sk === 'HEAD'))
+          expect(p.new.filter((i) => i.pk.endsWith(h.pk.slice(6)) && !i.text)).toHaveLength(3);
+        seen.push(...keys(p.new));
+      }
+      expect(Math.max(...sizes)).toBeLessThan(45_000);
+      expect(seen).toHaveLength(606);
+      expect(new Set(seen).size).toBe(606);
+      spool.close();
+    }));
+
+  it("keeps an asset's items together, and spreads one asset's ledger and history", () => {
     const id = '1'.padStart(26, '0');
     const together: Item[] = [
       { pk: `ASSET#${id}`, sk: 'HEAD' },
       { pk: `ASSET#${id}`, sk: 'SRC#a#VALUES' },
-      { pk: `CHANGE#${id}`, sk: '000000000001#0' },
+      { pk: `CHANGE#${id}`, sk: '000000000001#0', runId: 'r' },
       { pk: 'TYPE#vs', sk: `ASSET#${id}`, assetId: 'other' },
       { pk: 'IDX#vs#x', sk: `=a#ASSET#${id}`, assetId: 'other' },
       { pk: 'ID#k', sk: `ASSET#${id}` },
       { pk: 'ID#k', sk: 'CLAIM', assetId: id },
     ];
-    expect(new Set(together.map(bucketOf)).size).toBe(1);
+    expect(new Set(together.map((i) => bucketOf(i, 'r'))).size).toBe(1);
     const ledger = Array.from({ length: 500 }, (_, n) => ({
       pk: `ASSET#${id}`,
       sk: `LEDGER#${n}`,
     }));
-    expect(new Set(ledger.map(bucketOf)).size).toBeGreaterThan(BUCKETS / 2);
+    const history = ledger.map((_, n) => ({ pk: `CHANGE#${id}`, sk: `${n}#0`, runId: 'older' }));
+    for (const many of [ledger, history])
+      expect(new Set(many.map((i) => bucketOf(i, 'r'))).size).toBeGreaterThan(BUCKETS / 2);
   });
 });
 

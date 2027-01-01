@@ -571,8 +571,11 @@ const ownerOfRun = (run: RunState, claimedAt: string): Owner => ({
  */
 async function holdTarget(deps: RebuildDeps, read: RunState): Promise<RunState> {
   let run = read;
-  if (!run.claimed) await sameTable(deps, run);
   for (let attempt = 1; !run.claimed; attempt++) {
+    // Right before each attempt, not once for all: the table can be made again in between. A
+    // transaction names its table and cannot ask for its id, so this is as near as it gets, and
+    // the check after the claim refuses what happened in the moment between.
+    await sameTable(deps, run);
     const now = deps.now().toISOString();
     const claimed: RunState = { ...run, claimed: true, updatedAt: now };
     let failed: unknown;
@@ -1849,7 +1852,7 @@ const publish: Runner = async (deps, run, s) => {
   const targetKey = targetKeyOf(pointers.schemaRevision, pointers.registryVersion);
   if (run.targetKey !== targetKey)
     throw new StopRun(
-      `the run began under the rules ${run.targetKey}, but this deployment merges under ${targetKey}`,
+      `the run did not begin under the rules this deployment merges under (${targetKey})`,
     );
   return overAssets(deps, run, s, async (assetId, assetType) => {
     const head = await store.getHead(assetId);

@@ -196,7 +196,7 @@ STUB_COPY_RC=1 run "$TMPD/cfg.json" --run-id r8 --yes
 fresh_state
 run "$TMPD/cfg.json" --run-id r9 --yes --until inventory
 rewind r9 inventory-deployed "observations inventory"
-STUB_STATUS=evidence run "$TMPD/cfg.json" --run-id r9 --yes --until inventory
+STUB_STATUS=identity run "$TMPD/cfg.json" --run-id r9 --yes --until inventory
 [[ $rc -eq 0 && "$(deploys)" == "inventory.json " ]] && ok "an inventory stage already deployed is finished on resume, not refused" || bad "inventory resume ($rc): $out"
 STUB_STATUS=done run "$TMPD/cfg.json" --run-id r9 --yes
 [[ $rc -eq 0 && "$(deploys)" == "switch.json " ]] || bad "switch before its resume ($rc): $out"
@@ -221,6 +221,15 @@ for change in '.Item.token.S = "x"' '.Item.targetTableId.S = "another-table"' '.
   [[ $rc -eq 1 && "$out" == *"it is not this run's own"* && "$(deploys)" != *inventory* && "$(deploys)" != *switch* ]] &&
     ok "a record with $change does not open the inventory stage" || bad "record $change ($rc): $(deploys) $out"
 done
+# At any other step of the run, or with the target claimed already, it is not waiting for that stage.
+for change in '.Item.phase.S = "verify"' '.Item.phase.S = "views"' '.Item.phase.S = "done"' '.Item.phase.S = "evidence"' '.Item.claimed.BOOL = true' 'del(.Item.claimed)'; do
+  fresh_state; STUB_STATUS=identity STUB_RECORD="$change" run "$TMPD/cfg.json" --run-id rec5 --yes
+  [[ $rc -eq 1 && "$out" == *"not waiting for the inventory stage"* && "$(deploys)" != *inventory* ]] &&
+    ok "a record with $change does not open the inventory stage" || bad "handoff $change ($rc): $(deploys) $out"
+done
+fresh_state; run "$TMPD/cfg.json" --run-id rec6 --yes --until inventory; rewind rec6 inventory-deployed "observations inventory"
+STUB_STATUS=identity STUB_RECORD='.Item.phase.S = "verify"' run "$TMPD/cfg.json" --run-id rec6 --yes --until inventory
+[[ $rc -eq 1 && "$out" == *"not waiting for the inventory stage"* && -z "$(deploys)" ]] && ok "nor on a retry, once that deploy was begun" || bad "handoff retry ($rc): $(deploys) $out"
 for status in empty none; do
   fresh_state; STUB_STATUS=$status run "$TMPD/cfg.json" --run-id rec2 --yes
   [[ $rc -eq 1 && "$out" == *"it is not this run's own"* && "$(deploys)" != *inventory* ]] && ok "nor does an absent record ($status)" || bad "absent record $status ($rc): $out"

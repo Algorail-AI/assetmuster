@@ -37,7 +37,10 @@ if [[ -n "${STUB_DENY:-}" && "$*" == *"$STUB_DENY"* ]]; then
   fi
 fi
 # STUB_RUNNER_POLICY: around a table's owner, what the rebuild runner's own policy refuses.
-if [[ -n "${STUB_RUNNER_POLICY:-}" ]]; then
+# In a restore's observations stage (=observations) it has no access to the target at all.
+if [[ "${STUB_RUNNER_POLICY:-}" == observations && "$*" == *dynamodb* && "$*" == *muster-dev-inventory-g2* ]]; then
+  echo "An error occurred (AccessDeniedException) when calling the operation: refused" >&2; exit 254
+elif [[ -n "${STUB_RUNNER_POLICY:-}" ]]; then
   case "$* " in
     *put-item*'REBUILD#OWNER"'*|*update-item*'REBUILD#OWNER"'*|*transact-write-items*'REBUILD#OWNER2"'*|*transact-write-items*'"TableName":"muster-dev-inventory"'*|\
     *"get-item "*"--table-name muster-dev-inventory "*|*"describe-table "*"--table-name muster-dev-inventory "*)
@@ -240,8 +243,13 @@ out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_DE
 grep -q "^FAIL rebuild: the claim of the target, with the run's record" <<<"$out" &&
   ok "a claim the role may not make fails the check" || bad "denied claim: $(grep "claim of the target" <<<"$out")"
 out=$(STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
-grep -q "^ok   restore: a new run's record, created in a transaction" <<<"$out" && grep -q "restore: a claim of the target in this stage" <<<"$out" &&
-  ok "a restore's observations stage may create its run, and is asked for no claim" || bad "restore claim probes: $(grep -i "claim\|record" <<<"$out" | head -5)"
+grep -q "^ok   restore: a new run's record, created in a transaction" <<<"$out" &&
+  ok "a restore's observations stage may create its run" || bad "restore claim probes: $(grep -i "claim\|record" <<<"$out" | head -5)"
+
+out=$(MUSTER_IAM_WAIT_SECONDS=0 STUB_REBUILD_ROLE=muster-dev-rebuildrole STUB_RESTORE_STAGE=observations STUB_RUNNER_POLICY=observations bash "$SCRIPT" "$TMPD/cfg.json" 2>&1)
+for name in "a claim of the target in this stage" "the description of the target in this stage" "a read of the target's owner in this stage"; do
+  grep -q "^ok   restore: $name  *denied$" <<<"$out" && ok "$name is refused" || bad "$name: $(grep -F "$name" <<<"$out")"
+done
 
 # A role whose copied policies never take effect within the wait is one timeout failure, with the
 # error. Its allowed probes are skipped, an action allowed where it should be denied still fails,

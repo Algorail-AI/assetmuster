@@ -1185,6 +1185,17 @@ describe('evidence restore: stages and binding', () => {
     rs.claimRun = async () => (tries++, 'contended');
     await expect(go()).rejects.toThrow(/kept meeting other claims/);
     expect(tries).toBe(6);
+    // Made again between two attempts: the next one claims nothing.
+    tries = 0;
+    rs.claimRun = async () => {
+      tries++;
+      rs.tableId = 'another-table-id';
+      return 'contended';
+    };
+    await expect(go()).rejects.toThrow(/deleted and made again/);
+    expect(tries).toBe(1);
+    expect(rs.targetItems()).toEqual([]);
+    rs.tableId = CLAIM.targetTableId;
     rs.claimRun = async () => Promise.reject(new Error('denied'));
     await expect(go()).rejects.toThrow('denied');
     rs.claimRun = claimRun;

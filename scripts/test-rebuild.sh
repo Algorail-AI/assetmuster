@@ -65,6 +65,7 @@ case "$*" in
     # STUB_RUN_LATE: only from the second read on, as after a start whose answer was lost.
     n=$(($(cat "$TMPD_STUB/runs" 2>/dev/null || echo 0) + 1)); echo "$n" > "$TMPD_STUB/runs"
     [[ -n "${STUB_RUN_EXISTS:-}" || ( -n "${STUB_RUN_LATE:-}" && $n -gt 1 ) ]] || { [[ -n "${STUB_RUN_NOTHING:-}" ]] || echo '{}'; exit 0; }
+    [[ -z "${STUB_RUN_TWICE:-}" ]] || echo '{}'
     [[ -z "${STUB_RUN_RAW:-}" ]] || { echo "$STUB_RUN_RAW"; exit 0; }
     jq -cn --arg t "${STUB_RUN_TOKEN:-$(jq -r .token "$MUSTER_REBUILD_STATE"/*/claim.json 2>/dev/null)}" --arg v "${STUB_RUN_VERSION:-2}" \
       --arg s "${STUB_RUN_SHARDS:-1}" --arg p "${STUB_RUN_PHASE:-views}" '{Item: ({phase: {S: $p}, shards: {N: $s}, token: {S: $t},
@@ -319,6 +320,9 @@ run "$TMPD/cfg.json" --run-id r1; [[ $(jq -r .token "$folder/claim.json") != "$t
 STUB_INVOKE=error STUB_RUN_LATE=1 run "$TMPD/cfg.json" --run-id r1
 [[ $rc -eq 1 && $(grep -c '"action":"start"' "$AWS_LOG") == 1 && $(grep -c '"action":"continue"' "$AWS_LOG") == 4 ]] &&
   ok "a start whose answer was lost goes on with the run it made" || bad "late run ($rc): $out"
+STUB_INVOKE=error STUB_RUN_LATE=1 STUB_RUN_TWICE=1 run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 1 && "$out" == *"giving up"* ]] && ! grep -q '"action":"continue"' "$AWS_LOG" &&
+  ok "nor on two answers about the run" || bad "late run, two answers ($rc): $out"
 STUB_INVOKE=error STUB_RUN_LATE=1 STUB_RUN_TOKEN=ffff run "$TMPD/cfg.json" --run-id r1
 [[ $rc -eq 1 && "$out" == *"another caller started run r1"* ]] && ! grep -q '"action":"continue"' "$AWS_LOG" &&
   ok "but not with one that another caller made meanwhile" || bad "late foreign run ($rc): $out"
@@ -357,6 +361,7 @@ EOS
 REAL_DATE=$(type -ap date | grep -v "^$TMPD" | head -1); export REAL_DATE; chmod +x "$TMPD/bin/date"
 KEEP='' STUB_STAMP=20260101000000 run "$TMPD/cfg.json"; [[ $rc -eq 0 && -f "$MUSTER_REBUILD_STATE/muster-dev-rebuild-20260101000000/claim.json" ]] || bad "default run id ($rc): $out"
 STUB_STAMP=20260101000000 run "$TMPD/cfg.json"; refused "a second start in the same second does not take the first one's run" "another start took the run id"
+KEEP=1 STUB_RUN_EXISTS=1 STUB_STAMP=20260101000000 run "$TMPD/cfg.json"; refused "nor once that run exists" "another start took the run id"
 # And of two that both saw no receipt, the one that comes second to save it stops.
 cat > "$TMPD/bin/ln" <<'EOS'
 #!/usr/bin/env bash
@@ -405,6 +410,9 @@ STUB_COMPARE_ERR='no such module' run "$TMPD/cfg.json" --run-id r1; unproven "a 
 STUB_COMPARE_RAW='compare: cannot read the tables: ThrottlingException' STUB_COMPARE_RC=2 run "$TMPD/cfg.json" --run-id r1
 unproven "one that could not read says why" "did not finish: compare: cannot read the tables: ThrottlingException"
 own='{"run":{"runId":"r1","rebuilt":"muster-dev-inventory-g2","targetTableId":"11111111-2222-3333-4444-555555555555"},"equal":true}'
+[[ $(cat "$folder/compare.err") == "compare: cannot read the tables: ThrottlingException" ]] && ok "and what it said is kept" || bad "kept output: $(cat "$folder/compare.err")"
+STUB_COMPARE_RAW='some value' run "$TMPD/cfg.json" --run-id r1
+[[ $rc -eq 1 && "$out" != *"some value"* && "$out" == *"$folder/compare.err"* && $(cat "$folder/compare.err") == "some value" ]] && ok "also when it is not shown" || bad "kept stdout ($rc): $out"
 for raw in '' ' ' '{}' '[]' 'true' '{"equal":true}' "$own$own" "{\"equal\":false}$own" "${own/r1/r2}" "${own/g2/g3}" "${own/11111111/99999999}" "${own/true/\"true\"}"; do
   OLD_JQ=1 STUB_COMPARE_RAW="$raw" run "$TMPD/cfg.json" --run-id r1; unproven "nor is one whose whole answer is '$raw'" "did not finish"
   [[ ! -e "$folder/compare.json" ]] || bad "saved an answer that is none: $raw"

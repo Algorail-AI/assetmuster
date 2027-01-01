@@ -537,7 +537,7 @@ if [[ $COMMAND == run ]]; then
     [[ -f $accepted && -f $sum ]] ||
       die "main's latest commit does not say which recovery scripts are safe to run (scripts/recovery-accepted.txt); nothing run"
     have=$(bash "$sum" "$TMP/src/scripts") && [[ $have =~ ^[0-9a-f]{64}$ ]] && grep -qE "^$have( |\$)" "$accepted" ||
-      die "commit $COMMIT has other recovery scripts than those main's latest commit accepts, so they may lack a safeguard: run it from main's latest commit; nothing run"
+      die "commit $COMMIT has other recovery scripts than those main's latest commit accepts, so they may lack a safeguard: run it from main's latest commit; nothing run. A restore that commit began can be finished only while main's latest commit accepts its scripts"
   fi
   # The file as you wrote it, read by this commit's rules (main's latest are read above for any
   # other commit). The script then rewrites its own copies, and a key written twice would be gone

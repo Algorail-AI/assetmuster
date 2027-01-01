@@ -80,19 +80,19 @@ export function runProblems(raw: unknown, want: ExpectedRun): string[] {
   );
   check(run.claimed === true, 'it never claimed its target table');
   check(run.stopped === undefined, 'it stopped for an operator');
-  check(run.phase === 'done', `it is not finished (phase ${String(run.phase)})`);
+  check(run.phase === 'done', 'it is not finished');
   check(
     (run.mode === 'restore') === want.restore,
     `it is not a ${want.restore ? 'restore' : 'repair'}`,
   );
-  check(run.targetTable === want.table, `it fills ${String(run.targetTable)}`);
+  check(run.targetTable === want.table, `it does not fill ${want.table}`);
   check(
     want.tableId === want.claim.targetTableId,
     `${want.table} was deleted and made again since`,
   );
   check(
     !want.restore || run.controlTable === want.controlTable,
-    `its control table is ${String(run.controlTable)}`,
+    `its control table is not ${want.controlTable}`,
   );
   check(
     typeof run.schemaRevision === 'string' && typeof run.registryVersion === 'string',
@@ -102,7 +102,7 @@ export function runProblems(raw: unknown, want: ExpectedRun): string[] {
     const mine = targetKeyOf(run.schemaRevision, run.registryVersion);
     check(
       run.targetKey === mine,
-      `it ran under the rules ${String(run.targetKey)}, and this comparison knows only ${mine}: use the version of Muster that ran it`,
+      `it did not run under the rules this comparison knows (${MERGE_ENGINE_VERSION}): use the version of Muster that ran it`,
     );
   }
   return out.map((p) => `run ${want.runId}: ${p}`);
@@ -129,15 +129,29 @@ export type ProofRun = Pick<
   | 'counts'
 >;
 
+/** What the merge writes beside the rules about a source's value (processing/merge.ts). */
+const SOURCED = [
+  'sourceId',
+  'observationId',
+  'instance',
+  'receivedAt',
+  'observedAt',
+  'rule',
+  'frozenSchemaRevision',
+  'frozenSchemaVersion',
+];
+
 const isMap = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v) && !(v instanceof Set);
+/** Both parts of a key, apart: the two run together could also be another key's. */
+const keyOf = (k: { pk: string; sk: string }) => JSON.stringify([k.pk, k.sk]);
 const idOf = (pk: string) => pk.slice(pk.indexOf('#') + 1);
 const nameOf = (pk: string) => assetName(idOf(pk));
 
 /**
  * What is wrong with the rebuilt table's items, given the finished run's record and its schema.
- * The items come in parts, each holding everything of the assets in it but their ledger entries,
- * which may be in any part (spool.ts); `heads` names every asset that has a head in the table.
+ * The items come in parts, each holding everything of the assets in it but their ledger entries and
+ * the history that is not this run's, which may be in any part (spool.ts); `heads` names every asset that has a head in the table.
  */
 export class TableProof {
   private readonly problems: string[] = [];
@@ -177,20 +191,28 @@ export class TableProof {
     if (head && blocked !== (head.mergeBlocked !== undefined))
       return 'and its head do not agree whether its merge was blocked';
     if (blocked)
-      return record.attributes === undefined && isMap(record.sizes) ? undefined : 'is malformed';
+      return record.attributes === undefined &&
+        isMap(record.sizes) &&
+        Object.keys(record.sizes).length === 1 &&
+        Number.isSafeInteger(record.sizes.record) &&
+        (record.sizes.record as number) > 0
+        ? undefined
+        : 'is malformed';
     if (record.blocked !== undefined || !isMap(record.attributes)) return 'is malformed';
     if (!under(record, ['schemaVersion'])) return "was not merged under the run's rules";
-    for (const field of Object.values(record.attributes)) {
-      if (!isMap(field) || !isMap(field.provenance)) return 'is malformed';
+    for (const [name, field] of Object.entries(record.attributes)) {
+      if (!isMap(field) || !isMap(field.provenance) || field.value === undefined)
+        return 'is malformed';
       const from = field.provenance;
-      if (
-        !under(from, ['schemaRevision']) ||
-        !under(
-          from,
-          Object.keys(stamps).filter((n) => n in from),
-        )
-      )
+      // A schema's default, or a source's value: exactly what the merge writes for each.
+      const isDefault = 'default' in from;
+      if (!under(from, isDefault ? ['schemaRevision'] : Object.keys(stamps)))
         return "has a value not merged under the run's rules";
+      const whole = isDefault
+        ? from.default === true && from.rule === `default:${name}` && Object.keys(from).length === 3
+        : SOURCED.every((n) => typeof from[n] === 'string') &&
+          Object.keys(from).length === SOURCED.length + Object.keys(stamps).length;
+      if (!whole) return 'has a value without its whole origin';
     }
     return undefined;
   }
@@ -217,7 +239,7 @@ export class TableProof {
           (i.kind !== kind || i.runId !== run.runId || i.mergeGen !== 1)
         )
           this.note(`a restore makes no such history: ${itemName(i)}`);
-      } else if (i.pk.startsWith('TYPE#')) listed.set(i.pk + i.sk, i);
+      } else if (i.pk.startsWith('TYPE#')) listed.set(keyOf(i), i);
       else if (i.pk.startsWith('ASSET#') && i.sk === 'HEAD') heads.set(i.pk, i);
       else if (i.pk.startsWith('ASSET#') && i.sk === 'CURRENT') records.set(i.pk, i);
       else if (i.pk.startsWith('ASSET#') && i.sk.startsWith('LEDGER#')) this.ledger++;
@@ -245,12 +267,12 @@ export class TableProof {
         );
       if (!records.has(pk)) this.note(`${nameOf(pk)} has no current record`);
       const key = processingKeys.typeListing(String(head.assetType), id);
-      const listing = listed.get(key.pk + key.sk);
+      const listing = listed.get(keyOf(key));
       if (!listing) this.note(`${nameOf(pk)} is not listed under its type`);
       // A reader follows the item's assetId, not its key.
       else if (listing.assetId !== id || Object.keys(listing).length !== 3)
         this.note(`its listing is not the one a rebuild makes: ${itemName(listing)}`);
-      listed.delete(key.pk + key.sk);
+      listed.delete(keyOf(key));
     }
     this.strayListings += listed.size;
 
@@ -262,13 +284,12 @@ export class TableProof {
       if (wrong) this.note(`${nameOf(pk)}: its record ${wrong}`);
       // Not even readable: nothing can be said of its entries.
       if (wrong === 'is malformed') continue;
-      for (const e of indexItems(record, this.schema))
-        expected.set(JSON.stringify([e.pk, e.sk]), e.assetId);
+      for (const e of indexItems(record, this.schema)) expected.set(keyOf(e), e.assetId);
     }
     this.indexEntries += expected.size;
     for (const i of items) {
       if (!i.pk.startsWith('IDX#')) continue;
-      const key = JSON.stringify([i.pk, i.sk]);
+      const key = keyOf(i);
       const assetId = expected.get(key);
       if (assetId === undefined) this.note(`no record gives this: ${itemName(i)}`);
       else if (i.assetId !== assetId) this.note(`names another asset: ${itemName(i)}`);

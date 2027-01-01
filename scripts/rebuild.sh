@@ -313,13 +313,18 @@ runner_changed() {
     --output text
 }
 run_key=$(jq -cn --arg p "REBUILD#$RUN_ID" '{pk: {S: $p}, sk: {S: "RUN"}}')
-existing=$(aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --consistent-read \
-  --key "$run_key" --output json) || die "cannot read the run checkpoint"
-# The CLI prints nothing at all when there is no such item.
-[[ -n "$existing" ]] || existing='{}'
-existing=$(one '.Item == null or (.Item | type) == "object"' <<<"$existing") || die "cannot read the run checkpoint"
+# The run's record, as one object; {} when there is none, for which the CLI prints nothing at all.
+checkpoint() {
+  local raw
+  raw=$(aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --consistent-read \
+    --key "$run_key" --output json) || return 1
+  [[ -n "$raw" ]] || raw='{}'
+  one '.Item == null or (.Item | type) == "object"' <<<"$raw"
+}
+existing=$(checkpoint) || die "cannot read the run checkpoint"
 if one '.Item != null' <<<"$existing" >/dev/null; then
   ACTION=continue
+  [[ $RUN_ID_GIVEN -eq 1 ]] || die "another start took the run id $RUN_ID; run this again"
   [[ $(jq -r '.Item.version.N // empty' <<<"$existing") == 2 ]] ||
     die "run $RUN_ID was started by another version of Muster, which this one cannot go on with. Finish it, or give it up, from the checkout that started it (docs/operations/deployment.md, \"Rebuilding the inventory\")"
   [[ -f "$RECEIPT" ]] ||
@@ -462,16 +467,18 @@ prove() {
   WORK=$(mktemp -d "$STATE/work.XXXXXX") && new="$WORK/compare.json" || cannot_prove "cannot write in $STATE"
   compare_cli "$REGION" "${tables[@]}" --control "$CONTROL" --run-id "$RUN_ID" --claim "$RECEIPT" --work "$WORK" \
     > "$new" 2> "$STATE/compare.err" && rc=0 || rc=$?
-  [[ -s "$STATE/compare.err" ]] || rm -f "$STATE/compare.err"
   # One whole answer, about this run and table, that says the same as the exit code; only then is
   # it put where a person looks for it.
   held=$(one '(.equal | type) == "boolean" and .run.runId == $run and .run.rebuilt == $target and .run.targetTableId == $id' \
     --arg run "$RUN_ID" --arg target "$TARGET" --arg id "$TARGET_ID" < "$new") || held=""
   if [[ $rc -le 1 && -n "$held" && $(jq -r .equal <<<"$held") == "$([[ $rc -eq 0 ]] && echo true || echo false)" ]]; then
     mv "$new" "$STATE/compare.json" || cannot_prove "cannot write in $STATE"
+    [[ -s "$STATE/compare.err" ]] || rm -f "$STATE/compare.err"
   else
     said=$(head -c 300 "$new" | grep -m1 '^compare: ')
-    [[ ! -e "$STATE/compare.err" ]] || said+=" (more in $STATE/compare.err)"
+    # Whatever it did say is kept, privately, before its folder goes.
+    cat "$new" >> "$STATE/compare.err"
+    if [[ -s "$STATE/compare.err" ]]; then said+=" (all it said: $STATE/compare.err)"; else rm -f "$STATE/compare.err"; fi
     cannot_prove "the comparison did not finish${said:+: $said}"
   fi
   if [[ $rc -eq 1 ]]; then
@@ -535,9 +542,9 @@ while [[ "$ACTION" == start ]]; do
   [[ $failures -lt $MAX_FAILURES ]] || { echo "rebuild: giving up; re-run with --run-id $RUN_ID to resume" >&2; exit 1; }
   sleep $((failures * 15))
   # A failed start may still have written the checkpoint. It is this run's only with its token.
-  holder=$(aws dynamodb get-item --region "$REGION" --table-name "$CONTROL" --consistent-read --key "$run_key" \
-    --output json 2>/dev/null | jq -r '.Item | objects | .token.S // "none"' 2>/dev/null)
-  [[ -z "$holder" ]] && continue
+  holder=$(checkpoint 2>/dev/null) || continue
+  holder=$(jq -r '.Item | objects | .token.S // "none"' <<<"$holder")
+  [[ -n "$holder" ]] || continue
   [[ "$holder" == "$(jq -r .token <<<"$CLAIM")" ]] ||
     { echo "rebuild: another caller started run $RUN_ID; use another --run-id" >&2; exit 1; }
   ACTION=continue

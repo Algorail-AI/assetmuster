@@ -1739,7 +1739,7 @@ describe('repair rebuild: requests and checkpoints', () => {
     const s = await rebuildStep(d(), { action: 'continue', runId: 'r' });
     expect(s.stopped).toMatchObject({
       phase: 'publish',
-      reason: expect.stringContaining('began under the rules 1|x|merge-1'),
+      reason: expect.stringContaining('did not begin under the rules this deployment merges under'),
     });
     expect(rb.publishes).toBe(0);
   });
