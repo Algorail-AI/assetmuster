@@ -477,8 +477,10 @@ prove() {
   else
     said=$(head -c 300 "$new" | grep -m1 '^compare: ')
     # Whatever it did say is kept, privately, before its folder goes.
-    cat "$new" >> "$STATE/compare.err"
-    if [[ -s "$STATE/compare.err" ]]; then said+=" (all it said: $STATE/compare.err)"; else rm -f "$STATE/compare.err"; fi
+    if ! cat "$new" >> "$STATE/compare.err"; then
+      said+=" (all it said: $WORK and $STATE/compare.err)"
+      WORK="" # not copied whole, so its folder stays
+    elif [[ -s "$STATE/compare.err" ]]; then said+=" (all it said: $STATE/compare.err)"; else rm -f "$STATE/compare.err"; fi
     cannot_prove "the comparison did not finish${said:+: $said}"
   fi
   if [[ $rc -eq 1 ]]; then

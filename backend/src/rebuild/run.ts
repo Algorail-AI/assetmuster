@@ -68,6 +68,7 @@ import { loadOccurrence, readArchivedOccurrence } from '../processing/load.js';
 import { changeItems } from '../processing/change-log.js';
 import { blockedEnvelope, mergeRecord, targetKeyOf } from '../processing/merge.js';
 import {
+  MERGE_ENGINE_VERSION,
   MAX_CURRENT_RECORD_BYTES,
   MAX_RAW_SPELLINGS,
   type Decision,
@@ -1847,12 +1848,13 @@ const history: Runner = async (deps, run, s) =>
 const publish: Runner = async (deps, run, s) => {
   const { store } = deps;
   const schema = await activeSchema(deps, run.schemaRevision!);
-  if (!schema) throw new StopRun(`the active schema revision ${run.schemaRevision} is missing`);
+  if (!schema) throw new StopRun("the run's schema revision is missing");
   const pointers = { schemaRevision: run.schemaRevision!, registryVersion: run.registryVersion! };
+  // Neither message repeats the record's own text: damaged, it could hold any value.
   const targetKey = targetKeyOf(pointers.schemaRevision, pointers.registryVersion);
   if (run.targetKey !== targetKey)
     throw new StopRun(
-      `the run did not begin under the rules this deployment merges under (${targetKey})`,
+      `the run did not begin under the rules this deployment merges under (${MERGE_ENGINE_VERSION})`,
     );
   return overAssets(deps, run, s, async (assetId, assetType) => {
     const head = await store.getHead(assetId);

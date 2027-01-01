@@ -1580,7 +1580,8 @@ describe('the temporary files of a comparison (spool.ts)', () => {
       const whole = readFileSync(file('new'));
       expect([...spool.parts()][bucket]!.new).toHaveLength(2);
       const long = Buffer.from(whole);
-      long.writeUInt32BE(0xffffffff, 0);
+      // Less than the file holds, but more than any one chunk of it.
+      long.writeUInt32BE(400_000, 0);
       const changed = Buffer.from(whole);
       changed[1000]! ^= 1;
       const half = whole.length / 2;
@@ -1594,7 +1595,7 @@ describe('the temporary files of a comparison (spool.ts)', () => {
         readFileSync(file('old')),
       ]) {
         writeFileSync(file('new'), bad);
-        expect(() => [...spool.parts()]).toThrow();
+        expect(() => [...spool.parts()]).toThrow(bad === long ? 'file was changed' : undefined);
       }
       spool.close();
     }));
@@ -1633,7 +1634,7 @@ describe('the temporary files of a comparison (spool.ts)', () => {
       spool.close();
     }));
 
-  it("keeps an asset's items together, and spreads one asset's ledger and history", () => {
+  it("keeps an asset's items together, and spreads one asset's ledger, history and identifiers", () => {
     const id = '1'.padStart(26, '0');
     const together: Item[] = [
       { pk: `ASSET#${id}`, sk: 'HEAD' },
@@ -1641,8 +1642,6 @@ describe('the temporary files of a comparison (spool.ts)', () => {
       { pk: `CHANGE#${id}`, sk: '000000000001#0', runId: 'r' },
       { pk: 'TYPE#vs', sk: `ASSET#${id}`, assetId: 'other' },
       { pk: 'IDX#vs#x', sk: `=a#ASSET#${id}`, assetId: 'other' },
-      { pk: 'ID#k', sk: `ASSET#${id}` },
-      { pk: 'ID#k', sk: 'CLAIM', assetId: id },
     ];
     expect(new Set(together.map((i) => bucketOf(i, 'r'))).size).toBe(1);
     const ledger = Array.from({ length: 500 }, (_, n) => ({
@@ -1650,7 +1649,9 @@ describe('the temporary files of a comparison (spool.ts)', () => {
       sk: `LEDGER#${n}`,
     }));
     const history = ledger.map((_, n) => ({ pk: `CHANGE#${id}`, sk: `${n}#0`, runId: 'older' }));
-    for (const many of [ledger, history])
+    const lookups = ledger.map((_, n) => ({ pk: `ID#k${n}`, sk: `ASSET#${id}`, assetId: id }));
+    const claims = ledger.map((_, n) => ({ pk: `ID#k${n}`, sk: 'CLAIM', assetId: id }));
+    for (const many of [ledger, history, lookups, claims])
       expect(new Set(many.map((i) => bucketOf(i, 'r'))).size).toBeGreaterThan(BUCKETS / 2);
   });
 });

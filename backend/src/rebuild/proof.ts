@@ -254,7 +254,7 @@ export class TableProof {
       if (head.rebuiltBy !== run.runId)
         this.note(`${nameOf(pk)} was not published by run ${run.runId}`);
       if ((head.mergedState as { targetKey?: unknown } | undefined)?.targetKey !== run.targetKey)
-        this.note(`${nameOf(pk)} was not merged under the run's rules (${run.targetKey})`);
+        this.note(`${nameOf(pk)} was not merged under the run's rules`);
       const entry = history.get(`CHANGE#${id}@${String(head.mergeGen)}`) ?? [];
       const own = (p: Item) =>
         p.kind === kind &&

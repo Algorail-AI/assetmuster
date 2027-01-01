@@ -132,6 +132,8 @@ echo "$call" >> "$AWS_LOG"; stub_when "$call"
 if [[ "$*" == *compare-cli.ts* ]]; then
   [[ -z "${STUB_COMPARE_ERR:-}" ]] || { echo "$STUB_COMPARE_ERR" >&2; exit 1; }
   # STUB_COMPARE_RAW: exactly this text; otherwise the answer names the run and table asked about.
+  # STUB_COMPARE_FULL: nothing more can be written to its compare.err, as on a full disk.
+  [[ -z "${STUB_COMPARE_FULL:-}" ]] || ln -sf /dev/full "$STUB_COMPARE_FULL/compare.err"
   [[ -z "${STUB_COMPARE_RAW+set}" ]] || { printf '%s' "$STUB_COMPARE_RAW"; exit "${STUB_COMPARE_RC:-0}"; }
   about=$(jq -cn --arg a "$*" '($a | capture("(?<t>[^ ]+)( --restore)? --control")).t as $t
     | {runId: ($a | capture("--run-id (?<r>[^ ]+)")).r, rebuilt: (if $t == "--restore" then ($a | capture("--rebuilt-only (?<t>[^ ]+)")).t else $t end),
@@ -413,6 +415,10 @@ own='{"run":{"runId":"r1","rebuilt":"muster-dev-inventory-g2","targetTableId":"1
 [[ $(cat "$folder/compare.err") == "compare: cannot read the tables: ThrottlingException" ]] && ok "and what it said is kept" || bad "kept output: $(cat "$folder/compare.err")"
 STUB_COMPARE_RAW='some value' run "$TMPD/cfg.json" --run-id r1
 [[ $rc -eq 1 && "$out" != *"some value"* && "$out" == *"$folder/compare.err"* && $(cat "$folder/compare.err") == "some value" ]] && ok "also when it is not shown" || bad "kept stdout ($rc): $out"
+# A full disk: what cannot be copied stays where it is.
+STUB_COMPARE_FULL=$folder STUB_COMPARE_RAW='some value' run "$TMPD/cfg.json" --run-id r1
+left=$(compgen -G "$folder/work.*/compare.json")
+[[ $rc -eq 1 && -n "$left" && $(cat "$left") == "some value" && "$out" == *"${left%/compare.json}"* && "$out" != *"some value"* ]] && ok "and when it cannot be copied" || bad "full disk ($rc): $left $out"
 for raw in '' ' ' '{}' '[]' 'true' '{"equal":true}' "$own$own" "{\"equal\":false}$own" "${own/r1/r2}" "${own/g2/g3}" "${own/11111111/99999999}" "${own/true/\"true\"}"; do
   OLD_JQ=1 STUB_COMPARE_RAW="$raw" run "$TMPD/cfg.json" --run-id r1; unproven "nor is one whose whole answer is '$raw'" "did not finish"
   [[ ! -e "$folder/compare.json" ]] || bad "saved an answer that is none: $raw"

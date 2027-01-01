@@ -1495,9 +1495,10 @@ names another place for these folders, `--state` one run's own folder). Starting
 writes them into the run's record and into the target table in one step, only if neither is there
 yet, and every invocation checks both again before it works. A second run into the same table, a
 second person using the same run ID, and a table that was deleted and made again are all refused.
-One moment stays open: DynamoDB cannot tie a write to a table's id, so a table made again within
-milliseconds of the claim can receive the run's owner item. The run then stops before it writes
-anything else.
+One moment stays open: DynamoDB cannot tie a write to a table's id. So a table made again while the
+claim is being written can receive the run's owner item. That usually takes milliseconds, and longer
+when AWS slows the write down and it is tried again. The run then stops before it writes anything
+else; start a new run into a fresh generation.
 It also means that **only the machine and user that started a run can resume it**. If the receipt
 is lost, start a new run into a fresh generation. The token is not a password: it opens nothing in
 AWS, and holding it without your deployment credentials is of no use.

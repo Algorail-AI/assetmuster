@@ -37,12 +37,15 @@ function assetOf(item: Item): string | undefined {
 /**
  * Where an item goes, as a hash: its asset's, so a head meets its record, listing, search entries
  * and the history entry its own run gave it. What one asset can have any number of goes by its own
- * key instead, and is checked by itself: a ledger entry, and every other history entry.
+ * key instead, and is checked by itself: a ledger entry, every other history entry, and an
+ * identifier's claim or lookup.
  */
 function unitOf(item: Item, runId: string): Buffer {
   const own = `${item.pk}\u0000${item.sk}`;
   const alone =
-    item.sk.startsWith('LEDGER#') || (item.pk.startsWith('CHANGE#') && item.runId !== runId);
+    item.sk.startsWith('LEDGER#') ||
+    item.pk.startsWith('ID#') ||
+    (item.pk.startsWith('CHANGE#') && item.runId !== runId);
   return createHash('sha256')
     .update(alone ? own : (assetOf(item) ?? own))
     .digest();
@@ -57,7 +60,7 @@ export class Spool {
   private readonly dir: string;
   private readonly key = randomBytes(32);
   private readonly waiting = new Map<string, { items: Item[]; bytes: number }>();
-  private readonly written = new Map<string, { chunks: number; bytes: number }>();
+  private readonly written = new Map<string, { chunks: number; bytes: number; largest: number }>();
 
   /** Makes its own folder inside `parent`, for this user alone. `runId`: the run being proven. */
   constructor(
@@ -84,7 +87,7 @@ export class Spool {
   private flush(name: string) {
     const w = this.waiting.get(name);
     if (!w || w.items.length === 0) return;
-    const done = this.written.get(name) ?? { chunks: 0, bytes: 0 };
+    const done = this.written.get(name) ?? { chunks: 0, bytes: 0, largest: 0 };
     const iv = randomBytes(IV_BYTES);
     const cipher = createCipheriv('aes-256-gcm', this.key, iv);
     cipher.setAAD(Buffer.from(`${name}/${done.chunks}`));
@@ -94,7 +97,11 @@ export class Spool {
     appendFileSync(join(this.dir, name), Buffer.concat([size, iv, cipher.getAuthTag(), body]), {
       mode: 0o600,
     });
-    this.written.set(name, { chunks: done.chunks + 1, bytes: done.bytes + body.length });
+    this.written.set(name, {
+      chunks: done.chunks + 1,
+      bytes: done.bytes + body.length,
+      largest: Math.max(done.largest, body.length),
+    });
     this.waiting.delete(name);
   }
 
@@ -123,7 +130,7 @@ export class Spool {
 
   /** One file's items, with one chunk of it in memory at a time. */
   private *items(name: string): Generator<Item> {
-    const { chunks, bytes } = this.written.get(name) ?? { chunks: 0, bytes: 0 };
+    const { chunks, largest } = this.written.get(name) ?? { chunks: 0, largest: 0 };
     if (chunks === 0) return;
     const file = openSync(join(this.dir, name), 'r');
     try {
@@ -140,7 +147,7 @@ export class Spool {
         const head = next(4 + IV_BYTES + TAG_BYTES);
         const size = head.readUInt32BE(0);
         // Not authenticated: a changed size must not ask for gigabytes.
-        if (size > bytes) throw new Error('a temporary file was changed');
+        if (size > largest) throw new Error('a temporary file was changed');
         const iv = head.subarray(4, 4 + IV_BYTES);
         const decipher = createDecipheriv('aes-256-gcm', this.key, iv, {
           authTagLength: TAG_BYTES,

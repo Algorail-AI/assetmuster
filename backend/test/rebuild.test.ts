@@ -1735,8 +1735,16 @@ describe('repair rebuild: requests and checkpoints', () => {
     rb.getHead = async () => Promise.reject(new Error('cut short'));
     await expect(rebuildStep(d(), { action: 'start', runId: 'r' })).rejects.toThrow('cut short');
     rb.getHead = getHead;
-    rb.runs.set('r', { ...rb.runs.get('r'), targetKey: '1|x|merge-1' });
+    const begun = rb.runs.get('r')!;
+    rb.runs.set('r', { ...begun, targetKey: '1|x|merge-1' });
     const s = await rebuildStep(d(), { action: 'continue', runId: 'r' });
+    // A damaged record's own text, which could be an inventory value, is not repeated.
+    for (const field of ['registryVersion', 'schemaRevision']) {
+      rb.runs.set('r', { ...begun, [field]: 'web-01.example.com' });
+      const damaged = await rebuildStep(d(), { action: 'continue', runId: 'r' });
+      expect(damaged.stopped).toMatchObject({ phase: 'publish' });
+      expect(JSON.stringify(damaged)).not.toContain('example.com');
+    }
     expect(s.stopped).toMatchObject({
       phase: 'publish',
       reason: expect.stringContaining('did not begin under the rules this deployment merges under'),
